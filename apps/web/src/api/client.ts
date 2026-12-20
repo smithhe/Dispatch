@@ -1285,11 +1285,17 @@ export function createApiClient(
         org_id: params?.orgId,
         since_seq: params?.sinceSeq,
       });
-      const wsBase = baseUrl.startsWith("https://")
-        ? `wss://${baseUrl.slice("https://".length)}`
-        : baseUrl.startsWith("http://")
-          ? `ws://${baseUrl.slice("http://".length)}`
-          : baseUrl;
+      let wsBase: string;
+      if (/^https:\/\//i.test(baseUrl)) {
+        wsBase = `wss://${baseUrl.slice("https://".length)}`;
+      } else if (/^http:\/\//i.test(baseUrl)) {
+        wsBase = `ws://${baseUrl.slice("http://".length)}`;
+      } else if (baseUrl === "" && typeof globalThis.location !== "undefined" && globalThis.location?.host) {
+        const wsProto = globalThis.location.protocol === "https:" ? "wss:" : "ws:";
+        wsBase = `${wsProto}//${globalThis.location.host}`;
+      } else {
+        wsBase = baseUrl;
+      }
       return `${wsBase}/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/ws${qs}`;
     },
     orgChatStreamUrl(orgId) {

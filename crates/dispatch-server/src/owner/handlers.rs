@@ -9,24 +9,26 @@ use axum::body::Bytes;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::header::{CACHE_CONTROL, PRAGMA};
-use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::http::header::{CACHE_CONTROL, ORIGIN, PRAGMA};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use dispatch_core::config::canonicalize_strict_origin;
 use dispatch_core::{
     AgentId, ChatSessionId, ChatTurnId, DecisionCardId, OrgId, ProductId, ProjectId, TeamId,
     TicketId,
 };
 use futures_util::stream;
 use serde::Serialize;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
 use crate::AppState;
-use crate::auth::{ErrorResponse, OwnerPrincipal};
+use crate::auth::{ErrorResponse, OwnerPrincipal, SessionKind};
 
 use super::OwnerError;
-use super::chat_engine::{format_chat_event, org_event_from_session};
+use super::chat_engine::{SessionBusSubscription, format_chat_event, org_event_from_session};
 use super::types::{
     AgentChatSessionDetailResponse, AgentChatSessionSummary, AgentsTeamsResponse,
     ChatEventsListResponse, ChatEventsQuery, ChatProvidersResponse, ChatSessionListQuery,
@@ -119,7 +121,69 @@ fn parse_optional_json_bytes<T: Default + serde::de::DeserializeOwned>(
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(T::default());
     }
-    serde_json::from_slice(body).map_err(|_| OwnerError::BadRequest("invalid JSON request body"))
+    let parsed: Option<T> = serde_json::from_slice(body)
+        .map_err(|_| OwnerError::BadRequest("invalid JSON request body"))?;
+    Ok(parsed.unwrap_or_default())
+}
+
+fn parse_last_event_id_header(headers: &HeaderMap) -> Result<Option<i64>, OwnerError> {
+    let mut values = headers.get_all("last-event-id").iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(OwnerError::BadRequest(
+            "multiple Last-Event-ID headers are not allowed",
+        ));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| OwnerError::BadRequest("invalid Last-Event-ID header"))?
+        .trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let parsed = raw
+        .parse::<i64>()
+        .map_err(|_| OwnerError::BadRequest("Last-Event-ID must be a non-negative integer"))?;
+    if parsed < 0 {
+        return Err(OwnerError::BadRequest(
+            "Last-Event-ID must be a non-negative integer",
+        ));
+    }
+    Ok(Some(parsed))
+}
+
+fn verify_cookie_ws_origin(
+    headers: &HeaderMap,
+    allowed_origins: &[String],
+) -> Result<(), OwnerError> {
+    let mut origins = headers.get_all(ORIGIN).iter();
+    let Some(first) = origins.next() else {
+        return Err(OwnerError::Forbidden(
+            "cookie-authenticated WebSocket requires a valid Origin header",
+        ));
+    };
+    if origins.next().is_some() {
+        return Err(OwnerError::Forbidden(
+            "multiple Origin headers are not permitted on WebSocket upgrade",
+        ));
+    }
+    let raw_origin = first
+        .to_str()
+        .map_err(|_| OwnerError::Forbidden("invalid WebSocket Origin header"))?;
+    let canonical = canonicalize_strict_origin(raw_origin)
+        .ok_or(OwnerError::Forbidden("invalid WebSocket Origin header"))?;
+    let permitted = allowed_origins
+        .iter()
+        .filter_map(|configured| canonicalize_strict_origin(configured))
+        .any(|allowed| allowed == canonical);
+    if !permitted {
+        return Err(OwnerError::Forbidden(
+            "WebSocket Origin is not permitted by server CORS policy",
+        ));
+    }
+    Ok(())
 }
 
 fn no_store_sse(
@@ -1353,7 +1417,7 @@ pub async fn list_chat_sessions(
         (status = 201, description = "Created interactive agent chat session", body = AgentChatSessionDetailResponse),
         (status = 400, description = "Invalid scope binding, title, or request body", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
-        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed, autonomy escalation rejected, or repository disallowed by policy", body = ErrorResponse),
         (status = 404, description = "Organization, agent, or scoped entity not found", body = ErrorResponse),
         (status = 409, description = "Target product is archived, target agent is disabled, or entity hierarchy mismatches", body = ErrorResponse)
     )
@@ -1365,6 +1429,16 @@ pub async fn create_chat_session(
 ) -> Result<Response, OwnerError> {
     let body = parse_json(payload)?;
     let response = state.owner.create_chat_session(body).await?;
+    if let Ok(Some(rec)) = state
+        .owner
+        .backend()
+        .get_chat_session(&response.session.org_id, &response.session.id)
+        .await
+    {
+        state
+            .chat_runtime
+            .publish_session_lifecycle_event(&rec, "session_created");
+    }
     Ok(no_store_json(StatusCode::CREATED, response))
 }
 
@@ -1423,7 +1497,7 @@ pub async fn get_chat_session(
         (status = 200, description = "Updated chat session summary", body = AgentChatSessionSummary),
         (status = 400, description = "Invalid session_id, title, or empty update payload", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
-        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed or autonomy override escalation rejected", body = ErrorResponse),
         (status = 404, description = "Chat session or organization not found", body = ErrorResponse),
         (status = 409, description = "Parent product is archived (only defensive archiving is permitted)", body = ErrorResponse)
     )
@@ -1442,6 +1516,16 @@ pub async fn update_chat_session(
         .owner
         .update_chat_session(query.org_id.as_deref(), &session_id, body)
         .await?;
+    if let Ok(Some(rec)) = state
+        .owner
+        .backend()
+        .get_chat_session(&response.org_id, &response.id)
+        .await
+    {
+        state
+            .chat_runtime
+            .publish_session_lifecycle_event(&rec, "session_updated");
+    }
     Ok(no_store_json(StatusCode::OK, response))
 }
 
@@ -1482,7 +1566,13 @@ pub async fn post_chat_message(
     let body = parse_json(payload)?;
     let response = state
         .owner
-        .post_chat_message(&state.ai_chat, query.org_id.as_deref(), &session_id, body)
+        .post_chat_message(
+            &state.ai_chat,
+            &state.chat_runtime,
+            query.org_id.as_deref(),
+            &session_id,
+            body,
+        )
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }
@@ -1755,23 +1845,30 @@ pub async fn list_chat_events(
     ),
     responses(
         (status = 200, description = "Live SSE stream of ordered AgentChatEventItem payloads", content_type = "text/event-stream"),
-        (status = 400, description = "Invalid session_id or since_seq parameter", body = ErrorResponse),
+        (status = 400, description = "Invalid session_id, since_seq, or Last-Event-ID parameter", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
-        (status = 404, description = "Chat session or organization not found", body = ErrorResponse)
+        (status = 404, description = "Chat session or organization not found", body = ErrorResponse),
+        (status = 503, description = "Live chat stream capacity exceeded", body = ErrorResponse)
     )
 )]
 pub async fn stream_chat_session_events(
     State(state): State<AppState>,
     _owner: OwnerPrincipal,
+    headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
     query: Result<Query<ChatEventsQuery>, QueryRejection>,
 ) -> Result<Response, OwnerError> {
     let session_id = parse_chat_session_id(path)?;
     let query = parse_query(query)?;
-    let since_seq = query.since_seq.unwrap_or(0);
-    if since_seq < 0 {
+    let query_since = query.since_seq.unwrap_or(0);
+    if query_since < 0 {
         return Err(OwnerError::BadRequest("since_seq must be non-negative"));
     }
+    let header_since = parse_last_event_id_header(&headers)?;
+    let since_seq = match header_since {
+        Some(h) => query_since.max(h),
+        None => query_since,
+    };
     let Some((org_id, _)) = state.owner.resolve_org(query.org_id.as_deref()).await? else {
         return Err(OwnerError::NotFound("chat session not found"));
     };
@@ -1785,6 +1882,7 @@ pub async fn stream_chat_session_events(
         return Err(OwnerError::NotFound("chat session not found"));
     }
 
+    let stream_permit = state.chat_runtime.try_acquire_stream_permit()?;
     // Subscribe BEFORE loading backlog to guarantee zero missed events during handoff.
     let mut live_rx = state.chat_runtime.subscribe_session(&org_id, &session_id);
     let backlog = state
@@ -1799,6 +1897,7 @@ pub async fn stream_chat_session_events(
     let task_sid = session_id.clone();
 
     tokio::spawn(async move {
+        let _permit = stream_permit;
         let mut last_sent = since_seq;
         for rec in backlog {
             let item = format_chat_event(rec);
@@ -1815,10 +1914,41 @@ pub async fn stream_chat_session_events(
             }
         }
         loop {
-            match live_rx.recv().await {
+            let recv = tokio::select! {
+                _ = tx.closed() => break,
+                res = live_rx.recv() => res,
+            };
+            match recv {
                 Ok(item) => {
                     if item.seq <= last_sent {
                         continue;
+                    }
+                    // If a concurrent publisher delivered a higher seq first, catch up any
+                    // missing lower-seq rows from DB before advancing `last_sent`.
+                    if item.seq > last_sent + 1 {
+                        let Ok(catchup) = backend
+                            .list_chat_events_since(&task_org, &task_sid, last_sent)
+                            .await
+                        else {
+                            break;
+                        };
+                        for rec in catchup {
+                            let ev_item = format_chat_event(rec);
+                            if ev_item.seq > last_sent {
+                                last_sent = ev_item.seq;
+                                if let Ok(ev) = SseEvent::default()
+                                    .id(ev_item.seq.to_string())
+                                    .event(ev_item.event_type.clone())
+                                    .json_data(&ev_item)
+                                    && tx.send(Ok(ev)).await.is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        if item.seq <= last_sent {
+                            continue;
+                        }
                     }
                     last_sent = item.seq;
                     if let Ok(ev) = SseEvent::default()
@@ -1831,22 +1961,23 @@ pub async fn stream_chat_session_events(
                     }
                 }
                 Err(RecvError::Lagged(_)) => {
-                    if let Ok(catchup) = backend
+                    let Ok(catchup) = backend
                         .list_chat_events_since(&task_org, &task_sid, last_sent)
                         .await
-                    {
-                        for rec in catchup {
-                            let item = format_chat_event(rec);
-                            if item.seq > last_sent {
-                                last_sent = item.seq;
-                                if let Ok(ev) = SseEvent::default()
-                                    .id(item.seq.to_string())
-                                    .event(item.event_type.clone())
-                                    .json_data(&item)
-                                    && tx.send(Ok(ev)).await.is_err()
-                                {
-                                    return;
-                                }
+                    else {
+                        break;
+                    };
+                    for rec in catchup {
+                        let item = format_chat_event(rec);
+                        if item.seq > last_sent {
+                            last_sent = item.seq;
+                            if let Ok(ev) = SseEvent::default()
+                                .id(item.seq.to_string())
+                                .event(item.event_type.clone())
+                                .json_data(&item)
+                                && tx.send(Ok(ev)).await.is_err()
+                            {
+                                return;
                             }
                         }
                     }
@@ -1880,16 +2011,24 @@ pub async fn stream_chat_session_events(
         (status = 101, description = "Switching Protocols to authenticated live chat WebSocket stream"),
         (status = 400, description = "Invalid session_id or since_seq parameter", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
-        (status = 404, description = "Chat session or organization not found", body = ErrorResponse)
+        (status = 403, description = "Missing or disallowed Origin header on cookie-authenticated WebSocket upgrade", body = ErrorResponse),
+        (status = 404, description = "Chat session or organization not found", body = ErrorResponse),
+        (status = 503, description = "Live chat stream capacity exceeded", body = ErrorResponse)
     )
 )]
 pub async fn ws_chat_session_events(
     State(state): State<AppState>,
-    _owner: OwnerPrincipal,
+    owner: OwnerPrincipal,
+    headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
     query: Result<Query<ChatEventsQuery>, QueryRejection>,
     ws: WebSocketUpgrade,
 ) -> Result<Response, OwnerError> {
+    if owner.kind == SessionKind::WebCookie {
+        let allowed_origins = state.auth.allowed_csrf_origins();
+        verify_cookie_ws_origin(&headers, &allowed_origins)?;
+    }
+
     let session_id = parse_chat_session_id(path)?;
     let query = parse_query(query)?;
     let since_seq = query.since_seq.unwrap_or(0);
@@ -1909,6 +2048,7 @@ pub async fn ws_chat_session_events(
         return Err(OwnerError::NotFound("chat session not found"));
     }
 
+    let stream_permit = state.chat_runtime.try_acquire_stream_permit()?;
     let live_rx = state.chat_runtime.subscribe_session(&org_id, &session_id);
     let backlog = state
         .owner
@@ -1917,17 +2057,25 @@ pub async fn ws_chat_session_events(
         .await?;
     let backend = std::sync::Arc::clone(state.owner.backend());
 
-    let mut response = ws.on_upgrade(move |socket| {
+    let mut response = ws.max_message_size(4096).on_upgrade(move |socket| {
         serve_chat_ws(
-            socket, backend, org_id, session_id, since_seq, backlog, live_rx,
+            socket,
+            backend,
+            org_id,
+            session_id,
+            since_seq,
+            backlog,
+            live_rx,
+            stream_permit,
         )
     });
-    let headers = response.headers_mut();
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    let resp_headers = response.headers_mut();
+    resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp_headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
     Ok(response)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_chat_ws(
     mut socket: WebSocket,
     backend: std::sync::Arc<dyn super::OwnerBackend>,
@@ -1935,7 +2083,8 @@ async fn serve_chat_ws(
     session_id: ChatSessionId,
     since_seq: i64,
     backlog: Vec<super::backend::AgentChatEventRecord>,
-    mut live_rx: tokio::sync::broadcast::Receiver<super::types::AgentChatEventItem>,
+    mut live_rx: SessionBusSubscription,
+    _permit: OwnedSemaphorePermit,
 ) {
     let mut last_sent = since_seq;
     for rec in backlog {
@@ -1950,13 +2099,45 @@ async fn serve_chat_ws(
         }
     }
 
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume immediate initial tick so the first ping fires after 20 seconds.
+    ping_interval.tick().await;
+
     loop {
         tokio::select! {
+            _ = ping_interval.tick() => {
+                if socket.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
             recv = live_rx.recv() => {
                 match recv {
                     Ok(item) => {
                         if item.seq <= last_sent {
                             continue;
+                        }
+                        if item.seq > last_sent + 1 {
+                            let Ok(catchup) = backend
+                                .list_chat_events_since(&org_id, &session_id, last_sent)
+                                .await
+                            else {
+                                break;
+                            };
+                            for rec in catchup {
+                                let ev_item = format_chat_event(rec);
+                                if ev_item.seq > last_sent {
+                                    last_sent = ev_item.seq;
+                                    if let Ok(json_str) = serde_json::to_string(&ev_item)
+                                        && socket.send(WsMessage::Text(json_str.into())).await.is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                            if item.seq <= last_sent {
+                                continue;
+                            }
                         }
                         last_sent = item.seq;
                         if let Ok(json_str) = serde_json::to_string(&item)
@@ -1966,19 +2147,20 @@ async fn serve_chat_ws(
                         }
                     }
                     Err(RecvError::Lagged(_)) => {
-                        if let Ok(catchup) = backend
+                        let Ok(catchup) = backend
                             .list_chat_events_since(&org_id, &session_id, last_sent)
                             .await
-                        {
-                            for rec in catchup {
-                                let item = format_chat_event(rec);
-                                if item.seq > last_sent {
-                                    last_sent = item.seq;
-                                    if let Ok(json_str) = serde_json::to_string(&item)
-                                        && socket.send(WsMessage::Text(json_str.into())).await.is_err()
-                                    {
-                                        return;
-                                    }
+                        else {
+                            break;
+                        };
+                        for rec in catchup {
+                            let item = format_chat_event(rec);
+                            if item.seq > last_sent {
+                                last_sent = item.seq;
+                                if let Ok(json_str) = serde_json::to_string(&item)
+                                    && socket.send(WsMessage::Text(json_str.into())).await.is_err()
+                                {
+                                    return;
                                 }
                             }
                         }
@@ -2017,7 +2199,8 @@ async fn serve_chat_ws(
         (status = 200, description = "Org-level live SSE feed of OrgChatStreamEvent updates", content_type = "text/event-stream"),
         (status = 400, description = "Invalid org_id parameter", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
-        (status = 404, description = "Requested organization not found", body = ErrorResponse)
+        (status = 404, description = "Requested organization not found", body = ErrorResponse),
+        (status = 503, description = "Live chat stream capacity exceeded", body = ErrorResponse)
     )
 )]
 pub async fn stream_org_chat_events(
@@ -2030,16 +2213,19 @@ pub async fn stream_org_chat_events(
         return Err(OwnerError::NotFound("organization not found"));
     };
 
+    let stream_permit = state.chat_runtime.try_acquire_stream_permit()?;
     let mut live_rx = state.chat_runtime.subscribe_org();
     let initial_sessions = state
         .owner
         .backend()
         .list_chat_sessions_for_org(&org_id)
         .await?;
+    let backend = std::sync::Arc::clone(state.owner.backend());
 
     let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(64);
     let target_org = org_id.clone();
     tokio::spawn(async move {
+        let _permit = stream_permit;
         for rec in initial_sessions {
             let ev_payload = org_event_from_session(&rec, "session_snapshot", None, None);
             if let Ok(ev) = SseEvent::default()
@@ -2051,7 +2237,11 @@ pub async fn stream_org_chat_events(
             }
         }
         loop {
-            match live_rx.recv().await {
+            let recv = tokio::select! {
+                _ = tx.closed() => break,
+                res = live_rx.recv() => res,
+            };
+            match recv {
                 Ok(update) => {
                     if update.org_id != target_org {
                         continue;
@@ -2064,7 +2254,23 @@ pub async fn stream_org_chat_events(
                         return;
                     }
                 }
-                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Lagged(_)) => {
+                    let Ok(refreshed) = backend.list_chat_sessions_for_org(&target_org).await
+                    else {
+                        break;
+                    };
+                    for rec in refreshed {
+                        let ev_payload =
+                            org_event_from_session(&rec, "session_snapshot", None, None);
+                        if let Ok(ev) = SseEvent::default()
+                            .event("session_snapshot")
+                            .json_data(&ev_payload)
+                            && tx.send(Ok(ev)).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
                 Err(RecvError::Closed) => break,
             }
         }

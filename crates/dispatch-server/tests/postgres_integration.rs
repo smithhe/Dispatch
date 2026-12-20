@@ -7300,5 +7300,208 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
         .expect("session exists");
     assert_eq!(def_archived.status, ChatSessionStatus::Archived);
 
+    // 8. Migration 0012 CHECK constraints (`repo_requires_product`, `base_ref_requires_repo`),
+    //    `idx_agent_chat_turns_single_running`, `claim_next_queued_chat_turn` archived guard,
+    //    and concurrent `tokio::join!` enqueue/append serialization.
+    let ws_repo_err = backend
+        .create_chat_session(&NewChatSessionInput {
+            id: ChatSessionId::new("chat_lcr_ws_repo").unwrap(),
+            org_id: org_b.clone(),
+            agent_id: agent_b.clone(),
+            scope_kind: ChatScopeKind::Workspace,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            title: "Disallowed Workspace Repo".into(),
+            pinned: false,
+            repository: Some("acme/core".into()),
+            base_ref: None,
+            autonomy_override: None,
+        })
+        .await
+        .expect_err("workspace-scoped repo binding must fail with BadRequest");
+    assert!(matches!(ws_repo_err, OwnerError::BadRequest(_)));
+
+    // Concurrent enqueue_chat_turn calls serialize cleanly with contiguous `turn_seq` 1..=3
+    // and only a single concurrent `claim_next_queued_chat_turn` wins (`idx_agent_chat_turns_single_running`).
+    let q_in_1 = EnqueueChatTurnInput {
+        turn_id: ChatTurnId::new("turn_conc_1").unwrap(),
+        owner_message_id: ChatMessageId::new("cmsg_conc_t1").unwrap(),
+        org_id: org_b.clone(),
+        session_id: sess_b.clone(),
+        mode: ChatTurnMode::Send,
+        initial_status: ChatTurnStatus::Queued,
+        content: "Concurrent turn 1".into(),
+    };
+    let q_in_2 = EnqueueChatTurnInput {
+        turn_id: ChatTurnId::new("turn_conc_2").unwrap(),
+        owner_message_id: ChatMessageId::new("cmsg_conc_t2").unwrap(),
+        org_id: org_b.clone(),
+        session_id: sess_b.clone(),
+        mode: ChatTurnMode::Send,
+        initial_status: ChatTurnStatus::Queued,
+        content: "Concurrent turn 2".into(),
+    };
+    let q_in_3 = EnqueueChatTurnInput {
+        turn_id: ChatTurnId::new("turn_conc_3").unwrap(),
+        owner_message_id: ChatMessageId::new("cmsg_conc_t3").unwrap(),
+        org_id: org_b.clone(),
+        session_id: sess_b.clone(),
+        mode: ChatTurnMode::Send,
+        initial_status: ChatTurnStatus::Queued,
+        content: "Concurrent turn 3".into(),
+    };
+    let (e1, e2, e3) = tokio::join!(
+        backend.enqueue_chat_turn(&q_in_1),
+        backend.enqueue_chat_turn(&q_in_2),
+        backend.enqueue_chat_turn(&q_in_3),
+    );
+    e1.expect("concurrent enqueue 1");
+    e2.expect("concurrent enqueue 2");
+    e3.expect("concurrent enqueue 3");
+
+    let (c1, c2) = tokio::join!(
+        backend.claim_next_queued_chat_turn(&org_b, &sess_b),
+        backend.claim_next_queued_chat_turn(&org_b, &sess_b),
+    );
+    let claimed_count = [c1.unwrap(), c2.unwrap()].into_iter().flatten().count();
+    assert_eq!(
+        claimed_count, 1,
+        "only one concurrent claim_next_queued_chat_turn may transition a turn to running"
+    );
+
+    // Archiving `sess_b` causes `claim_next_queued_chat_turn` to refuse claiming and interrupt queued turns.
+    backend
+        .mutate_chat_session(
+            &org_b,
+            &sess_b,
+            &ChatSessionMutation {
+                status: Some(ChatSessionStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        backend
+            .claim_next_queued_chat_turn(&org_b, &sess_b)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
     db.cleanup().await;
+}
+
+#[tokio::test]
+async fn migration_0012_upgrades_populated_0011_database_cleanly() {
+    let Some(url) = test_database_url() else {
+        return;
+    };
+    let schema = format!("dispatch_upg12_{:016x}", rand::random::<u64>());
+    let admin_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(10))
+        .connect(&url)
+        .await
+        .expect("connect admin");
+    sqlx::query(&format!(r#"CREATE SCHEMA "{schema}""#))
+        .execute(&admin_pool)
+        .await
+        .expect("create schema");
+
+    let schema_hook = schema.clone();
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(10))
+        .after_connect(move |conn, _meta| {
+            let stmt = format!(r#"SET search_path TO "{schema_hook}""#);
+            Box::pin(async move {
+                sqlx::query(&stmt).execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .expect("connect pool");
+
+    // Apply migrations 0001..=0011 manually, seed existing agents & sessions, then apply 0012!
+    let migrations_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(&migrations_dir)
+        .expect("read migrations dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("sql"))
+        .collect();
+    entries.sort();
+
+    for path in entries.iter().filter(|p| {
+        !p.file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("0012_")
+    }) {
+        let sql = std::fs::read_to_string(path).expect("read sql");
+        sqlx::raw_sql(&sql)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("migration {} failed: {e}", path.display()));
+    }
+
+    sqlx::query(
+        "INSERT INTO organizations (id, name, slug) VALUES ('org_upg', 'Upgrade Org', 'upg')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO teams (id, org_id, name, team_key) VALUES ('team_upg', 'org_upg', 'Core', 'COR')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO agents (id, org_id, team_id, name, role, runtime_kind) VALUES ('agt_upg', 'org_upg', 'team_upg', 'Legacy Bot', 'engineer', 'codex')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agent_chat_sessions (id, org_id, agent_id, scope_kind, title) VALUES ('chat_upg', 'org_upg', 'agt_upg', 'workspace', 'Legacy Chat')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Now apply migration 0012 on top of the populated 0011 database!
+    let sql_0012 =
+        std::fs::read_to_string(migrations_dir.join("0012_live_chat_runtime_engine.sql"))
+            .expect("read 0012");
+    sqlx::raw_sql(&sql_0012)
+        .execute(&pool)
+        .await
+        .expect("0012 upgrade on populated 0011 DB must succeed");
+
+    let mode: String = sqlx::query_scalar(
+        "SELECT chat_autonomy_mode FROM agents WHERE org_id = 'org_upg' AND id = 'agt_upg'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(mode, "approval_required");
+
+    let (read_seq, attn): (i64, bool) = sqlx::query_as(
+        "SELECT last_read_seq, needs_attention FROM agent_chat_sessions WHERE org_id = 'org_upg' AND id = 'chat_upg'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(read_seq, 0);
+    assert!(!attn);
+
+    // Cleanup schema.
+    pool.close().await;
+    let _ = sqlx::query(&format!(r#"DROP SCHEMA IF EXISTS "{schema}" CASCADE"#))
+        .execute(&admin_pool)
+        .await;
+    admin_pool.close().await;
 }

@@ -6749,3 +6749,660 @@ async fn live_chat_opt_in_git_worktrees_hidden_checkpoints_redacted_diff_and_rol
     .await;
     assert_eq!(rb_archived_s, StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn live_chat_hardening_cswsh_policy_recovery_diff_boundary_lineage_and_cross_org_isolation() {
+    use async_trait::async_trait;
+    use dispatch_core::{ChatMessageId, ChatSessionId, ChatTurnId, ChatTurnMode, ChatTurnStatus};
+    use dispatch_server::owner::backend::{EnqueueChatTurnInput, OwnerBackend};
+    use dispatch_server::owner::{ChatWorktreeConfig, GitChatWorktreeManager};
+    use dispatch_server::runtime::{
+        ChatProviderError, ChatProviderTurnOutput, ChatProviderTurnRequest, ChatTurnEvent,
+        HarnessCapabilities, HarnessProvider, HarnessProviderDescriptor, HarnessProviderRegistry,
+        MockHarnessProvider, MockTurnBehavior,
+    };
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let h = setup_harness().await;
+
+    // 1. Workspace-scoped repo binding MUST be rejected with 400 Bad Request.
+    let (ws_repo_status, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "scope_kind": "workspace",
+            "repository": "acme/core"
+        })),
+    )
+    .await;
+    assert_eq!(ws_repo_status, StatusCode::BAD_REQUEST);
+
+    // 2. PlanReadOnly turns MUST NOT mint an ephemeral MCP worker token or provision a worktree.
+    let codex_mock = Arc::new(MockHarnessProvider::new(
+        RuntimeKind::Codex,
+        HarnessCapabilities {
+            supports_streaming: true,
+            supports_session_resume: true,
+            supports_mcp: true,
+            supports_steer: true,
+            supports_interrupt: true,
+            supports_worktree_edits: true,
+        },
+    ));
+    codex_mock.push_behavior(MockTurnBehavior::Complete {
+        events: Vec::new(),
+        final_text: "Read-only plan".into(),
+        model: Some("codex-ro".into()),
+        new_handle: None,
+        delay: Duration::ZERO,
+    });
+    codex_mock.push_behavior(MockTurnBehavior::Complete {
+        events: Vec::new(),
+        final_text: "Recovered queued turn".into(),
+        model: Some("codex-rec".into()),
+        new_handle: None,
+        delay: Duration::ZERO,
+    });
+
+    let mut registry = HarnessProviderRegistry::new();
+    registry.register(codex_mock.clone());
+    let state = h.state.clone().with_chat_provider_registry(registry);
+    let app = build_router(state.clone()).expect("build router");
+
+    let (ro_s, ro_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "autonomy_override": "plan_read_only"
+        })),
+    )
+    .await;
+    assert_eq!(ro_s, StatusCode::CREATED);
+    let ro_sess_id = ro_body["session"]["id"].as_str().unwrap().to_string();
+
+    let (ro_t_s, ro_t_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{ro_sess_id}/turns?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Plan safely" })),
+    )
+    .await;
+    assert_eq!(ro_t_s, StatusCode::ACCEPTED);
+    let ro_turn_id = ro_t_body["turn"]["id"].as_str().unwrap().to_string();
+    for _ in 0..60 {
+        let (_, tb) = send_json(
+            &app,
+            Method::GET,
+            &format!(
+                "/api/v1/chat/sessions/{ro_sess_id}/turns?org_id={}",
+                h.org_a
+            ),
+            Some(&h.owner_bearer),
+            None,
+        )
+        .await;
+        if tb["turns"][0]["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ro_calls = codex_mock.calls();
+    assert_eq!(ro_calls.len(), 1);
+    assert!(
+        !ro_calls[0].has_mcp_bridge,
+        "PlanReadOnly turns must NOT mint a write-capable MCP worker token"
+    );
+    assert!(ro_calls[0].working_directory.is_none());
+
+    // JSON `null` body is accepted cleanly on optional-body endpoints `/read` and `/interrupt`.
+    let null_read_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/chat/sessions/{ro_sess_id}/read?org_id={}",
+                    h.org_a
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {}", h.owner_bearer))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("null"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(null_read_resp.status(), StatusCode::OK);
+
+    // 3. Cross-org isolation on ALL new chat runtime & stream endpoints (`org_b` must get 404).
+    for (method, path, body) in [
+        (
+            Method::POST,
+            format!(
+                "/api/v1/chat/sessions/{ro_sess_id}/turns?org_id={}",
+                h.org_b
+            ),
+            Some(json!({ "content": "cross-org" })),
+        ),
+        (
+            Method::GET,
+            format!(
+                "/api/v1/chat/sessions/{ro_sess_id}/turns?org_id={}",
+                h.org_b
+            ),
+            None,
+        ),
+        (
+            Method::POST,
+            format!(
+                "/api/v1/chat/sessions/{ro_sess_id}/turns/{ro_turn_id}/interrupt?org_id={}",
+                h.org_b
+            ),
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            format!(
+                "/api/v1/chat/sessions/{ro_sess_id}/turns/{ro_turn_id}/steer?org_id={}",
+                h.org_b
+            ),
+            Some(json!({ "content": "hijack" })),
+        ),
+        (
+            Method::GET,
+            format!(
+                "/api/v1/chat/sessions/{ro_sess_id}/events?org_id={}",
+                h.org_b
+            ),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/v1/chat/sessions/{ro_sess_id}/read?org_id={}", h.org_b),
+            None,
+        ),
+        (
+            Method::GET,
+            format!(
+                "/api/v1/chat/sessions/{ro_sess_id}/turns/{ro_turn_id}/diff?org_id={}",
+                h.org_b
+            ),
+            None,
+        ),
+        (
+            Method::POST,
+            format!(
+                "/api/v1/chat/sessions/{ro_sess_id}/checkpoints/{ro_turn_id}/rollback?org_id={}",
+                h.org_b
+            ),
+            None,
+        ),
+    ] {
+        let (st, _) = send_json(&app, method.clone(), &path, Some(&h.owner_bearer), body).await;
+        assert_eq!(
+            st,
+            StatusCode::NOT_FOUND,
+            "cross-org {method} {path} must return 404 Not Found"
+        );
+    }
+
+    // 4. Restart recovery (`recover_stale_turns`) + `claim_next_queued_chat_turn` disabled guard.
+    let ro_sid_typed = ChatSessionId::new(ro_sess_id.clone()).unwrap();
+    let stale_running_id = ChatTurnId::new("turn_stale_running").unwrap();
+    h.backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: stale_running_id.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_stale_run").unwrap(),
+            org_id: h.org_a.clone(),
+            session_id: ro_sid_typed.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Running,
+            content: "Was running before crash".into(),
+        })
+        .await
+        .expect("seed stale running turn");
+    let stale_queued_id = ChatTurnId::new("turn_stale_queued").unwrap();
+    h.backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: stale_queued_id.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_stale_q").unwrap(),
+            org_id: h.org_a.clone(),
+            session_id: ro_sid_typed.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Queued,
+            content: "Was queued before crash".into(),
+        })
+        .await
+        .expect("seed stale queued turn");
+
+    let recovered = state
+        .chat_runtime
+        .recover_stale_turns(&state.owner, &state.auth, &state.ai_chat)
+        .await
+        .expect("recover stale turns");
+    assert!(recovered >= 2);
+
+    // Wait for `stale_queued_id` to drain to `completed`, and verify `stale_running_id` became `interrupted`.
+    let mut saw_recovered = false;
+    for _ in 0..80 {
+        let (_, tb) = send_json(
+            &app,
+            Method::GET,
+            &format!(
+                "/api/v1/chat/sessions/{ro_sess_id}/turns?org_id={}",
+                h.org_a
+            ),
+            Some(&h.owner_bearer),
+            None,
+        )
+        .await;
+        let arr = tb["turns"].as_array().unwrap();
+        let st_run = arr
+            .iter()
+            .find(|t| t["id"] == stale_running_id.as_str())
+            .unwrap()["status"]
+            .as_str()
+            .unwrap();
+        let st_q = arr
+            .iter()
+            .find(|t| t["id"] == stale_queued_id.as_str())
+            .unwrap()["status"]
+            .as_str()
+            .unwrap();
+        if st_run == "interrupted" && st_q == "completed" {
+            saw_recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_recovered,
+        "recover_stale_turns must interrupt stale running turn and drain queued turn"
+    );
+
+    // `claim_next_queued_chat_turn` refuses to claim & interrupts queued turns after archiving session.
+    let q_before_arch = ChatTurnId::new("turn_before_archive").unwrap();
+    h.backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: q_before_arch.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_before_arch").unwrap(),
+            org_id: h.org_a.clone(),
+            session_id: ro_sid_typed.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Queued,
+            content: "Queued right before archive".into(),
+        })
+        .await
+        .unwrap();
+    let (arch_s, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/chat/sessions/{ro_sess_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "status": "archived" })),
+    )
+    .await;
+    assert_eq!(arch_s, StatusCode::OK);
+    assert!(
+        h.backend
+            .claim_next_queued_chat_turn(&h.org_a, &ro_sid_typed)
+            .await
+            .unwrap()
+            .is_none(),
+        "claim_next_queued_chat_turn must refuse archived sessions"
+    );
+    let cancelled_turn = h
+        .backend
+        .get_chat_turn(&h.org_a, &ro_sid_typed, &q_before_arch)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled_turn.status, ChatTurnStatus::Interrupted);
+
+    // 5. CSWSH Origin enforcement on cookie-authenticated WebSocket upgrade (`403` vs `101`).
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ws_url = format!(
+        "ws://{addr}/api/v1/chat/sessions/{ro_sess_id}/ws?org_id={}",
+        h.org_a
+    );
+    // Missing Origin with cookie -> 403 Forbidden.
+    let mut no_origin_req = ws_url.clone().into_client_request().unwrap();
+    no_origin_req.headers_mut().insert(
+        header::COOKIE,
+        format!("{SESSION_COOKIE_NAME}={}", h.web_cookie)
+            .parse()
+            .unwrap(),
+    );
+    let err_missing = tokio_tungstenite::connect_async(no_origin_req)
+        .await
+        .expect_err("cookie WS without Origin must be rejected");
+    assert!(
+        err_missing.to_string().contains("403"),
+        "expected 403 for missing Origin, got: {err_missing}"
+    );
+
+    // Evil Origin with cookie -> 403 Forbidden.
+    let mut evil_origin_req = ws_url.clone().into_client_request().unwrap();
+    evil_origin_req.headers_mut().insert(
+        header::COOKIE,
+        format!("{SESSION_COOKIE_NAME}={}", h.web_cookie)
+            .parse()
+            .unwrap(),
+    );
+    evil_origin_req
+        .headers_mut()
+        .insert(header::ORIGIN, "https://evil.example.com".parse().unwrap());
+    let err_evil = tokio_tungstenite::connect_async(evil_origin_req)
+        .await
+        .expect_err("cookie WS with disallowed Origin must be rejected");
+    assert!(
+        err_evil.to_string().contains("403"),
+        "expected 403 for evil Origin, got: {err_evil}"
+    );
+
+    // Allowed WEB_ORIGIN with cookie -> 101 Switching Protocols succeeds!
+    let mut good_origin_req = ws_url.into_client_request().unwrap();
+    good_origin_req.headers_mut().insert(
+        header::COOKIE,
+        format!("{SESSION_COOKIE_NAME}={}", h.web_cookie)
+            .parse()
+            .unwrap(),
+    );
+    good_origin_req
+        .headers_mut()
+        .insert(header::ORIGIN, WEB_ORIGIN.parse().unwrap());
+    let (_ws_ok, _) = tokio_tungstenite::connect_async(good_origin_req)
+        .await
+        .expect("cookie WS with allowed Origin must succeed");
+
+    // Invalid `Last-Event-ID` header on SSE returns 400 Bad Request.
+    let http = reqwest::Client::new();
+    let bad_last_ev = http
+        .get(format!(
+            "http://{addr}/api/v1/chat/sessions/{ro_sess_id}/stream?org_id={}",
+            h.org_a
+        ))
+        .bearer_auth(&h.owner_bearer)
+        .header("Last-Event-ID", "-5")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_last_ev.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    server_task.abort();
+
+    // 6. Diff redact-before-truncate boundary AND post-rollback checkpoint parent lineage!
+    struct LineageAndBoundaryProvider {
+        step: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl HarnessProvider for LineageAndBoundaryProvider {
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Codex
+        }
+        fn descriptor(&self) -> HarnessProviderDescriptor {
+            HarnessProviderDescriptor {
+                runtime_kind: RuntimeKind::Codex,
+                provider_id: "lineage-test".into(),
+                display_name: "Lineage Test".into(),
+                configured: true,
+                models: vec!["lineage-v1".into()],
+                capabilities: HarnessCapabilities {
+                    supports_streaming: true,
+                    supports_session_resume: false,
+                    supports_mcp: false,
+                    supports_steer: false,
+                    supports_interrupt: true,
+                    supports_worktree_edits: true,
+                },
+            }
+        }
+        async fn run_turn(
+            &self,
+            req: ChatProviderTurnRequest,
+            event_tx: mpsc::Sender<ChatTurnEvent>,
+        ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+            let _ = event_tx
+                .send(ChatTurnEvent::TurnStarted {
+                    runtime_kind: RuntimeKind::Codex,
+                    model: Some("lineage-v1".into()),
+                    resumed_session: false,
+                })
+                .await;
+            let n = self.step.fetch_add(1, Ordering::SeqCst);
+            let workdir = Path::new(req.working_directory.as_deref().unwrap());
+            let target = workdir.join("data.txt");
+            if n == 0 {
+                // Turn 1: baseline v1
+                std::fs::write(&target, "state = v1\n").unwrap();
+            } else if n == 1 {
+                // Turn 2: place a secret right across the 1024-byte truncation boundary!
+                let padding = "x".repeat(900);
+                let content = format!(
+                    "state = v2\n{padding}\nsecret=ghp_1234567890abcdef1234567890abcdef1234\ntrailer={}\n",
+                    "y".repeat(300)
+                );
+                std::fs::write(&target, content).unwrap();
+            } else {
+                // Turn 3 (after rollback to Turn 1): modify directly from v1 -> v3
+                std::fs::write(&target, "state = v3_from_v1\n").unwrap();
+            }
+            Ok(ChatProviderTurnOutput {
+                new_handle: None,
+                final_text: Some(format!("step {n} done")),
+                model: Some("lineage-v1".into()),
+                interrupted: false,
+            })
+        }
+        async fn steer_turn(
+            &self,
+            _s: &ChatSessionId,
+            _t: &ChatTurnId,
+            _g: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::UnsupportedCapability("no steer"))
+        }
+        async fn interrupt_turn(
+            &self,
+            _s: &ChatSessionId,
+            _t: &ChatTurnId,
+            _r: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::TurnNotRunning)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src_repo = tmp.path().join("src");
+    let wt_root = tmp.path().join("wt");
+    std::fs::create_dir_all(&src_repo).unwrap();
+    std::fs::create_dir_all(&wt_root).unwrap();
+    run_git(&src_repo, &["init", "-b", "main"]);
+    run_git(&src_repo, &["config", "user.name", "Dispatch Test"]);
+    run_git(&src_repo, &["config", "user.email", "dispatch@localhost"]);
+    std::fs::write(src_repo.join("data.txt"), "state = v0\n").unwrap();
+    run_git(&src_repo, &["add", "data.txt"]);
+    run_git(&src_repo, &["commit", "-m", "init"]);
+
+    let repo_id = RepoIdentifier::parse("acme/lineage").unwrap();
+    let mut wt_cfg = ChatWorktreeConfig::new(wt_root).with_repo_source(&repo_id, src_repo);
+    wt_cfg.max_diff_bytes = 1024;
+    let wt_mgr = Arc::new(GitChatWorktreeManager::new(wt_cfg));
+
+    let mut reg2 = HarnessProviderRegistry::new();
+    reg2.register(Arc::new(LineageAndBoundaryProvider {
+        step: AtomicUsize::new(0),
+    }));
+    let app2 = build_router(
+        h.state
+            .clone()
+            .with_chat_provider_registry(reg2)
+            .with_chat_worktree_manager(wt_mgr),
+    )
+    .expect("build router 2");
+
+    let (_, prod_res) = send_json(
+        &app2,
+        Method::POST,
+        "/api/v1/products",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "name": "Lineage Product",
+            "allowed_repositories": ["acme/lineage"],
+            "allowed_actions": ["read_repo", "push_code"]
+        })),
+    )
+    .await;
+    let lin_prod_id = prod_res["product_id"].as_str().unwrap().to_string();
+    let (_, sess_res) = send_json(
+        &app2,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "scope_kind": "product",
+            "product_id": lin_prod_id,
+            "repository": "acme/lineage",
+            "base_ref": "main"
+        })),
+    )
+    .await;
+    let lin_sid = sess_res["session"]["id"].as_str().unwrap().to_string();
+
+    async fn run_and_wait(app: &Router, org: &OrgId, sid: &str, prompt: &str) -> String {
+        let bearer = format!("{NATIVE_OWNER_TOKEN_PREFIX}test_native_owner_token_001");
+        let (st, body) = send_json(
+            app,
+            Method::POST,
+            &format!("/api/v1/chat/sessions/{sid}/turns?org_id={org}"),
+            Some(&bearer),
+            Some(json!({ "content": prompt })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        let tid = body["turn"]["id"].as_str().unwrap().to_string();
+        for _ in 0..80 {
+            let (_, tb) = send_json(
+                app,
+                Method::GET,
+                &format!("/api/v1/chat/sessions/{sid}/turns?org_id={org}"),
+                Some(&bearer),
+                None,
+            )
+            .await;
+            if tb["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["id"] == tid && t["status"] == "completed")
+            {
+                return tid;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("turn {tid} timed out");
+    }
+
+    let t1 = run_and_wait(&app2, &h.org_a, &lin_sid, "turn 1").await;
+    let t2 = run_and_wait(&app2, &h.org_a, &lin_sid, "turn 2").await;
+
+    // Diff for Turn 2 must be truncated at 1024 bytes AND redact the straddling secret prefix!
+    let (d2_s, d2_body) = send_json(
+        &app2,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{lin_sid}/turns/{t2}/diff?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(d2_s, StatusCode::OK);
+    assert_eq!(d2_body["truncated"], true);
+    assert_eq!(d2_body["redaction_applied"], true);
+    let d2_text = d2_body["unified_diff"].as_str().unwrap();
+    assert!(d2_text.len() <= 1024);
+    assert!(
+        !d2_text.contains("ghp_123456"),
+        "secret straddling truncation boundary must be redacted BEFORE truncation; got: {d2_text}"
+    );
+
+    // Rollback to Turn 1, then run Turn 3 -> Turn 3's diff MUST be against Turn 1 (v1 -> v3_from_v1),
+    // NOT against Turn 2 (no `-state = v2` in diff!).
+    let (rb_s, _) = send_json(
+        &app2,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{lin_sid}/checkpoints/{t1}/rollback?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(rb_s, StatusCode::OK);
+
+    let t3 = run_and_wait(&app2, &h.org_a, &lin_sid, "turn 3 after rollback").await;
+    let (d3_s, d3_body) = send_json(
+        &app2,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{lin_sid}/turns/{t3}/diff?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(d3_s, StatusCode::OK);
+    let d3_text = d3_body["unified_diff"].as_str().unwrap();
+    assert!(
+        d3_text.contains("-state = v1") && d3_text.contains("+state = v3_from_v1"),
+        "post-rollback turn diff must compare against rolled-back checkpoint v1; got: {d3_text}"
+    );
+    assert!(
+        !d3_text.contains("state = v2"),
+        "post-rollback turn diff must NOT compare against superseded turn 2"
+    );
+}

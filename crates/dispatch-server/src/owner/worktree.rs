@@ -6,8 +6,9 @@
 //! `refs/dispatch/checkpoints/<session_id>/<turn_seq>`.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use async_trait::async_trait;
 use dispatch_core::{ChatSessionId, RepoIdentifier, validate_chat_base_ref};
@@ -91,6 +92,8 @@ pub struct CheckpointDiff {
     pub stat: String,
     pub unified_diff: String,
     pub truncated: bool,
+    /// Configured UTF-8 byte ceiling applied by callers after secret redaction.
+    pub max_diff_bytes: usize,
 }
 
 /// Secret-free errors produced by [`ChatWorktreeManager`].
@@ -205,6 +208,20 @@ impl GitChatWorktreeManager {
             session_id.as_str()
         )
     }
+
+    /// Formats the session's hidden active checkpoint HEAD ref updated on checkpoint & rollback.
+    pub fn session_checkpoint_head_ref(session_id: &ChatSessionId) -> String {
+        format!("refs/dispatch/checkpoints/{}/HEAD", session_id.as_str())
+    }
+}
+
+fn checkpoint_head_ref_for_checkpoint(checkpoint_ref: &str) -> Option<String> {
+    let rest = checkpoint_ref.strip_prefix("refs/dispatch/checkpoints/")?;
+    let (session_seg, _) = rest.split_once('/')?;
+    if session_seg.is_empty() {
+        return None;
+    }
+    Some(format!("refs/dispatch/checkpoints/{session_seg}/HEAD"))
 }
 
 fn validate_checkpoint_ref(checkpoint_ref: &str) -> Result<(), WorktreeError> {
@@ -229,27 +246,52 @@ fn ensure_contained_in_root(root: &Path, candidate: &Path) -> Result<PathBuf, Wo
     let canonical_root = std::fs::canonicalize(root).map_err(|err| {
         WorktreeError::GitCommandFailed(format!("failed to resolve worktree root: {err}"))
     })?;
-    if candidate.exists() {
-        let canonical_cand = std::fs::canonicalize(candidate).map_err(|err| {
-            WorktreeError::GitCommandFailed(format!("failed to resolve worktree path: {err}"))
-        })?;
-        if !canonical_cand.starts_with(&canonical_root) {
-            return Err(WorktreeError::InvalidRef(
-                "worktree path escapes configured root directory",
-            ));
+    match std::fs::symlink_metadata(candidate) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(WorktreeError::InvalidRef(
+                    "worktree path must not be a symlink",
+                ));
+            }
+            let canonical_cand = std::fs::canonicalize(candidate).map_err(|err| {
+                WorktreeError::GitCommandFailed(format!("failed to resolve worktree path: {err}"))
+            })?;
+            if !canonical_cand.starts_with(&canonical_root) || canonical_cand == canonical_root {
+                return Err(WorktreeError::InvalidRef(
+                    "worktree path escapes configured root directory",
+                ));
+            }
+            Ok(canonical_cand)
         }
-        return Ok(canonical_cand);
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let Some(parent) = candidate.parent() else {
+                return Err(WorktreeError::InvalidRef(
+                    "worktree path must reside inside configured root directory",
+                ));
+            };
+            let canonical_parent = std::fs::canonicalize(parent).map_err(|_| {
+                WorktreeError::InvalidRef("worktree parent directory does not exist")
+            })?;
+            if canonical_parent != canonical_root {
+                return Err(WorktreeError::InvalidRef(
+                    "worktree path escapes configured root directory",
+                ));
+            }
+            let Some(Component::Normal(file_name)) = candidate.components().next_back() else {
+                return Err(WorktreeError::InvalidRef("invalid worktree path"));
+            };
+            let joined = canonical_root.join(file_name);
+            if !joined.starts_with(&canonical_root) || joined == canonical_root {
+                return Err(WorktreeError::InvalidRef(
+                    "worktree path escapes configured root directory",
+                ));
+            }
+            Ok(joined)
+        }
+        Err(err) => Err(WorktreeError::GitCommandFailed(format!(
+            "failed to inspect worktree path: {err}"
+        ))),
     }
-    let Some(file_name) = candidate.file_name() else {
-        return Err(WorktreeError::InvalidRef("invalid worktree path"));
-    };
-    let joined = canonical_root.join(file_name);
-    if !joined.starts_with(&canonical_root) {
-        return Err(WorktreeError::InvalidRef(
-            "worktree path escapes configured root directory",
-        ));
-    }
-    Ok(joined)
 }
 
 fn run_git(
@@ -278,7 +320,68 @@ fn run_git(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> (String, bool) {
+/// Runs `git` while streaming stdout up to `max_stdout_bytes`, terminating the child early if the
+/// output exceeds the cap so large diffs never buffer unboundedly in memory.
+fn run_git_bounded(
+    repo_dir: &Path,
+    args: &[&str],
+    max_stdout_bytes: usize,
+) -> Result<(String, bool), WorktreeError> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(repo_dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| WorktreeError::GitCommandFailed(format!("failed to spawn git: {err}")))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| WorktreeError::GitCommandFailed("failed to capture git stdout".into()))?;
+    let mut stderr = child.stderr.take();
+
+    let cap = max_stdout_bytes.saturating_add(1);
+    let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+    let mut limited = stdout.by_ref().take(cap as u64);
+    limited.read_to_end(&mut buf).map_err(|err| {
+        let _ = child.kill();
+        let _ = child.wait();
+        WorktreeError::GitCommandFailed(format!("failed reading git stdout: {err}"))
+    })?;
+
+    let exceeded = buf.len() > max_stdout_bytes;
+    if exceeded {
+        buf.truncate(max_stdout_bytes);
+        let _ = child.kill();
+        let _ = child.wait();
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        return Ok((text, true));
+    }
+
+    let mut stderr_buf = Vec::new();
+    if let Some(ref mut err_pipe) = stderr {
+        let _ = err_pipe.take(4096).read_to_end(&mut stderr_buf);
+    }
+    let status = child
+        .wait()
+        .map_err(|err| WorktreeError::GitCommandFailed(format!("failed waiting on git: {err}")))?;
+    if !status.success() {
+        let err_str = String::from_utf8_lossy(&stderr_buf);
+        let snippet: String = err_str.trim().chars().take(256).collect();
+        return Err(WorktreeError::GitCommandFailed(format!(
+            "git {} exited with {status}: {snippet}",
+            args.first().copied().unwrap_or("")
+        )));
+    }
+    Ok((String::from_utf8_lossy(&buf).into_owned(), false))
+}
+
+/// Truncates `input` cleanly on a UTF-8 character boundary to at most `max_bytes`.
+pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> (String, bool) {
     if input.len() <= max_bytes {
         return (input.to_string(), false);
     }
@@ -287,6 +390,20 @@ fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> (String, bool) {
         end -= 1;
     }
     (input[..end].to_string(), true)
+}
+
+fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, WorktreeError> {
+    let dir = std::env::temp_dir().join(format!("{prefix}-{:016x}", rand::random::<u64>()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir).map_err(|err| {
+        WorktreeError::GitCommandFailed(format!("failed to create private temp dir: {err}"))
+    })?;
+    Ok(dir)
 }
 
 #[async_trait]
@@ -363,6 +480,7 @@ impl ChatWorktreeManager for GitChatWorktreeManager {
             return Err(WorktreeError::InvalidRef("turn_seq must be positive"));
         }
         let cp_ref = Self::checkpoint_ref_name(session_id, turn_seq);
+        let head_ref = Self::session_checkpoint_head_ref(session_id);
         validate_checkpoint_ref(&cp_ref)?;
         let parent_ref_owned = parent_checkpoint_ref.map(str::to_string);
         if let Some(ref p) = parent_ref_owned {
@@ -373,27 +491,31 @@ impl ChatWorktreeManager for GitChatWorktreeManager {
 
         tokio::task::spawn_blocking(move || {
             let verified_wt = ensure_contained_in_root(&root_dir, &worktree)?;
+            // Prefer the explicitly provided parent ref, else the session's active checkpoint HEAD
+            // (which tracks rollbacks!), else the worktree's initial detached HEAD commit.
             let parent_sha = if let Some(ref p) = parent_ref_owned {
                 run_git(&verified_wt, &["rev-parse", "--verify", p], &[])?
                     .trim()
                     .to_string()
+            } else if let Ok(active_head) =
+                run_git(&verified_wt, &["rev-parse", "--verify", &head_ref], &[])
+            {
+                active_head.trim().to_string()
             } else {
                 run_git(&verified_wt, &["rev-parse", "--verify", "HEAD"], &[])?
                     .trim()
                     .to_string()
             };
 
-            struct TempFileGuard(PathBuf);
-            impl Drop for TempFileGuard {
+            struct TempDirGuard(PathBuf);
+            impl Drop for TempDirGuard {
                 fn drop(&mut self) {
-                    let _ = std::fs::remove_file(&self.0);
+                    let _ = std::fs::remove_dir_all(&self.0);
                 }
             }
-            let tmp_index = std::env::temp_dir().join(format!(
-                "dispatch-git-index-{:016x}.idx",
-                rand::random::<u64>()
-            ));
-            let _idx_guard = TempFileGuard(tmp_index.clone());
+            let tmp_dir = create_private_temp_dir("dispatch-git-idx")?;
+            let _dir_guard = TempDirGuard(tmp_dir.clone());
+            let tmp_index = tmp_dir.join("index");
             let tmp_index_str = tmp_index
                 .to_str()
                 .ok_or(WorktreeError::InvalidRef("non-UTF8 temp index path"))?;
@@ -421,9 +543,17 @@ impl ChatWorktreeManager for GitChatWorktreeManager {
             .to_string();
 
             run_git(&verified_wt, &["update-ref", &cp_ref, &commit_sha], &[])?;
+            run_git(&verified_wt, &["update-ref", &head_ref, &commit_sha], &[])?;
             let stat = run_git(
                 &verified_wt,
-                &["diff", "--no-color", "--shortstat", &parent_sha, &cp_ref],
+                &[
+                    "diff",
+                    "--no-color",
+                    "--shortstat",
+                    &parent_sha,
+                    &cp_ref,
+                    "--",
+                ],
                 &[],
             )
             .ok()
@@ -454,31 +584,61 @@ impl ChatWorktreeManager for GitChatWorktreeManager {
             validate_checkpoint_ref(p)?;
         }
         let cp_ref = checkpoint_ref.to_string();
-        let base_ref = parent_ref
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{checkpoint_ref}^"));
+        let hinted_parent = parent_ref.map(str::to_string);
         let worktree = worktree_path.to_path_buf();
         let max_bytes = self.config.max_diff_bytes.max(1024);
+        // Read a small safety window past `max_bytes` so secrets straddling the truncation
+        // boundary are still read intact and redacted BEFORE final truncation to `max_bytes`.
+        let read_limit = max_bytes.saturating_add(4096);
 
         tokio::task::spawn_blocking(move || {
             let verified_wt = ensure_contained_in_root(&root_dir, &worktree)?;
-            let stat = run_git(
+            // Always diff against the checkpoint commit's actual recorded Git parent (`<cp>^`)
+            // so diffs remain accurate across rollbacks.
+            let actual_parent_spec = format!("{cp_ref}^");
+            let actual_parent_sha = run_git(
                 &verified_wt,
-                &["diff", "--no-color", "--stat", &base_ref, &cp_ref],
+                &["rev-parse", "--verify", &actual_parent_spec],
                 &[],
-            )?;
-            let raw_diff = run_git(
+            )?
+            .trim()
+            .to_string();
+            let display_base_ref = match hinted_parent {
+                Some(ref p)
+                    if run_git(&verified_wt, &["rev-parse", "--verify", p], &[])
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .as_deref()
+                        == Some(actual_parent_sha.as_str()) =>
+                {
+                    p.clone()
+                }
+                _ => actual_parent_spec,
+            };
+            let (stat, _) = run_git_bounded(
                 &verified_wt,
-                &["diff", "--no-color", &base_ref, &cp_ref],
-                &[],
+                &[
+                    "diff",
+                    "--no-color",
+                    "--stat",
+                    &actual_parent_sha,
+                    &cp_ref,
+                    "--",
+                ],
+                16 * 1024,
             )?;
-            let (unified_diff, truncated) = truncate_utf8_bytes(&raw_diff, max_bytes);
+            let (raw_diff, exceeded_read_cap) = run_git_bounded(
+                &verified_wt,
+                &["diff", "--no-color", &actual_parent_sha, &cp_ref, "--"],
+                read_limit,
+            )?;
             Ok(CheckpointDiff {
                 checkpoint_ref: cp_ref,
-                base_ref,
+                base_ref: display_base_ref,
                 stat: stat.trim().to_string(),
-                unified_diff,
-                truncated,
+                unified_diff: raw_diff,
+                truncated: exceeded_read_cap,
+                max_diff_bytes: max_bytes,
             })
         })
         .await
@@ -504,6 +664,9 @@ impl ChatWorktreeManager for GitChatWorktreeManager {
                 .to_string();
             run_git(&verified_wt, &["read-tree", "--reset", "-u", &cp_ref], &[])?;
             run_git(&verified_wt, &["clean", "-fd"], &[])?;
+            if let Some(head_ref) = checkpoint_head_ref_for_checkpoint(&cp_ref) {
+                run_git(&verified_wt, &["update-ref", &head_ref, &sha], &[])?;
+            }
             Ok(sha)
         })
         .await

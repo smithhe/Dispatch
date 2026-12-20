@@ -2519,16 +2519,23 @@ impl OwnerService {
             None => None,
         };
         let validated_repo = match req.repository.as_deref() {
-            Some(raw) => Some(
-                RepoIdentifier::parse(raw.trim())
-                    .map_err(|_| {
-                        OwnerError::BadRequest(
-                            "repository must use canonical `<owner>/<repo>` format",
-                        )
-                    })?
-                    .as_str()
-                    .to_string(),
-            ),
+            Some(raw) => {
+                if req.product_id.is_none() {
+                    return Err(OwnerError::BadRequest(
+                        "repository binding requires a product-scoped, project-scoped, or ticket-scoped chat session",
+                    ));
+                }
+                Some(
+                    RepoIdentifier::parse(raw.trim())
+                        .map_err(|_| {
+                            OwnerError::BadRequest(
+                                "repository must use canonical `<owner>/<repo>` format",
+                            )
+                        })?
+                        .as_str()
+                        .to_string(),
+                )
+            }
             None => None,
         };
         let validated_base_ref = match req.base_ref.as_deref() {
@@ -2722,6 +2729,7 @@ impl OwnerService {
     pub async fn post_chat_message(
         &self,
         ai_service: &WorkspaceAiService,
+        chat_runtime: &super::chat_engine::ChatRuntimeEngine,
         requested_org_id: Option<&str>,
         session_id: &ChatSessionId,
         req: PostChatMessageRequest,
@@ -2740,14 +2748,30 @@ impl OwnerService {
             return Err(OwnerError::NotFound("chat session not found"));
         };
 
-        // Serialize turns per `(org_id, session_id)` so overlapping concurrent `POST /messages`
-        // requests cannot interleave owner/agent messages in the transcript. The guard is moved
-        // into the spawned turn-completion task so it stays held until the paired agent reply is
-        // durably persisted (even if the HTTP caller disconnects mid-inference).
+        // Serialize turns per `(org_id, session_id)` across BOTH legacy `POST /messages` and
+        // `ChatRuntimeEngine` (`POST /turns`) so overlapping turns never interleave.
+        let runtime_slot_guard = chat_runtime
+            .try_acquire_legacy_session_slot(&org_id, session_id)
+            .ok_or(OwnerError::Conflict(
+                "a live chat turn is already in progress for this session",
+            ))?;
         let turn_guard =
             ChatTurnGuard::try_acquire(&self.in_flight_chat_turns, &org_id, session_id).ok_or(
                 OwnerError::Conflict("a chat turn is already in progress for this session"),
             )?;
+
+        // Also reject if any durable `queued` or `running` turn exists on this session.
+        if self
+            .backend
+            .list_chat_turns_for_session(&org_id, session_id)
+            .await?
+            .iter()
+            .any(|t| t.status.is_active())
+        {
+            return Err(OwnerError::Conflict(
+                "a durable chat turn is currently queued or running for this session",
+            ));
+        }
 
         // Redact secrets BEFORE durable persistence so raw credentials never enter
         // `agent_chat_messages.content`, `owner_message`, `GET` transcripts, or previews.
@@ -2771,7 +2795,9 @@ impl OwnerService {
         let task_org_id = org_id.clone();
         let task_org_name = org_name.clone();
         let task_session_id = session_id.clone();
+        let task_runtime = chat_runtime.clone();
         let completion_handle = tokio::spawn(async move {
+            let _runtime_slot_guard = runtime_slot_guard;
             let _turn_guard = turn_guard;
 
             let (session_after_owner, owner_msg_rec) = task_backend
@@ -2949,6 +2975,7 @@ impl OwnerService {
                     return Err(err);
                 }
             };
+            task_runtime.publish_session_lifecycle_event(&final_session, "message_completed");
             Ok::<_, OwnerError>((
                 owner_msg_rec,
                 final_session,
@@ -3496,6 +3523,12 @@ impl ChatEnrichmentContext {
             .as_ref()
             .and_then(|pid| self.product_name_by_id.get(pid).cloned());
 
+        // Elide any stale override that now exceeds the agent's lowered hire-time ceiling.
+        let visible_override = rec
+            .autonomy_override
+            .filter(|ov| agent_chat_autonomy_mode.allows_step_down_to(*ov));
+        let unread_count = (rec.latest_event_seq - rec.last_read_seq).max(0) as u64;
+
         AgentChatSessionSummary {
             id: rec.id.clone(),
             org_id: rec.org_id.clone(),
@@ -3505,7 +3538,7 @@ impl ChatEnrichmentContext {
             agent_runtime_kind,
             agent_status,
             agent_chat_autonomy_mode,
-            autonomy_override: rec.autonomy_override,
+            autonomy_override: visible_override,
             effective_autonomy_mode: effective.effective_mode,
             agent_model,
             scope_kind: rec.scope_kind,
@@ -3519,6 +3552,7 @@ impl ChatEnrichmentContext {
             snoozed_until: rec.snoozed_until,
             last_read_seq: rec.last_read_seq,
             latest_event_seq: rec.latest_event_seq,
+            unread_count,
             needs_attention: rec.needs_attention,
             repository: rec.repository.clone(),
             base_ref: rec.base_ref.clone(),

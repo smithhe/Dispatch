@@ -261,6 +261,11 @@
           "title": {
             "type": "string"
           },
+          "unread_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "updated_at": {
             "format": "date-time",
             "type": "string"
@@ -2544,6 +2549,11 @@
           },
           "turn_status": {
             "$ref": "#/components/schemas/ChatTurnStatus"
+          },
+          "unread_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -7364,7 +7374,7 @@
                 }
               }
             },
-            "description": "CSRF verification failed"
+            "description": "CSRF verification failed, autonomy escalation rejected, or repository disallowed by policy"
           },
           "404": {
             "content": {
@@ -7551,7 +7561,7 @@
                 }
               }
             },
-            "description": "CSRF verification failed"
+            "description": "CSRF verification failed or autonomy override escalation rejected"
           },
           "404": {
             "content": {
@@ -8052,7 +8062,7 @@
                 }
               }
             },
-            "description": "Invalid session_id or since_seq parameter"
+            "description": "Invalid session_id, since_seq, or Last-Event-ID parameter"
           },
           "401": {
             "content": {
@@ -8073,6 +8083,16 @@
               }
             },
             "description": "Chat session or organization not found"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Live chat stream capacity exceeded"
           }
         },
         "security": [
@@ -8676,6 +8696,16 @@
             },
             "description": "Owner authentication required"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Missing or disallowed Origin header on cookie-authenticated WebSocket upgrade"
+          },
           "404": {
             "content": {
               "application/json": {
@@ -8685,6 +8715,16 @@
               }
             },
             "description": "Chat session or organization not found"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Live chat stream capacity exceeded"
           }
         },
         "security": [
@@ -8751,6 +8791,16 @@
               }
             },
             "description": "Requested organization not found"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Live chat stream capacity exceeded"
           }
         },
         "security": [

@@ -426,6 +426,8 @@ pub fn compute_effective_chat_autonomy(
         effective_mode = next;
     }
 
+    can_auto_merge = can_auto_merge && effective_mode == ChatAutonomyMode::AutoEdit;
+
     EffectiveChatAutonomy {
         agent_mode,
         session_override,
@@ -661,15 +663,16 @@ pub fn validate_chat_base_ref(raw: &str) -> Result<String, ChatError> {
             max: MAX_CHAT_BASE_REF_LEN,
         });
     }
+    let segments_valid = trimmed.split('/').all(|seg| {
+        !seg.is_empty() && !seg.starts_with('.') && !seg.ends_with('.') && !seg.ends_with(".lock")
+    });
     let valid = !trimmed.starts_with('-')
         && !trimmed.starts_with('/')
-        && !trimmed.starts_with('.')
         && !trimmed.ends_with('/')
-        && !trimmed.ends_with('.')
-        && !trimmed.ends_with(".lock")
         && !trimmed.contains("..")
         && !trimmed.contains("//")
         && !trimmed.contains("@{")
+        && segments_valid
         && trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
@@ -1038,6 +1041,31 @@ mod tests {
         assert!(!eff_allowed.capped_by_policy);
         assert!(eff_allowed.can_auto_merge);
 
+        // Step-down to PlanReadOnly or ApprovalRequired MUST disable auto-merge even when the
+        // product policy allows MergePullRequest + auto_merge_repositories.
+        let eff_plan_ro = compute_effective_chat_autonomy(
+            ChatAutonomyMode::AutoEdit,
+            Some(ChatAutonomyMode::PlanReadOnly),
+            Some(&edit_policy),
+            &["acme/app".to_string()],
+            Some(&repo),
+        );
+        assert_eq!(eff_plan_ro.effective_mode, ChatAutonomyMode::PlanReadOnly);
+        assert!(!eff_plan_ro.can_auto_merge);
+
+        let eff_approval = compute_effective_chat_autonomy(
+            ChatAutonomyMode::ApprovalRequired,
+            None,
+            Some(&edit_policy),
+            &["acme/app".to_string()],
+            Some(&repo),
+        );
+        assert_eq!(
+            eff_approval.effective_mode,
+            ChatAutonomyMode::ApprovalRequired
+        );
+        assert!(!eff_approval.can_auto_merge);
+
         let eff_disallowed_repo = compute_effective_chat_autonomy(
             ChatAutonomyMode::AutoEdit,
             None,
@@ -1070,5 +1098,9 @@ mod tests {
         assert!(validate_chat_base_ref("../escape").is_err());
         assert!(validate_chat_base_ref("--upload-pack=sh").is_err());
         assert!(validate_chat_base_ref("refs/heads/foo.lock").is_err());
+        assert!(validate_chat_base_ref("foo/.bar").is_err());
+        assert!(validate_chat_base_ref("foo/bar.").is_err());
+        assert!(validate_chat_base_ref("foo.lock/bar").is_err());
+        assert!(validate_chat_base_ref("foo//bar").is_err());
     }
 }

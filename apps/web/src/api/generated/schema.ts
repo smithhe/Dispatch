@@ -1239,6 +1239,8 @@ export interface components {
             status: components["schemas"]["ChatSessionStatus"];
             ticket_id?: components["schemas"]["TicketId"];
             title: string;
+            /** Format: int64 */
+            unread_count?: number;
             /** Format: date-time */
             updated_at: string;
             worktree_active?: boolean;
@@ -1920,6 +1922,8 @@ export interface components {
             timestamp: string;
             turn_id?: components["schemas"]["ChatTurnId"];
             turn_status?: components["schemas"]["ChatTurnStatus"];
+            /** Format: int64 */
+            unread_count?: number;
         };
         /** @description Strongly typed organization identifier. */
         OrgId: string;
@@ -3923,7 +3927,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description CSRF verification failed */
+            /** @description CSRF verification failed, autonomy escalation rejected, or repository disallowed by policy */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -4051,7 +4055,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description CSRF verification failed */
+            /** @description CSRF verification failed or autonomy override escalation rejected */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -4374,7 +4378,7 @@ export interface operations {
                     "text/event-stream": unknown;
                 };
             };
-            /** @description Invalid session_id or since_seq parameter */
+            /** @description Invalid session_id, since_seq, or Last-Event-ID parameter */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -4394,6 +4398,15 @@ export interface operations {
             };
             /** @description Chat session or organization not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Live chat stream capacity exceeded */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4791,8 +4804,26 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Missing or disallowed Origin header on cookie-authenticated WebSocket upgrade */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Chat session or organization not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Live chat stream capacity exceeded */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4843,6 +4874,15 @@ export interface operations {
             };
             /** @description Requested organization not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Live chat stream capacity exceeded */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

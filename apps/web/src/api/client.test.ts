@@ -528,5 +528,75 @@ describe("createApiClient", () => {
     expect(client.orgChatStreamUrl("org_demo")).toBe(
       "https://dispatch.example.test/api/v1/chat/stream?org_id=org_demo",
     );
+
+    // Verify CSRF headers are attached on every live chat mutation endpoint.
+    const createTurnHeaders = fetchImpl.mock.calls[4]?.[1]?.headers as Headers;
+    expect(createTurnHeaders.get(CSRF_HEADER_NAME)).toBe("csrf_live_999");
+    const steerHeaders = fetchImpl.mock.calls[7]?.[1]?.headers as Headers;
+    expect(steerHeaders.get(CSRF_HEADER_NAME)).toBe("csrf_live_999");
+    const interruptHeaders = fetchImpl.mock.calls[9]?.[1]?.headers as Headers;
+    expect(interruptHeaders.get(CSRF_HEADER_NAME)).toBe("csrf_live_999");
+    const readHeaders = fetchImpl.mock.calls[12]?.[1]?.headers as Headers;
+    expect(readHeaders.get(CSRF_HEADER_NAME)).toBe("csrf_live_999");
+    const rollbackHeaders = fetchImpl.mock.calls[15]?.[1]?.headers as Headers;
+    expect(rollbackHeaders.get(CSRF_HEADER_NAME)).toBe("csrf_live_999");
+
+    // Verify domain ID validation rejects malformed IDs on every new live chat method without calling fetch.
+    fetchImpl.mockClear();
+    for (const badId of ["", "../etc", "a/b", "id?x=1", "id#frag"]) {
+      await expect(
+        client.createChatTurn(badId, { content: "hi" }),
+      ).rejects.toBeInstanceOf(TypeError);
+      await expect(client.listChatTurns(badId)).rejects.toBeInstanceOf(
+        TypeError,
+      );
+      await expect(
+        client.steerChatTurn(badId, "turn_1", { content: "hi" }),
+      ).rejects.toBeInstanceOf(TypeError);
+      await expect(
+        client.steerChatTurn("chat_1", badId, { content: "hi" }),
+      ).rejects.toBeInstanceOf(TypeError);
+      await expect(
+        client.interruptChatTurn(badId, "turn_1"),
+      ).rejects.toBeInstanceOf(TypeError);
+      await expect(
+        client.interruptChatTurn("chat_1", badId),
+      ).rejects.toBeInstanceOf(TypeError);
+      await expect(client.listChatEvents(badId)).rejects.toBeInstanceOf(
+        TypeError,
+      );
+      await expect(client.markChatSessionRead(badId)).rejects.toBeInstanceOf(
+        TypeError,
+      );
+      await expect(
+        client.getChatTurnDiff(badId, "turn_1"),
+      ).rejects.toBeInstanceOf(TypeError);
+      await expect(
+        client.getChatTurnDiff("chat_1", badId),
+      ).rejects.toBeInstanceOf(TypeError);
+      await expect(
+        client.rollbackChatCheckpoint(badId, "turn_1"),
+      ).rejects.toBeInstanceOf(TypeError);
+      await expect(
+        client.rollbackChatCheckpoint("chat_1", badId),
+      ).rejects.toBeInstanceOf(TypeError);
+      expect(() => client.chatSessionStreamUrl(badId)).toThrow(TypeError);
+      expect(() => client.chatSessionWsUrl(badId)).toThrow(TypeError);
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    // Case-insensitive scheme handling & relative baseUrl resolution for chatSessionWsUrl.
+    const upperHttpClient = createApiClient({
+      baseUrl: "HTTPS://DISPATCH.EXAMPLE.TEST",
+      fetchImpl,
+    });
+    expect(upperHttpClient.chatSessionWsUrl("chat_live_1")).toBe(
+      "wss://DISPATCH.EXAMPLE.TEST/api/v1/chat/sessions/chat_live_1/ws",
+    );
+    const relativeClient = createApiClient({ fetchImpl });
+    const relWs = relativeClient.chatSessionWsUrl("chat_live_1");
+    expect(relWs).toMatch(
+      /^wss?:\/\/[^/]+\/api\/v1\/chat\/sessions\/chat_live_1\/ws$/,
+    );
   });
 });

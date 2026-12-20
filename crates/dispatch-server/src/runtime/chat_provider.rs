@@ -20,7 +20,7 @@ use http::header::{AUTHORIZATION, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
@@ -308,8 +308,16 @@ impl HarnessProviderRegistry {
             if let Some(bin) = non_empty_env(env, "DISPATCH_MCP_BIN") {
                 cfg = cfg.with_mcp_bin(bin);
             }
-            if let Ok(provider) = CodexChatProvider::new(cfg) {
-                reg.register(Arc::new(provider));
+            match CodexChatProvider::new(cfg) {
+                Ok(provider) => {
+                    reg.register(Arc::new(provider));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "ignoring invalid DISPATCH_CODEX_WS_URL chat provider configuration"
+                    );
+                }
             }
         }
 
@@ -317,8 +325,16 @@ impl HarnessProviderRegistry {
             let base = non_empty_env(env, "DISPATCH_CURSOR_CLOUD_API_URL")
                 .unwrap_or(super::cursor_cloud::DEFAULT_CURSOR_CLOUD_API_URL);
             let cfg = CursorCloudAdapterConfig::new(base, RuntimeSecret::new(api_key));
-            if let Ok(provider) = CursorCloudChatProvider::new(cfg) {
-                reg.register(Arc::new(provider));
+            match CursorCloudChatProvider::new(cfg) {
+                Ok(provider) => {
+                    reg.register(Arc::new(provider));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "ignoring invalid DISPATCH_CURSOR_CLOUD_API_URL chat provider configuration"
+                    );
+                }
             }
         }
 
@@ -440,6 +456,35 @@ type ActiveCodexControls =
 type ActiveWatchCancels = Arc<StdMutex<HashMap<ActiveTurnKey, watch::Sender<bool>>>>;
 type ActiveMockControls = Arc<StdMutex<HashMap<ActiveTurnKey, mpsc::UnboundedSender<MockControl>>>>;
 
+struct MapEntryGuard<V> {
+    map: Arc<StdMutex<HashMap<ActiveTurnKey, V>>>,
+    key: ActiveTurnKey,
+}
+
+impl<V> Drop for MapEntryGuard<V> {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.key);
+    }
+}
+
+struct AntigravityCancelGuard {
+    map: ActiveCancelFlags,
+    key: ActiveTurnKey,
+    cancel_flag: Arc<AtomicBool>,
+    completed_cleanly: bool,
+}
+
+impl Drop for AntigravityCancelGuard {
+    fn drop(&mut self) {
+        if !self.completed_cleanly {
+            self.cancel_flag.store(true, Ordering::SeqCst);
+        }
+        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.key);
+    }
+}
+
 /// First-class Antigravity ACP chat harness provider backed by sandboxed ACP stdio execution.
 pub struct AntigravityChatProvider {
     config: Option<AcpHarnessConfig>,
@@ -473,13 +518,14 @@ impl AntigravityChatProvider {
         }
     }
 
+    /// Honest capabilities reflecting the current blocking sandboxed ACP prompt execution path.
     pub const CAPABILITIES: HarnessCapabilities = HarnessCapabilities {
-        supports_streaming: true,
-        supports_session_resume: true,
-        supports_mcp: true,
+        supports_streaming: false,
+        supports_session_resume: false,
+        supports_mcp: false,
         supports_steer: false,
         supports_interrupt: true,
-        supports_worktree_edits: true,
+        supports_worktree_edits: false,
     };
 }
 
@@ -509,12 +555,11 @@ impl HarnessProvider for AntigravityChatProvider {
             return Err(ChatProviderError::Unconfigured);
         };
 
-        let resumed_session = req.existing_handle.is_some();
         let _ = event_tx
             .send(ChatTurnEvent::TurnStarted {
                 runtime_kind: RuntimeKind::Antigravity,
                 model: req.model.clone(),
-                resumed_session,
+                resumed_session: false,
             })
             .await;
 
@@ -527,6 +572,12 @@ impl HarnessProvider for AntigravityChatProvider {
                 .unwrap_or_else(|e| e.into_inner());
             map.insert(key.clone(), Arc::clone(&cancel_flag));
         }
+        let mut cancel_guard = AntigravityCancelGuard {
+            map: Arc::clone(&self.active_cancels),
+            key,
+            cancel_flag: Arc::clone(&cancel_flag),
+            completed_cleanly: false,
+        };
 
         let assembled = build_harness_prompt(&req);
         let timeout_dur = req.timeout;
@@ -542,13 +593,8 @@ impl HarnessProvider for AntigravityChatProvider {
         })
         .await;
 
-        {
-            let mut map = self
-                .active_cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            map.remove(&key);
-        }
+        cancel_guard.completed_cleanly = true;
+        drop(cancel_guard);
 
         let was_cancelled = cancel_flag.load(Ordering::SeqCst);
         let acp_result = result.map_err(|_| ChatProviderError::Unavailable {
@@ -558,26 +604,21 @@ impl HarnessProvider for AntigravityChatProvider {
 
         match acp_result {
             Ok(resp) => {
+                let redacted_text = redact_secrets(&resp.refined_text, &[]);
                 if was_cancelled {
                     return Err(ChatProviderError::Interrupted {
-                        partial_text: (!resp.refined_text.trim().is_empty())
-                            .then_some(resp.refined_text),
+                        partial_text: (!redacted_text.trim().is_empty()).then_some(redacted_text),
                         reason: "interrupted by owner".to_string(),
                     });
                 }
                 let _ = event_tx
                     .send(ChatTurnEvent::DeltaText {
-                        delta: resp.refined_text.clone(),
+                        delta: redacted_text.clone(),
                     })
                     .await;
-                let handle = json!({
-                    "provider": "antigravity",
-                    "session_id": req.session_id.as_str(),
-                    "last_turn_seq": req.turn_seq,
-                });
                 Ok(ChatProviderTurnOutput {
-                    new_handle: Some(handle),
-                    final_text: Some(resp.refined_text),
+                    new_handle: None,
+                    final_text: Some(redacted_text),
                     model: resp.model.or(req.model),
                     interrupted: false,
                 })
@@ -639,8 +680,89 @@ impl HarnessProvider for AntigravityChatProvider {
 // ---------------------------------------------------------------------------
 
 enum CodexControlCmd {
-    Steer(String),
-    Interrupt(String),
+    Steer {
+        guidance: String,
+        ack: oneshot::Sender<Result<(), ChatProviderError>>,
+    },
+    Interrupt {
+        reason: String,
+        ack: oneshot::Sender<Result<(), ChatProviderError>>,
+    },
+}
+
+async fn send_codex_json<S>(
+    ws: &mut S,
+    payload: &Value,
+    wait: Duration,
+    secrets: &[&str],
+) -> Result<(), ChatProviderError>
+where
+    S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    timeout(wait, ws.send(Message::Text(payload.to_string().into())))
+        .await
+        .map_err(|_| ChatProviderError::Unavailable {
+            reason: "timed out sending message to codex app-server".to_string(),
+            retryable: true,
+        })?
+        .map_err(|err| ChatProviderError::Unavailable {
+            reason: redact_secrets(&err.to_string(), secrets),
+            retryable: true,
+        })
+}
+
+fn build_codex_mcp_config(cfg: &CodexAdapterConfig, bridge: &McpBridgeConfig) -> Value {
+    let mut env_obj = serde_json::Map::new();
+    for (k, v) in &bridge.extra_env {
+        if !k.eq_ignore_ascii_case("DISPATCH_MCP_BIN")
+            && !k.eq_ignore_ascii_case("DISPATCH_MCP_URL")
+            && !k.eq_ignore_ascii_case("DISPATCH_SERVER_URL")
+            && !k.eq_ignore_ascii_case("DISPATCH_WORKER_TOKEN")
+            && !k.eq_ignore_ascii_case("DISPATCH_WORKER_TOKEN_FILE")
+        {
+            env_obj.insert(k.clone(), Value::String(v.clone()));
+        }
+    }
+    env_obj.insert(
+        "DISPATCH_SERVER_URL".to_string(),
+        Value::String(bridge.endpoint_url.clone()),
+    );
+    env_obj.insert(
+        "DISPATCH_WORKER_TOKEN".to_string(),
+        Value::String(bridge.worker_token.expose().to_string()),
+    );
+    json!({
+        "mcp_servers": {
+            "dispatch": {
+                "command": cfg.mcp_bin.trim(),
+                "args": [],
+                "env": Value::Object(env_obj),
+            }
+        }
+    })
+}
+
+fn codex_autonomy_params(
+    mode: ChatAutonomyMode,
+    has_worktree: bool,
+) -> (&'static str, &'static str) {
+    match mode {
+        ChatAutonomyMode::PlanReadOnly => ("read-only", "untrusted"),
+        ChatAutonomyMode::ApprovalRequired => {
+            if has_worktree {
+                ("workspace-write", "on-request")
+            } else {
+                ("read-only", "on-request")
+            }
+        }
+        ChatAutonomyMode::AutoEdit => {
+            if has_worktree {
+                ("workspace-write", "never")
+            } else {
+                ("read-only", "never")
+            }
+        }
+    }
 }
 
 /// First-class Codex `app-server` v2 WebSocket chat provider supporting streaming, session resume
@@ -719,14 +841,15 @@ impl HarnessProvider for CodexChatProvider {
             return Err(ChatProviderError::Unconfigured);
         };
 
-        let mut secrets = Vec::new();
+        // Borrow secret slices directly from `RuntimeSecret` rather than cloning into a
+        // non-zeroizing `Vec<String>`.
+        let mut secret_refs: Vec<&str> = Vec::with_capacity(2);
         if let Some(ref tok) = cfg.auth_token {
-            secrets.push(tok.expose().to_string());
+            secret_refs.push(tok.expose());
         }
         if let Some(ref bridge) = req.mcp_bridge {
-            secrets.push(bridge.worker_token.expose().to_string());
+            secret_refs.push(bridge.worker_token.expose());
         }
-        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
 
         let mut ws_req = cfg.ws_url.as_str().into_client_request().map_err(|err| {
             ChatProviderError::Unavailable {
@@ -772,22 +895,21 @@ impl HarnessProvider for CodexChatProvider {
                 "clientInfo": { "name": "dispatch-server", "version": env!("CARGO_PKG_VERSION") }
             }
         });
-        ws.send(Message::Text(init_msg.to_string().into()))
-            .await
-            .map_err(|err| ChatProviderError::Unavailable {
-                reason: redact_secrets(&err.to_string(), &secret_refs),
-                retryable: true,
-            })?;
-        let _ = read_codex_rpc_response(&mut ws, 1, cfg.request_timeout, &secret_refs).await?;
+        send_codex_json(&mut ws, &init_msg, cfg.request_timeout, &secret_refs).await?;
+        let _ =
+            read_codex_rpc_response(&mut ws, 1, cfg.request_timeout, &secret_refs, false).await?;
         let initialized_note = json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} });
-        ws.send(Message::Text(initialized_note.to_string().into()))
-            .await
-            .map_err(|err| ChatProviderError::Unavailable {
-                reason: redact_secrets(&err.to_string(), &secret_refs),
-                retryable: true,
-            })?;
+        send_codex_json(
+            &mut ws,
+            &initialized_note,
+            cfg.request_timeout,
+            &secret_refs,
+        )
+        .await?;
 
-        // 2. Resume existing thread or start a new thread.
+        // 2. Resume existing thread (refreshing ephemeral MCP credentials) or start a new thread.
+        let (sandbox_mode, approval_policy) =
+            codex_autonomy_params(req.effective_autonomy, req.working_directory.is_some());
         let existing_thread_id = req
             .existing_handle
             .as_ref()
@@ -795,20 +917,28 @@ impl HarnessProvider for CodexChatProvider {
             .and_then(Value::as_str)
             .map(str::to_string);
 
+        let mcp_config = req
+            .mcp_bridge
+            .as_ref()
+            .map(|bridge| build_codex_mcp_config(&cfg, bridge));
+
         let (thread_id, resumed_session) = if let Some(tid) = existing_thread_id {
+            let mut resume_params = serde_json::Map::new();
+            resume_params.insert("threadId".to_string(), json!(tid));
+            resume_params.insert("sandbox".to_string(), json!(sandbox_mode));
+            resume_params.insert("approvalPolicy".to_string(), json!(approval_policy));
+            if let Some(ref config_val) = mcp_config {
+                resume_params.insert("config".to_string(), config_val.clone());
+            }
             let resume_req = json!({
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "thread/resume",
-                "params": { "threadId": tid }
+                "params": Value::Object(resume_params),
             });
-            ws.send(Message::Text(resume_req.to_string().into()))
-                .await
-                .map_err(|err| ChatProviderError::Unavailable {
-                    reason: redact_secrets(&err.to_string(), &secret_refs),
-                    retryable: true,
-                })?;
-            match read_codex_rpc_response(&mut ws, 2, cfg.request_timeout, &secret_refs).await {
+            send_codex_json(&mut ws, &resume_req, cfg.request_timeout, &secret_refs).await?;
+            match read_codex_rpc_response(&mut ws, 2, cfg.request_timeout, &secret_refs, true).await
+            {
                 Ok(result) => {
                     let resolved = result
                         .get("thread")
@@ -825,28 +955,17 @@ impl HarnessProvider for CodexChatProvider {
             }
         } else {
             let mut start_params = serde_json::Map::new();
+            start_params.insert("ephemeral".to_string(), Value::Bool(false));
+            start_params.insert("sandbox".to_string(), json!(sandbox_mode));
+            start_params.insert("approvalPolicy".to_string(), json!(approval_policy));
             if let Some(ref cwd) = req.working_directory {
                 start_params.insert("cwd".to_string(), json!(cwd));
             }
             if let Some(ref model) = req.model {
                 start_params.insert("model".to_string(), json!(model));
             }
-            if let Some(ref bridge) = req.mcp_bridge {
-                let mut env_obj = serde_json::Map::new();
-                for (k, v) in bridge.to_env_pairs() {
-                    env_obj.insert(k, Value::String(v.to_string()));
-                }
-                start_params.insert(
-                    "config".to_string(),
-                    json!({
-                        "mcp_servers": {
-                            "dispatch": {
-                                "command": cfg.mcp_bin,
-                                "env": env_obj,
-                            }
-                        }
-                    }),
-                );
+            if let Some(ref config_val) = mcp_config {
+                start_params.insert("config".to_string(), config_val.clone());
             }
             let start_req = json!({
                 "jsonrpc": "2.0",
@@ -854,14 +973,10 @@ impl HarnessProvider for CodexChatProvider {
                 "method": "thread/start",
                 "params": Value::Object(start_params),
             });
-            ws.send(Message::Text(start_req.to_string().into()))
-                .await
-                .map_err(|err| ChatProviderError::Unavailable {
-                    reason: redact_secrets(&err.to_string(), &secret_refs),
-                    retryable: true,
-                })?;
+            send_codex_json(&mut ws, &start_req, cfg.request_timeout, &secret_refs).await?;
             let result =
-                read_codex_rpc_response(&mut ws, 2, cfg.request_timeout, &secret_refs).await?;
+                read_codex_rpc_response(&mut ws, 2, cfg.request_timeout, &secret_refs, false)
+                    .await?;
             let tid = result
                 .get("thread")
                 .and_then(|t| t.get("id"))
@@ -883,13 +998,17 @@ impl HarnessProvider for CodexChatProvider {
             })
             .await;
 
-        // 3. Start turn and register live steer/interrupt control channel.
+        // 3. Start turn and register live steer/interrupt control channel with RAII cleanup guard.
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<CodexControlCmd>();
         let key = (req.session_id.clone(), req.turn_id.clone());
         {
             let mut map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(key.clone(), ctrl_tx);
         }
+        let _active_guard = MapEntryGuard {
+            map: Arc::clone(&self.active_turns),
+            key,
+        };
 
         let turn_start = json!({
             "jsonrpc": "2.0",
@@ -897,29 +1016,90 @@ impl HarnessProvider for CodexChatProvider {
             "method": "turn/start",
             "params": {
                 "threadId": thread_id,
+                "sandbox": sandbox_mode,
+                "approvalPolicy": approval_policy,
                 "input": [{ "type": "text", "text": build_harness_prompt(&req) }],
             }
         });
-        let send_res = ws.send(Message::Text(turn_start.to_string().into())).await;
-        if let Err(err) = send_res {
-            let mut map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-            map.remove(&key);
-            return Err(ChatProviderError::Unavailable {
-                reason: redact_secrets(&err.to_string(), &secret_refs),
-                retryable: true,
-            });
-        }
+        send_codex_json(&mut ws, &turn_start, cfg.request_timeout, &secret_refs).await?;
 
         let mut next_rpc_id: u64 = 10;
         let mut remote_turn_id: Option<String> = None;
+        let mut pending_controls: VecDeque<CodexControlCmd> = VecDeque::new();
+        let mut pending_acks: HashMap<u64, oneshot::Sender<Result<(), ChatProviderError>>> =
+            HashMap::new();
         let mut accumulated = String::new();
         let mut final_model = req.model.clone();
         let mut interrupted_reason: Option<String> = None;
         let deadline = tokio::time::Instant::now() + req.timeout;
 
+        let dispatch_control =
+            |cmd: CodexControlCmd,
+             next_id: &mut u64,
+             tid: &str,
+             remote_tid: &str,
+             interrupted_reason: &mut Option<String>|
+             -> (u64, Value, oneshot::Sender<Result<(), ChatProviderError>>) {
+                *next_id += 1;
+                let rpc_id = *next_id;
+                match cmd {
+                    CodexControlCmd::Steer { guidance, ack } => (
+                        rpc_id,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "method": "turn/steer",
+                            "params": {
+                                "threadId": tid,
+                                "turnId": remote_tid,
+                                "input": [{ "type": "text", "text": guidance }],
+                            }
+                        }),
+                        ack,
+                    ),
+                    CodexControlCmd::Interrupt { reason, ack } => {
+                        *interrupted_reason = Some(reason.clone());
+                        (
+                            rpc_id,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "method": "turn/interrupt",
+                                "params": {
+                                    "threadId": tid,
+                                    "turnId": remote_tid,
+                                    "reason": reason,
+                                }
+                            }),
+                            ack,
+                        )
+                    }
+                }
+            };
+
         let outcome: Result<ChatProviderTurnOutput, ChatProviderError> = loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
+                if let Some(ref rtid) = remote_turn_id {
+                    next_rpc_id += 1;
+                    let timeout_int = json!({
+                        "jsonrpc": "2.0",
+                        "id": next_rpc_id,
+                        "method": "turn/interrupt",
+                        "params": {
+                            "threadId": thread_id,
+                            "turnId": rtid,
+                            "reason": "turn timed out",
+                        }
+                    });
+                    let _ = send_codex_json(
+                        &mut ws,
+                        &timeout_int,
+                        Duration::from_secs(2),
+                        &secret_refs,
+                    )
+                    .await;
+                }
                 break Err(ChatProviderError::Unavailable {
                     reason: "codex chat turn timed out".to_string(),
                     retryable: true,
@@ -928,40 +1108,49 @@ impl HarnessProvider for CodexChatProvider {
 
             tokio::select! {
                 Some(cmd) = ctrl_rx.recv() => {
-                    next_rpc_id += 1;
-                    match cmd {
-                        CodexControlCmd::Steer(guidance) => {
-                            let steer_req = json!({
-                                "jsonrpc": "2.0",
-                                "id": next_rpc_id,
-                                "method": "turn/steer",
-                                "params": {
-                                    "threadId": thread_id,
-                                    "turnId": remote_turn_id,
-                                    "input": [{ "type": "text", "text": guidance }],
-                                }
-                            });
-                            let _ = ws.send(Message::Text(steer_req.to_string().into())).await;
+                    if let Some(ref rtid) = remote_turn_id {
+                        let (rpc_id, payload, ack) = dispatch_control(
+                            cmd,
+                            &mut next_rpc_id,
+                            &thread_id,
+                            rtid,
+                            &mut interrupted_reason,
+                        );
+                        match send_codex_json(&mut ws, &payload, cfg.request_timeout, &secret_refs).await {
+                            Ok(()) => {
+                                pending_acks.insert(rpc_id, ack);
+                            }
+                            Err(err) => {
+                                let _ = ack.send(Err(err));
+                            }
                         }
-                        CodexControlCmd::Interrupt(reason) => {
-                            interrupted_reason = Some(reason.clone());
-                            let int_req = json!({
-                                "jsonrpc": "2.0",
-                                "id": next_rpc_id,
-                                "method": "turn/interrupt",
-                                "params": {
-                                    "threadId": thread_id,
-                                    "turnId": remote_turn_id,
-                                    "reason": reason,
-                                }
-                            });
-                            let _ = ws.send(Message::Text(int_req.to_string().into())).await;
-                        }
+                    } else {
+                        pending_controls.push_back(cmd);
                     }
                 }
                 frame = timeout(remaining, ws.next()) => {
                     match frame {
                         Err(_) => {
+                            if let Some(ref rtid) = remote_turn_id {
+                                next_rpc_id += 1;
+                                let timeout_int = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": next_rpc_id,
+                                    "method": "turn/interrupt",
+                                    "params": {
+                                        "threadId": thread_id,
+                                        "turnId": rtid,
+                                        "reason": "turn timed out",
+                                    }
+                                });
+                                let _ = send_codex_json(
+                                    &mut ws,
+                                    &timeout_int,
+                                    Duration::from_secs(2),
+                                    &secret_refs,
+                                )
+                                .await;
+                            }
                             break Err(ChatProviderError::Unavailable {
                                 reason: "codex chat turn timed out".to_string(),
                                 retryable: true,
@@ -969,16 +1158,16 @@ impl HarnessProvider for CodexChatProvider {
                         }
                         Ok(None) | Ok(Some(Ok(Message::Close(_)))) => {
                             if let Some(reason) = interrupted_reason {
+                                let safe_partial = (!accumulated.trim().is_empty())
+                                    .then(|| redact_secrets(&accumulated, &secret_refs));
                                 break Err(ChatProviderError::Interrupted {
-                                    partial_text: (!accumulated.trim().is_empty()).then_some(accumulated),
+                                    partial_text: safe_partial,
                                     reason,
                                 });
                             }
-                            break Ok(ChatProviderTurnOutput {
-                                new_handle: Some(json!({ "provider": "codex", "thread_id": thread_id })),
-                                final_text: (!accumulated.trim().is_empty()).then_some(accumulated),
-                                model: final_model,
-                                interrupted: false,
+                            break Err(ChatProviderError::Unavailable {
+                                reason: "codex websocket closed before turn completed".to_string(),
+                                retryable: true,
                             });
                         }
                         Ok(Some(Err(err))) => {
@@ -991,30 +1180,139 @@ impl HarnessProvider for CodexChatProvider {
                             let Ok(val) = serde_json::from_str::<Value>(&text) else {
                                 continue;
                             };
-                            if val.get("id").and_then(Value::as_u64) == Some(3) {
-                                if let Some(tid) = val
-                                    .get("result")
-                                    .and_then(|r| r.get("turn"))
-                                    .and_then(|t| t.get("id"))
-                                    .and_then(Value::as_str)
-                                {
-                                    remote_turn_id = Some(tid.to_string());
+                            if let Some(resp_id) = val.get("id").and_then(Value::as_u64) {
+                                if resp_id == 3 {
+                                    if let Some(err) = val.get("error") {
+                                        let msg = err
+                                            .get("message")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("codex turn/start failed");
+                                        break Err(ChatProviderError::Unavailable {
+                                            reason: redact_secrets(msg, &secret_refs),
+                                            retryable: true,
+                                        });
+                                    }
+                                    if let Some(tid) = val
+                                        .get("result")
+                                        .and_then(|r| r.get("turn"))
+                                        .and_then(|t| t.get("id"))
+                                        .and_then(Value::as_str)
+                                    {
+                                        remote_turn_id = Some(tid.to_string());
+                                        while let Some(queued_cmd) = pending_controls.pop_front() {
+                                            let (rpc_id, payload, ack) = dispatch_control(
+                                                queued_cmd,
+                                                &mut next_rpc_id,
+                                                &thread_id,
+                                                tid,
+                                                &mut interrupted_reason,
+                                            );
+                                            match send_codex_json(
+                                                &mut ws,
+                                                &payload,
+                                                cfg.request_timeout,
+                                                &secret_refs,
+                                            )
+                                            .await
+                                            {
+                                                Ok(()) => {
+                                                    pending_acks.insert(rpc_id, ack);
+                                                }
+                                                Err(err) => {
+                                                    let _ = ack.send(Err(err));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    continue;
                                 }
-                                if let Some(err) = val.get("error") {
-                                    let msg = err.get("message").and_then(Value::as_str).unwrap_or("codex turn/start failed");
-                                    break Err(ChatProviderError::Unavailable {
-                                        reason: redact_secrets(msg, &secret_refs),
-                                        retryable: true,
-                                    });
+                                if let Some(ack) = pending_acks.remove(&resp_id) {
+                                    if let Some(err) = val.get("error") {
+                                        let msg = err
+                                            .get("message")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("codex control RPC failed");
+                                        let _ = ack.send(Err(ChatProviderError::Unavailable {
+                                            reason: redact_secrets(msg, &secret_refs),
+                                            retryable: false,
+                                        }));
+                                    } else {
+                                        let _ = ack.send(Ok(()));
+                                    }
+                                    continue;
                                 }
-                                continue;
                             }
                             if let Some(method) = val.get("method").and_then(Value::as_str) {
                                 let params = val.get("params").cloned().unwrap_or_else(|| json!({}));
+                                // Server-to-client JSON-RPC requests carry both `method` and `id`.
+                                // Fail closed on approval requests: emit `ApprovalRequested` to
+                                // surface a Decision Card and decline the live RPC so the runtime
+                                // never hangs or executes an unapproved action.
+                                if let Some(rpc_req_id) = val.get("id") {
+                                    let lower_method = method.to_ascii_lowercase();
+                                    if lower_method.contains("approval") {
+                                        let summary = params
+                                            .get("reason")
+                                            .or_else(|| params.get("command"))
+                                            .or_else(|| params.get("summary"))
+                                            .and_then(Value::as_str)
+                                            .map(|s| redact_secrets(s, &secret_refs))
+                                            .unwrap_or_else(|| {
+                                                format!("Codex requested approval via `{method}`")
+                                            });
+                                        let action = if lower_method.contains("filechange")
+                                            || lower_method.contains("patch")
+                                        {
+                                            ActionType::PushCode
+                                        } else {
+                                            ActionType::RunTests
+                                        };
+                                        let _ = event_tx
+                                            .send(ChatTurnEvent::ApprovalRequested {
+                                                action,
+                                                summary,
+                                                repository: req.repository.clone(),
+                                                decision_card_id: None,
+                                            })
+                                            .await;
+                                        let decline = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": rpc_req_id,
+                                            "result": { "decision": "decline" }
+                                        });
+                                        let _ = send_codex_json(
+                                            &mut ws,
+                                            &decline,
+                                            cfg.request_timeout,
+                                            &secret_refs,
+                                        )
+                                        .await;
+                                    } else {
+                                        let unsupported = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": rpc_req_id,
+                                            "error": {
+                                                "code": -32601,
+                                                "message": "server-to-client method not supported by dispatch chat runtime"
+                                            }
+                                        });
+                                        let _ = send_codex_json(
+                                            &mut ws,
+                                            &unsupported,
+                                            cfg.request_timeout,
+                                            &secret_refs,
+                                        )
+                                        .await;
+                                    }
+                                    continue;
+                                }
                                 match normalize_codex_notification(method, &params) {
                                     Some(ChatTurnEvent::DeltaText { delta }) => {
-                                        accumulated.push_str(&delta);
-                                        let _ = event_tx.send(ChatTurnEvent::DeltaText { delta }).await;
+                                        let safe_delta = redact_secrets(&delta, &secret_refs);
+                                        accumulated.push_str(&safe_delta);
+                                        let _ = event_tx
+                                            .send(ChatTurnEvent::DeltaText { delta: safe_delta })
+                                            .await;
                                     }
                                     Some(ChatTurnEvent::TurnCompleted { final_text, model }) => {
                                         if final_model.is_none() {
@@ -1023,7 +1321,7 @@ impl HarnessProvider for CodexChatProvider {
                                         let resolved_text = if final_text.trim().is_empty() {
                                             accumulated.clone()
                                         } else {
-                                            final_text
+                                            redact_secrets(&final_text, &secret_refs)
                                         };
                                         break Ok(ChatProviderTurnOutput {
                                             new_handle: Some(json!({ "provider": "codex", "thread_id": thread_id })),
@@ -1033,12 +1331,15 @@ impl HarnessProvider for CodexChatProvider {
                                         });
                                     }
                                     Some(ChatTurnEvent::TurnInterrupted { partial_text, reason }) => {
-                                        let resolved = partial_text.or_else(|| {
-                                            (!accumulated.trim().is_empty()).then_some(accumulated.clone())
-                                        });
+                                        let resolved = partial_text
+                                            .map(|t| redact_secrets(&t, &secret_refs))
+                                            .or_else(|| {
+                                                (!accumulated.trim().is_empty())
+                                                    .then(|| redact_secrets(&accumulated, &secret_refs))
+                                            });
                                         break Err(ChatProviderError::Interrupted {
                                             partial_text: resolved,
-                                            reason,
+                                            reason: redact_secrets(&reason, &secret_refs),
                                         });
                                     }
                                     Some(ChatTurnEvent::TurnFailed { error, retryable }) => {
@@ -1060,9 +1361,15 @@ impl HarnessProvider for CodexChatProvider {
             }
         };
 
-        {
-            let mut map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-            map.remove(&key);
+        for (_, ack) in pending_acks.drain() {
+            let _ = ack.send(Err(ChatProviderError::TurnNotRunning));
+        }
+        while let Some(cmd) = pending_controls.pop_front() {
+            match cmd {
+                CodexControlCmd::Steer { ack, .. } | CodexControlCmd::Interrupt { ack, .. } => {
+                    let _ = ack.send(Err(ChatProviderError::TurnNotRunning));
+                }
+            }
         }
         outcome
     }
@@ -1073,12 +1380,31 @@ impl HarnessProvider for CodexChatProvider {
         turn_id: &ChatTurnId,
         guidance: &str,
     ) -> Result<(), ChatProviderError> {
-        let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(tx) = map.get(&(session_id.clone(), turn_id.clone())) else {
+        let wait = self
+            .config
+            .as_ref()
+            .map(|c| c.request_timeout)
+            .unwrap_or_else(|| Duration::from_secs(10));
+        let tx = {
+            let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&(session_id.clone(), turn_id.clone())).cloned()
+        };
+        let Some(tx) = tx else {
             return Err(ChatProviderError::TurnNotRunning);
         };
-        tx.send(CodexControlCmd::Steer(guidance.to_string()))
-            .map_err(|_| ChatProviderError::TurnNotRunning)
+        let (ack_tx, ack_rx) = oneshot::channel();
+        tx.send(CodexControlCmd::Steer {
+            guidance: guidance.to_string(),
+            ack: ack_tx,
+        })
+        .map_err(|_| ChatProviderError::TurnNotRunning)?;
+        timeout(wait, ack_rx)
+            .await
+            .map_err(|_| ChatProviderError::Unavailable {
+                reason: "codex turn/steer ack timed out".to_string(),
+                retryable: true,
+            })?
+            .map_err(|_| ChatProviderError::TurnNotRunning)?
     }
 
     async fn interrupt_turn(
@@ -1087,12 +1413,31 @@ impl HarnessProvider for CodexChatProvider {
         turn_id: &ChatTurnId,
         reason: &str,
     ) -> Result<(), ChatProviderError> {
-        let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(tx) = map.get(&(session_id.clone(), turn_id.clone())) else {
+        let wait = self
+            .config
+            .as_ref()
+            .map(|c| c.request_timeout)
+            .unwrap_or_else(|| Duration::from_secs(10));
+        let tx = {
+            let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&(session_id.clone(), turn_id.clone())).cloned()
+        };
+        let Some(tx) = tx else {
             return Err(ChatProviderError::TurnNotRunning);
         };
-        tx.send(CodexControlCmd::Interrupt(reason.to_string()))
-            .map_err(|_| ChatProviderError::TurnNotRunning)
+        let (ack_tx, ack_rx) = oneshot::channel();
+        tx.send(CodexControlCmd::Interrupt {
+            reason: reason.to_string(),
+            ack: ack_tx,
+        })
+        .map_err(|_| ChatProviderError::TurnNotRunning)?;
+        timeout(wait, ack_rx)
+            .await
+            .map_err(|_| ChatProviderError::Unavailable {
+                reason: "codex turn/interrupt ack timed out".to_string(),
+                retryable: true,
+            })?
+            .map_err(|_| ChatProviderError::TurnNotRunning)?
     }
 }
 
@@ -1101,6 +1446,7 @@ async fn read_codex_rpc_response<S>(
     expected_id: u64,
     wait: Duration,
     secrets: &[&str],
+    allow_handle_expired: bool,
 ) -> Result<Value, ChatProviderError>
 where
     S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
@@ -1134,7 +1480,9 @@ where
                         .and_then(Value::as_str)
                         .unwrap_or("codex RPC error");
                     let lower = msg.to_ascii_lowercase();
-                    if lower.contains("not found") || lower.contains("expired") {
+                    if allow_handle_expired
+                        && (lower.contains("not found") || lower.contains("expired"))
+                    {
                         return Err(ChatProviderError::HandleExpired {
                             reason: redact_secrets(msg, secrets),
                         });
@@ -1347,9 +1695,10 @@ impl CursorCloudChatProvider {
         })
     }
 
+    /// Honest capabilities reflecting the current outbound `/v0/agents` HTTPS dispatch path.
     pub const CAPABILITIES: HarnessCapabilities = HarnessCapabilities {
         supports_streaming: false,
-        supports_session_resume: true,
+        supports_session_resume: false,
         supports_mcp: false,
         supports_steer: false,
         supports_interrupt: true,
@@ -1396,12 +1745,11 @@ impl HarnessProvider for CursorCloudChatProvider {
             })?;
         auth_val.set_sensitive(true);
 
-        let resumed_session = req.existing_handle.is_some();
         let _ = event_tx
             .send(ChatTurnEvent::TurnStarted {
                 runtime_kind: RuntimeKind::CursorCloud,
                 model: req.model.clone(),
-                resumed_session,
+                resumed_session: false,
             })
             .await;
 
@@ -1439,7 +1787,7 @@ impl HarnessProvider for CursorCloudChatProvider {
             body.insert("source".to_string(), Value::Object(source));
         }
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let key = (req.session_id.clone(), req.turn_id.clone());
         {
             let mut map = self
@@ -1448,126 +1796,243 @@ impl HarnessProvider for CursorCloudChatProvider {
                 .unwrap_or_else(|e| e.into_inner());
             map.insert(key.clone(), cancel_tx);
         }
+        let _active_guard = MapEntryGuard {
+            map: Arc::clone(&self.active_cancels),
+            key,
+        };
 
-        let mut resp = client
+        let send_fut = client
             .post(launch_url)
             .header(AUTHORIZATION, auth_val.clone())
             .json(&Value::Object(body))
-            .send()
-            .await
-            .map_err(|err| {
-                let mut map = self
-                    .active_cancels
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                map.remove(&key);
-                ChatProviderError::Unavailable {
-                    reason: redact_secrets(&err.to_string(), &secrets),
-                    retryable: true,
-                }
-            })?;
+            .send();
+        let mut resp = tokio::select! {
+            _ = cancel_rx.changed() => {
+                return Err(ChatProviderError::Interrupted {
+                    partial_text: None,
+                    reason: "interrupted by owner".to_string(),
+                });
+            }
+            res = send_fut => res.map_err(|err| ChatProviderError::Unavailable {
+                reason: redact_secrets(&err.to_string(), &secrets),
+                retryable: true,
+            })?,
+        };
 
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let snippet = read_redacted_error_snippet(&mut resp, &secrets).await;
-            let mut map = self
-                .active_cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            map.remove(&key);
             return Err(ChatProviderError::Unavailable {
                 reason: format!("cursor cloud HTTP {status}: {snippet}"),
                 retryable: status >= 500 || status == 429,
             });
         }
 
-        let raw_bytes = read_bounded_http_body(
-            &mut resp,
-            cfg.max_response_bytes,
-            RuntimeKind::CursorCloud,
-            &secrets,
-        )
-        .await
-        .map_err(|err| {
-            let mut map = self
-                .active_cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            map.remove(&key);
-            ChatProviderError::Unavailable {
+        let raw_bytes = tokio::select! {
+            _ = cancel_rx.changed() => {
+                return Err(ChatProviderError::Interrupted {
+                    partial_text: None,
+                    reason: "interrupted by owner".to_string(),
+                });
+            }
+            res = read_bounded_http_body(
+                &mut resp,
+                cfg.max_response_bytes,
+                RuntimeKind::CursorCloud,
+                &secrets,
+            ) => res.map_err(|err| ChatProviderError::Unavailable {
                 reason: err.to_string(),
                 retryable: true,
-            }
-        })?;
-        let parsed: Value = serde_json::from_slice(&raw_bytes).map_err(|_| {
-            let mut map = self
-                .active_cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            map.remove(&key);
-            ChatProviderError::Unavailable {
+            })?,
+        };
+        let parsed: Value =
+            serde_json::from_slice(&raw_bytes).map_err(|_| ChatProviderError::Unavailable {
                 reason: "cursor cloud returned invalid JSON".to_string(),
                 retryable: true,
-            }
-        })?;
+            })?;
 
         let remote_id = parsed
             .get("id")
             .and_then(Value::as_str)
-            .unwrap_or("cursor_run")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ChatProviderError::Unavailable {
+                reason: "cursor cloud launch response omitted agent id".to_string(),
+                retryable: true,
+            })?
             .to_string();
-        let summary = parsed
-            .get("summary")
-            .or_else(|| parsed.get("message"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("Cursor Cloud run `{remote_id}` dispatched."));
 
-        if *cancel_rx.borrow() || cancel_rx.has_changed().unwrap_or(false) {
-            if let Ok(stop_url) = build_session_url(
+        let status_url = build_session_url(
+            base_url,
+            &["v0", "agents"],
+            &remote_id,
+            &[],
+            RuntimeKind::CursorCloud,
+        )
+        .map_err(|err| ChatProviderError::Unavailable {
+            reason: err.to_string(),
+            retryable: false,
+        })?;
+
+        let stop_remote = |base_url: &url::Url,
+                           remote_id: &str,
+                           client: &reqwest::Client,
+                           auth_val: &HeaderValue| {
+            let stop_url = build_session_url(
                 base_url,
                 &["v0", "agents"],
-                &remote_id,
+                remote_id,
                 &["stop"],
                 RuntimeKind::CursorCloud,
-            ) {
-                let _ = client
-                    .post(stop_url)
-                    .header(AUTHORIZATION, auth_val)
-                    .send()
+            )
+            .ok();
+            let client = client.clone();
+            let auth_val = auth_val.clone();
+            async move {
+                if let Some(url) = stop_url {
+                    let _ = timeout(
+                        Duration::from_secs(5),
+                        client.post(url).header(AUTHORIZATION, auth_val).send(),
+                    )
                     .await;
+                }
             }
-            let mut map = self
-                .active_cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            map.remove(&key);
-            return Err(ChatProviderError::Interrupted {
-                partial_text: Some(summary),
-                reason: "interrupted by owner".to_string(),
-            });
-        }
+        };
+
+        let parse_terminal = |val: &Value| -> Option<Result<String, ChatProviderError>> {
+            let status_upper = val
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_uppercase())?;
+            let raw_text = val
+                .get("summary")
+                .or_else(|| val.get("message"))
+                .or_else(|| val.get("error"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!("Cursor Cloud run `{remote_id}` finished ({status_upper}).")
+                });
+            let safe_text = redact_secrets(&raw_text, &secrets);
+            match status_upper.as_str() {
+                "FINISHED" | "COMPLETED" | "SUCCEEDED" => Some(Ok(safe_text)),
+                "CANCELLED" | "CANCELED" | "STOPPED" | "EXPIRED" => {
+                    Some(Err(ChatProviderError::Interrupted {
+                        partial_text: Some(safe_text),
+                        reason: format!("cursor cloud run {status_upper}"),
+                    }))
+                }
+                "FAILED" | "ERROR" => Some(Err(ChatProviderError::Unavailable {
+                    reason: safe_text,
+                    retryable: false,
+                })),
+                _ => None,
+            }
+        };
+
+        let deadline = tokio::time::Instant::now() + req.timeout;
+        let mut latest_payload = parsed;
+        let mut poll_interval = Duration::from_millis(250);
+
+        let final_summary = loop {
+            if *cancel_rx.borrow() || cancel_rx.has_changed().unwrap_or(false) {
+                stop_remote(base_url, &remote_id, client, &auth_val).await;
+                return Err(ChatProviderError::Interrupted {
+                    partial_text: None,
+                    reason: "interrupted by owner".to_string(),
+                });
+            }
+            if let Some(terminal) = parse_terminal(&latest_payload) {
+                break terminal?;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                stop_remote(base_url, &remote_id, client, &auth_val).await;
+                return Err(ChatProviderError::Unavailable {
+                    reason: "cursor cloud chat turn timed out waiting for terminal status"
+                        .to_string(),
+                    retryable: true,
+                });
+            }
+
+            let sleep_for = poll_interval.min(remaining);
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    stop_remote(base_url, &remote_id, client, &auth_val).await;
+                    return Err(ChatProviderError::Interrupted {
+                        partial_text: None,
+                        reason: "interrupted by owner".to_string(),
+                    });
+                }
+                _ = tokio::time::sleep(sleep_for) => {}
+            }
+            poll_interval = (poll_interval * 2).min(Duration::from_secs(2));
+
+            let poll_fut = client
+                .get(status_url.clone())
+                .header(AUTHORIZATION, auth_val.clone())
+                .send();
+            let mut poll_resp = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    stop_remote(base_url, &remote_id, client, &auth_val).await;
+                    return Err(ChatProviderError::Interrupted {
+                        partial_text: None,
+                        reason: "interrupted by owner".to_string(),
+                    });
+                }
+                res = timeout(remaining, poll_fut) => match res {
+                    Err(_) => {
+                        stop_remote(base_url, &remote_id, client, &auth_val).await;
+                        return Err(ChatProviderError::Unavailable {
+                            reason: "cursor cloud poll request timed out".to_string(),
+                            retryable: true,
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        return Err(ChatProviderError::Unavailable {
+                            reason: redact_secrets(&err.to_string(), &secrets),
+                            retryable: true,
+                        });
+                    }
+                    Ok(Ok(resp)) => resp,
+                }
+            };
+            if !poll_resp.status().is_success() {
+                let status = poll_resp.status().as_u16();
+                let snippet = read_redacted_error_snippet(&mut poll_resp, &secrets).await;
+                return Err(ChatProviderError::Unavailable {
+                    reason: format!("cursor cloud poll HTTP {status}: {snippet}"),
+                    retryable: status >= 500 || status == 429,
+                });
+            }
+            let poll_bytes = read_bounded_http_body(
+                &mut poll_resp,
+                cfg.max_response_bytes,
+                RuntimeKind::CursorCloud,
+                &secrets,
+            )
+            .await
+            .map_err(|err| ChatProviderError::Unavailable {
+                reason: err.to_string(),
+                retryable: true,
+            })?;
+            latest_payload = serde_json::from_slice(&poll_bytes).map_err(|_| {
+                ChatProviderError::Unavailable {
+                    reason: "cursor cloud poll returned invalid JSON".to_string(),
+                    retryable: true,
+                }
+            })?;
+        };
 
         let _ = event_tx
             .send(ChatTurnEvent::DeltaText {
-                delta: summary.clone(),
+                delta: final_summary.clone(),
             })
             .await;
 
-        {
-            let mut map = self
-                .active_cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            map.remove(&key);
-        }
-
         Ok(ChatProviderTurnOutput {
-            new_handle: Some(json!({
-                "provider": "cursor_cloud",
-                "agent_run_id": remote_id,
-            })),
-            final_text: Some(summary),
+            new_handle: None,
+            final_text: Some(final_summary),
             model: req.model,
             interrupted: false,
         })
@@ -1768,8 +2233,12 @@ impl HarnessProvider for MockHarnessProvider {
                 .unwrap_or_else(|e| e.into_inner());
             map.insert(key.clone(), ctrl_tx);
         }
+        let _active_guard = MapEntryGuard {
+            map: Arc::clone(&self.active_controls),
+            key,
+        };
 
-        let res = match behavior {
+        match behavior {
             MockTurnBehavior::ExpireHandleOnce { reason } => {
                 Err(ChatProviderError::HandleExpired { reason })
             }
@@ -1808,8 +2277,6 @@ impl HarnessProvider for MockHarnessProvider {
                             _ = &mut sleep => break,
                             Some(cmd) = ctrl_rx.recv() => {
                                 if let MockControl::Interrupt(reason) = cmd {
-                                    let mut map = self.active_controls.lock().unwrap_or_else(|e| e.into_inner());
-                                    map.remove(&key);
                                     return Err(ChatProviderError::Interrupted {
                                         partial_text: Some(final_text),
                                         reason,
@@ -1891,16 +2358,7 @@ impl HarnessProvider for MockHarnessProvider {
                     }
                 }
             }
-        };
-
-        {
-            let mut map = self
-                .active_controls
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            map.remove(&key);
         }
-        res
     }
 
     async fn steer_turn(
@@ -1981,7 +2439,7 @@ mod tests {
         let cursor = reg.get(RuntimeKind::CursorCloud).unwrap().descriptor();
         assert!(!cursor.configured);
         assert!(!cursor.capabilities.supports_streaming);
-        assert!(cursor.capabilities.supports_session_resume);
+        assert!(!cursor.capabilities.supports_session_resume);
         assert!(!cursor.capabilities.supports_mcp);
         assert!(!cursor.capabilities.supports_steer);
         assert!(cursor.capabilities.supports_interrupt);
@@ -1989,12 +2447,12 @@ mod tests {
 
         let agy = reg.get(RuntimeKind::Antigravity).unwrap().descriptor();
         assert!(!agy.configured);
-        assert!(agy.capabilities.supports_streaming);
-        assert!(agy.capabilities.supports_session_resume);
-        assert!(agy.capabilities.supports_mcp);
+        assert!(!agy.capabilities.supports_streaming);
+        assert!(!agy.capabilities.supports_session_resume);
+        assert!(!agy.capabilities.supports_mcp);
         assert!(!agy.capabilities.supports_steer);
         assert!(agy.capabilities.supports_interrupt);
-        assert!(agy.capabilities.supports_worktree_edits);
+        assert!(!agy.capabilities.supports_worktree_edits);
     }
 
     #[test]
@@ -2085,5 +2543,230 @@ mod tests {
             cursor.steer_turn(&session_id, &turn_id, "adjust").await,
             Err(ChatProviderError::UnsupportedCapability(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn codex_chat_provider_enforces_autonomy_mcp_env_approval_decline_and_ws_eof() {
+        // Bind a mock Codex app-server WebSocket on loopback.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            // Connection 1: thread/start with PlanReadOnly + approval request -> decline -> completed.
+            let (stream1, _) = listener.accept().await.unwrap();
+            let mut ws1 = tokio_tungstenite::accept_async(stream1).await.unwrap();
+            let mut saw_sandbox_ro = false;
+            let mut saw_server_url_env = false;
+            let mut saw_approval_declined = false;
+
+            while let Some(Ok(Message::Text(txt))) = ws1.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws1.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/start") => {
+                        let params = &val["params"];
+                        saw_sandbox_ro = params["sandbox"] == "read-only"
+                            && params["approvalPolicy"] == "untrusted";
+                        let env_obj = &params["config"]["mcp_servers"]["dispatch"]["env"];
+                        saw_server_url_env = env_obj["DISPATCH_SERVER_URL"]
+                            == "https://dispatch.example.test"
+                            && env_obj.get("DISPATCH_MCP_URL").is_none();
+                        ws1.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": val["id"],
+                                "result": { "thread": { "id": "thr_codex_1" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        ws1.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": val["id"],
+                                "result": { "turn": { "id": "rt_1" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        // Send a server-to-client approval request; provider must decline fail-closed.
+                        ws1.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 900,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": { "command": "rm -rf /tmp/x" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    None if val.get("id").and_then(Value::as_u64) == Some(900) => {
+                        saw_approval_declined = val["result"]["decision"] == "decline";
+                        ws1.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "status": "completed", "finalText": "Done safely" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                saw_sandbox_ro,
+                "Codex thread/start must enforce PlanReadOnly sandbox"
+            );
+            assert!(
+                saw_server_url_env,
+                "Codex MCP env must set DISPATCH_SERVER_URL"
+            );
+            assert!(
+                saw_approval_declined,
+                "Codex must fail-closed decline approval RPC"
+            );
+
+            // Connection 2: unexpected WS close before turn/completed must fail with Unavailable.
+            let (stream2, _) = listener.accept().await.unwrap();
+            let mut ws2 = tokio_tungstenite::accept_async(stream2).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws2.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws2.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/resume") => {
+                        assert!(
+                            val["params"]["config"]["mcp_servers"]["dispatch"]["env"]["DISPATCH_WORKER_TOKEN"]
+                                == "dsp_wrk_fresh_2",
+                            "thread/resume must refresh ephemeral MCP credentials"
+                        );
+                        ws2.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": val["id"],
+                                "result": { "thread": { "id": "thr_codex_1" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        let _ = ws2.close(None).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let provider = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
+            .expect("valid loopback codex config");
+
+        let mut bridge1 = McpBridgeConfig::new(
+            "https://dispatch.example.test",
+            RuntimeSecret::new("dsp_wrk_fresh_1"),
+        );
+        bridge1.extra_env.insert(
+            "DISPATCH_MCP_URL".to_string(),
+            "https://should-be-stripped".to_string(),
+        );
+
+        let base_req = ChatProviderTurnRequest {
+            org_id: OrgId::new("org_1").unwrap(),
+            session_id: ChatSessionId::new("chat_1").unwrap(),
+            turn_id: ChatTurnId::new("turn_1").unwrap(),
+            turn_seq: 1,
+            agent_id: AgentId::new("agent_1").unwrap(),
+            agent_name: "Codex".into(),
+            agent_role: "Engineer".into(),
+            model: None,
+            profile: None,
+            prompt: "Plan".into(),
+            workspace_context: String::new(),
+            history: Vec::new(),
+            effective_autonomy: ChatAutonomyMode::PlanReadOnly,
+            working_directory: None,
+            repository: Some("acme/core".into()),
+            base_ref: None,
+            existing_handle: None,
+            mcp_bridge: Some(bridge1),
+            timeout: Duration::from_secs(5),
+        };
+
+        let (tx1, mut rx1) = mpsc::channel(16);
+        let out1 = provider
+            .run_turn(base_req.clone(), tx1)
+            .await
+            .expect("turn 1 should complete");
+        assert_eq!(out1.final_text.as_deref(), Some("Done safely"));
+        let mut saw_approval_ev = false;
+        while let Ok(ev) = rx1.try_recv() {
+            if matches!(ev, ChatTurnEvent::ApprovalRequested { .. }) {
+                saw_approval_ev = true;
+            }
+        }
+        assert!(
+            saw_approval_ev,
+            "ApprovalRequested event must be emitted on RPC"
+        );
+
+        let mut req2 = base_req;
+        req2.turn_id = ChatTurnId::new("turn_2").unwrap();
+        req2.turn_seq = 2;
+        req2.existing_handle = out1.new_handle;
+        req2.mcp_bridge = Some(McpBridgeConfig::new(
+            "https://dispatch.example.test",
+            RuntimeSecret::new("dsp_wrk_fresh_2"),
+        ));
+        let (tx2, _rx2) = mpsc::channel(16);
+        let err2 = provider
+            .run_turn(req2, tx2)
+            .await
+            .expect_err("unexpected WS close before turn/completed must fail");
+        assert!(
+            matches!(
+                err2,
+                ChatProviderError::Unavailable {
+                    retryable: true,
+                    ..
+                }
+            ),
+            "expected Unavailable(retryable=true), got: {err2:?}"
+        );
+
+        server_task.await.unwrap();
     }
 }

@@ -655,6 +655,10 @@ pub trait OwnerBackend: Send + Sync {
         session_id: &ChatSessionId,
     ) -> Result<Vec<AgentChatTurnRecord>, OwnerError>;
 
+    /// Lists all active (`running` or `queued`) chat turns across organizations for startup
+    /// restart recovery, ordered by `(org_id, session_id, turn_seq ASC)`.
+    async fn list_active_chat_turns(&self) -> Result<Vec<AgentChatTurnRecord>, OwnerError>;
+
     async fn get_chat_turn(
         &self,
         org_id: &OrgId,
@@ -942,12 +946,20 @@ impl ChatSessionMutation {
     /// Returns `true` when the mutation strictly archives (`status == Some(Archived)`) without
     /// changing any other field, mirroring defensive pause semantics under an archived product.
     pub fn is_defensive_archive_only(&self) -> bool {
-        self.status == Some(ChatSessionStatus::Archived)
-            && self.title.is_none()
-            && self.pinned.is_none()
-            && self.snoozed_until.is_none()
-            && self.needs_attention.is_none()
-            && self.autonomy_override.is_none()
+        let Self {
+            title,
+            pinned,
+            status,
+            snoozed_until,
+            needs_attention,
+            autonomy_override,
+        } = self;
+        *status == Some(ChatSessionStatus::Archived)
+            && title.is_none()
+            && pinned.is_none()
+            && snoozed_until.is_none()
+            && needs_attention.is_none()
+            && autonomy_override.is_none()
     }
 }
 

@@ -1590,6 +1590,8 @@ pub struct AgentChatSessionSummary {
     #[serde(default)]
     pub latest_event_seq: i64,
     #[serde(default)]
+    pub unread_count: u64,
+    #[serde(default)]
     pub needs_attention: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
@@ -1893,6 +1895,8 @@ pub struct OrgChatStreamEvent {
     pub needs_attention: bool,
     pub last_read_seq: i64,
     pub latest_event_seq: i64,
+    #[serde(default)]
+    pub unread_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub snoozed_until: Option<DateTime<Utc>>,

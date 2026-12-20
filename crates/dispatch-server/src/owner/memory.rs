@@ -1856,9 +1856,16 @@ impl OwnerBackend for InMemoryOwnerBackend {
         let title = validate_chat_session_title(&input.title)
             .map_err(|_| OwnerError::BadRequest("invalid chat session title"))?;
         let parsed_repo = match input.repository.as_deref() {
-            Some(raw) => Some(RepoIdentifier::parse(raw.trim()).map_err(|_| {
-                OwnerError::BadRequest("repository must use canonical `<owner>/<repo>` format")
-            })?),
+            Some(raw) => {
+                if input.product_id.is_none() {
+                    return Err(OwnerError::BadRequest(
+                        "repository binding requires a product-scoped, project-scoped, or ticket-scoped chat session",
+                    ));
+                }
+                Some(RepoIdentifier::parse(raw.trim()).map_err(|_| {
+                    OwnerError::BadRequest("repository must use canonical `<owner>/<repo>` format")
+                })?)
+            }
             None => None,
         };
         let validated_base_ref = match input.base_ref.as_deref() {
@@ -1893,15 +1900,20 @@ impl OwnerBackend for InMemoryOwnerBackend {
                     "cannot create chat session under an archived product",
                 ));
             }
-            if let Some(ref repo) = parsed_repo
-                && let Some(policy) = guard
+            if let Some(ref repo) = parsed_repo {
+                let Some(policy) = guard
                     .product_policies
                     .get(&(input.org_id.clone(), product_id.clone()))
-                && !policy.scope.repositories().contains(repo)
-            {
-                return Err(OwnerError::Forbidden(
-                    "repository is not permitted by product policy",
-                ));
+                else {
+                    return Err(OwnerError::Forbidden(
+                        "repository is not permitted because no product policy is configured",
+                    ));
+                };
+                if !policy.scope.repositories().contains(repo) {
+                    return Err(OwnerError::Forbidden(
+                        "repository is not permitted by product policy",
+                    ));
+                }
             }
         }
 
@@ -1935,6 +1947,16 @@ impl OwnerBackend for InMemoryOwnerBackend {
             if input.product_id.as_ref() != Some(&project.product_id) {
                 return Err(OwnerError::Conflict(
                     "project does not belong to the specified product",
+                ));
+            }
+            if let Some(ref repo) = parsed_repo
+                && let Some(scope) = guard
+                    .project_scopes
+                    .get(&(input.org_id.clone(), project_id.clone()))
+                && !scope.scope().repositories().contains(repo)
+            {
+                return Err(OwnerError::Forbidden(
+                    "repository is not permitted by project scope",
                 ));
             }
         }
@@ -2339,6 +2361,25 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(turns)
     }
 
+    async fn list_active_chat_turns(&self) -> Result<Vec<AgentChatTurnRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut active: Vec<AgentChatTurnRecord> = guard
+            .chat_turns
+            .values()
+            .flatten()
+            .filter(|t| t.status.is_active())
+            .cloned()
+            .collect();
+        active.sort_by(|a, b| {
+            a.org_id
+                .as_str()
+                .cmp(b.org_id.as_str())
+                .then_with(|| a.session_id.as_str().cmp(b.session_id.as_str()))
+                .then_with(|| a.turn_seq.cmp(&b.turn_seq))
+        });
+        Ok(active)
+    }
+
     async fn get_chat_turn(
         &self,
         org_id: &OrgId,
@@ -2360,9 +2401,60 @@ impl OwnerBackend for InMemoryOwnerBackend {
     ) -> Result<Option<AgentChatTurnRecord>, OwnerError> {
         let mut guard = self.inner.write().await;
         let key = (org_id.clone(), session_id.clone());
+        let Some(session) = guard.chat_sessions.get(&key).cloned() else {
+            return Ok(None);
+        };
+
+        let mut blocked_reason: Option<&'static str> = None;
+        if let Some(ref pid) = session.product_id {
+            match guard.products.get(&(org_id.clone(), pid.clone())) {
+                Some(rec) if rec.product.status().is_archived() => {
+                    blocked_reason = Some("cannot execute queued turn under an archived product");
+                }
+                None => {
+                    blocked_reason = Some("cannot execute queued turn: product no longer exists");
+                }
+                Some(_) => {}
+            }
+        }
+        if blocked_reason.is_none() && session.status != ChatSessionStatus::Active {
+            blocked_reason = Some("cannot execute queued turn on an archived chat session");
+        }
+        if blocked_reason.is_none() {
+            match guard
+                .agents
+                .get(&(org_id.clone(), session.agent_id.clone()))
+            {
+                Some(agent) if agent.status() == AgentStatus::Disabled => {
+                    blocked_reason = Some("cannot execute queued turn with a disabled agent");
+                }
+                None => {
+                    blocked_reason = Some("cannot execute queued turn: agent no longer exists");
+                }
+                Some(_) => {}
+            }
+        }
+
         let Some(turns) = guard.chat_turns.get_mut(&key) else {
             return Ok(None);
         };
+        if let Some(reason) = blocked_reason {
+            let now = Utc::now();
+            for t in turns
+                .iter_mut()
+                .filter(|t| t.status == ChatTurnStatus::Queued)
+            {
+                t.status = ChatTurnStatus::Interrupted;
+                if t.error_summary.is_none() {
+                    t.error_summary = Some(reason.to_string());
+                }
+                if t.completed_at.is_none() {
+                    t.completed_at = Some(now);
+                }
+            }
+            return Ok(None);
+        }
+
         if turns.iter().any(|t| t.status == ChatTurnStatus::Running) {
             return Ok(None);
         }
@@ -2389,10 +2481,26 @@ impl OwnerBackend for InMemoryOwnerBackend {
         ),
         OwnerError,
     > {
+        if !input.status.is_terminal() {
+            return Err(OwnerError::BadRequest(
+                "chat turn completion status must be terminal",
+            ));
+        }
+
         let mut guard = self.inner.write().await;
         let key = (input.org_id.clone(), input.session_id.clone());
         if !guard.chat_sessions.contains_key(&key) {
             return Err(OwnerError::NotFound("chat session not found"));
+        }
+
+        // Verify turn existence and non-terminal state BEFORE inserting any agent message.
+        let turn_idx = guard
+            .chat_turns
+            .get(&key)
+            .and_then(|turns| turns.iter().position(|t| t.id == input.turn_id))
+            .ok_or(OwnerError::NotFound("chat turn not found"))?;
+        if guard.chat_turns[&key][turn_idx].status.is_terminal() {
+            return Err(OwnerError::Conflict("chat turn is already finalized"));
         }
 
         let now = Utc::now();
@@ -2440,20 +2548,23 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .map(|m| m.len() as u64)
             .unwrap_or(0);
 
+        let clean_cp = input
+            .checkpoint_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let turns = guard
             .chat_turns
             .get_mut(&key)
             .ok_or(OwnerError::NotFound("chat turn not found"))?;
-        let turn = turns
-            .iter_mut()
-            .find(|t| t.id == input.turn_id)
-            .ok_or(OwnerError::NotFound("chat turn not found"))?;
+        let turn = &mut turns[turn_idx];
         turn.status = input.status;
         if let Some(ref msg) = inserted_msg {
             turn.agent_message_id = Some(msg.id.clone());
         }
-        if let Some(ref cp) = input.checkpoint_ref {
-            turn.checkpoint_ref = Some(cp.clone());
+        if let Some(cp) = clean_cp {
+            turn.checkpoint_ref = Some(cp);
         }
         turn.error_summary = input
             .error_summary
@@ -2511,6 +2622,12 @@ impl OwnerBackend for InMemoryOwnerBackend {
         &self,
         input: &AppendChatEventInput,
     ) -> Result<AgentChatEventRecord, OwnerError> {
+        let trimmed_event_type = input.event_type.trim();
+        if trimmed_event_type.is_empty() || trimmed_event_type.contains('\0') {
+            return Err(OwnerError::BadRequest(
+                "chat event_type must be a non-empty valid string",
+            ));
+        }
         if !input.payload_json.is_object() {
             return Err(OwnerError::BadRequest(
                 "chat event payload_json must be a JSON object",
@@ -2538,7 +2655,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             session_id: input.session_id.clone(),
             seq,
             turn_id: input.turn_id.clone(),
-            event_type: input.event_type.clone(),
+            event_type: trimmed_event_type.to_string(),
             payload_json: input.payload_json.clone(),
             created_at: now,
         };

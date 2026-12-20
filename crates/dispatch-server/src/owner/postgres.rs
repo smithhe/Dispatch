@@ -2517,9 +2517,16 @@ impl OwnerBackend for PostgresOwnerBackend {
         let title = validate_chat_session_title(&input.title)
             .map_err(|_| OwnerError::BadRequest("invalid chat session title"))?;
         let parsed_repo = match input.repository.as_deref() {
-            Some(raw) => Some(RepoIdentifier::parse(raw.trim()).map_err(|_| {
-                OwnerError::BadRequest("repository must use canonical `<owner>/<repo>` format")
-            })?),
+            Some(raw) => {
+                if input.product_id.is_none() {
+                    return Err(OwnerError::BadRequest(
+                        "repository binding requires a product-scoped, project-scoped, or ticket-scoped chat session",
+                    ));
+                }
+                Some(RepoIdentifier::parse(raw.trim()).map_err(|_| {
+                    OwnerError::BadRequest("repository must use canonical `<owner>/<repo>` format")
+                })?)
+            }
             None => None,
         };
         let validated_base_ref = match input.base_ref.as_deref() {
@@ -2567,18 +2574,21 @@ impl OwnerBackend for PostgresOwnerBackend {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(|e| map_db_err(e.into()))?;
-                if let Some(policy_row) = policy_row {
-                    let allowed_repos: Vec<String> = policy_row
-                        .try_get("allowed_repositories")
-                        .map_err(|e| map_db_err(e.into()))?;
-                    if !allowed_repos
-                        .iter()
-                        .any(|r| r.eq_ignore_ascii_case(repo.as_str()))
-                    {
-                        return Err(OwnerError::Forbidden(
-                            "repository is not permitted by product policy",
-                        ));
-                    }
+                let Some(policy_row) = policy_row else {
+                    return Err(OwnerError::Forbidden(
+                        "repository is not permitted because no product policy is configured",
+                    ));
+                };
+                let allowed_repos: Vec<String> = policy_row
+                    .try_get("allowed_repositories")
+                    .map_err(|e| map_db_err(e.into()))?;
+                if !allowed_repos
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(repo.as_str()))
+                {
+                    return Err(OwnerError::Forbidden(
+                        "repository is not permitted by product policy",
+                    ));
                 }
             }
         }
@@ -2602,6 +2612,29 @@ impl OwnerBackend for PostgresOwnerBackend {
                 return Err(OwnerError::Conflict(
                     "project does not belong to the specified product",
                 ));
+            }
+            if let Some(ref repo) = parsed_repo {
+                let scope_row = sqlx::query(
+                    "SELECT allowed_repositories FROM project_scopes WHERE org_id = $1 AND project_id = $2 FOR SHARE",
+                )
+                .bind(input.org_id.as_str())
+                .bind(project_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
+                if let Some(scope_row) = scope_row {
+                    let allowed_repos: Vec<String> = scope_row
+                        .try_get("allowed_repositories")
+                        .map_err(|e| map_db_err(e.into()))?;
+                    if !allowed_repos
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(repo.as_str()))
+                    {
+                        return Err(OwnerError::Forbidden(
+                            "repository is not permitted by project scope",
+                        ));
+                    }
+                }
             }
         }
 
@@ -3314,6 +3347,28 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(map_db_err)
     }
 
+    async fn list_active_chat_turns(&self) -> Result<Vec<AgentChatTurnRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, session_id, turn_seq, mode, status,
+                owner_message_id, agent_message_id, checkpoint_ref, error_summary,
+                created_at, started_at, completed_at
+            FROM agent_chat_turns
+            WHERE status IN ('running', 'queued')
+            ORDER BY org_id ASC, session_id ASC, turn_seq ASC
+            "#,
+        )
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        rows.iter()
+            .map(map_chat_turn_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
     async fn get_chat_turn(
         &self,
         org_id: &OrgId,
@@ -3355,15 +3410,102 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
-        let exists = sqlx::query(
-            "SELECT id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2 FOR UPDATE",
+        // Read immutable `product_id` before locking so we strictly preserve top-down lock order:
+        // `products FOR SHARE` -> `agent_chat_sessions FOR UPDATE` -> `agents FOR SHARE` -> `agent_chat_turns FOR UPDATE`.
+        let pre_row =
+            sqlx::query("SELECT product_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2")
+                .bind(org_id.as_str())
+                .bind(session_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
+        let Some(pre_row) = pre_row else {
+            return Ok(None);
+        };
+        let pre_product_id: Option<String> = pre_row
+            .try_get("product_id")
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let mut blocked_reason: Option<&'static str> = None;
+        if let Some(ref raw_pid) = pre_product_id {
+            let pid = ProductId::new(raw_pid.clone()).map_err(|e| map_db_err(e.into()))?;
+            let product_rec =
+                crate::db::policy::lock_product_for_share_in_tx(&mut tx, org_id, &pid)
+                    .await
+                    .map_err(map_db_err)?;
+            match product_rec {
+                Some(rec) if rec.product.status().is_archived() => {
+                    blocked_reason = Some("cannot execute queued turn under an archived product");
+                }
+                None => {
+                    blocked_reason = Some("cannot execute queued turn: product no longer exists");
+                }
+                Some(_) => {}
+            }
+        }
+
+        let session_row = sqlx::query(
+            "SELECT status, agent_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2 FOR UPDATE",
         )
         .bind(org_id.as_str())
         .bind(session_id.as_str())
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| map_db_err(e.into()))?;
-        if exists.is_none() {
+        let Some(session_row) = session_row else {
+            return Ok(None);
+        };
+        let status_str: String = session_row
+            .try_get("status")
+            .map_err(|e| map_db_err(e.into()))?;
+        let agent_id_str: String = session_row
+            .try_get("agent_id")
+            .map_err(|e| map_db_err(e.into()))?;
+        if blocked_reason.is_none() && status_str != "active" {
+            blocked_reason = Some("cannot execute queued turn on an archived chat session");
+        }
+
+        if blocked_reason.is_none() {
+            let agent_row =
+                sqlx::query("SELECT status FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
+                    .bind(org_id.as_str())
+                    .bind(&agent_id_str)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err(e.into()))?;
+            match agent_row {
+                Some(row) => {
+                    let agent_status: String =
+                        row.try_get("status").map_err(|e| map_db_err(e.into()))?;
+                    if agent_status == "disabled" {
+                        blocked_reason = Some("cannot execute queued turn with a disabled agent");
+                    }
+                }
+                None => {
+                    blocked_reason = Some("cannot execute queued turn: agent no longer exists");
+                }
+            }
+        }
+
+        if let Some(reason) = blocked_reason {
+            let now = Utc::now();
+            sqlx::query(
+                r#"
+                UPDATE agent_chat_turns
+                SET status = 'interrupted',
+                    error_summary = COALESCE(error_summary, $3),
+                    completed_at = COALESCE(completed_at, $4)
+                WHERE org_id = $1 AND session_id = $2 AND status = 'queued'
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(session_id.as_str())
+            .bind(reason)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+            tx.commit().await.map_err(|e| map_db_err(e.into()))?;
             return Ok(None);
         }
 
@@ -3435,6 +3577,12 @@ impl OwnerBackend for PostgresOwnerBackend {
         ),
         OwnerError,
     > {
+        if !input.status.is_terminal() {
+            return Err(OwnerError::BadRequest(
+                "chat turn completion status must be terminal",
+            ));
+        }
+
         let mut tx = self
             .repos
             .pool()
@@ -3452,6 +3600,34 @@ impl OwnerBackend for PostgresOwnerBackend {
         .map_err(|e| map_db_err(e.into()))?;
         if exists.is_none() {
             return Err(OwnerError::NotFound("chat session not found"));
+        }
+
+        // Lock and verify the turn exists and is still non-terminal BEFORE inserting any reply message.
+        let existing_turn = sqlx::query(
+            r#"
+            SELECT status
+            FROM agent_chat_turns
+            WHERE org_id = $1 AND session_id = $2 AND id = $3
+            FOR UPDATE
+            "#,
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.session_id.as_str())
+        .bind(input.turn_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        let Some(existing_turn) = existing_turn else {
+            return Err(OwnerError::NotFound("chat turn not found"));
+        };
+        let current_status_str: String = existing_turn
+            .try_get("status")
+            .map_err(|e| map_db_err(e.into()))?;
+        let current_status: ChatTurnStatus = current_status_str
+            .parse()
+            .map_err(|_| OwnerError::Internal)?;
+        if current_status.is_terminal() {
+            return Err(OwnerError::Conflict("chat turn is already finalized"));
         }
 
         let mut inserted_msg: Option<AgentChatMessageRecord> = None;
@@ -3594,6 +3770,12 @@ impl OwnerBackend for PostgresOwnerBackend {
         &self,
         input: &AppendChatEventInput,
     ) -> Result<AgentChatEventRecord, OwnerError> {
+        let trimmed_event_type = input.event_type.trim();
+        if trimmed_event_type.is_empty() || trimmed_event_type.contains('\0') {
+            return Err(OwnerError::BadRequest(
+                "chat event_type must be a non-empty valid string",
+            ));
+        }
         if !input.payload_json.is_object() {
             return Err(OwnerError::BadRequest(
                 "chat event payload_json must be a JSON object",
@@ -3617,6 +3799,21 @@ impl OwnerBackend for PostgresOwnerBackend {
         .map_err(|e| map_db_err(e.into()))?;
         if exists.is_none() {
             return Err(OwnerError::NotFound("chat session not found"));
+        }
+
+        if let Some(ref turn_id) = input.turn_id {
+            let turn_exists = sqlx::query(
+                "SELECT 1 FROM agent_chat_turns WHERE org_id = $1 AND session_id = $2 AND id = $3",
+            )
+            .bind(input.org_id.as_str())
+            .bind(input.session_id.as_str())
+            .bind(turn_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            if turn_exists.is_none() {
+                return Err(OwnerError::NotFound("chat turn not found"));
+            }
         }
 
         let seq_row = sqlx::query(
@@ -3648,7 +3845,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(input.session_id.as_str())
         .bind(next_seq)
         .bind(input.turn_id.as_ref().map(ChatTurnId::as_str))
-        .bind(&input.event_type)
+        .bind(trimmed_event_type)
         .bind(sqlx::types::Json(&input.payload_json))
         .bind(now)
         .execute(&mut *tx)
@@ -3677,7 +3874,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             session_id: input.session_id.clone(),
             seq: next_seq,
             turn_id: input.turn_id.clone(),
-            event_type: input.event_type.clone(),
+            event_type: trimmed_event_type.to_string(),
             payload_json: input.payload_json.clone(),
             created_at: now,
         })

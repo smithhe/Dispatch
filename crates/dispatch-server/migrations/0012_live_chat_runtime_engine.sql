@@ -17,7 +17,11 @@ ALTER TABLE agent_chat_sessions
     ADD COLUMN autonomy_override TEXT CHECK (
         autonomy_override IS NULL
         OR autonomy_override IN ('plan_read_only', 'approval_required', 'auto_edit')
-    );
+    ),
+    ADD CONSTRAINT agent_chat_sessions_repo_requires_product
+        CHECK (repository IS NULL OR product_id IS NOT NULL),
+    ADD CONSTRAINT agent_chat_sessions_base_ref_requires_repo
+        CHECK (base_ref IS NULL OR repository IS NOT NULL);
 
 CREATE INDEX idx_agent_chat_sessions_org_attention
     ON agent_chat_sessions (org_id, needs_attention, snoozed_until);
@@ -57,6 +61,10 @@ CREATE INDEX idx_agent_chat_turns_org_session_seq
 
 CREATE INDEX idx_agent_chat_turns_org_status
     ON agent_chat_turns (org_id, status, created_at ASC);
+
+CREATE UNIQUE INDEX idx_agent_chat_turns_single_running
+    ON agent_chat_turns (session_id)
+    WHERE status = 'running';
 
 CREATE TABLE agent_chat_events (
     org_id TEXT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
