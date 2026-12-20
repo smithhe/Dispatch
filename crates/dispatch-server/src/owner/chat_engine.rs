@@ -131,15 +131,51 @@ impl Drop for SessionWorkerGuard {
     }
 }
 
+#[derive(Default)]
+struct ActiveTurnState {
+    turns: HashMap<(OrgId, ChatSessionId), ActiveTurnControl>,
+    pending_interrupts: HashSet<(OrgId, ChatSessionId, ChatTurnId)>,
+    claiming_sessions: HashSet<(OrgId, ChatSessionId)>,
+}
+
 struct ActiveTurnGuard {
-    active_turns: Arc<StdMutex<HashMap<(OrgId, ChatSessionId), ActiveTurnControl>>>,
+    active_turns: Arc<StdMutex<ActiveTurnState>>,
     key: (OrgId, ChatSessionId),
 }
 
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
         let mut guard = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(&self.key);
+        guard.turns.remove(&self.key);
+    }
+}
+
+struct ClaimingSessionGuard {
+    active_turns: Arc<StdMutex<ActiveTurnState>>,
+    key: (OrgId, ChatSessionId),
+    disarmed: bool,
+}
+
+impl Drop for ClaimingSessionGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let mut guard = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            guard.claiming_sessions.remove(&self.key);
+        }
+    }
+}
+
+struct PendingInterruptPruneGuard {
+    active_turns: Arc<StdMutex<ActiveTurnState>>,
+    key: (OrgId, ChatSessionId),
+}
+
+impl Drop for PendingInterruptPruneGuard {
+    fn drop(&mut self) {
+        let mut guard = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .pending_interrupts
+            .retain(|(o, s, _)| o != &self.key.0 || s != &self.key.1);
     }
 }
 
@@ -187,7 +223,7 @@ pub struct ChatRuntimeEngine {
     stream_permits: Arc<Semaphore>,
     session_slots: SessionSlotMap,
     slot_released: Arc<Notify>,
-    active_turns: Arc<StdMutex<HashMap<(OrgId, ChatSessionId), ActiveTurnControl>>>,
+    active_turns: Arc<StdMutex<ActiveTurnState>>,
     turn_timeout: Duration,
 }
 
@@ -234,7 +270,7 @@ impl ChatRuntimeEngine {
             stream_permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_STREAMS)),
             session_slots: Arc::new(StdMutex::new(HashMap::new())),
             slot_released: Arc::new(Notify::new()),
-            active_turns: Arc::new(StdMutex::new(HashMap::new())),
+            active_turns: Arc::new(StdMutex::new(ActiveTurnState::default())),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
         }
     }
@@ -368,11 +404,9 @@ impl ChatRuntimeEngine {
             match turn.status {
                 ChatTurnStatus::Running => {
                     let is_locally_owned = {
-                        let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-                        map.get(&key).is_some_and(|a| a.turn_id == turn.id)
-                    } || {
-                        let slots = self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
-                        slots.get(&key) == Some(&SessionSlotKind::Draining)
+                        let st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                        st.turns.get(&key).is_some_and(|a| a.turn_id == turn.id)
+                            || st.claiming_sessions.contains(&key)
                     };
                     if is_locally_owned {
                         continue;
@@ -565,8 +599,8 @@ impl ChatRuntimeEngine {
             Self::verify_session_mutable_for_steer(owner.backend().as_ref(), &org_id, session_id)
                 .await?;
             let active = {
-                let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-                map.get(&(org_id.clone(), session_id.clone())).cloned()
+                let st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                st.turns.get(&(org_id.clone(), session_id.clone())).cloned()
             };
             let Some(active) = active else {
                 return Err(OwnerError::Conflict(
@@ -734,8 +768,8 @@ impl ChatRuntimeEngine {
         }
 
         let active = {
-            let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&(org_id.clone(), session_id.clone())).cloned()
+            let st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            st.turns.get(&(org_id.clone(), session_id.clone())).cloned()
         };
         let Some(active) = active.filter(|a| &a.turn_id == turn_id) else {
             return Err(OwnerError::Conflict(
@@ -883,48 +917,85 @@ impl ChatRuntimeEngine {
         }
 
         // Running turn interrupt path.
+        enum InterruptLookup {
+            Active(ActiveTurnControl),
+            DrainingHandoff,
+            Orphaned,
+        }
         let key = (org_id.clone(), session_id.clone());
-        let active = {
-            let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&key).cloned()
-        };
-        if let Some(active) = active.filter(|a| &a.turn_id == turn_id) {
-            active.interrupt_requested.store(true, Ordering::SeqCst);
-            if let Some(runtime_kind) = active.runtime_kind
-                && let Some(provider) = self.providers.get(runtime_kind)
-                && provider.capabilities().supports_interrupt
-            {
-                let _ = provider
-                    .interrupt_turn(session_id, turn_id, &safe_reason)
-                    .await;
+        let lookup = {
+            let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ctrl) = st.turns.get(&key).filter(|a| &a.turn_id == turn_id) {
+                InterruptLookup::Active(ctrl.clone())
+            } else {
+                let session_draining = {
+                    let slots = self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
+                    slots.get(&key) == Some(&SessionSlotKind::Draining)
+                };
+                if session_draining {
+                    // Atomically record a pending interrupt under `active_turns` so the draining
+                    // worker consumes it immediately when moving the claimed turn into `turns`.
+                    st.pending_interrupts.insert((
+                        org_id.clone(),
+                        session_id.clone(),
+                        turn_id.clone(),
+                    ));
+                    InterruptLookup::DrainingHandoff
+                } else {
+                    InterruptLookup::Orphaned
+                }
             }
-        } else {
-            let session_draining = {
-                let slots = self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
-                slots.get(&key) == Some(&SessionSlotKind::Draining)
-            };
-            if session_draining {
+        };
+        match lookup {
+            InterruptLookup::Active(active) => {
+                active.interrupt_requested.store(true, Ordering::SeqCst);
+                if let Some(runtime_kind) = active.runtime_kind
+                    && let Some(provider) = self.providers.get(runtime_kind)
+                    && provider.capabilities().supports_interrupt
+                {
+                    let _ = provider
+                        .interrupt_turn(session_id, turn_id, &safe_reason)
+                        .await;
+                }
+            }
+            InterruptLookup::DrainingHandoff => {
                 // A live draining worker owns this session (e.g., transitioning between claim
-                // and completion). Do not finalize it as orphaned out from under the worker.
+                // and active registration). Do not finalize it as orphaned out from under the worker.
                 let latest = owner
                     .backend()
                     .get_chat_turn(&org_id, session_id, turn_id)
                     .await?
                     .unwrap_or(turn);
+                if latest.status.is_terminal() {
+                    let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                    st.pending_interrupts.remove(&(
+                        org_id.clone(),
+                        session_id.clone(),
+                        turn_id.clone(),
+                    ));
+                }
                 return Ok(InterruptChatTurnResponse {
                     turn: format_chat_turn(latest),
                     interrupt_requested: true,
                 });
             }
-            // No live worker owns this DB-`running` turn (e.g. orphaned after restart) —
-            // finalize it durably right now instead of returning a silent 200 OK no-op.
-            let finalized = self
-                .finalize_orphaned_running_turn(owner, &org_id, session_id, turn_id, &safe_reason)
-                .await?;
-            return Ok(InterruptChatTurnResponse {
-                turn: format_chat_turn(finalized),
-                interrupt_requested: true,
-            });
+            InterruptLookup::Orphaned => {
+                // No live worker owns this DB-`running` turn (e.g. orphaned after restart) —
+                // finalize it durably right now instead of returning a silent 200 OK no-op.
+                let finalized = self
+                    .finalize_orphaned_running_turn(
+                        owner,
+                        &org_id,
+                        session_id,
+                        turn_id,
+                        &safe_reason,
+                    )
+                    .await?;
+                return Ok(InterruptChatTurnResponse {
+                    turn: format_chat_turn(finalized),
+                    interrupt_requested: true,
+                });
+            }
         }
 
         let latest = owner
@@ -1319,6 +1390,10 @@ impl ChatRuntimeEngine {
             if !acquired {
                 loop {
                     let notified = engine.slot_released.notified();
+                    tokio::pin!(notified);
+                    // Register the waiter BEFORE checking `session_slots` so a concurrent
+                    // `notify_waiters()` cannot fire between the check and `.await`.
+                    notified.as_mut().enable();
                     {
                         let mut slots = engine
                             .session_slots
@@ -1358,7 +1433,20 @@ impl ChatRuntimeEngine {
             key: key.clone(),
             released: false,
         };
+        let _prune_pending_guard = PendingInterruptPruneGuard {
+            active_turns: Arc::clone(&self.active_turns),
+            key: key.clone(),
+        };
         loop {
+            {
+                let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                st.claiming_sessions.insert(key.clone());
+            }
+            let mut claim_guard = ClaimingSessionGuard {
+                active_turns: Arc::clone(&self.active_turns),
+                key: key.clone(),
+                disarmed: false,
+            };
             let claim_result = match owner
                 .backend()
                 .claim_next_queued_chat_turn(&org_id, &session_id)
@@ -1374,6 +1462,40 @@ impl ChatRuntimeEngine {
                     );
                     ClaimNextChatTurnResult::default()
                 }
+            };
+
+            // Atomically hand off from `claiming_sessions` to `turns` (consuming any pending
+            // interrupt) before any further `.await`, or release `claiming_sessions` if nothing
+            // was claimed.
+            let claimed_with_interrupt = if let Some(turn) = claim_result.claimed {
+                let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                let was_pending = st.pending_interrupts.remove(&(
+                    org_id.clone(),
+                    session_id.clone(),
+                    turn.id.clone(),
+                ));
+                let interrupt_flag = Arc::new(AtomicBool::new(was_pending));
+                st.turns.insert(
+                    key.clone(),
+                    ActiveTurnControl {
+                        turn_id: turn.id.clone(),
+                        runtime_kind: None,
+                        interrupt_requested: Arc::clone(&interrupt_flag),
+                    },
+                );
+                st.claiming_sessions.remove(&key);
+                claim_guard.disarmed = true;
+                Some((
+                    turn,
+                    interrupt_flag,
+                    ActiveTurnGuard {
+                        active_turns: Arc::clone(&self.active_turns),
+                        key: key.clone(),
+                    },
+                ))
+            } else {
+                drop(claim_guard);
+                None
             };
 
             if !claim_result.interrupted.is_empty() {
@@ -1417,7 +1539,7 @@ impl ChatRuntimeEngine {
                 }
             }
 
-            let Some(turn) = claim_result.claimed else {
+            let Some((turn, interrupt_flag, _active_turn_guard)) = claimed_with_interrupt else {
                 // Release worker slot and re-check once to prevent missed-wakeup races.
                 worker_guard.release();
                 let has_more = owner
@@ -1427,34 +1549,38 @@ impl ChatRuntimeEngine {
                     .map(|turns| turns.iter().any(|t| t.status == ChatTurnStatus::Queued))
                     .unwrap_or(false);
                 if has_more {
-                    let mut slots = self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
-                    if !slots.contains_key(&key) {
-                        slots.insert(key.clone(), SessionSlotKind::Draining);
-                        worker_guard.released = false;
-                        continue;
+                    enum RecheckAction {
+                        Continue,
+                        Break,
+                        ScheduleWaiter,
+                    }
+                    let action = {
+                        let mut slots =
+                            self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
+                        match slots.get(&key) {
+                            None => {
+                                slots.insert(key.clone(), SessionSlotKind::Draining);
+                                worker_guard.released = false;
+                                RecheckAction::Continue
+                            }
+                            Some(SessionSlotKind::Draining) => RecheckAction::Break,
+                            Some(SessionSlotKind::ExclusiveNonDraining) => {
+                                RecheckAction::ScheduleWaiter
+                            }
+                        }
+                    };
+                    match action {
+                        RecheckAction::Continue => continue,
+                        RecheckAction::Break => break,
+                        RecheckAction::ScheduleWaiter => {
+                            self.ensure_session_worker_running(
+                                owner, auth, ai_service, org_id, org_name, session_id,
+                            );
+                            break;
+                        }
                     }
                 }
                 break;
-            };
-
-            // Register active turn control IMMEDIATELY on claim (before any `.await`) so
-            // `interrupt_turn` never misclassifies this live turn as orphaned while session/agent
-            // metadata is being loaded.
-            let interrupt_flag = Arc::new(AtomicBool::new(false));
-            {
-                let mut active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-                active.insert(
-                    key.clone(),
-                    ActiveTurnControl {
-                        turn_id: turn.id.clone(),
-                        runtime_kind: None,
-                        interrupt_requested: Arc::clone(&interrupt_flag),
-                    },
-                );
-            }
-            let _active_turn_guard = ActiveTurnGuard {
-                active_turns: Arc::clone(&self.active_turns),
-                key: key.clone(),
             };
 
             self.execute_single_turn(
@@ -1605,8 +1731,8 @@ impl ChatRuntimeEngine {
         let runtime_kind = agent.runtime();
         let key = (org_id.clone(), session_id.clone());
         {
-            let mut active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ctrl) = active.get_mut(&key)
+            let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ctrl) = st.turns.get_mut(&key)
                 && ctrl.turn_id == turn.id
             {
                 ctrl.runtime_kind = Some(runtime_kind);

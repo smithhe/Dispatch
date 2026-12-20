@@ -1290,8 +1290,15 @@ export function createApiClient(
         wsBase = `wss://${baseUrl.slice("https://".length)}`;
       } else if (/^http:\/\//i.test(baseUrl)) {
         wsBase = `ws://${baseUrl.slice("http://".length)}`;
+      } else if (baseUrl.startsWith("//")) {
+        const wsProto =
+          typeof globalThis.location !== "undefined" &&
+          globalThis.location?.protocol === "https:"
+            ? "wss:"
+            : "ws:";
+        wsBase = `${wsProto}${baseUrl}`;
       } else if (
-        (baseUrl === "" || baseUrl.startsWith("/")) &&
+        (baseUrl === "" || (baseUrl.startsWith("/") && !baseUrl.startsWith("//"))) &&
         typeof globalThis.location !== "undefined" &&
         globalThis.location?.host
       ) {

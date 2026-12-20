@@ -603,5 +603,12 @@ describe("createApiClient", () => {
     expect(subpathWs).toMatch(
       /^wss?:\/\/[^/]+\/dispatch\/api\/v1\/chat\/sessions\/chat_live_1\/ws$/,
     );
+    const protoRelativeClient = createApiClient({
+      baseUrl: "//api.example.com",
+      fetchImpl,
+    });
+    expect(protoRelativeClient.chatSessionWsUrl("chat_live_1")).toMatch(
+      /^wss?:\/\/api\.example\.com\/api\/v1\/chat\/sessions\/chat_live_1\/ws$/,
+    );
   });
 });
