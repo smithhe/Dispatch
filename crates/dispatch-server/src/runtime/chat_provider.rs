@@ -729,30 +729,33 @@ fn should_auto_approve_in_auto_edit(
     is_local_file_edit && has_working_dir
 }
 
-/// Extracts a string command representation from either a JSON string or an array of string args.
+/// Extracts a string command representation from either a JSON string, an array of args/values,
+/// or a command object.
 fn extract_command_value(val: &Value) -> Option<String> {
     if let Some(s) = val.as_str() {
         let trimmed = s.trim();
         return (!trimmed.is_empty()).then(|| trimmed.to_string());
     }
     if let Some(arr) = val.as_array() {
-        let parts: Vec<String> = arr
-            .iter()
-            .filter_map(|item| match item {
-                Value::String(s) => {
-                    let t = s.trim();
-                    (!t.is_empty()).then(|| t.to_string())
-                }
-                Value::Object(map) => map
-                    .get("cmd")
-                    .or_else(|| map.get("command"))
-                    .and_then(extract_command_value),
-                _ => None,
-            })
-            .collect();
-        if !parts.is_empty() {
-            return Some(parts.join(" "));
+        let non_null: Vec<&Value> = arr.iter().filter(|item| !item.is_null()).collect();
+        if non_null.is_empty() {
+            return None;
         }
+        if non_null.iter().all(|item| item.is_string()) {
+            let parts: Vec<String> = non_null
+                .into_iter()
+                .filter_map(|item| {
+                    let t = item.as_str()?.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                })
+                .collect();
+            return (!parts.is_empty()).then(|| parts.join(" "));
+        }
+        let parts: Vec<String> = non_null
+            .into_iter()
+            .filter_map(extract_command_value)
+            .collect();
+        return (!parts.is_empty()).then(|| parts.join(" ; "));
     }
     if let Some(obj) = val.as_object() {
         if let Some(inner) = obj.get("command").or_else(|| obj.get("cmd")) {
@@ -764,6 +767,39 @@ fn extract_command_value(val: &Value) -> Option<String> {
         }
     }
     None
+}
+
+/// Collects every `Value::Object` from `val`, recursively flattening `Value::Array` elements
+/// (such as merged arrays produced by trimmed-key collisions).
+fn collect_object_values<'a>(val: Option<&'a Value>, out: &mut Vec<&'a Value>) {
+    match val {
+        Some(v @ Value::Object(_)) => out.push(v),
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                collect_object_values(Some(item), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects deduplicated non-empty trimmed strings from `Value::String` or recursively flattened
+/// `Value::Array` values.
+fn collect_non_empty_strings(val: Option<&Value>, out: &mut Vec<String>) {
+    match val {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                collect_non_empty_strings(Some(item), out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Unambiguous file-path JSON keys checked across file-change / permission payloads.
@@ -973,6 +1009,12 @@ fn push_string_path_fields(
     (found_valid, had_error)
 }
 
+fn map_has_array_type_or_action(map: &serde_json::Map<String, Value>) -> bool {
+    ["type", "action"]
+        .into_iter()
+        .any(|k| map.get(k).is_some_and(Value::is_array))
+}
+
 fn inspect_kind_value(
     kind_val: &Value,
     move_ctx: bool,
@@ -981,11 +1023,42 @@ fn inspect_kind_value(
 ) -> (bool, bool) {
     match kind_val {
         Value::Object(kind_map) => {
-            let mut had_error = push_optional_cwd_field(kind_map, out, cwds, move_ctx).is_err();
             let kind_move_ctx = map_indicates_move(kind_map, move_ctx);
-            let (found_kind, kind_err) =
+            let mut had_error = map_has_array_type_or_action(kind_map)
+                || push_optional_cwd_field(kind_map, out, cwds, kind_move_ctx).is_err();
+            let (mut found_kind, kind_err) =
                 push_string_path_fields(kind_map, kind_move_ctx, out, cwds);
             had_error |= kind_err;
+            for batch_field in ["files", "paths"] {
+                if let Some(batch_val) = kind_map.get(batch_field)
+                    && !batch_val.is_null()
+                {
+                    let before = out.len();
+                    if batch_val.is_object() {
+                        had_error = true;
+                        let _ = collect_target_paths_from_changes(
+                            batch_val,
+                            out,
+                            cwds,
+                            true,
+                            kind_move_ctx,
+                        );
+                    } else if collect_target_paths_from_changes(
+                        batch_val,
+                        out,
+                        cwds,
+                        false,
+                        kind_move_ctx,
+                    )
+                    .is_err()
+                    {
+                        had_error = true;
+                    }
+                    if out.len() > before {
+                        found_kind = true;
+                    }
+                }
+            }
             (found_kind, had_error)
         }
         Value::Array(arr) => {
@@ -1291,6 +1364,41 @@ fn is_change_schema_key(key: &str, move_ctx: bool) -> bool {
         || (move_ctx && MOVE_OPERATION_PATH_FIELDS.contains(&key))
 }
 
+fn inspect_path_keyed_object_body(
+    val_map: &serde_json::Map<String, Value>,
+    move_ctx: bool,
+    out: &mut Vec<String>,
+    cwds: &mut Vec<String>,
+) -> bool {
+    let mut had_error = map_has_array_type_or_action(val_map);
+    let entry_move_ctx = map_indicates_move(val_map, move_ctx);
+    if push_optional_cwd_field(val_map, out, cwds, entry_move_ctx).is_err() {
+        had_error = true;
+    }
+    let (_, entry_err) = push_string_path_fields(val_map, entry_move_ctx, out, cwds);
+    had_error |= entry_err;
+    if let Some(kind_val) = val_map.get("kind") {
+        let (_, kind_err) = inspect_kind_value(kind_val, entry_move_ctx, out, cwds);
+        had_error |= kind_err;
+    }
+    for batch_field in ["files", "paths"] {
+        if let Some(batch_val) = val_map.get(batch_field)
+            && !batch_val.is_null()
+        {
+            if batch_val.is_object() {
+                had_error = true;
+                let _ =
+                    collect_target_paths_from_changes(batch_val, out, cwds, true, entry_move_ctx);
+            } else if collect_target_paths_from_changes(batch_val, out, cwds, false, entry_move_ctx)
+                .is_err()
+            {
+                had_error = true;
+            }
+        }
+    }
+    had_error
+}
+
 fn harvest_path_keyed_entry(
     key: &str,
     val_map: &serde_json::Map<String, Value>,
@@ -1305,17 +1413,45 @@ fn harvest_path_keyed_entry(
     } else {
         out.push(trimmed.to_string());
     }
-    let entry_move_ctx = map_indicates_move(val_map, move_ctx);
-    if push_optional_cwd_field(val_map, out, cwds, entry_move_ctx).is_err() {
-        had_error = true;
-    }
-    let (_, entry_err) = push_string_path_fields(val_map, entry_move_ctx, out, cwds);
-    had_error |= entry_err;
-    if let Some(kind_val) = val_map.get("kind") {
-        let (_, kind_err) = inspect_kind_value(kind_val, entry_move_ctx, out, cwds);
-        had_error |= kind_err;
-    }
+    had_error |= inspect_path_keyed_object_body(val_map, move_ctx, out, cwds);
     had_error
+}
+
+fn harvest_path_keyed_value(
+    key: &str,
+    val: &Value,
+    move_ctx: bool,
+    out: &mut Vec<String>,
+    cwds: &mut Vec<String>,
+) -> bool {
+    match val {
+        Value::Object(val_map) => harvest_path_keyed_entry(key, val_map, move_ctx, out, cwds),
+        Value::Array(arr) => {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+            for item in arr {
+                match item {
+                    Value::Object(val_map) => {
+                        let _ = inspect_path_keyed_object_body(val_map, move_ctx, out, cwds);
+                    }
+                    Value::Array(_) => {
+                        let _ = harvest_path_keyed_value("", item, move_ctx, out, cwds);
+                    }
+                    Value::String(s) => {
+                        let s = s.trim();
+                        if !s.is_empty() {
+                            out.push(s.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            true
+        }
+        _ => true,
+    }
 }
 
 /// Extracts all file paths and per-entry `cwd` values referenced by a Codex/ACP `changes` or
@@ -1360,7 +1496,8 @@ fn collect_target_paths_from_changes(
                 return Ok(());
             }
             let move_ctx = map_indicates_move(map, include_move_fields);
-            let mut had_error = push_optional_cwd_field(map, out, cwds, move_ctx).is_err();
+            let mut had_error = map_has_array_type_or_action(map)
+                || push_optional_cwd_field(map, out, cwds, move_ctx).is_err();
             let saw_schema_key = map.keys().any(|k| is_change_schema_key(k, move_ctx));
             let (found_direct, direct_err) = push_string_path_fields(map, move_ctx, out, cwds);
             let mut found_known = found_direct;
@@ -1399,9 +1536,9 @@ fn collect_target_paths_from_changes(
                         if is_change_schema_key(k, move_ctx) {
                             continue;
                         }
-                        if let Value::Object(val_map) = v {
+                        if matches!(v, Value::Object(_) | Value::Array(_)) {
                             had_error = true;
-                            let _ = harvest_path_keyed_entry(k, val_map, move_ctx, out, cwds);
+                            let _ = harvest_path_keyed_value(k, v, move_ctx, out, cwds);
                         }
                     }
                     return if had_error || !found_known {
@@ -1411,8 +1548,8 @@ fn collect_target_paths_from_changes(
                     };
                 }
                 for (k, v) in map {
-                    if let Value::Object(val_map) = v {
-                        let _ = harvest_path_keyed_entry(k, val_map, move_ctx, out, cwds);
+                    if matches!(v, Value::Object(_) | Value::Array(_)) {
+                        let _ = harvest_path_keyed_value(k, v, move_ctx, out, cwds);
                     }
                 }
                 return Err(());
@@ -1424,15 +1561,15 @@ fn collect_target_paths_from_changes(
                 if !found_known {
                     had_error = true;
                 }
-                // Mixed-shape objects carrying path-keyed object siblings alongside schema keys
-                // always fail confinement closed while harvesting every sibling path/cwd.
+                // Mixed-shape objects carrying path-keyed object/array siblings alongside schema
+                // keys always fail confinement closed while harvesting every sibling path/cwd.
                 for (k, v) in map {
                     if is_change_schema_key(k, move_ctx) {
                         continue;
                     }
-                    if let Value::Object(val_map) = v {
+                    if matches!(v, Value::Object(_) | Value::Array(_)) {
                         had_error = true;
-                        let _ = harvest_path_keyed_entry(k, val_map, move_ctx, out, cwds);
+                        let _ = harvest_path_keyed_value(k, v, move_ctx, out, cwds);
                     }
                 }
                 return if had_error { Err(()) } else { Ok(()) };
@@ -1441,11 +1578,7 @@ fn collect_target_paths_from_changes(
             // Require every map value to be an object so an unrecognized single-change object with
             // string fields cannot fall through to treating JSON field names as relative paths.
             for (k, v) in map {
-                let Value::Object(val_map) = v else {
-                    had_error = true;
-                    continue;
-                };
-                if harvest_path_keyed_entry(k, val_map, move_ctx, out, cwds) {
+                if harvest_path_keyed_value(k, v, move_ctx, out, cwds) {
                     had_error = true;
                 }
             }
@@ -1490,7 +1623,9 @@ fn collect_codex_target_paths_and_cwds(
         }
     }
     if let Some(map) = params.as_object() {
-        if push_optional_cwd_field(map, paths, cwds, top_move_ctx).is_err() {
+        if map_has_array_type_or_action(map)
+            || push_optional_cwd_field(map, paths, cwds, top_move_ctx).is_err()
+        {
             had_error = true;
         }
         let (_, direct_err) = push_string_path_fields(map, top_move_ctx, paths, cwds);
@@ -1568,32 +1703,36 @@ fn collect_acp_target_paths_and_cwds(
         tool_kind.trim().to_ascii_lowercase().as_str(),
         "move" | "rename"
     );
-    let tc = params.get("toolCall");
-    let raw_input_val = tc.and_then(|t| t.get("rawInput"));
-    let (raw_input_objs, raw_input_err) = normalize_acp_raw_input_objects(raw_input_val);
-    had_error |= raw_input_err;
-    let normalized_raw_inputs: Vec<Value> = raw_input_objs
-        .into_iter()
-        .map(|raw| {
+    let tc_val = params.get("toolCall");
+    if tc_val.is_some_and(Value::is_array) {
+        had_error = true;
+    }
+    let mut tool_calls = Vec::new();
+    collect_object_values(tc_val, &mut tool_calls);
+    let mut normalized_raw_inputs: Vec<Value> = Vec::new();
+    for tc in &tool_calls {
+        let (raw_input_objs, raw_input_err) = normalize_acp_raw_input_objects(tc.get("rawInput"));
+        had_error |= raw_input_err;
+        for raw in raw_input_objs {
             if contains_whitespace_padded_key(&raw) {
                 had_error = true;
-                trim_json_keys_merging_collisions(&raw)
+                normalized_raw_inputs.push(trim_json_keys_merging_collisions(&raw));
             } else {
-                raw
+                normalized_raw_inputs.push(raw);
             }
-        })
-        .collect();
-    let mut containers: Vec<&Value> = Vec::with_capacity(2 + normalized_raw_inputs.len());
+        }
+    }
+    let mut containers: Vec<&Value> =
+        Vec::with_capacity(1 + tool_calls.len() + normalized_raw_inputs.len());
     containers.push(params);
-    if let Some(tc_val) = tc {
-        containers.push(tc_val);
-    }
-    for raw_val in &normalized_raw_inputs {
-        containers.push(raw_val);
-    }
+    containers.extend(tool_calls.iter().copied());
+    containers.extend(normalized_raw_inputs.iter());
     let mut inherited_move = is_move_op;
     for container in containers {
         if let Some(map) = container.as_object() {
+            if map_has_array_type_or_action(map) {
+                had_error = true;
+            }
             inherited_move = map_indicates_move(map, inherited_move);
         }
         let container_move_ctx = inherited_move;
@@ -1688,11 +1827,8 @@ fn classify_codex_approval_request(
     let trimmed_owned =
         contains_whitespace_padded_key(params).then(|| trim_json_keys_merging_collisions(params));
     let params_view = trimmed_owned.as_ref().unwrap_or(params);
-    let reason = params_view
-        .get("reason")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let mut reasons = Vec::new();
+    collect_non_empty_strings(params_view.get("reason"), &mut reasons);
     let mut unique_commands: Vec<String> = Vec::new();
     for key in ["command", "cmd", "parsedCmd"] {
         if let Some(c) = params_view.get(key).and_then(extract_command_value)
@@ -1701,18 +1837,18 @@ fn classify_codex_approval_request(
             unique_commands.push(c);
         }
     }
-    let top_move_ctx = params
+    let top_move_ctx = params_view
         .as_object()
         .is_some_and(|m| map_indicates_move(m, false));
-    let changes = params
+    let changes = params_view
         .get("changes")
         .and_then(|v| extract_changes_value_with_move(v, top_move_ctx));
-    let mut top_level_paths = params
+    let mut top_level_paths = params_view
         .as_object()
         .map(|m| extract_direct_change_fields(m, false, top_move_ctx))
         .unwrap_or_default();
     for batch_field in ["files", "paths"] {
-        if let Some(batch_val) = params.get(batch_field)
+        if let Some(batch_val) = params_view.get(batch_field)
             && !batch_val.is_null()
             && let Some(extracted) = extract_changes_value_with_move(batch_val, top_move_ctx)
         {
@@ -1720,21 +1856,14 @@ fn classify_codex_approval_request(
         }
     }
     let top_level_paths_str = (!top_level_paths.is_empty()).then(|| top_level_paths.join(", "));
-    let summary_field = params
-        .get("summary")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let cwd = params
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let grant_root = params
-        .get("grantRoot")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let mut summary_fields = Vec::new();
+    collect_non_empty_strings(params_view.get("summary"), &mut summary_fields);
+    let mut top_cwds = Vec::new();
+    collect_non_empty_strings(params_view.get("cwd"), &mut top_cwds);
+    let mut grant_roots = Vec::new();
+    collect_non_empty_strings(params_view.get("grantRoot"), &mut grant_roots);
+    let mut kind_strings = Vec::new();
+    collect_non_empty_strings(params_view.get("kind"), &mut kind_strings);
 
     let mut collected_paths = Vec::new();
     let mut collected_cwds = Vec::new();
@@ -1757,8 +1886,11 @@ fn classify_codex_approval_request(
         (!unique_collected_cwds.is_empty()).then(|| unique_collected_cwds.join(" "));
 
     let mut classify_parts: Vec<&str> = Vec::new();
-    if let Some(r) = reason {
-        classify_parts.push(r);
+    for r in &reasons {
+        classify_parts.push(r.as_str());
+    }
+    for k in &kind_strings {
+        classify_parts.push(k.as_str());
     }
     for c in &unique_commands {
         classify_parts.push(c.as_str());
@@ -1772,25 +1904,25 @@ fn classify_codex_approval_request(
     if let Some(ref cp) = collected_paths_joined {
         classify_parts.push(cp.as_str());
     }
-    if let Some(s) = summary_field {
-        classify_parts.push(s);
+    for s in &summary_fields {
+        classify_parts.push(s.as_str());
     }
-    if let Some(d) = cwd {
-        classify_parts.push(d);
+    for d in &top_cwds {
+        classify_parts.push(d.as_str());
     }
     if let Some(ref cc) = collected_cwds_joined {
         classify_parts.push(cc.as_str());
     }
-    if let Some(g) = grant_root {
-        classify_parts.push(g);
+    for g in &grant_roots {
+        classify_parts.push(g.as_str());
     }
 
     let classify_text = classify_parts.join(" ");
     let action = classify_approval_action(method, &classify_text);
 
     let mut summary_parts: Vec<String> = Vec::new();
-    if let Some(r) = reason {
-        summary_parts.push(r.to_string());
+    for r in &reasons {
+        summary_parts.push(r.clone());
     }
     for c in &unique_commands {
         summary_parts.push(format!("command: `{c}`"));
@@ -1815,23 +1947,23 @@ fn classify_codex_approval_request(
     if !uncovered_paths.is_empty() {
         summary_parts.push(format!("paths: {}", uncovered_paths.join(", ")));
     }
-    if let Some(s) = summary_field
-        && reason != Some(s)
-    {
-        summary_parts.push(s.to_string());
+    for s in &summary_fields {
+        if !reasons.contains(s) {
+            summary_parts.push(s.clone());
+        }
     }
-    if let Some(d) = cwd {
+    for d in &top_cwds {
         summary_parts.push(format!("cwd: {d}"));
     }
     let uncovered_cwds: Vec<&str> = unique_collected_cwds
         .iter()
         .map(String::as_str)
-        .filter(|c| cwd != Some(*c))
+        .filter(|c| !top_cwds.iter().any(|d| d == *c))
         .collect();
     if !uncovered_cwds.is_empty() {
         summary_parts.push(format!("cwd: {}", uncovered_cwds.join(", ")));
     }
-    if let Some(g) = grant_root {
+    for g in &grant_roots {
         summary_parts.push(format!("grantRoot: {g}"));
     }
     let raw_summary = if summary_parts.is_empty() {
@@ -2875,23 +3007,43 @@ fn classify_acp_permission_request(
     let trimmed_params_owned =
         contains_whitespace_padded_key(params).then(|| trim_json_keys_merging_collisions(params));
     let params_view = trimmed_params_owned.as_ref().unwrap_or(params);
-    let tool_call = params_view.get("toolCall");
-    let tool_kind = tool_call
-        .and_then(|tc| tc.get("kind"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let title = tool_call
-        .and_then(|tc| tc.get("title"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let raw_input_hint = tool_call
-        .and_then(|tc| tc.get("rawInput"))
-        .map(|v| match v.as_str() {
-            Some(s) => s.to_string(),
-            None => v.to_string(),
-        });
+    let mut tool_calls = Vec::new();
+    collect_object_values(params_view.get("toolCall"), &mut tool_calls);
+    let mut kind_strings = Vec::new();
+    let mut titles = Vec::new();
+    let mut raw_input_hints = Vec::new();
+    let mut normalized_raw_inputs: Vec<Value> = Vec::new();
+    for tc in &tool_calls {
+        collect_non_empty_strings(tc.get("kind"), &mut kind_strings);
+        collect_non_empty_strings(tc.get("title"), &mut titles);
+        if let Some(ri) = tc.get("rawInput") {
+            let hint = match ri.as_str() {
+                Some(s) => s.to_string(),
+                None => ri.to_string(),
+            };
+            if !hint.is_empty() && !raw_input_hints.contains(&hint) {
+                raw_input_hints.push(hint);
+            }
+            let (raw_input_objs, _) = normalize_acp_raw_input_objects(Some(ri));
+            for raw in raw_input_objs {
+                if contains_whitespace_padded_key(&raw) {
+                    normalized_raw_inputs.push(trim_json_keys_merging_collisions(&raw));
+                } else {
+                    normalized_raw_inputs.push(raw);
+                }
+            }
+        }
+    }
+    // If multiple `kind` strings exist (e.g. collided `"kind": "execute"` + `" kind ": "read"`),
+    // prefer any non-auto-approvable kind so `AutoEdit` never auto-approves an `execute`/`terminal`
+    // request masked by a colliding benign kind.
+    let tool_kind = kind_strings
+        .iter()
+        .find(|k| !should_auto_approve_in_auto_edit(k, ActionType::PushCode, true))
+        .or_else(|| kind_strings.first())
+        .cloned()
+        .unwrap_or_default();
+
     let mut structured_paths = Vec::new();
     let mut structured_cwds = Vec::new();
     let _ = collect_acp_target_paths_and_cwds(
@@ -2912,32 +3064,16 @@ fn classify_acp_permission_request(
             unique_cwds.push(c);
         }
     }
-    let reason = params_view
-        .get("reason")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let (raw_input_objs, _) =
-        normalize_acp_raw_input_objects(tool_call.and_then(|tc| tc.get("rawInput")));
-    let normalized_raw_inputs: Vec<Value> = raw_input_objs
-        .into_iter()
-        .map(|raw| {
-            if contains_whitespace_padded_key(&raw) {
-                trim_json_keys_merging_collisions(&raw)
-            } else {
-                raw
-            }
-        })
-        .collect();
+    let mut reasons = Vec::new();
+    collect_non_empty_strings(params_view.get("reason"), &mut reasons);
+    let mut summary_fields = Vec::new();
+    collect_non_empty_strings(params_view.get("summary"), &mut summary_fields);
     let mut unique_commands: Vec<String> = Vec::new();
-    let mut cmd_containers: Vec<&Value> = Vec::with_capacity(2 + normalized_raw_inputs.len());
+    let mut cmd_containers: Vec<&Value> =
+        Vec::with_capacity(1 + tool_calls.len() + normalized_raw_inputs.len());
     cmd_containers.push(params_view);
-    if let Some(tc_val) = tool_call {
-        cmd_containers.push(tc_val);
-    }
-    for raw_val in &normalized_raw_inputs {
-        cmd_containers.push(raw_val);
-    }
+    cmd_containers.extend(tool_calls.iter().copied());
+    cmd_containers.extend(normalized_raw_inputs.iter());
     for container in cmd_containers {
         for key in ["command", "cmd"] {
             if let Some(c) = container.get(key).and_then(extract_command_value)
@@ -2947,35 +3083,41 @@ fn classify_acp_permission_request(
             }
         }
     }
-    let summary_field = params_view
-        .get("summary")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let base_summary = title
-        .map(str::to_string)
-        .or_else(|| reason.map(str::to_string))
+    let base_summary = titles
+        .first()
+        .cloned()
+        .or_else(|| reasons.first().cloned())
         .or_else(|| unique_commands.first().cloned())
-        .or_else(|| summary_field.map(str::to_string))
+        .or_else(|| summary_fields.first().cloned())
         .unwrap_or_else(|| "Antigravity ACP requested tool permission".to_string());
 
     let mut classify_parts: Vec<String> = vec![base_summary.clone()];
-    if let Some(r) = reason
-        && r != base_summary
-    {
-        classify_parts.push(r.to_string());
+    for t in &titles {
+        if *t != base_summary {
+            classify_parts.push(t.clone());
+        }
+    }
+    for k in &kind_strings {
+        if *k != tool_kind {
+            classify_parts.push(k.clone());
+        }
+    }
+    for r in &reasons {
+        if *r != base_summary {
+            classify_parts.push(r.clone());
+        }
     }
     for c in &unique_commands {
         if *c != base_summary {
             classify_parts.push(c.clone());
         }
     }
-    if let Some(s) = summary_field
-        && s != base_summary
-    {
-        classify_parts.push(s.to_string());
+    for s in &summary_fields {
+        if *s != base_summary {
+            classify_parts.push(s.clone());
+        }
     }
-    if let Some(ref hint) = raw_input_hint {
+    for hint in &raw_input_hints {
         classify_parts.push(hint.clone());
     }
     if !unique_paths.is_empty() {
@@ -2988,6 +3130,21 @@ fn classify_acp_permission_request(
     let action = classify_approval_action(&tool_kind, &classify_text);
 
     let mut summary_parts: Vec<String> = vec![base_summary.clone()];
+    for t in &titles {
+        if !summary_parts.contains(t) {
+            summary_parts.push(t.clone());
+        }
+    }
+    for r in &reasons {
+        if !summary_parts.contains(r) {
+            summary_parts.push(r.clone());
+        }
+    }
+    for s in &summary_fields {
+        if !summary_parts.contains(s) {
+            summary_parts.push(s.clone());
+        }
+    }
     for c in &unique_commands {
         if base_summary != *c {
             summary_parts.push(format!("command: `{c}`"));
@@ -11943,6 +12100,162 @@ done
         assert_eq!(acp_padded_files_act, ActionType::ModifyInfrastructure);
         assert!(acp_padded_files_sum.contains("infra/terraform/main.tf"));
         assert!(acp_padded_files_sum.contains("/etc"));
+
+        // 11e. Collided `Value::Array` readers: `toolCall`, path-keyed entries, scalar metadata,
+        //      collided object commands, and `inspect_kind_value` ordering + nested `files`.
+        let collided_tool_call = json!({
+            "toolCall": {
+                "kind": "execute",
+                "rawInput": { "command": "terraform apply" }
+            },
+            " toolCall ": null
+        });
+        assert!(!acp_permission_paths_confined(
+            "execute",
+            &collided_tool_call,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (collided_tc_kind, collided_tc_act, collided_tc_sum) =
+            classify_acp_permission_request(&collided_tool_call, &[]);
+        assert_eq!(collided_tc_kind, "execute");
+        assert_eq!(collided_tc_act, ActionType::ModifyInfrastructure);
+        assert!(collided_tc_sum.contains("terraform apply"));
+
+        let collided_path_keyed = json!({
+            "changes": {
+                "src/ok.rs": {
+                    "kind": "update",
+                    "move_path": "infra/terraform/main.tf",
+                    "cwd": "/etc"
+                },
+                " src/ok.rs ": null
+            }
+        });
+        assert!(!codex_file_change_paths_confined(
+            &collided_path_keyed,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (collided_pk_codex_act, collided_pk_codex_sum) = classify_codex_approval_request(
+            "item/fileChange/requestApproval",
+            &collided_path_keyed,
+            &[],
+        );
+        assert_eq!(collided_pk_codex_act, ActionType::ModifyInfrastructure);
+        assert!(collided_pk_codex_sum.contains("infra/terraform/main.tf"));
+        assert!(collided_pk_codex_sum.contains("/etc"));
+
+        let acp_collided_path_keyed = json!({
+            "toolCall": {
+                "title": "Edit files",
+                "kind": "edit",
+                "changes": {
+                    "src/ok.rs": {
+                        "kind": "update",
+                        "move_path": "infra/terraform/main.tf",
+                        "cwd": "/etc"
+                    },
+                    " src/ok.rs ": null
+                }
+            }
+        });
+        assert!(!acp_permission_paths_confined(
+            "edit",
+            &acp_collided_path_keyed,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (_, collided_pk_acp_act, collided_pk_acp_sum) =
+            classify_acp_permission_request(&acp_collided_path_keyed, &[]);
+        assert_eq!(collided_pk_acp_act, ActionType::ModifyInfrastructure);
+        assert!(collided_pk_acp_sum.contains("infra/terraform/main.tf"));
+        assert!(collided_pk_acp_sum.contains("/etc"));
+
+        // Colliding scalar metadata (`reason`, padded `summary` & `grantRoot`, colliding `kind`,
+        // and collided object command in `extract_command_value`).
+        let (collided_reason_act, collided_reason_sum) = classify_codex_approval_request(
+            "item/fileChange/requestApproval",
+            &json!({
+                "reason": "deploy production",
+                " reason ": null,
+                " summary ": "rollout cluster",
+                " grantRoot ": "/etc"
+            }),
+            &[],
+        );
+        assert_eq!(collided_reason_act, ActionType::DeployProduction);
+        assert!(collided_reason_sum.contains("deploy production"));
+        assert!(collided_reason_sum.contains("rollout cluster"));
+        assert!(collided_reason_sum.contains("/etc"));
+
+        let (collided_kind_str, _, _) = classify_acp_permission_request(
+            &json!({
+                "toolCall": {
+                    "title": "Read file",
+                    "kind": "read",
+                    " kind ": "execute",
+                    "locations": [{ "path": "src/ok.rs" }]
+                }
+            }),
+            &[],
+        );
+        assert_eq!(collided_kind_str, "execute");
+        assert!(!should_auto_approve_in_auto_edit(
+            &collided_kind_str,
+            ActionType::ReadRepo,
+            true
+        ));
+
+        let collided_cmd_val = extract_command_value(&json!([
+            { "other": "terraform apply" },
+            null
+        ]));
+        assert!(
+            collided_cmd_val
+                .as_deref()
+                .is_some_and(|s| s.contains("terraform apply")),
+            "collided object command + null must preserve inner command: got {collided_cmd_val:?}"
+        );
+
+        // `inspect_kind_value`: `kind_move_ctx` before `cwd` + nested `files` inside `kind`.
+        let kind_move_obj_cwd = json!({
+            "changes": {
+                "path": "src/ok.rs",
+                "kind": {
+                    "type": "move",
+                    "cwd": { "from": "infra/terraform/main.tf" }
+                }
+            }
+        });
+        assert!(!codex_file_change_paths_confined(
+            &kind_move_obj_cwd,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (kind_move_act, kind_move_sum) = classify_codex_approval_request(
+            "item/fileChange/requestApproval",
+            &kind_move_obj_cwd,
+            &[],
+        );
+        assert_eq!(kind_move_act, ActionType::ModifyInfrastructure);
+        assert!(kind_move_sum.contains("infra/terraform/main.tf"));
+
+        let kind_nested_files = json!({
+            "changes": {
+                "path": "src/ok.rs",
+                "kind": {
+                    "type": "update",
+                    "files": ["/etc/passwd"]
+                }
+            }
+        });
+        assert!(!codex_file_change_paths_confined(
+            &kind_nested_files,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (_, kind_nested_files_sum) = classify_codex_approval_request(
+            "item/fileChange/requestApproval",
+            &kind_nested_files,
+            &[],
+        );
+        assert!(kind_nested_files_sum.contains("/etc/passwd"));
 
         // 12. Stringified-JSON `rawInput` `"cmd"` surfaces in ACP summary alongside benign `title`,
         //     and outer `cmd`/`command` values NEVER shadow inner `toolCall.command` or `rawInput.cmd`.
