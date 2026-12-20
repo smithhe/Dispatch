@@ -788,16 +788,19 @@ const DIRECT_CHANGE_PATH_FIELDS: &[&str] = &[
 /// payloads like `{ "from": "old text", "to": "new text" }` are never mistaken for file paths.
 const MOVE_OPERATION_PATH_FIELDS: &[&str] = &["from", "to", "source", "destination"];
 
+fn map_type_or_action_is_move(map: &serde_json::Map<String, Value>) -> bool {
+    ["type", "action"].into_iter().any(|k| {
+        map.get(k)
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "move" | "rename"))
+    })
+}
+
 fn is_move_or_rename_kind(val: &Value) -> bool {
     match val {
         Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "move" | "rename"),
         Value::Object(map) => {
-            map.get("type")
-                .or_else(|| map.get("action"))
-                .and_then(Value::as_str)
-                .is_some_and(|s| {
-                    matches!(s.trim().to_ascii_lowercase().as_str(), "move" | "rename")
-                })
+            map_type_or_action_is_move(map)
                 || map.get("move_path").is_some_and(|v| !v.is_null())
                 || map.get("movePath").is_some_and(|v| !v.is_null())
         }
@@ -808,11 +811,22 @@ fn is_move_or_rename_kind(val: &Value) -> bool {
 fn map_indicates_move(map: &serde_json::Map<String, Value>, inherited_move: bool) -> bool {
     inherited_move
         || map.get("kind").is_some_and(is_move_or_rename_kind)
-        || map
-            .get("type")
-            .or_else(|| map.get("action"))
-            .and_then(Value::as_str)
-            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "move" | "rename"))
+        || map_type_or_action_is_move(map)
+}
+
+fn push_optional_cwd_field(
+    map: &serde_json::Map<String, Value>,
+    cwds: &mut Vec<String>,
+) -> Result<(), ()> {
+    if let Some(cwd_val) = map.get("cwd")
+        && !cwd_val.is_null()
+    {
+        let Some(s) = cwd_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(());
+        };
+        cwds.push(s.to_string());
+    }
+    Ok(())
 }
 
 fn push_string_path_fields(
@@ -821,6 +835,7 @@ fn push_string_path_fields(
     out: &mut Vec<String>,
 ) -> Result<bool, ()> {
     let mut found = false;
+    let mut had_error = false;
     let fields = DIRECT_CHANGE_PATH_FIELDS.iter().copied().chain(
         include_move_fields
             .then_some(MOVE_OPERATION_PATH_FIELDS)
@@ -833,13 +848,14 @@ fn push_string_path_fields(
             && !v.is_null()
         {
             let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return Err(());
+                had_error = true;
+                continue;
             };
             out.push(s.to_string());
             found = true;
         }
     }
-    Ok(found)
+    if had_error { Err(()) } else { Ok(found) }
 }
 
 fn extract_direct_change_fields(
@@ -1114,12 +1130,25 @@ fn all_paths_confined_under_workspace_and_cwds(
     true
 }
 
-/// Extracts all file paths referenced by a Codex `changes` JSON value (`String`, `Array`,
-/// single-change `Object`, or top-level path-keyed `Object` map). Returns `Err(())` when a
-/// non-empty structure is present whose paths cannot be verified.
+fn verify_paths_and_cwds_confined(paths: &[String], raw_cwds: &[String], ws: &Path) -> bool {
+    let mut resolved_cwds = Vec::with_capacity(raw_cwds.len());
+    for raw_cwd in raw_cwds {
+        let Some(resolved) = resolve_confined_cwd(raw_cwd, ws) else {
+            return false;
+        };
+        resolved_cwds.push(resolved);
+    }
+    all_paths_confined_under_workspace_and_cwds(paths, ws, &resolved_cwds)
+}
+
+/// Extracts all file paths and per-entry `cwd` values referenced by a Codex/ACP `changes` or
+/// `locations` JSON value (`String`, `Array`, single-change `Object`, or top-level path-keyed
+/// `Object` map). Returns `Err(())` when a non-empty structure is present whose paths or `cwd`
+/// cannot be verified, while still harvesting every valid path/cwd for classification parity.
 fn collect_target_paths_from_changes(
     val: &Value,
     out: &mut Vec<String>,
+    cwds: &mut Vec<String>,
     allow_path_keyed_map: bool,
     include_move_fields: bool,
 ) -> Result<(), ()> {
@@ -1137,26 +1166,44 @@ fn collect_target_paths_from_changes(
             if arr.is_empty() {
                 return Ok(());
             }
+            let mut had_error = false;
             for item in arr {
                 let before = out.len();
-                collect_target_paths_from_changes(item, out, false, include_move_fields)?;
-                if out.len() == before {
-                    return Err(());
+                if collect_target_paths_from_changes(item, out, cwds, false, include_move_fields)
+                    .is_err()
+                    || out.len() == before
+                {
+                    had_error = true;
                 }
             }
-            Ok(())
+            if had_error { Err(()) } else { Ok(()) }
         }
         Value::Object(map) => {
             if map.is_empty() {
                 return Ok(());
             }
+            let mut had_error = push_optional_cwd_field(map, cwds).is_err();
             let move_ctx = map_indicates_move(map, include_move_fields);
-            let mut found_known = push_string_path_fields(map, move_ctx, out)?;
+            let mut found_known = match push_string_path_fields(map, move_ctx, out) {
+                Ok(found) => found,
+                Err(()) => {
+                    had_error = true;
+                    true
+                }
+            };
             // Inspect nested `kind` objects (Codex v2 `FileUpdateChange` embeds `move_path` under `kind`).
             if let Some(kind_map) = map.get("kind").and_then(Value::as_object) {
+                if push_optional_cwd_field(kind_map, cwds).is_err() {
+                    had_error = true;
+                }
                 let kind_move_ctx = map_indicates_move(kind_map, move_ctx);
-                if push_string_path_fields(kind_map, kind_move_ctx, out)? {
-                    found_known = true;
+                match push_string_path_fields(kind_map, kind_move_ctx, out) {
+                    Ok(true) => found_known = true,
+                    Ok(false) => {}
+                    Err(()) => {
+                        had_error = true;
+                        found_known = true;
+                    }
                 }
             }
             // Check BOTH `files` AND `paths` without short-circuiting on `found_known` or `.or_else()`.
@@ -1164,12 +1211,16 @@ fn collect_target_paths_from_changes(
                 if let Some(batch_val) = map.get(batch_field)
                     && !batch_val.is_null()
                 {
-                    collect_target_paths_from_changes(batch_val, out, false, move_ctx)?;
+                    if collect_target_paths_from_changes(batch_val, out, cwds, false, move_ctx)
+                        .is_err()
+                    {
+                        had_error = true;
+                    }
                     found_known = true;
                 }
             }
             if found_known {
-                return Ok(());
+                return if had_error { Err(()) } else { Ok(()) };
             }
             if !allow_path_keyed_map {
                 return Err(());
@@ -1180,23 +1231,81 @@ fn collect_target_paths_from_changes(
             for (k, v) in map {
                 let trimmed = k.trim();
                 let Value::Object(val_map) = v else {
-                    return Err(());
+                    had_error = true;
+                    continue;
                 };
                 if trimmed.is_empty() {
-                    return Err(());
+                    had_error = true;
+                } else {
+                    out.push(trimmed.to_string());
                 }
-                out.push(trimmed.to_string());
+                if push_optional_cwd_field(val_map, cwds).is_err() {
+                    had_error = true;
+                }
                 let entry_move_ctx = map_indicates_move(val_map, move_ctx);
-                let _ = push_string_path_fields(val_map, entry_move_ctx, out)?;
+                if push_string_path_fields(val_map, entry_move_ctx, out).is_err() {
+                    had_error = true;
+                }
                 if let Some(kind_map) = val_map.get("kind").and_then(Value::as_object) {
+                    if push_optional_cwd_field(kind_map, cwds).is_err() {
+                        had_error = true;
+                    }
                     let kind_move_ctx = map_indicates_move(kind_map, entry_move_ctx);
-                    let _ = push_string_path_fields(kind_map, kind_move_ctx, out)?;
+                    if push_string_path_fields(kind_map, kind_move_ctx, out).is_err() {
+                        had_error = true;
+                    }
                 }
             }
-            Ok(())
+            if had_error { Err(()) } else { Ok(()) }
         }
         _ => Err(()),
     }
+}
+
+/// Shared structured target-path and `cwd` collector for Codex approval payloads so
+/// confinement (`codex_file_change_paths_confined`) and classification
+/// (`classify_codex_approval_request`) inspect the exact same paths.
+fn collect_codex_target_paths_and_cwds(
+    params: &Value,
+    paths: &mut Vec<String>,
+    cwds: &mut Vec<String>,
+) -> Result<(), ()> {
+    let mut had_error = false;
+    let top_move_ctx = params
+        .as_object()
+        .is_some_and(|m| map_indicates_move(m, false));
+    if let Some(changes) = params.get("changes")
+        && collect_target_paths_from_changes(changes, paths, cwds, true, top_move_ctx).is_err()
+    {
+        had_error = true;
+    }
+    for batch_field in ["files", "paths"] {
+        if let Some(batch_val) = params.get(batch_field)
+            && !batch_val.is_null()
+            && collect_target_paths_from_changes(batch_val, paths, cwds, false, top_move_ctx)
+                .is_err()
+        {
+            had_error = true;
+        }
+    }
+    if let Some(map) = params.as_object() {
+        if push_optional_cwd_field(map, cwds).is_err() {
+            had_error = true;
+        }
+        if push_string_path_fields(map, top_move_ctx, paths).is_err() {
+            had_error = true;
+        }
+        if let Some(kind_map) = map.get("kind").and_then(Value::as_object) {
+            if push_optional_cwd_field(kind_map, cwds).is_err() {
+                had_error = true;
+            }
+            let kind_move_ctx = map_indicates_move(kind_map, top_move_ctx);
+            if push_string_path_fields(kind_map, kind_move_ctx, paths).is_err() {
+                had_error = true;
+            }
+        }
+    }
+    if had_error { Err(()) } else { Ok(()) }
 }
 
 /// Verifies all target paths in a Codex file-change approval request remain strictly confined to
@@ -1206,71 +1315,28 @@ fn codex_file_change_paths_confined(params: &Value, workspace_root: Option<&str>
         return false;
     };
     let ws = Path::new(ws_str);
-    let top_move_ctx = params
-        .as_object()
-        .is_some_and(|m| map_indicates_move(m, false));
     let mut paths = Vec::new();
-    let mut resolved_cwds = Vec::new();
-    if let Some(changes) = params.get("changes")
-        && collect_target_paths_from_changes(changes, &mut paths, true, top_move_ctx).is_err()
-    {
+    let mut raw_cwds = Vec::new();
+    if collect_codex_target_paths_and_cwds(params, &mut paths, &mut raw_cwds).is_err() {
         return false;
     }
-    for batch_field in ["files", "paths"] {
-        if let Some(batch_val) = params.get(batch_field)
-            && !batch_val.is_null()
-            && collect_target_paths_from_changes(batch_val, &mut paths, false, top_move_ctx)
-                .is_err()
-        {
-            return false;
-        }
-    }
-    // Validate `cwd` strictly within `workspace_root` WITHOUT counting it as a target change path,
-    // and collect it so relative target paths are also checked resolved against `cwd`.
-    if let Some(cwd_val) = params.get("cwd")
-        && !cwd_val.is_null()
-    {
-        let Some(s) = cwd_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            return false;
-        };
-        let Some(resolved) = resolve_confined_cwd(s, ws) else {
-            return false;
-        };
-        resolved_cwds.push(resolved);
-    }
-    if let Some(map) = params.as_object() {
-        if push_string_path_fields(map, top_move_ctx, &mut paths).is_err() {
-            return false;
-        }
-        if let Some(kind_map) = map.get("kind").and_then(Value::as_object) {
-            let kind_move_ctx = map_indicates_move(kind_map, top_move_ctx);
-            if push_string_path_fields(kind_map, kind_move_ctx, &mut paths).is_err() {
-                return false;
-            }
-        }
-    }
-    all_paths_confined_under_workspace_and_cwds(&paths, ws, &resolved_cwds)
+    verify_paths_and_cwds_confined(&paths, &raw_cwds, ws)
 }
 
-/// Verifies all file paths declared on an ACP `session/request_permission` payload (`locations`,
-/// `changes`, direct path fields, and object or stringified-JSON `rawInput`) remain strictly
-/// confined to `workspace_root` (failing closed when no verifiable target paths are present).
-///
-/// Generic `from`/`to`/`source`/`destination` keys are inspected ONLY when `tool_kind == "move"`
-/// or a change object's `kind` indicates a move/rename, so text-replace inputs
-/// (`{ "from": "old text", "to": "new text" }`) never satisfy path checks.
-fn acp_permission_paths_confined(
+/// Shared structured target-path and `cwd` collector for ACP `session/request_permission`
+/// payloads so confinement (`acp_permission_paths_confined`) and classification
+/// (`classify_acp_permission_request`) inspect the exact same paths.
+fn collect_acp_target_paths_and_cwds(
     tool_kind: &str,
     params: &Value,
-    workspace_root: Option<&str>,
-) -> bool {
-    let Some(ws_str) = workspace_root else {
-        return false;
-    };
-    let ws = Path::new(ws_str);
-    let is_move_op = tool_kind.trim().eq_ignore_ascii_case("move");
-    let mut paths = Vec::new();
-    let mut resolved_cwds = Vec::new();
+    paths: &mut Vec<String>,
+    cwds: &mut Vec<String>,
+) -> Result<(), ()> {
+    let mut had_error = false;
+    let is_move_op = matches!(
+        tool_kind.trim().to_ascii_lowercase().as_str(),
+        "move" | "rename"
+    );
     let tc = params.get("toolCall");
     let raw_input_val = tc.and_then(|t| t.get("rawInput"));
     let parsed_raw_input = match raw_input_val {
@@ -1278,18 +1344,23 @@ fn acp_permission_paths_confined(
             let trimmed = s.trim();
             if trimmed.is_empty() {
                 None
-            } else {
-                let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
-                    return false;
-                };
-                if !parsed.is_object() {
-                    return false;
+            } else if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                if parsed.is_object() {
+                    Some(parsed)
+                } else {
+                    had_error = true;
+                    None
                 }
-                Some(parsed)
+            } else {
+                had_error = true;
+                None
             }
         }
         Some(Value::Null) | Some(Value::Object(_)) | None => None,
-        Some(_) => return false,
+        Some(_) => {
+            had_error = true;
+            None
+        }
     };
     let containers = [
         Some(params),
@@ -1305,58 +1376,76 @@ fn acp_permission_paths_confined(
         let container_move_ctx = inherited_move;
         if let Some(locs) = container.get("locations")
             && !locs.is_null()
-            && collect_target_paths_from_changes(locs, &mut paths, false, container_move_ctx)
+            && collect_target_paths_from_changes(locs, paths, cwds, false, container_move_ctx)
                 .is_err()
         {
-            return false;
+            had_error = true;
         }
         if let Some(changes) = container.get("changes")
             && !changes.is_null()
-            && collect_target_paths_from_changes(changes, &mut paths, true, container_move_ctx)
+            && collect_target_paths_from_changes(changes, paths, cwds, true, container_move_ctx)
                 .is_err()
         {
-            return false;
+            had_error = true;
         }
         for batch_field in ["files", "paths"] {
             if let Some(batch_val) = container.get(batch_field)
                 && !batch_val.is_null()
                 && collect_target_paths_from_changes(
                     batch_val,
-                    &mut paths,
+                    paths,
+                    cwds,
                     false,
                     container_move_ctx,
                 )
                 .is_err()
             {
-                return false;
+                had_error = true;
             }
-        }
-        // Validate `cwd` strictly within `workspace_root` WITHOUT counting it as a target path,
-        // and collect it so relative target paths are also checked resolved against `cwd`.
-        if let Some(cwd_val) = container.get("cwd")
-            && !cwd_val.is_null()
-        {
-            let Some(s) = cwd_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return false;
-            };
-            let Some(resolved) = resolve_confined_cwd(s, ws) else {
-                return false;
-            };
-            resolved_cwds.push(resolved);
         }
         if let Some(map) = container.as_object() {
-            if push_string_path_fields(map, container_move_ctx, &mut paths).is_err() {
-                return false;
+            if push_optional_cwd_field(map, cwds).is_err() {
+                had_error = true;
+            }
+            if push_string_path_fields(map, container_move_ctx, paths).is_err() {
+                had_error = true;
             }
             if let Some(kind_map) = map.get("kind").and_then(Value::as_object) {
+                if push_optional_cwd_field(kind_map, cwds).is_err() {
+                    had_error = true;
+                }
                 let kind_move_ctx = map_indicates_move(kind_map, container_move_ctx);
-                if push_string_path_fields(kind_map, kind_move_ctx, &mut paths).is_err() {
-                    return false;
+                if push_string_path_fields(kind_map, kind_move_ctx, paths).is_err() {
+                    had_error = true;
                 }
             }
         }
     }
-    all_paths_confined_under_workspace_and_cwds(&paths, ws, &resolved_cwds)
+    if had_error { Err(()) } else { Ok(()) }
+}
+
+/// Verifies all file paths declared on an ACP `session/request_permission` payload (`locations`,
+/// `changes`, direct path fields, and object or stringified-JSON `rawInput`) remain strictly
+/// confined to `workspace_root` (failing closed when no verifiable target paths are present).
+///
+/// Generic `from`/`to`/`source`/`destination` keys are inspected ONLY when `tool_kind` or a
+/// container/change object indicates a move/rename, so text-replace inputs
+/// (`{ "from": "old text", "to": "new text" }`) never satisfy path checks.
+fn acp_permission_paths_confined(
+    tool_kind: &str,
+    params: &Value,
+    workspace_root: Option<&str>,
+) -> bool {
+    let Some(ws_str) = workspace_root else {
+        return false;
+    };
+    let ws = Path::new(ws_str);
+    let mut paths = Vec::new();
+    let mut raw_cwds = Vec::new();
+    if collect_acp_target_paths_and_cwds(tool_kind, params, &mut paths, &mut raw_cwds).is_err() {
+        return false;
+    }
+    verify_paths_and_cwds_confined(&paths, &raw_cwds, ws)
 }
 
 /// Classifies a Codex server-to-client approval RPC by inspecting all relevant fields (`reason`,
@@ -1410,6 +1499,26 @@ fn classify_codex_approval_request(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let mut collected_paths = Vec::new();
+    let mut collected_cwds = Vec::new();
+    let _ = collect_codex_target_paths_and_cwds(params, &mut collected_paths, &mut collected_cwds);
+    let mut unique_collected_paths = Vec::new();
+    for p in collected_paths {
+        if !unique_collected_paths.contains(&p) {
+            unique_collected_paths.push(p);
+        }
+    }
+    let mut unique_collected_cwds = Vec::new();
+    for c in collected_cwds {
+        if !unique_collected_cwds.contains(&c) {
+            unique_collected_cwds.push(c);
+        }
+    }
+    let collected_paths_joined =
+        (!unique_collected_paths.is_empty()).then(|| unique_collected_paths.join(" "));
+    let collected_cwds_joined =
+        (!unique_collected_cwds.is_empty()).then(|| unique_collected_cwds.join(" "));
+
     let mut classify_parts: Vec<&str> = Vec::new();
     if let Some(r) = reason {
         classify_parts.push(r);
@@ -1426,11 +1535,17 @@ fn classify_codex_approval_request(
     if let Some(ref tp) = top_level_paths_str {
         classify_parts.push(tp.as_str());
     }
+    if let Some(ref cp) = collected_paths_joined {
+        classify_parts.push(cp.as_str());
+    }
     if let Some(s) = summary_field {
         classify_parts.push(s);
     }
     if let Some(d) = cwd {
         classify_parts.push(d);
+    }
+    if let Some(ref cc) = collected_cwds_joined {
+        classify_parts.push(cc.as_str());
     }
     if let Some(g) = grant_root {
         classify_parts.push(g);
@@ -1454,6 +1569,14 @@ fn classify_codex_approval_request(
     if let Some(ref tp) = top_level_paths_str {
         summary_parts.push(format!("paths: {tp}"));
     }
+    let uncovered_paths: Vec<&str> = unique_collected_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !summary_parts.iter().any(|part| part.contains(*p)))
+        .collect();
+    if !uncovered_paths.is_empty() {
+        summary_parts.push(format!("paths: {}", uncovered_paths.join(", ")));
+    }
     if let Some(s) = summary_field
         && reason != Some(s)
     {
@@ -1461,6 +1584,14 @@ fn classify_codex_approval_request(
     }
     if let Some(d) = cwd {
         summary_parts.push(format!("cwd: {d}"));
+    }
+    let uncovered_cwds: Vec<&str> = unique_collected_cwds
+        .iter()
+        .map(String::as_str)
+        .filter(|c| cwd != Some(*c))
+        .collect();
+    if !uncovered_cwds.is_empty() {
+        summary_parts.push(format!("cwd: {}", uncovered_cwds.join(", ")));
     }
     if let Some(g) = grant_root {
         summary_parts.push(format!("grantRoot: {g}"));
@@ -2511,24 +2642,91 @@ fn classify_acp_permission_request(
         .to_string();
     let title = tool_call
         .and_then(|tc| tc.get("title"))
-        .and_then(Value::as_str);
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let raw_input_hint = tool_call
         .and_then(|tc| tc.get("rawInput"))
         .map(|v| match v.as_str() {
             Some(s) => s.to_string(),
             None => v.to_string(),
         });
-    let raw_summary = title
-        .or_else(|| params.get("reason").and_then(Value::as_str))
-        .or_else(|| params.get("command").and_then(Value::as_str))
-        .or_else(|| params.get("summary").and_then(Value::as_str))
+    let mut structured_paths = Vec::new();
+    let mut structured_cwds = Vec::new();
+    let _ = collect_acp_target_paths_and_cwds(
+        &tool_kind,
+        params,
+        &mut structured_paths,
+        &mut structured_cwds,
+    );
+    let mut unique_paths = Vec::new();
+    for p in structured_paths {
+        if !unique_paths.contains(&p) {
+            unique_paths.push(p);
+        }
+    }
+    let mut unique_cwds = Vec::new();
+    for c in structured_cwds {
+        if !unique_cwds.contains(&c) {
+            unique_cwds.push(c);
+        }
+    }
+    let reason = params
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let command = params.get("command").and_then(extract_command_value);
+    let summary_field = params
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let base_summary = title
         .map(str::to_string)
+        .or_else(|| reason.map(str::to_string))
+        .or_else(|| command.clone())
+        .or_else(|| summary_field.map(str::to_string))
         .unwrap_or_else(|| "Antigravity ACP requested tool permission".to_string());
-    let classify_text = match raw_input_hint {
-        Some(ref hint) => format!("{raw_summary} {hint}"),
-        None => raw_summary.clone(),
-    };
+
+    let mut classify_parts: Vec<String> = vec![base_summary.clone()];
+    if let Some(r) = reason
+        && r != base_summary
+    {
+        classify_parts.push(r.to_string());
+    }
+    if let Some(ref c) = command
+        && c != &base_summary
+    {
+        classify_parts.push(c.clone());
+    }
+    if let Some(s) = summary_field
+        && s != base_summary
+    {
+        classify_parts.push(s.to_string());
+    }
+    if let Some(ref hint) = raw_input_hint {
+        classify_parts.push(hint.clone());
+    }
+    if !unique_paths.is_empty() {
+        classify_parts.push(unique_paths.join(" "));
+    }
+    if !unique_cwds.is_empty() {
+        classify_parts.push(unique_cwds.join(" "));
+    }
+    let classify_text = classify_parts.join(" ");
     let action = classify_approval_action(&tool_kind, &classify_text);
+
+    let uncovered_paths: Vec<&str> = unique_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !base_summary.contains(*p))
+        .collect();
+    let raw_summary = if uncovered_paths.is_empty() {
+        base_summary
+    } else {
+        format!("{base_summary} ({})", uncovered_paths.join(", "))
+    };
     let safe_summary = sanitize_provider_text(&raw_summary, secrets);
     (tool_kind, action, safe_summary)
 }
@@ -10805,7 +11003,127 @@ done
                 }),
                 Some(ws_str),
             ));
+
+            // 5. Nested per-entry `cwd` inside `changes` / ACP `locations` must be validated
+            //    against `workspace_root` AND used to check relative paths for symlink escapes!
+            assert!(
+                !codex_file_change_paths_confined(
+                    &json!({
+                        "changes": [{ "path": "escape.txt", "cwd": "sub" }]
+                    }),
+                    Some(ws_str),
+                ),
+                "nested per-entry cwd symlink escape in Codex changes must fail closed"
+            );
+            assert!(
+                !acp_permission_paths_confined(
+                    "edit",
+                    &json!({
+                        "toolCall": {
+                            "kind": "edit",
+                            "locations": [{ "path": "escape.txt", "cwd": "sub" }]
+                        }
+                    }),
+                    Some(ws_str),
+                ),
+                "nested per-entry cwd symlink escape in ACP locations must fail closed"
+            );
+            assert!(
+                !codex_file_change_paths_confined(
+                    &json!({
+                        "changes": [{ "path": "safe_new.rs", "cwd": "/etc" }]
+                    }),
+                    Some(ws_str),
+                ),
+                "nested per-entry unconfined cwd (/etc) in Codex changes must fail closed"
+            );
+            assert!(
+                !acp_permission_paths_confined(
+                    "edit",
+                    &json!({
+                        "toolCall": {
+                            "kind": "edit",
+                            "locations": [{ "path": "safe_new.rs", "cwd": "/etc" }]
+                        }
+                    }),
+                    Some(ws_str),
+                ),
+                "nested per-entry unconfined cwd (/etc) in ACP locations must fail closed"
+            );
         }
+
+        // 6. Independent `"type"` and `"action"` move/rename detection (non-move `type` must not
+        //    shadow `"action": "move"` / `"action": "rename"`).
+        assert!(
+            !codex_file_change_paths_confined(
+                &json!({
+                    "changes": [{
+                        "type": "file_change",
+                        "action": "move",
+                        "path": "src/a.rs",
+                        "destination": "/etc/passwd"
+                    }]
+                }),
+                Some("/tmp/dispatch-r5-ws"),
+            ),
+            "non-move type must not shadow action=move destination escape"
+        );
+        assert!(
+            !codex_file_change_paths_confined(
+                &json!({
+                    "changes": [{
+                        "path": "src/a.rs",
+                        "kind": {
+                            "type": "update",
+                            "action": "rename",
+                            "to": "/etc/passwd"
+                        }
+                    }]
+                }),
+                Some("/tmp/dispatch-r5-ws"),
+            ),
+            "non-move kind.type must not shadow kind.action=rename target escape"
+        );
+
+        // 7. ACP structured target paths feed directly into `classify_acp_permission_request` so
+        //    infra targets never auto-approve under AutoEdit even with a benign `title`.
+        let (acp_kind_edit, acp_act_edit, acp_sum_edit) = classify_acp_permission_request(
+            &json!({
+                "toolCall": {
+                    "title": "Edit file",
+                    "kind": "edit",
+                    "locations": [{ "path": "infra/terraform/main.tf" }]
+                }
+            }),
+            &[],
+        );
+        assert_eq!(acp_kind_edit, "edit");
+        assert_eq!(acp_act_edit, ActionType::ModifyInfrastructure);
+        assert!(acp_sum_edit.contains("infra/terraform/main.tf"));
+        assert!(!should_auto_approve_in_auto_edit(
+            &acp_kind_edit,
+            acp_act_edit,
+            true
+        ));
+
+        let (acp_kind_move, acp_act_move, acp_sum_move) = classify_acp_permission_request(
+            &json!({
+                "toolCall": {
+                    "title": "Move file",
+                    "kind": "move",
+                    "changes": [{ "path": "src/a.rs", "destination": "infra/terraform/main.tf" }]
+                }
+            }),
+            &[],
+        );
+        assert_eq!(acp_kind_move, "move");
+        assert_eq!(acp_act_move, ActionType::ModifyInfrastructure);
+        assert!(acp_sum_move.contains("infra/terraform/main.tf"));
+        assert!(!should_auto_approve_in_auto_edit(
+            &acp_kind_move,
+            acp_act_move,
+            true
+        ));
     }
 
     #[tokio::test]
