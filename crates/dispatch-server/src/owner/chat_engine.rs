@@ -22,9 +22,10 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, ones
 
 use crate::auth::AuthService;
 use crate::runtime::{
-    ChatApprovalBridge, ChatApprovalDecision, ChatApprovalRequest, ChatProviderError,
-    ChatProviderTurnRequest, ChatTurnEvent, HarnessProvider, HarnessProviderDescriptor,
-    HarnessProviderRegistry, McpBridgeConfig, PendingChatApproval, RuntimeSecret,
+    CancelApprovalOutcome, ChatApprovalBridge, ChatApprovalDecision, ChatApprovalRequest,
+    ChatProviderError, ChatProviderTurnRequest, ChatTurnEvent, HarnessProvider,
+    HarnessProviderDescriptor, HarnessProviderRegistry, McpBridgeConfig, PendingChatApproval,
+    RuntimeSecret,
 };
 use crate::storage::Redactor;
 
@@ -2767,7 +2768,7 @@ impl ChatApprovalBridge for EngineChatApprovalBridge {
         decision_card_id: &DecisionCardId,
         _resolution: &str,
         reason: &str,
-    ) -> bool {
+    ) -> CancelApprovalOutcome {
         let (redacted_reason, _) = self.ai_service.redact_text(reason);
         let clean_reason = truncate_utf8_bytes(redacted_reason.replace('\0', "").trim(), 256);
         let note = if clean_reason.is_empty() {
@@ -2782,10 +2783,15 @@ impl ChatApprovalBridge for EngineChatApprovalBridge {
             terminal_outcome: None,
             operator_id: "system:chat-runtime".to_string(),
         };
-        self.backend
+        match self
+            .backend
             .resolve_decision_card_atomic(&self.org_id, decision_card_id, &input)
             .await
-            .is_ok()
+        {
+            Ok(_) => CancelApprovalOutcome::Cancelled,
+            Err(OwnerError::Conflict(_)) => CancelApprovalOutcome::AlreadyResolved,
+            Err(_) => CancelApprovalOutcome::Failed,
+        }
     }
 }
 

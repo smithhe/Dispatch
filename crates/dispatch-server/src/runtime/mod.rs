@@ -26,12 +26,13 @@ pub use antigravity::{
     ProcessLaunchSpec, ProcessProbeState, ProcessSpawnReceipt, StdAcpProcessTransport,
 };
 pub use chat_provider::{
-    AcpChatConnection, AcpChatTransport, AntigravityChatProvider, ChatApprovalBridge,
-    ChatApprovalDecision, ChatApprovalRequest, ChatProviderError, ChatProviderTurnOutput,
-    ChatProviderTurnRequest, ChatTurnEvent, CodexChatProvider, CursorCloudChatProvider,
-    HarnessCapabilities, HarnessProvider, HarnessProviderDescriptor, HarnessProviderRegistry,
-    MockHarnessProvider, MockTurnBehavior, PendingChatApproval, RecordedMockTurnCall,
-    StdAcpChatTransport, normalize_acp_notification, normalize_codex_notification,
+    AcpChatConnection, AcpChatTransport, AntigravityChatProvider, CancelApprovalOutcome,
+    ChatApprovalBridge, ChatApprovalDecision, ChatApprovalRequest, ChatProviderError,
+    ChatProviderTurnOutput, ChatProviderTurnRequest, ChatTurnEvent, CodexChatProvider,
+    CursorCloudChatProvider, HarnessCapabilities, HarnessProvider, HarnessProviderDescriptor,
+    HarnessProviderRegistry, MockHarnessProvider, MockTurnBehavior, PendingChatApproval,
+    RecordedMockTurnCall, StdAcpChatTransport, normalize_acp_notification,
+    normalize_codex_notification,
 };
 pub use codex::{CodexAdapter, CodexAdapterConfig};
 pub use cursor_cloud::{CursorCloudAdapter, CursorCloudAdapterConfig, normalize_cursor_repository};
