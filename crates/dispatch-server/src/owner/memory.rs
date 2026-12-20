@@ -6,12 +6,14 @@ use std::fmt;
 use async_trait::async_trait;
 use chrono::Utc;
 use dispatch_core::{
-    Agent, AgentId, AgentStatus, ChatSessionId, ChatSessionStatus, DecisionCard, DecisionCardId,
-    ExecutionId, ExecutionOutcome, ExecutionRecord, OrgId, OrgRoster, Organization, Product,
-    ProductId, ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope,
-    RepoIdentifier, ReviewGate, RosterError, StopControl, StopScope, Team, TeamId, TicketId,
-    TicketStage, default_product_name_from_id, slugify_product_name, validate_chat_message_content,
-    validate_chat_scope_binding, validate_chat_session_title,
+    Agent, AgentId, AgentStatus, ChatMessageRole, ChatMessageStatus, ChatSessionId,
+    ChatSessionStatus, ChatTurnId, ChatTurnStatus, DecisionCard, DecisionCardId, ExecutionId,
+    ExecutionOutcome, ExecutionRecord, OrgId, OrgRoster, Organization, Product, ProductId,
+    ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope, RepoIdentifier,
+    ReviewGate, RosterError, StopControl, StopScope, Team, TeamId, TicketId, TicketStage,
+    default_product_name_from_id, slugify_product_name, validate_chat_base_ref,
+    validate_chat_message_content, validate_chat_scope_binding, validate_chat_session_title,
+    validate_session_autonomy_override,
 };
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
@@ -24,12 +26,13 @@ use crate::db::{
 
 use super::OwnerError;
 use super::backend::{
-    AgentChatMessageRecord, AgentChatSessionRecord, AgentConfigMutation, AgentMetadata,
-    AppendChatMessageInput, ChatSessionMutation, DecisionCardRecord, DecisionCardResolutionPlan,
-    NewChatSessionInput, OwnerBackend, ProductMutation, ProductPolicyMutation,
-    ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation, TicketMutation,
-    format_chat_message_preview, merge_locked_product_policy, resolve_locked_decision_card,
-    resolve_locked_workflow,
+    AgentChatEventRecord, AgentChatMessageRecord, AgentChatRuntimeHandleRecord,
+    AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentMetadata,
+    AppendChatEventInput, AppendChatMessageInput, ChatSessionMutation, CompleteChatTurnInput,
+    DecisionCardRecord, DecisionCardResolutionPlan, EnqueueChatTurnInput, NewChatSessionInput,
+    OwnerBackend, ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput,
+    ResolveDecisionCardOutcome, RoutineMutation, TicketMutation, format_chat_message_preview,
+    merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
 };
 
 #[derive(Default)]
@@ -59,6 +62,9 @@ struct MemoryOwnerState {
     linear_mappings: HashMap<(OrgId, TeamId), Vec<LinearTeamStatusMapping>>,
     chat_sessions: HashMap<(OrgId, ChatSessionId), AgentChatSessionRecord>,
     chat_messages: HashMap<(OrgId, ChatSessionId), Vec<AgentChatMessageRecord>>,
+    chat_turns: HashMap<(OrgId, ChatSessionId), Vec<AgentChatTurnRecord>>,
+    chat_events: HashMap<(OrgId, ChatSessionId), Vec<AgentChatEventRecord>>,
+    chat_runtime_handles: HashMap<(OrgId, ChatSessionId), AgentChatRuntimeHandleRecord>,
 }
 
 /// Reference in-memory [`OwnerBackend`] used by `AppState::new` and offline test harnesses.
@@ -975,6 +981,57 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(out)
     }
 
+    async fn create_agent(
+        &self,
+        agent: &Agent,
+        model: Option<&str>,
+        profile: Option<&str>,
+    ) -> Result<(), OwnerError> {
+        let mut guard = self.inner.write().await;
+        if !guard.organizations.contains_key(agent.org_id()) {
+            return Err(OwnerError::NotFound("organization not found"));
+        }
+        if !guard
+            .teams
+            .contains_key(&(agent.org_id().clone(), agent.team_id().clone()))
+        {
+            return Err(OwnerError::NotFound("team not found in organization"));
+        }
+        if let Some(manager_id) = agent.reports_to()
+            && !guard
+                .agents
+                .contains_key(&(agent.org_id().clone(), manager_id.clone()))
+        {
+            return Err(OwnerError::NotFound(
+                "reporting manager agent not found in organization",
+            ));
+        }
+        let key = (agent.org_id().clone(), agent.id().clone());
+        if guard.agents.keys().any(|(_, id)| id == agent.id()) {
+            return Err(OwnerError::Conflict("agent identifier already exists"));
+        }
+        guard
+            .roster
+            .register_agent(agent.clone())
+            .map_err(|_| OwnerError::Conflict("agent registration violates roster invariants"))?;
+        guard.agents.insert(key.clone(), agent.clone());
+        guard.agent_metadata.insert(
+            key,
+            AgentMetadata {
+                model: model
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                profile: profile
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                updated_at: Some(Utc::now()),
+            },
+        );
+        Ok(())
+    }
+
     async fn mutate_agent_config(
         &self,
         org_id: &OrgId,
@@ -1010,6 +1067,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
         let next_name = mutation.name.as_deref().unwrap_or_else(|| existing.name());
         let next_role = mutation.role.as_deref().unwrap_or_else(|| existing.role());
         let next_status = mutation.status.unwrap_or_else(|| existing.status());
+        let next_autonomy = mutation
+            .chat_autonomy_mode
+            .unwrap_or_else(|| existing.chat_autonomy_mode());
 
         let mut rebuilt = match next_host {
             Some(host) => Agent::new_with_host(
@@ -1033,7 +1093,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
         .map_err(|_| OwnerError::Internal)?
         .with_credentials(existing.credential_grants().iter().cloned())
         .with_permissions(existing.execution_permissions().iter().copied())
-        .with_status(next_status);
+        .with_status(next_status)
+        .with_chat_autonomy_mode(next_autonomy);
 
         if let Some(manager_id) = existing.reports_to() {
             rebuilt = rebuilt
@@ -1794,6 +1855,26 @@ impl OwnerBackend for InMemoryOwnerBackend {
         .map_err(|_| OwnerError::BadRequest("invalid chat session scope binding"))?;
         let title = validate_chat_session_title(&input.title)
             .map_err(|_| OwnerError::BadRequest("invalid chat session title"))?;
+        let parsed_repo = match input.repository.as_deref() {
+            Some(raw) => Some(RepoIdentifier::parse(raw.trim()).map_err(|_| {
+                OwnerError::BadRequest("repository must use canonical `<owner>/<repo>` format")
+            })?),
+            None => None,
+        };
+        let validated_base_ref = match input.base_ref.as_deref() {
+            Some(raw) => {
+                if parsed_repo.is_none() {
+                    return Err(OwnerError::BadRequest(
+                        "base_ref requires repository to be specified",
+                    ));
+                }
+                Some(
+                    validate_chat_base_ref(raw)
+                        .map_err(|_| OwnerError::BadRequest("invalid chat base_ref"))?,
+                )
+            }
+            None => None,
+        };
 
         let mut guard = self.inner.write().await;
         if !guard.organizations.contains_key(&input.org_id) {
@@ -1812,6 +1893,16 @@ impl OwnerBackend for InMemoryOwnerBackend {
                     "cannot create chat session under an archived product",
                 ));
             }
+            if let Some(ref repo) = parsed_repo
+                && let Some(policy) = guard
+                    .product_policies
+                    .get(&(input.org_id.clone(), product_id.clone()))
+                && !policy.scope.repositories().contains(repo)
+            {
+                return Err(OwnerError::Forbidden(
+                    "repository is not permitted by product policy",
+                ));
+            }
         }
 
         let Some(agent) = guard
@@ -1824,6 +1915,14 @@ impl OwnerBackend for InMemoryOwnerBackend {
             return Err(OwnerError::Conflict(
                 "cannot create chat session with a disabled agent",
             ));
+        }
+        if let Some(requested_override) = input.autonomy_override {
+            validate_session_autonomy_override(agent.chat_autonomy_mode(), requested_override)
+                .map_err(|_| {
+                    OwnerError::Forbidden(
+                        "chat session autonomy_override cannot exceed the agent's chat_autonomy_mode",
+                    )
+                })?;
         }
 
         if let Some(ref project_id) = input.project_id {
@@ -1873,6 +1972,14 @@ impl OwnerBackend for InMemoryOwnerBackend {
             title,
             pinned: input.pinned,
             status: ChatSessionStatus::Active,
+            snoozed_until: None,
+            last_read_seq: 0,
+            latest_event_seq: 0,
+            needs_attention: false,
+            repository: parsed_repo.map(|r| r.as_str().to_string()),
+            base_ref: validated_base_ref,
+            worktree_path: None,
+            autonomy_override: input.autonomy_override,
             message_count: 0,
             last_message_preview: None,
             created_at: now,
@@ -1880,7 +1987,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
             last_message_at: now,
         };
         guard.chat_sessions.insert(key.clone(), record.clone());
-        guard.chat_messages.entry(key).or_default();
+        guard.chat_messages.entry(key.clone()).or_default();
+        guard.chat_turns.entry(key.clone()).or_default();
+        guard.chat_events.entry(key).or_default();
         Ok(record)
     }
 
@@ -1900,8 +2009,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
 
         let mut guard = self.inner.write().await;
         let key = (org_id.clone(), session_id.clone());
-        let product_id = match guard.chat_sessions.get(&key) {
-            Some(existing) => existing.product_id.clone(),
+        let (product_id, agent_id) = match guard.chat_sessions.get(&key) {
+            Some(existing) => (existing.product_id.clone(), existing.agent_id.clone()),
             None => return Ok(None),
         };
 
@@ -1916,6 +2025,18 @@ impl OwnerBackend for InMemoryOwnerBackend {
             }
         }
 
+        if let Some(Some(requested_override)) = mutation.autonomy_override {
+            let Some(agent) = guard.agents.get(&(org_id.clone(), agent_id)) else {
+                return Err(OwnerError::NotFound("agent not found in organization"));
+            };
+            validate_session_autonomy_override(agent.chat_autonomy_mode(), requested_override)
+                .map_err(|_| {
+                    OwnerError::Forbidden(
+                        "chat session autonomy_override cannot exceed the agent's chat_autonomy_mode",
+                    )
+                })?;
+        }
+
         let Some(session) = guard.chat_sessions.get_mut(&key) else {
             return Ok(None);
         };
@@ -1927,6 +2048,15 @@ impl OwnerBackend for InMemoryOwnerBackend {
         }
         if let Some(status) = mutation.status {
             session.status = status;
+        }
+        if let Some(snoozed_until) = mutation.snoozed_until {
+            session.snoozed_until = snoozed_until;
+        }
+        if let Some(needs_attention) = mutation.needs_attention {
+            session.needs_attention = needs_attention;
+        }
+        if let Some(autonomy_override) = mutation.autonomy_override {
+            session.autonomy_override = autonomy_override;
         }
         session.updated_at = Utc::now();
         Ok(Some(session.clone()))
@@ -2075,5 +2205,458 @@ impl OwnerBackend for InMemoryOwnerBackend {
         let updated_session = session.clone();
 
         Ok((updated_session, msg))
+    }
+
+    async fn enqueue_chat_turn(
+        &self,
+        input: &EnqueueChatTurnInput,
+    ) -> Result<
+        (
+            AgentChatSessionRecord,
+            AgentChatMessageRecord,
+            AgentChatTurnRecord,
+        ),
+        OwnerError,
+    > {
+        let content = validate_chat_message_content(&input.content)
+            .map_err(|_| OwnerError::BadRequest("invalid chat message content"))?;
+
+        let mut guard = self.inner.write().await;
+        let key = (input.org_id.clone(), input.session_id.clone());
+        let (product_id, agent_id, session_status) = match guard.chat_sessions.get(&key) {
+            Some(s) => (s.product_id.clone(), s.agent_id.clone(), s.status),
+            None => return Err(OwnerError::NotFound("chat session not found")),
+        };
+
+        if let Some(ref pid) = product_id {
+            let Some(product_rec) = guard.products.get(&(input.org_id.clone(), pid.clone())) else {
+                return Err(OwnerError::NotFound("product not found in organization"));
+            };
+            if product_rec.product.status().is_archived() {
+                return Err(OwnerError::Conflict(
+                    "cannot post turns to a chat session under an archived product",
+                ));
+            }
+        }
+        if session_status.is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot post turns to an archived chat session",
+            ));
+        }
+        let Some(agent) = guard.agents.get(&(input.org_id.clone(), agent_id)) else {
+            return Err(OwnerError::NotFound("agent not found in organization"));
+        };
+        if agent.status() == AgentStatus::Disabled {
+            return Err(OwnerError::Conflict(
+                "cannot post turns to a disabled agent",
+            ));
+        }
+
+        if guard
+            .chat_messages
+            .values()
+            .flatten()
+            .any(|m| m.id == input.owner_message_id)
+        {
+            return Err(OwnerError::Conflict("chat message already exists"));
+        }
+        if guard
+            .chat_turns
+            .values()
+            .flatten()
+            .any(|t| t.id == input.turn_id)
+        {
+            return Err(OwnerError::Conflict("chat turn already exists"));
+        }
+
+        let now = Utc::now();
+        let messages = guard.chat_messages.entry(key.clone()).or_default();
+        let msg_seq = messages.last().map(|m| m.seq + 1).unwrap_or(1);
+        let owner_msg = AgentChatMessageRecord {
+            id: input.owner_message_id.clone(),
+            org_id: input.org_id.clone(),
+            session_id: input.session_id.clone(),
+            seq: msg_seq,
+            role: ChatMessageRole::Owner,
+            content: content.clone(),
+            model: None,
+            status: ChatMessageStatus::Completed,
+            created_at: now,
+        };
+        messages.push(owner_msg.clone());
+        let message_count = messages.len() as u64;
+
+        let turns = guard.chat_turns.entry(key.clone()).or_default();
+        let turn_seq = turns.last().map(|t| t.turn_seq + 1).unwrap_or(1);
+        let completed_at = input.initial_status.is_terminal().then_some(now);
+        let started_at = matches!(
+            input.initial_status,
+            ChatTurnStatus::Running | ChatTurnStatus::Completed
+        )
+        .then_some(now);
+        let turn = AgentChatTurnRecord {
+            id: input.turn_id.clone(),
+            org_id: input.org_id.clone(),
+            session_id: input.session_id.clone(),
+            turn_seq,
+            mode: input.mode,
+            status: input.initial_status,
+            owner_message_id: Some(input.owner_message_id.clone()),
+            agent_message_id: None,
+            checkpoint_ref: None,
+            error_summary: None,
+            created_at: now,
+            started_at,
+            completed_at,
+        };
+        turns.push(turn.clone());
+
+        let session = guard
+            .chat_sessions
+            .get_mut(&key)
+            .ok_or(OwnerError::NotFound("chat session not found"))?;
+        session.message_count = message_count;
+        session.last_message_preview = format_chat_message_preview(&content);
+        session.last_message_at = session.last_message_at.max(now);
+        session.updated_at = now;
+        let updated_session = session.clone();
+
+        Ok((updated_session, owner_msg, turn))
+    }
+
+    async fn list_chat_turns_for_session(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<Vec<AgentChatTurnRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut turns = guard
+            .chat_turns
+            .get(&(org_id.clone(), session_id.clone()))
+            .cloned()
+            .unwrap_or_default();
+        turns.sort_by_key(|t| t.turn_seq);
+        Ok(turns)
+    }
+
+    async fn get_chat_turn(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+    ) -> Result<Option<AgentChatTurnRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .chat_turns
+            .get(&(org_id.clone(), session_id.clone()))
+            .and_then(|turns| turns.iter().find(|t| &t.id == turn_id))
+            .cloned())
+    }
+
+    async fn claim_next_queued_chat_turn(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<Option<AgentChatTurnRecord>, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), session_id.clone());
+        let Some(turns) = guard.chat_turns.get_mut(&key) else {
+            return Ok(None);
+        };
+        if turns.iter().any(|t| t.status == ChatTurnStatus::Running) {
+            return Ok(None);
+        }
+        let Some(next) = turns
+            .iter_mut()
+            .filter(|t| t.status == ChatTurnStatus::Queued)
+            .min_by_key(|t| t.turn_seq)
+        else {
+            return Ok(None);
+        };
+        next.status = ChatTurnStatus::Running;
+        next.started_at = Some(Utc::now());
+        Ok(Some(next.clone()))
+    }
+
+    async fn complete_chat_turn(
+        &self,
+        input: &CompleteChatTurnInput,
+    ) -> Result<
+        (
+            AgentChatSessionRecord,
+            AgentChatTurnRecord,
+            Option<AgentChatMessageRecord>,
+        ),
+        OwnerError,
+    > {
+        let mut guard = self.inner.write().await;
+        let key = (input.org_id.clone(), input.session_id.clone());
+        if !guard.chat_sessions.contains_key(&key) {
+            return Err(OwnerError::NotFound("chat session not found"));
+        }
+
+        let now = Utc::now();
+        let mut inserted_msg: Option<AgentChatMessageRecord> = None;
+        let mut preview_content: Option<String> = None;
+
+        if let Some(ref msg_in) = input.agent_message {
+            let content = validate_chat_message_content(&msg_in.content)
+                .map_err(|_| OwnerError::BadRequest("invalid chat message content"))?;
+            if guard
+                .chat_messages
+                .values()
+                .flatten()
+                .any(|m| m.id == msg_in.id)
+            {
+                return Err(OwnerError::Conflict("chat message already exists"));
+            }
+            let normalized_model = msg_in
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let messages = guard.chat_messages.entry(key.clone()).or_default();
+            let seq = messages.last().map(|m| m.seq + 1).unwrap_or(1);
+            let msg = AgentChatMessageRecord {
+                id: msg_in.id.clone(),
+                org_id: input.org_id.clone(),
+                session_id: input.session_id.clone(),
+                seq,
+                role: msg_in.role,
+                content: content.clone(),
+                model: normalized_model,
+                status: msg_in.status,
+                created_at: now,
+            };
+            messages.push(msg.clone());
+            inserted_msg = Some(msg);
+            preview_content = Some(content);
+        }
+
+        let message_count = guard
+            .chat_messages
+            .get(&key)
+            .map(|m| m.len() as u64)
+            .unwrap_or(0);
+
+        let turns = guard
+            .chat_turns
+            .get_mut(&key)
+            .ok_or(OwnerError::NotFound("chat turn not found"))?;
+        let turn = turns
+            .iter_mut()
+            .find(|t| t.id == input.turn_id)
+            .ok_or(OwnerError::NotFound("chat turn not found"))?;
+        turn.status = input.status;
+        if let Some(ref msg) = inserted_msg {
+            turn.agent_message_id = Some(msg.id.clone());
+        }
+        if let Some(ref cp) = input.checkpoint_ref {
+            turn.checkpoint_ref = Some(cp.clone());
+        }
+        turn.error_summary = input
+            .error_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        turn.completed_at = Some(now);
+        let updated_turn = turn.clone();
+
+        let session = guard
+            .chat_sessions
+            .get_mut(&key)
+            .ok_or(OwnerError::NotFound("chat session not found"))?;
+        session.message_count = message_count;
+        if let Some(ref preview) = preview_content {
+            session.last_message_preview = format_chat_message_preview(preview);
+            session.last_message_at = session.last_message_at.max(now);
+        }
+        if input.mark_needs_attention {
+            session.needs_attention = true;
+        }
+        session.updated_at = now;
+        let updated_session = session.clone();
+
+        Ok((updated_session, updated_turn, inserted_msg))
+    }
+
+    async fn cancel_queued_chat_turn(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+        reason: &str,
+    ) -> Result<Option<AgentChatTurnRecord>, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), session_id.clone());
+        let Some(turns) = guard.chat_turns.get_mut(&key) else {
+            return Ok(None);
+        };
+        let Some(turn) = turns.iter_mut().find(|t| &t.id == turn_id) else {
+            return Ok(None);
+        };
+        if turn.status != ChatTurnStatus::Queued {
+            return Ok(None);
+        }
+        let now = Utc::now();
+        turn.status = ChatTurnStatus::Interrupted;
+        turn.error_summary = Some(reason.trim().to_string()).filter(|s| !s.is_empty());
+        turn.completed_at = Some(now);
+        Ok(Some(turn.clone()))
+    }
+
+    async fn append_chat_event(
+        &self,
+        input: &AppendChatEventInput,
+    ) -> Result<AgentChatEventRecord, OwnerError> {
+        if !input.payload_json.is_object() {
+            return Err(OwnerError::BadRequest(
+                "chat event payload_json must be a JSON object",
+            ));
+        }
+        let mut guard = self.inner.write().await;
+        let key = (input.org_id.clone(), input.session_id.clone());
+        if !guard.chat_sessions.contains_key(&key) {
+            return Err(OwnerError::NotFound("chat session not found"));
+        }
+        if let Some(ref turn_id) = input.turn_id {
+            let exists = guard
+                .chat_turns
+                .get(&key)
+                .is_some_and(|turns| turns.iter().any(|t| &t.id == turn_id));
+            if !exists {
+                return Err(OwnerError::NotFound("chat turn not found"));
+            }
+        }
+        let now = Utc::now();
+        let events = guard.chat_events.entry(key.clone()).or_default();
+        let seq = events.last().map(|e| e.seq + 1).unwrap_or(1);
+        let record = AgentChatEventRecord {
+            org_id: input.org_id.clone(),
+            session_id: input.session_id.clone(),
+            seq,
+            turn_id: input.turn_id.clone(),
+            event_type: input.event_type.clone(),
+            payload_json: input.payload_json.clone(),
+            created_at: now,
+        };
+        events.push(record.clone());
+
+        if let Some(session) = guard.chat_sessions.get_mut(&key) {
+            session.latest_event_seq = session.latest_event_seq.max(seq);
+            if input.mark_needs_attention {
+                session.needs_attention = true;
+            }
+            session.updated_at = now;
+        }
+        Ok(record)
+    }
+
+    async fn list_chat_events_since(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        since_seq: i64,
+    ) -> Result<Vec<AgentChatEventRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut events: Vec<AgentChatEventRecord> = guard
+            .chat_events
+            .get(&(org_id.clone(), session_id.clone()))
+            .map(|list| list.iter().filter(|e| e.seq > since_seq).cloned().collect())
+            .unwrap_or_default();
+        events.sort_by_key(|e| e.seq);
+        Ok(events)
+    }
+
+    async fn get_chat_runtime_handle(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<Option<AgentChatRuntimeHandleRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .chat_runtime_handles
+            .get(&(org_id.clone(), session_id.clone()))
+            .cloned())
+    }
+
+    async fn upsert_chat_runtime_handle(
+        &self,
+        record: &AgentChatRuntimeHandleRecord,
+    ) -> Result<(), OwnerError> {
+        if !record.handle_json.is_object() {
+            return Err(OwnerError::BadRequest(
+                "chat runtime handle_json must be a JSON object",
+            ));
+        }
+        let mut guard = self.inner.write().await;
+        let key = (record.org_id.clone(), record.session_id.clone());
+        if !guard.chat_sessions.contains_key(&key) {
+            return Err(OwnerError::NotFound("chat session not found"));
+        }
+        guard.chat_runtime_handles.insert(key, record.clone());
+        Ok(())
+    }
+
+    async fn delete_chat_runtime_handle(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<bool, OwnerError> {
+        let mut guard = self.inner.write().await;
+        Ok(guard
+            .chat_runtime_handles
+            .remove(&(org_id.clone(), session_id.clone()))
+            .is_some())
+    }
+
+    async fn mark_chat_session_read(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        read_seq: Option<i64>,
+    ) -> Result<Option<AgentChatSessionRecord>, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), session_id.clone());
+        let latest_seq = guard
+            .chat_events
+            .get(&key)
+            .and_then(|ev| ev.last().map(|e| e.seq))
+            .unwrap_or(0);
+        let Some(session) = guard.chat_sessions.get_mut(&key) else {
+            return Ok(None);
+        };
+        let target = read_seq.unwrap_or(latest_seq).clamp(0, latest_seq);
+        if target > session.last_read_seq {
+            session.last_read_seq = target;
+        }
+        session.latest_event_seq = latest_seq;
+        if session.last_read_seq >= latest_seq {
+            session.needs_attention = false;
+        }
+        session.updated_at = Utc::now();
+        Ok(Some(session.clone()))
+    }
+
+    async fn set_chat_session_worktree_path(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        worktree_path: &str,
+    ) -> Result<(), OwnerError> {
+        let trimmed = worktree_path.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(OwnerError::BadRequest("invalid worktree_path"));
+        }
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), session_id.clone());
+        let Some(session) = guard.chat_sessions.get_mut(&key) else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        session.worktree_path = Some(trimmed.to_string());
+        session.updated_at = Utc::now();
+        Ok(())
     }
 }

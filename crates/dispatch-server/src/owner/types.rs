@@ -2,17 +2,20 @@
 
 use chrono::{DateTime, Utc};
 use dispatch_core::{
-    ActionType, AgentId, AgentStatus, BlockerState, ChatMessageId, ChatMessageRole,
-    ChatMessageStatus, ChatScopeKind, ChatSessionId, ChatSessionStatus, CredentialId,
-    DecisionCardId, ExecutionGuardrails, ExecutionId, ExecutionOutcome, GitCommitSha, HostId,
-    ObjectStoreBackend, OrgId, ProductId, ProductStatus, ProjectGuardrailStatus, ProjectGuardrails,
-    ProjectId, ProjectUsage, RuntimeKind, Sha256Digest, StopScope, TargetEnvironment, TeamId,
-    TerminalOutcome, TicketId, TicketKind, TicketStage,
+    ActionType, AgentId, AgentStatus, BlockerState, ChatAutonomyMode, ChatMessageId,
+    ChatMessageRole, ChatMessageStatus, ChatScopeKind, ChatSessionId, ChatSessionStatus,
+    ChatTurnId, ChatTurnMode, ChatTurnStatus, CredentialId, DecisionCardId, ExecutionGuardrails,
+    ExecutionId, ExecutionOutcome, GitCommitSha, HostId, ObjectStoreBackend, OrgId, ProductId,
+    ProductStatus, ProjectGuardrailStatus, ProjectGuardrails, ProjectId, ProjectUsage, RuntimeKind,
+    Sha256Digest, StopScope, TargetEnvironment, TeamId, TerminalOutcome, TicketId, TicketKind,
+    TicketStage,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use utoipa::{IntoParams, ToSchema};
 
 use crate::db::{BoardLayoutMode, PendingQuestionStatus, ProjectStatus, SavedViewFilters};
+use crate::runtime::HarnessProviderDescriptor;
 
 /// Optional organization scope query parameter accepted by owner workspace endpoints.
 #[derive(Debug, Default, Deserialize, IntoParams)]
@@ -302,6 +305,8 @@ pub struct OwnerAgentSummary {
     pub role: String,
     pub runtime: RuntimeKind,
     pub status: OwnerAgentStatus,
+    #[serde(default)]
+    pub chat_autonomy_mode: ChatAutonomyMode,
     pub presence: AgentPresenceState,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
@@ -904,6 +909,8 @@ pub struct OwnerAgentDetail {
     pub reports_to: Option<AgentId>,
     pub direct_report_ids: Vec<AgentId>,
     pub status: OwnerAgentStatus,
+    #[serde(default)]
+    pub chat_autonomy_mode: ChatAutonomyMode,
     pub presence: AgentPresenceState,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
@@ -965,6 +972,32 @@ pub struct UpdateAgentConfigRequest {
     /// Set `true` to clear the agent's configured profile metadata.
     #[serde(default)]
     pub clear_profile: bool,
+    /// Optional updated per-agent hire-time chat autonomy ceiling.
+    #[serde(default)]
+    pub chat_autonomy_mode: Option<ChatAutonomyMode>,
+}
+
+/// Request body for `POST /api/v1/agents`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateAgentRequest {
+    #[serde(default)]
+    pub org_id: Option<OrgId>,
+    pub team_id: TeamId,
+    pub name: String,
+    pub role: String,
+    pub runtime_kind: RuntimeKind,
+    #[serde(default)]
+    pub host_id: Option<HostId>,
+    #[serde(default)]
+    pub reports_to: Option<AgentId>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Per-agent hire-time chat autonomy ceiling (defaults to `approval_required`).
+    #[serde(default)]
+    pub chat_autonomy_mode: ChatAutonomyMode,
 }
 
 /// Request body for `POST /api/v1/agents/{agent_id}/tokens/rotate`.
@@ -1039,6 +1072,8 @@ pub struct CreateRosterRequest {
     pub target_team_id: Option<TeamId>,
     #[serde(default)]
     pub proposed_runtime: Option<RuntimeKind>,
+    #[serde(default)]
+    pub proposed_chat_autonomy_mode: Option<ChatAutonomyMode>,
     pub justification: String,
 }
 
@@ -1521,6 +1556,13 @@ pub struct AgentChatSessionSummary {
     pub agent_role: String,
     pub agent_runtime_kind: RuntimeKind,
     pub agent_status: OwnerAgentStatus,
+    #[serde(default)]
+    pub agent_chat_autonomy_mode: ChatAutonomyMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub autonomy_override: Option<ChatAutonomyMode>,
+    #[serde(default)]
+    pub effective_autonomy_mode: ChatAutonomyMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub agent_model: Option<String>,
@@ -1540,6 +1582,23 @@ pub struct AgentChatSessionSummary {
     pub title: String,
     pub pinned: bool,
     pub status: ChatSessionStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub snoozed_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_read_seq: i64,
+    #[serde(default)]
+    pub latest_event_seq: i64,
+    #[serde(default)]
+    pub needs_attention: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub repository: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub worktree_active: bool,
     pub message_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
@@ -1594,6 +1653,15 @@ pub struct CreateChatSessionRequest {
     /// Pin this session to the top of its scope list (default `false`).
     #[serde(default)]
     pub pinned: Option<bool>,
+    /// Optional opt-in `<owner>/<repo>` binding to provision an isolated worktree & checkpoints.
+    #[serde(default)]
+    pub repository: Option<String>,
+    /// Optional Git base ref for the opt-in worktree (defaults to `main`/`HEAD` when omitted).
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    /// Optional monotonic step-down autonomy override (must not exceed the agent's hired mode).
+    #[serde(default)]
+    pub autonomy_override: Option<ChatAutonomyMode>,
 }
 
 /// Session metadata paired with its ordered message transcript returned by
@@ -1614,6 +1682,21 @@ pub struct UpdateChatSessionRequest {
     pub pinned: Option<bool>,
     #[serde(default)]
     pub status: Option<ChatSessionStatus>,
+    /// Optional snooze-until timestamp.
+    #[serde(default)]
+    pub snoozed_until: Option<DateTime<Utc>>,
+    /// Set `true` to clear an existing `snoozed_until` timestamp.
+    #[serde(default)]
+    pub clear_snoozed_until: bool,
+    /// Optional attention flag update.
+    #[serde(default)]
+    pub needs_attention: Option<bool>,
+    /// Optional monotonic step-down autonomy override (never escalates above agent mode).
+    #[serde(default)]
+    pub autonomy_override: Option<ChatAutonomyMode>,
+    /// Set `true` to clear a session-level `autonomy_override`.
+    #[serde(default)]
+    pub clear_autonomy_override: bool,
 }
 
 /// Request body for `POST /api/v1/chat/sessions/{session_id}/messages`.
@@ -1630,4 +1713,194 @@ pub struct PostChatMessageResponse {
     pub owner_message: AgentChatMessageItem,
     pub agent_message: AgentChatMessageItem,
     pub assistant_status: WorkspaceAiChatStatus,
+}
+
+// ---------------------------------------------------------------------------
+// Live Harness-Backed Chat Turn Runtime (`/api/v1/chat/*`)
+// ---------------------------------------------------------------------------
+
+/// Response returned by `GET /api/v1/chat/providers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ChatProvidersResponse {
+    pub providers: Vec<HarnessProviderDescriptor>,
+}
+
+/// Single durable chat turn returned by `/api/v1/chat/sessions/{session_id}/turns*`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentChatTurnItem {
+    pub id: ChatTurnId,
+    pub session_id: ChatSessionId,
+    pub turn_seq: i64,
+    pub mode: ChatTurnMode,
+    pub status: ChatTurnStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub owner_message_id: Option<ChatMessageId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub agent_message_id: Option<ChatMessageId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub checkpoint_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub error_summary: Option<String>,
+    pub created_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// Response returned by `GET /api/v1/chat/sessions/{session_id}/turns`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ChatTurnListResponse {
+    pub session_id: ChatSessionId,
+    pub turns: Vec<AgentChatTurnItem>,
+}
+
+/// Request body for `POST /api/v1/chat/sessions/{session_id}/turns`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateChatTurnRequest {
+    pub content: String,
+    #[serde(default)]
+    pub mode: ChatTurnMode,
+}
+
+/// Response returned by `POST /api/v1/chat/sessions/{session_id}/turns` (`202 Accepted`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CreateChatTurnResponse {
+    pub session: AgentChatSessionSummary,
+    pub turn: AgentChatTurnItem,
+    pub owner_message: AgentChatMessageItem,
+}
+
+/// Optional request body for `POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/interrupt`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InterruptChatTurnRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Response returned by `POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/interrupt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct InterruptChatTurnResponse {
+    pub turn: AgentChatTurnItem,
+    pub interrupt_requested: bool,
+}
+
+/// Request body for `POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/steer`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SteerChatTurnRequest {
+    pub content: String,
+}
+
+/// Response returned by `POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/steer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SteerChatTurnResponse {
+    pub session: AgentChatSessionSummary,
+    pub target_turn_id: ChatTurnId,
+    pub steer_turn: AgentChatTurnItem,
+    pub owner_message: AgentChatMessageItem,
+    pub delivered: bool,
+}
+
+/// Query parameters for event catch-up, SSE stream, and WebSocket stream endpoints.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct ChatEventsQuery {
+    #[param(value_type = Option<String>)]
+    pub org_id: Option<String>,
+    /// Return only events with strictly greater sequence (`seq > since_seq`, default `0`).
+    #[param(minimum = 0)]
+    pub since_seq: Option<i64>,
+}
+
+/// Single ordered event persisted in `agent_chat_events` and streamed over SSE / WebSocket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentChatEventItem {
+    pub org_id: OrgId,
+    pub session_id: ChatSessionId,
+    pub seq: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub turn_id: Option<ChatTurnId>,
+    pub event_type: String,
+    pub payload: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Response returned by `GET /api/v1/chat/sessions/{session_id}/events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ChatEventsListResponse {
+    pub session_id: ChatSessionId,
+    pub events: Vec<AgentChatEventItem>,
+    pub latest_seq: i64,
+}
+
+/// Request body for `POST /api/v1/chat/sessions/{session_id}/read`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MarkChatSessionReadRequest {
+    /// Optional explicit sequence cursor; defaults to the session's latest event sequence.
+    #[serde(default)]
+    #[schema(minimum = 0)]
+    pub read_seq: Option<i64>,
+}
+
+/// Response returned by `POST /api/v1/chat/sessions/{session_id}/read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MarkChatSessionReadResponse {
+    pub session: AgentChatSessionSummary,
+}
+
+/// Bounded, secret-redacted unified diff for a turn checkpoint returned by
+/// `GET /api/v1/chat/sessions/{session_id}/turns/{turn_id}/diff`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ChatTurnDiffResponse {
+    pub session_id: ChatSessionId,
+    pub turn_id: ChatTurnId,
+    pub checkpoint_ref: String,
+    pub base_ref: String,
+    pub stat: String,
+    pub unified_diff: String,
+    pub truncated: bool,
+    pub redaction_applied: bool,
+}
+
+/// Response returned by `POST /api/v1/chat/sessions/{session_id}/checkpoints/{turn_id}/rollback`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RollbackChatCheckpointResponse {
+    pub session: AgentChatSessionSummary,
+    pub turn_id: ChatTurnId,
+    pub checkpoint_ref: String,
+    pub restored_commit_sha: String,
+    pub audit_event_seq: i64,
+}
+
+/// Org-level chat thread status / attention / unread update emitted over `GET /api/v1/chat/stream`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OrgChatStreamEvent {
+    pub org_id: OrgId,
+    pub session_id: ChatSessionId,
+    pub kind: String,
+    pub needs_attention: bool,
+    pub last_read_seq: i64,
+    pub latest_event_seq: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub snoozed_until: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub turn_id: Option<ChatTurnId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub turn_status: Option<ChatTurnStatus>,
+    pub timestamp: DateTime<Utc>,
 }

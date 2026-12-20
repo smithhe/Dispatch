@@ -1222,6 +1222,133 @@ function createMockClient() {
         };
       },
     ),
+    createAgent: vi.fn<DispatchApiClient["createAgent"]>(async (body) => ({
+      id: "agent_created",
+      org_id: body.org_id ?? "org_acme",
+      team_id: body.team_id,
+      team_name: "Core Engineering",
+      name: body.name,
+      role: body.role,
+      runtime: body.runtime_kind,
+      host_id: body.host_id ?? undefined,
+      reports_to: body.reports_to ?? undefined,
+      direct_report_ids: [],
+      status: "active",
+      chat_autonomy_mode: body.chat_autonomy_mode ?? "approval_required",
+      presence: "idle",
+      model: body.model ?? undefined,
+      profile: body.profile ?? undefined,
+      credential_grants: [],
+      execution_permissions: [],
+      tokens: [],
+    })),
+    listChatProviders: vi.fn<DispatchApiClient["listChatProviders"]>(
+      async () => ({ providers: [] }),
+    ),
+    createChatTurn: vi.fn<DispatchApiClient["createChatTurn"]>(
+      async (sessionId, body) => ({
+        session: chatSessionsState[0]!,
+        turn: {
+          id: "turn_1",
+          session_id: sessionId,
+          turn_seq: 1,
+          mode: body.mode ?? "send",
+          status: "queued",
+          owner_message_id: "cmsg_1",
+          created_at: new Date().toISOString(),
+        },
+        owner_message: {
+          id: "cmsg_1",
+          session_id: sessionId,
+          seq: 1,
+          role: "owner",
+          content: body.content,
+          status: "completed",
+          created_at: new Date().toISOString(),
+        },
+      }),
+    ),
+    listChatTurns: vi.fn<DispatchApiClient["listChatTurns"]>(
+      async (sessionId) => ({ session_id: sessionId, turns: [] }),
+    ),
+    interruptChatTurn: vi.fn<DispatchApiClient["interruptChatTurn"]>(
+      async (sessionId, turnId) => ({
+        turn: {
+          id: turnId,
+          session_id: sessionId,
+          turn_seq: 1,
+          mode: "send",
+          status: "interrupted",
+          created_at: new Date().toISOString(),
+        },
+        interrupt_requested: true,
+      }),
+    ),
+    steerChatTurn: vi.fn<DispatchApiClient["steerChatTurn"]>(
+      async (sessionId, turnId, body) => ({
+        session: chatSessionsState[0]!,
+        target_turn_id: turnId,
+        steer_turn: {
+          id: "turn_steer_1",
+          session_id: sessionId,
+          turn_seq: 2,
+          mode: "steer",
+          status: "completed",
+          owner_message_id: "cmsg_steer_1",
+          created_at: new Date().toISOString(),
+        },
+        owner_message: {
+          id: "cmsg_steer_1",
+          session_id: sessionId,
+          seq: 2,
+          role: "owner",
+          content: body.content,
+          status: "completed",
+          created_at: new Date().toISOString(),
+        },
+        delivered: true,
+      }),
+    ),
+    listChatEvents: vi.fn<DispatchApiClient["listChatEvents"]>(
+      async (sessionId) => ({
+        session_id: sessionId,
+        events: [],
+        latest_seq: 0,
+      }),
+    ),
+    markChatSessionRead: vi.fn<DispatchApiClient["markChatSessionRead"]>(
+      async () => ({ session: chatSessionsState[0]! }),
+    ),
+    getChatTurnDiff: vi.fn<DispatchApiClient["getChatTurnDiff"]>(
+      async (sessionId, turnId) => ({
+        session_id: sessionId,
+        turn_id: turnId,
+        checkpoint_ref: `refs/dispatch/checkpoints/${sessionId}/1`,
+        base_ref: "HEAD",
+        stat: "",
+        unified_diff: "",
+        truncated: false,
+        redaction_applied: false,
+      }),
+    ),
+    rollbackChatCheckpoint: vi.fn<DispatchApiClient["rollbackChatCheckpoint"]>(
+      async (sessionId, turnId) => ({
+        session: chatSessionsState[0]!,
+        turn_id: turnId,
+        checkpoint_ref: `refs/dispatch/checkpoints/${sessionId}/1`,
+        restored_commit_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        audit_event_seq: 1,
+      }),
+    ),
+    chatSessionStreamUrl: vi.fn<DispatchApiClient["chatSessionStreamUrl"]>(
+      (sessionId) => `/api/v1/chat/sessions/${sessionId}/stream`,
+    ),
+    chatSessionWsUrl: vi.fn<DispatchApiClient["chatSessionWsUrl"]>(
+      (sessionId) => `/api/v1/chat/sessions/${sessionId}/ws`,
+    ),
+    orgChatStreamUrl: vi.fn<DispatchApiClient["orgChatStreamUrl"]>(
+      () => "/api/v1/chat/stream",
+    ),
   };
 
   return { client, transitionTicketStage, stopTicket, createTicket };

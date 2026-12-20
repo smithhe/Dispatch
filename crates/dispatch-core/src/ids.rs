@@ -192,6 +192,11 @@ define_id!(
     ChatMessageId,
     "chat message ID"
 );
+define_id!(
+    /// Strongly typed interactive agent chat turn identifier.
+    ChatTurnId,
+    "chat turn ID"
+);
 
 /// Canonical 64-character lowercase hexadecimal SHA-256 digest (used for exact-plan approvals).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, ToSchema)]

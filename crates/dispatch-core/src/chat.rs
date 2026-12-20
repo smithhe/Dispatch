@@ -5,13 +5,18 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use utoipa::ToSchema;
 
+use crate::domain::ActionType;
 use crate::ids::{ProductId, ProjectId, TicketId};
+use crate::policy::{ProductPolicy, RepoIdentifier};
 
 /// Maximum length in characters for an interactive agent chat session title.
 pub const MAX_CHAT_SESSION_TITLE_LEN: usize = 160;
 
 /// Maximum length in UTF-8 bytes (and therefore characters) for a single chat message body.
 pub const MAX_CHAT_MESSAGE_CONTENT_LEN: usize = 8192;
+
+/// Maximum length in characters for a chat session Git base ref.
+pub const MAX_CHAT_BASE_REF_LEN: usize = 200;
 
 /// Validation errors returned when constructing or mutating interactive agent chat entities.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -28,8 +33,25 @@ pub enum ChatError {
     InvalidMessageRole(String),
     #[error("unknown chat message status `{0}`")]
     InvalidMessageStatus(String),
+    #[error("unknown chat autonomy mode `{0}`")]
+    InvalidAutonomyMode(String),
+    #[error("unknown chat turn mode `{0}`")]
+    InvalidTurnMode(String),
+    #[error("unknown chat turn status `{0}`")]
+    InvalidTurnStatus(String),
+    #[error("unknown chat turn event kind `{0}`")]
+    InvalidTurnEventKind(String),
+    #[error(
+        "chat session autonomy override `{requested_mode}` cannot exceed agent autonomy mode `{agent_mode}`"
+    )]
+    AutonomyEscalation {
+        agent_mode: ChatAutonomyMode,
+        requested_mode: ChatAutonomyMode,
+    },
     #[error("{field} contains disallowed control characters")]
     InvalidCharacters { field: &'static str },
+    #[error("invalid chat base ref `{0}`")]
+    InvalidBaseRef(String),
     #[error("{0}")]
     InvalidScopeBinding(&'static str),
 }
@@ -240,6 +262,421 @@ impl FromStr for ChatMessageStatus {
             other => Err(ChatError::InvalidMessageStatus(other.to_string())),
         }
     }
+}
+
+/// Per-agent hire-time chat autonomy mode with monotonic attenuation semantics:
+/// `PlanReadOnly < ApprovalRequired < AutoEdit`.
+///
+/// Effective chat session autonomy is strictly capped by `agent.chat_autonomy_mode` AND any
+/// attached [`ProductPolicy`]. An individual chat session may optionally step down via
+/// `autonomy_override`, but can never escalate above the hired agent's mode or product policy.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatAutonomyMode {
+    PlanReadOnly,
+    #[default]
+    ApprovalRequired,
+    AutoEdit,
+}
+
+impl ChatAutonomyMode {
+    pub const ALL: [Self; 3] = [Self::PlanReadOnly, Self::ApprovalRequired, Self::AutoEdit];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PlanReadOnly => "plan_read_only",
+            Self::ApprovalRequired => "approval_required",
+            Self::AutoEdit => "auto_edit",
+        }
+    }
+
+    /// Monotonic privilege rank (`0` = read-only, `1` = approval-required, `2` = auto-edit).
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::PlanReadOnly => 0,
+            Self::ApprovalRequired => 1,
+            Self::AutoEdit => 2,
+        }
+    }
+
+    /// Returns `true` when `override_mode` is equal to or stricter than `self`.
+    pub const fn allows_step_down_to(self, override_mode: Self) -> bool {
+        override_mode.rank() <= self.rank()
+    }
+
+    /// Returns the stricter (lower-privilege) of two autonomy modes.
+    pub const fn cap(self, ceiling: Self) -> Self {
+        if self.rank() <= ceiling.rank() {
+            self
+        } else {
+            ceiling
+        }
+    }
+}
+
+impl fmt::Display for ChatAutonomyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ChatAutonomyMode {
+    type Err = ChatError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "plan_read_only" => Ok(Self::PlanReadOnly),
+            "approval_required" => Ok(Self::ApprovalRequired),
+            "auto_edit" => Ok(Self::AutoEdit),
+            other => Err(ChatError::InvalidAutonomyMode(other.to_string())),
+        }
+    }
+}
+
+/// Evaluated effective autonomy for a chat session after applying monotonic attenuation across
+/// the hired agent mode, optional session `autonomy_override`, and attached [`ProductPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct EffectiveChatAutonomy {
+    pub agent_mode: ChatAutonomyMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub session_override: Option<ChatAutonomyMode>,
+    pub effective_mode: ChatAutonomyMode,
+    pub capped_by_policy: bool,
+    pub can_auto_merge: bool,
+}
+
+/// Validates that an optional session-level `autonomy_override` strictly steps down (or matches)
+/// the hired agent's `agent_mode` and never escalates privileges.
+pub fn validate_session_autonomy_override(
+    agent_mode: ChatAutonomyMode,
+    requested_override: ChatAutonomyMode,
+) -> Result<ChatAutonomyMode, ChatError> {
+    if !agent_mode.allows_step_down_to(requested_override) {
+        return Err(ChatError::AutonomyEscalation {
+            agent_mode,
+            requested_mode: requested_override,
+        });
+    }
+    Ok(requested_override)
+}
+
+/// Computes effective chat session autonomy by monotonically capping `agent_mode` with any
+/// `session_override` and attached [`ProductPolicy`] (`allowed_repositories`, `allowed_actions`,
+/// and `auto_merge_repositories`).
+pub fn compute_effective_chat_autonomy(
+    agent_mode: ChatAutonomyMode,
+    session_override: Option<ChatAutonomyMode>,
+    product_policy: Option<&ProductPolicy>,
+    auto_merge_repositories: &[String],
+    repository: Option<&RepoIdentifier>,
+) -> EffectiveChatAutonomy {
+    let base_mode = match session_override {
+        Some(ov) => agent_mode.cap(ov),
+        None => agent_mode,
+    };
+
+    let mut effective_mode = base_mode;
+    let mut capped_by_policy = false;
+    let mut can_auto_merge = false;
+
+    if let Some(policy) = product_policy {
+        if let Some(repo) = repository {
+            if !policy.scope.repositories().contains(repo) {
+                effective_mode = ChatAutonomyMode::PlanReadOnly;
+            } else {
+                can_auto_merge = policy
+                    .scope
+                    .actions()
+                    .contains(&ActionType::MergePullRequest)
+                    && auto_merge_repositories
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(repo.as_str()));
+            }
+        }
+
+        let actions = policy.scope.actions();
+        let policy_ceiling = if actions.contains(&ActionType::PushCode)
+            || actions.contains(&ActionType::CreateBranch)
+        {
+            ChatAutonomyMode::AutoEdit
+        } else if actions.iter().any(|a| a.is_mutating()) {
+            ChatAutonomyMode::ApprovalRequired
+        } else {
+            ChatAutonomyMode::PlanReadOnly
+        };
+
+        let next = effective_mode.cap(policy_ceiling);
+        if next != base_mode {
+            capped_by_policy = true;
+        }
+        effective_mode = next;
+    }
+
+    EffectiveChatAutonomy {
+        agent_mode,
+        session_override,
+        effective_mode,
+        capped_by_policy,
+        can_auto_merge,
+    }
+}
+
+/// Submission mode for a durable interactive chat turn.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatTurnMode {
+    #[default]
+    Send,
+    Steer,
+}
+
+impl ChatTurnMode {
+    pub const ALL: [Self; 2] = [Self::Send, Self::Steer];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Send => "send",
+            Self::Steer => "steer",
+        }
+    }
+}
+
+impl fmt::Display for ChatTurnMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ChatTurnMode {
+    type Err = ChatError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "send" => Ok(Self::Send),
+            "steer" => Ok(Self::Steer),
+            other => Err(ChatError::InvalidTurnMode(other.to_string())),
+        }
+    }
+}
+
+/// Durable execution lifecycle status of a chat turn in `agent_chat_turns`.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatTurnStatus {
+    #[default]
+    Queued,
+    Running,
+    Completed,
+    Interrupted,
+    Failed,
+    Unavailable,
+}
+
+impl ChatTurnStatus {
+    pub const ALL: [Self; 6] = [
+        Self::Queued,
+        Self::Running,
+        Self::Completed,
+        Self::Interrupted,
+        Self::Failed,
+        Self::Unavailable,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Interrupted => "interrupted",
+            Self::Failed => "failed",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        !self.is_active()
+    }
+}
+
+impl fmt::Display for ChatTurnStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ChatTurnStatus {
+    type Err = ChatError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "completed" => Ok(Self::Completed),
+            "interrupted" => Ok(Self::Interrupted),
+            "failed" => Ok(Self::Failed),
+            "unavailable" => Ok(Self::Unavailable),
+            other => Err(ChatError::InvalidTurnStatus(other.to_string())),
+        }
+    }
+}
+
+/// Normalized event kinds emitted by live chat harness providers and persisted in
+/// `agent_chat_events`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatTurnEventKind {
+    TurnStarted,
+    DeltaText,
+    ToolCallStarted,
+    ToolCallCompleted,
+    ApprovalRequested,
+    ApprovalResolved,
+    CheckpointCreated,
+    TurnCompleted,
+    TurnInterrupted,
+    TurnFailed,
+}
+
+impl ChatTurnEventKind {
+    pub const ALL: [Self; 10] = [
+        Self::TurnStarted,
+        Self::DeltaText,
+        Self::ToolCallStarted,
+        Self::ToolCallCompleted,
+        Self::ApprovalRequested,
+        Self::ApprovalResolved,
+        Self::CheckpointCreated,
+        Self::TurnCompleted,
+        Self::TurnInterrupted,
+        Self::TurnFailed,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TurnStarted => "turn_started",
+            Self::DeltaText => "delta_text",
+            Self::ToolCallStarted => "tool_call_started",
+            Self::ToolCallCompleted => "tool_call_completed",
+            Self::ApprovalRequested => "approval_requested",
+            Self::ApprovalResolved => "approval_resolved",
+            Self::CheckpointCreated => "checkpoint_created",
+            Self::TurnCompleted => "turn_completed",
+            Self::TurnInterrupted => "turn_interrupted",
+            Self::TurnFailed => "turn_failed",
+        }
+    }
+}
+
+impl fmt::Display for ChatTurnEventKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ChatTurnEventKind {
+    type Err = ChatError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "turn_started" => Ok(Self::TurnStarted),
+            "delta_text" => Ok(Self::DeltaText),
+            "tool_call_started" => Ok(Self::ToolCallStarted),
+            "tool_call_completed" => Ok(Self::ToolCallCompleted),
+            "approval_requested" => Ok(Self::ApprovalRequested),
+            "approval_resolved" => Ok(Self::ApprovalResolved),
+            "checkpoint_created" => Ok(Self::CheckpointCreated),
+            "turn_completed" => Ok(Self::TurnCompleted),
+            "turn_interrupted" => Ok(Self::TurnInterrupted),
+            "turn_failed" => Ok(Self::TurnFailed),
+            other => Err(ChatError::InvalidTurnEventKind(other.to_string())),
+        }
+    }
+}
+
+/// Validates a Git base ref name attached to an opt-in repo-bound chat session.
+///
+/// Rejects NUL/control characters, whitespace, flag-like leading `-`, path traversal (`..`),
+/// leading/trailing `/`, and `.lock` suffixes so the ref is safe to pass to Git CLI commands.
+pub fn validate_chat_base_ref(raw: &str) -> Result<String, ChatError> {
+    if raw.contains('\0') {
+        return Err(ChatError::InvalidCharacters {
+            field: "chat base_ref",
+        });
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ChatError::EmptyField {
+            field: "chat base_ref",
+        });
+    }
+    if trimmed.len() > MAX_CHAT_BASE_REF_LEN {
+        return Err(ChatError::TooLong {
+            field: "chat base_ref",
+            max: MAX_CHAT_BASE_REF_LEN,
+        });
+    }
+    let valid = !trimmed.starts_with('-')
+        && !trimmed.starts_with('/')
+        && !trimmed.starts_with('.')
+        && !trimmed.ends_with('/')
+        && !trimmed.ends_with('.')
+        && !trimmed.ends_with(".lock")
+        && !trimmed.contains("..")
+        && !trimmed.contains("//")
+        && !trimmed.contains("@{")
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
+    if !valid {
+        return Err(ChatError::InvalidBaseRef(trimmed.to_string()));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Validates and trims a chat session title (1..=[`MAX_CHAT_SESSION_TITLE_LEN`] characters).
@@ -514,5 +951,124 @@ mod tests {
         let long_title = default_chat_session_title(&"A".repeat(200), Some(&"P".repeat(200)));
         assert!(long_title.chars().count() <= MAX_CHAT_SESSION_TITLE_LEN);
         assert!(validate_chat_session_title(&long_title).is_ok());
+    }
+
+    #[test]
+    fn autonomy_mode_monotonic_attenuation_and_turn_enums() {
+        for mode in ChatAutonomyMode::ALL {
+            assert_eq!(ChatAutonomyMode::from_str(mode.as_str()).unwrap(), mode);
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(
+                serde_json::from_str::<ChatAutonomyMode>(&json).unwrap(),
+                mode
+            );
+        }
+        assert_eq!(
+            ChatAutonomyMode::default(),
+            ChatAutonomyMode::ApprovalRequired
+        );
+        assert!(ChatAutonomyMode::AutoEdit.allows_step_down_to(ChatAutonomyMode::PlanReadOnly));
+        assert!(
+            ChatAutonomyMode::ApprovalRequired.allows_step_down_to(ChatAutonomyMode::PlanReadOnly)
+        );
+        assert!(
+            !ChatAutonomyMode::PlanReadOnly.allows_step_down_to(ChatAutonomyMode::ApprovalRequired)
+        );
+        assert!(
+            !ChatAutonomyMode::ApprovalRequired.allows_step_down_to(ChatAutonomyMode::AutoEdit)
+        );
+
+        assert!(
+            validate_session_autonomy_override(
+                ChatAutonomyMode::PlanReadOnly,
+                ChatAutonomyMode::AutoEdit
+            )
+            .is_err()
+        );
+        assert_eq!(
+            validate_session_autonomy_override(
+                ChatAutonomyMode::AutoEdit,
+                ChatAutonomyMode::ApprovalRequired
+            )
+            .unwrap(),
+            ChatAutonomyMode::ApprovalRequired
+        );
+
+        let org_id = crate::OrgId::new("org_test").unwrap();
+        let product_id = ProductId::new("prod_test").unwrap();
+        let repo = RepoIdentifier::parse("acme/app").unwrap();
+        let other_repo = RepoIdentifier::parse("acme/other").unwrap();
+        let read_only_policy = ProductPolicy::new(
+            org_id.clone(),
+            product_id.clone(),
+            crate::PolicyScope::new([repo.clone()], [], [ActionType::ReadRepo]).unwrap(),
+        );
+        let eff_ro = compute_effective_chat_autonomy(
+            ChatAutonomyMode::AutoEdit,
+            None,
+            Some(&read_only_policy),
+            &[],
+            Some(&repo),
+        );
+        assert_eq!(eff_ro.effective_mode, ChatAutonomyMode::PlanReadOnly);
+        assert!(eff_ro.capped_by_policy);
+
+        let edit_policy = ProductPolicy::new(
+            org_id,
+            product_id,
+            crate::PolicyScope::new(
+                [repo.clone()],
+                [],
+                [
+                    ActionType::ReadRepo,
+                    ActionType::PushCode,
+                    ActionType::MergePullRequest,
+                ],
+            )
+            .unwrap(),
+        );
+        let eff_allowed = compute_effective_chat_autonomy(
+            ChatAutonomyMode::AutoEdit,
+            None,
+            Some(&edit_policy),
+            &["acme/app".to_string()],
+            Some(&repo),
+        );
+        assert_eq!(eff_allowed.effective_mode, ChatAutonomyMode::AutoEdit);
+        assert!(!eff_allowed.capped_by_policy);
+        assert!(eff_allowed.can_auto_merge);
+
+        let eff_disallowed_repo = compute_effective_chat_autonomy(
+            ChatAutonomyMode::AutoEdit,
+            None,
+            Some(&edit_policy),
+            &["acme/app".to_string()],
+            Some(&other_repo),
+        );
+        assert_eq!(
+            eff_disallowed_repo.effective_mode,
+            ChatAutonomyMode::PlanReadOnly
+        );
+        assert!(eff_disallowed_repo.capped_by_policy);
+        assert!(!eff_disallowed_repo.can_auto_merge);
+
+        for mode in ChatTurnMode::ALL {
+            assert_eq!(ChatTurnMode::from_str(mode.as_str()).unwrap(), mode);
+        }
+        for status in ChatTurnStatus::ALL {
+            assert_eq!(ChatTurnStatus::from_str(status.as_str()).unwrap(), status);
+        }
+        for kind in ChatTurnEventKind::ALL {
+            assert_eq!(ChatTurnEventKind::from_str(kind.as_str()).unwrap(), kind);
+        }
+
+        assert_eq!(validate_chat_base_ref("main").unwrap(), "main");
+        assert_eq!(
+            validate_chat_base_ref("release/v1.2").unwrap(),
+            "release/v1.2"
+        );
+        assert!(validate_chat_base_ref("../escape").is_err());
+        assert!(validate_chat_base_ref("--upload-pack=sh").is_err());
+        assert!(validate_chat_base_ref("refs/heads/foo.lock").is_err());
     }
 }

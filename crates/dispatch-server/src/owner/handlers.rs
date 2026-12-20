@@ -1,37 +1,53 @@
 //! Axum HTTP handlers for authenticated owner workspace endpoints (`/api/v1/dashboard`,
 //! `/api/v1/tickets`, `/api/v1/search`, `/api/v1/saved-views`).
 
+use std::convert::Infallible;
+use std::time::Duration;
+
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, PRAGMA};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use dispatch_core::{
-    AgentId, ChatSessionId, DecisionCardId, ProductId, ProjectId, TeamId, TicketId,
+    AgentId, ChatSessionId, ChatTurnId, DecisionCardId, OrgId, ProductId, ProjectId, TeamId,
+    TicketId,
 };
+use futures_util::stream;
 use serde::Serialize;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc;
 
 use crate::AppState;
 use crate::auth::{ErrorResponse, OwnerPrincipal};
 
 use super::OwnerError;
+use super::chat_engine::{format_chat_event, org_event_from_session};
 use super::types::{
     AgentChatSessionDetailResponse, AgentChatSessionSummary, AgentsTeamsResponse,
-    ChatSessionListQuery, ChatSessionListResponse, CreateChatSessionRequest, CreateProductRequest,
+    ChatEventsListResponse, ChatEventsQuery, ChatProvidersResponse, ChatSessionListQuery,
+    ChatSessionListResponse, ChatTurnDiffResponse, ChatTurnListResponse, CreateAgentRequest,
+    CreateChatSessionRequest, CreateChatTurnRequest, CreateChatTurnResponse, CreateProductRequest,
     CreateProjectRequest, CreateRosterRequest, CreateRosterRequestResponse, CreateRoutineRequest,
     CreateSavedViewRequest, CreateTicketRequest, DashboardResponse, DeleteSavedViewResponse,
-    InboxListQuery, InboxListResponse, OrgScopeQuery, OwnerAgentDetail, OwnerProductDetail,
-    OwnerProjectDetail, OwnerRoutineItem, OwnerSettingsResponse, OwnerTicketDetailResponse,
-    OwnerTicketSummary, PostChatMessageRequest, PostChatMessageResponse, ProductListResponse,
-    ProjectListQuery, ProjectListResponse, ResolveInboxCardRequest, ResolveInboxCardResponse,
-    ResumeProjectResponse, ResumeTicketResponse, RotateAgentTokenRequest, RotateAgentTokenResponse,
-    RoutineListResponse, SavedViewItem, SavedViewListResponse, StopProjectRequest,
-    StopProjectResponse, StopTicketRequest, StopTicketResponse, TeamLinearMappingsItem,
-    TicketListQuery, TicketListResponse, TransitionTicketStageRequest, UpdateAgentConfigRequest,
-    UpdateChatSessionRequest, UpdateLinearMappingsRequest, UpdateProductPolicyRequest,
-    UpdateProductRequest, UpdateRoutineRequest, UpdateTicketRequest, WorkspaceAiChatRequest,
-    WorkspaceAiChatResponse, WorkspaceSearchQuery, WorkspaceSearchResponse,
+    InboxListQuery, InboxListResponse, InterruptChatTurnRequest, InterruptChatTurnResponse,
+    MarkChatSessionReadRequest, MarkChatSessionReadResponse, OrgScopeQuery, OwnerAgentDetail,
+    OwnerProductDetail, OwnerProjectDetail, OwnerRoutineItem, OwnerSettingsResponse,
+    OwnerTicketDetailResponse, OwnerTicketSummary, PostChatMessageRequest, PostChatMessageResponse,
+    ProductListResponse, ProjectListQuery, ProjectListResponse, ResolveInboxCardRequest,
+    ResolveInboxCardResponse, ResumeProjectResponse, ResumeTicketResponse,
+    RollbackChatCheckpointResponse, RotateAgentTokenRequest, RotateAgentTokenResponse,
+    RoutineListResponse, SavedViewItem, SavedViewListResponse, SteerChatTurnRequest,
+    SteerChatTurnResponse, StopProjectRequest, StopProjectResponse, StopTicketRequest,
+    StopTicketResponse, TeamLinearMappingsItem, TicketListQuery, TicketListResponse,
+    TransitionTicketStageRequest, UpdateAgentConfigRequest, UpdateChatSessionRequest,
+    UpdateLinearMappingsRequest, UpdateProductPolicyRequest, UpdateProductRequest,
+    UpdateRoutineRequest, UpdateTicketRequest, WorkspaceAiChatRequest, WorkspaceAiChatResponse,
+    WorkspaceSearchQuery, WorkspaceSearchResponse,
 };
 
 fn parse_ticket_id(path: Result<Path<String>, PathRejection>) -> Result<TicketId, OwnerError> {
@@ -83,6 +99,47 @@ fn parse_chat_session_id(
     let Path(raw) =
         path.map_err(|_| OwnerError::BadRequest("invalid session_id path parameter"))?;
     ChatSessionId::new(raw).map_err(|_| OwnerError::BadRequest("invalid session_id format"))
+}
+
+fn parse_chat_session_and_turn_id(
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> Result<(ChatSessionId, ChatTurnId), OwnerError> {
+    let Path((raw_session, raw_turn)) =
+        path.map_err(|_| OwnerError::BadRequest("invalid session_id or turn_id path parameter"))?;
+    let session_id = ChatSessionId::new(raw_session)
+        .map_err(|_| OwnerError::BadRequest("invalid session_id format"))?;
+    let turn_id =
+        ChatTurnId::new(raw_turn).map_err(|_| OwnerError::BadRequest("invalid turn_id format"))?;
+    Ok((session_id, turn_id))
+}
+
+fn parse_optional_json_bytes<T: Default + serde::de::DeserializeOwned>(
+    body: &Bytes,
+) -> Result<T, OwnerError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body).map_err(|_| OwnerError::BadRequest("invalid JSON request body"))
+}
+
+fn no_store_sse(
+    sse: Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>> + Send + 'static>,
+) -> Response {
+    let mut response = sse
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keepalive"),
+        )
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    response
 }
 
 fn parse_query<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, OwnerError> {
@@ -574,6 +631,17 @@ pub async fn resolve_inbox_card(
         .owner
         .resolve_inbox_card(&owner, query.org_id.as_deref(), &card_id, body)
         .await?;
+    if let Ok(Some(resolved_record)) = state
+        .owner
+        .backend()
+        .get_decision_card_record(&response.card.org_id, &card_id)
+        .await
+    {
+        state
+            .chat_runtime
+            .on_decision_card_resolved(&state.owner, &resolved_record)
+            .await;
+    }
     Ok(no_store_json(StatusCode::OK, response))
 }
 
@@ -610,6 +678,36 @@ pub async fn list_agents_and_teams(
         .list_agents_and_teams(&state.auth, query.org_id.as_deref())
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/agents` — creates a persistent agent in the organization roster with an explicit
+/// hire-time `chat_autonomy_mode` ceiling (`plan_read_only`, `approval_required`, or `auto_edit`).
+#[utoipa::path(
+    post,
+    path = "/api/v1/agents",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    request_body = CreateAgentRequest,
+    responses(
+        (status = 201, description = "Created persistent agent roster entry", body = OwnerAgentDetail),
+        (status = 400, description = "Invalid agent attributes or request body", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Organization, team, or reporting manager not found", body = ErrorResponse),
+        (status = 409, description = "Agent conflict or roster invariant violation", body = ErrorResponse)
+    )
+)]
+pub async fn create_agent(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    payload: Result<Json<CreateAgentRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let body = parse_json(payload)?;
+    let response = state.owner.create_agent(&state.auth, body).await?;
+    Ok(no_store_json(StatusCode::CREATED, response))
 }
 
 /// `PATCH /api/v1/agents/{agent_id}` — updates an agent's runtime kind (`codex`, `cursor_cloud`,
@@ -1385,6 +1483,719 @@ pub async fn post_chat_message(
     let response = state
         .owner
         .post_chat_message(&state.ai_chat, query.org_id.as_deref(), &session_id, body)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+// ---------------------------------------------------------------------------
+// Live Harness-Backed Chat Turn Runtime Handlers (`/api/v1/chat/*`)
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/chat/providers` — lists registered chat `HarnessProvider` runtimes, configuration
+/// status, model catalogs, and declared `HarnessCapabilities`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/chat/providers",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    responses(
+        (status = 200, description = "Registered chat harness providers and declared capabilities", body = ChatProvidersResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse)
+    )
+)]
+pub async fn list_chat_providers(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+) -> Result<Response, OwnerError> {
+    let response = state.chat_runtime.list_providers();
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/chat/sessions/{session_id}/turns` — durably enqueues a `send` turn (or delivers
+/// mid-turn `steer` guidance) and returns `202 Accepted` while server-owned workers execute turns
+/// serially per session.
+#[utoipa::path(
+    post,
+    path = "/api/v1/chat/sessions/{session_id}/turns",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
+        OrgScopeQuery
+    ),
+    request_body = CreateChatTurnRequest,
+    responses(
+        (status = 202, description = "Durable chat turn accepted for execution", body = CreateChatTurnResponse),
+        (status = 400, description = "Invalid session_id or message content", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Chat session or organization not found", body = ErrorResponse),
+        (status = 409, description = "Archived session/product, disabled agent, or unsupported steer capability", body = ErrorResponse)
+    )
+)]
+pub async fn create_chat_turn(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    payload: Result<Json<CreateChatTurnRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let session_id = parse_chat_session_id(path)?;
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let response = state
+        .chat_runtime
+        .submit_turn(
+            &state.owner,
+            &state.auth,
+            &state.ai_chat,
+            query.org_id.as_deref(),
+            &session_id,
+            body,
+        )
+        .await?;
+    Ok(no_store_json(StatusCode::ACCEPTED, response))
+}
+
+/// `GET /api/v1/chat/sessions/{session_id}/turns` — lists durable turns (`turn_seq ASC`) with
+/// lifecycle status and recorded Git checkpoint refs.
+#[utoipa::path(
+    get,
+    path = "/api/v1/chat/sessions/{session_id}/turns",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
+        OrgScopeQuery
+    ),
+    responses(
+        (status = 200, description = "Ordered durable chat turns for the session", body = ChatTurnListResponse),
+        (status = 400, description = "Invalid session_id or org_id parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Chat session or organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn list_chat_turns(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let session_id = parse_chat_session_id(path)?;
+    let query = parse_query(query)?;
+    let response = state
+        .chat_runtime
+        .list_turns(&state.owner, query.org_id.as_deref(), &session_id)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/interrupt` — gracefully interrupts a
+/// `queued` or `running` turn, preserving any redacted partial output and advancing the queue.
+#[utoipa::path(
+    post,
+    path = "/api/v1/chat/sessions/{session_id}/turns/{turn_id}/interrupt",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
+        ("turn_id" = ChatTurnId, Path, description = "Chat turn identifier to interrupt"),
+        OrgScopeQuery
+    ),
+    request_body(content = Option<InterruptChatTurnRequest>, description = "Optional interrupt reason"),
+    responses(
+        (status = 200, description = "Chat turn interrupted or interrupt requested", body = InterruptChatTurnResponse),
+        (status = 400, description = "Invalid path or body payload", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Chat session, turn, or organization not found", body = ErrorResponse),
+        (status = 409, description = "Chat turn is already terminal", body = ErrorResponse)
+    )
+)]
+pub async fn interrupt_chat_turn(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<(String, String)>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    body: Bytes,
+) -> Result<Response, OwnerError> {
+    let (session_id, turn_id) = parse_chat_session_and_turn_id(path)?;
+    let query = parse_query(query)?;
+    let body: InterruptChatTurnRequest = parse_optional_json_bytes(&body)?;
+    let response = state
+        .chat_runtime
+        .interrupt_turn(
+            &state.owner,
+            &state.ai_chat,
+            query.org_id.as_deref(),
+            &session_id,
+            &turn_id,
+            body,
+        )
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/steer` — delivers mid-turn guidance to
+/// an actively running turn when the runtime provider declares `supports_steer`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/chat/sessions/{session_id}/turns/{turn_id}/steer",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
+        ("turn_id" = ChatTurnId, Path, description = "Running chat turn identifier to steer"),
+        OrgScopeQuery
+    ),
+    request_body = SteerChatTurnRequest,
+    responses(
+        (status = 200, description = "Mid-turn steering guidance delivered", body = SteerChatTurnResponse),
+        (status = 400, description = "Invalid steer content or parameters", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Chat session, turn, or organization not found", body = ErrorResponse),
+        (status = 409, description = "Turn is not running or provider does not support mid-turn steer", body = ErrorResponse)
+    )
+)]
+pub async fn steer_chat_turn(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<(String, String)>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    payload: Result<Json<SteerChatTurnRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let (session_id, turn_id) = parse_chat_session_and_turn_id(path)?;
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let response = state
+        .chat_runtime
+        .steer_turn(
+            &state.owner,
+            &state.ai_chat,
+            query.org_id.as_deref(),
+            &session_id,
+            &turn_id,
+            body,
+        )
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `GET /api/v1/chat/sessions/{session_id}/events` — returns persisted ordered chat events with
+/// `seq > since_seq` for JSON catch-up replay.
+#[utoipa::path(
+    get,
+    path = "/api/v1/chat/sessions/{session_id}/events",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
+        ChatEventsQuery
+    ),
+    responses(
+        (status = 200, description = "Ordered chat events since the requested sequence", body = ChatEventsListResponse),
+        (status = 400, description = "Invalid session_id or since_seq parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Chat session or organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn list_chat_events(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<ChatEventsQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let session_id = parse_chat_session_id(path)?;
+    let query = parse_query(query)?;
+    let since_seq = query.since_seq.unwrap_or(0);
+    let response = state
+        .chat_runtime
+        .list_events(
+            &state.owner,
+            query.org_id.as_deref(),
+            &session_id,
+            since_seq,
+        )
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `GET /api/v1/chat/sessions/{session_id}/stream` — live Server-Sent Events (SSE) stream replaying
+/// persisted events with `seq > since_seq` and tailing live turn events with keepalive heartbeats.
+#[utoipa::path(
+    get,
+    path = "/api/v1/chat/sessions/{session_id}/stream",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
+        ChatEventsQuery
+    ),
+    responses(
+        (status = 200, description = "Live SSE stream of ordered AgentChatEventItem payloads", content_type = "text/event-stream"),
+        (status = 400, description = "Invalid session_id or since_seq parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Chat session or organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn stream_chat_session_events(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<ChatEventsQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let session_id = parse_chat_session_id(path)?;
+    let query = parse_query(query)?;
+    let since_seq = query.since_seq.unwrap_or(0);
+    if since_seq < 0 {
+        return Err(OwnerError::BadRequest("since_seq must be non-negative"));
+    }
+    let Some((org_id, _)) = state.owner.resolve_org(query.org_id.as_deref()).await? else {
+        return Err(OwnerError::NotFound("chat session not found"));
+    };
+    if state
+        .owner
+        .backend()
+        .get_chat_session(&org_id, &session_id)
+        .await?
+        .is_none()
+    {
+        return Err(OwnerError::NotFound("chat session not found"));
+    }
+
+    // Subscribe BEFORE loading backlog to guarantee zero missed events during handoff.
+    let mut live_rx = state.chat_runtime.subscribe_session(&org_id, &session_id);
+    let backlog = state
+        .owner
+        .backend()
+        .list_chat_events_since(&org_id, &session_id, since_seq)
+        .await?;
+
+    let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(64);
+    let backend = std::sync::Arc::clone(state.owner.backend());
+    let task_org = org_id.clone();
+    let task_sid = session_id.clone();
+
+    tokio::spawn(async move {
+        let mut last_sent = since_seq;
+        for rec in backlog {
+            let item = format_chat_event(rec);
+            if item.seq > last_sent {
+                last_sent = item.seq;
+                if let Ok(ev) = SseEvent::default()
+                    .id(item.seq.to_string())
+                    .event(item.event_type.clone())
+                    .json_data(&item)
+                    && tx.send(Ok(ev)).await.is_err()
+                {
+                    return;
+                }
+            }
+        }
+        loop {
+            match live_rx.recv().await {
+                Ok(item) => {
+                    if item.seq <= last_sent {
+                        continue;
+                    }
+                    last_sent = item.seq;
+                    if let Ok(ev) = SseEvent::default()
+                        .id(item.seq.to_string())
+                        .event(item.event_type.clone())
+                        .json_data(&item)
+                        && tx.send(Ok(ev)).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {
+                    if let Ok(catchup) = backend
+                        .list_chat_events_since(&task_org, &task_sid, last_sent)
+                        .await
+                    {
+                        for rec in catchup {
+                            let item = format_chat_event(rec);
+                            if item.seq > last_sent {
+                                last_sent = item.seq;
+                                if let Ok(ev) = SseEvent::default()
+                                    .id(item.seq.to_string())
+                                    .event(item.event_type.clone())
+                                    .json_data(&item)
+                                    && tx.send(Ok(ev)).await.is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
+
+    let sse_stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Ok(no_store_sse(Sse::new(sse_stream)))
+}
+
+/// `GET /api/v1/chat/sessions/{session_id}/ws` — authenticated WebSocket stream with identical
+/// `since_seq` replay and live event frames as the SSE stream.
+#[utoipa::path(
+    get,
+    path = "/api/v1/chat/sessions/{session_id}/ws",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
+        ChatEventsQuery
+    ),
+    responses(
+        (status = 101, description = "Switching Protocols to authenticated live chat WebSocket stream"),
+        (status = 400, description = "Invalid session_id or since_seq parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Chat session or organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn ws_chat_session_events(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<ChatEventsQuery>, QueryRejection>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, OwnerError> {
+    let session_id = parse_chat_session_id(path)?;
+    let query = parse_query(query)?;
+    let since_seq = query.since_seq.unwrap_or(0);
+    if since_seq < 0 {
+        return Err(OwnerError::BadRequest("since_seq must be non-negative"));
+    }
+    let Some((org_id, _)) = state.owner.resolve_org(query.org_id.as_deref()).await? else {
+        return Err(OwnerError::NotFound("chat session not found"));
+    };
+    if state
+        .owner
+        .backend()
+        .get_chat_session(&org_id, &session_id)
+        .await?
+        .is_none()
+    {
+        return Err(OwnerError::NotFound("chat session not found"));
+    }
+
+    let live_rx = state.chat_runtime.subscribe_session(&org_id, &session_id);
+    let backlog = state
+        .owner
+        .backend()
+        .list_chat_events_since(&org_id, &session_id, since_seq)
+        .await?;
+    let backend = std::sync::Arc::clone(state.owner.backend());
+
+    let mut response = ws.on_upgrade(move |socket| {
+        serve_chat_ws(
+            socket, backend, org_id, session_id, since_seq, backlog, live_rx,
+        )
+    });
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    Ok(response)
+}
+
+async fn serve_chat_ws(
+    mut socket: WebSocket,
+    backend: std::sync::Arc<dyn super::OwnerBackend>,
+    org_id: OrgId,
+    session_id: ChatSessionId,
+    since_seq: i64,
+    backlog: Vec<super::backend::AgentChatEventRecord>,
+    mut live_rx: tokio::sync::broadcast::Receiver<super::types::AgentChatEventItem>,
+) {
+    let mut last_sent = since_seq;
+    for rec in backlog {
+        let item = format_chat_event(rec);
+        if item.seq > last_sent {
+            last_sent = item.seq;
+            if let Ok(json_str) = serde_json::to_string(&item)
+                && socket.send(WsMessage::Text(json_str.into())).await.is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    loop {
+        tokio::select! {
+            recv = live_rx.recv() => {
+                match recv {
+                    Ok(item) => {
+                        if item.seq <= last_sent {
+                            continue;
+                        }
+                        last_sent = item.seq;
+                        if let Ok(json_str) = serde_json::to_string(&item)
+                            && socket.send(WsMessage::Text(json_str.into())).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        if let Ok(catchup) = backend
+                            .list_chat_events_since(&org_id, &session_id, last_sent)
+                            .await
+                        {
+                            for rec in catchup {
+                                let item = format_chat_event(rec);
+                                if item.seq > last_sent {
+                                    last_sent = item.seq;
+                                    if let Ok(json_str) = serde_json::to_string(&item)
+                                        && socket.send(WsMessage::Text(json_str.into())).await.is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        if socket.send(WsMessage::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// `GET /api/v1/chat/stream` — org-level live SSE feed emitting thread status, attention, and
+/// unread sequence updates across the organization's chat sessions.
+#[utoipa::path(
+    get,
+    path = "/api/v1/chat/stream",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(OrgScopeQuery),
+    responses(
+        (status = 200, description = "Org-level live SSE feed of OrgChatStreamEvent updates", content_type = "text/event-stream"),
+        (status = 400, description = "Invalid org_id parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Requested organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn stream_org_chat_events(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let query = parse_query(query)?;
+    let Some((org_id, _)) = state.owner.resolve_org(query.org_id.as_deref()).await? else {
+        return Err(OwnerError::NotFound("organization not found"));
+    };
+
+    let mut live_rx = state.chat_runtime.subscribe_org();
+    let initial_sessions = state
+        .owner
+        .backend()
+        .list_chat_sessions_for_org(&org_id)
+        .await?;
+
+    let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(64);
+    let target_org = org_id.clone();
+    tokio::spawn(async move {
+        for rec in initial_sessions {
+            let ev_payload = org_event_from_session(&rec, "session_snapshot", None, None);
+            if let Ok(ev) = SseEvent::default()
+                .event("session_snapshot")
+                .json_data(&ev_payload)
+                && tx.send(Ok(ev)).await.is_err()
+            {
+                return;
+            }
+        }
+        loop {
+            match live_rx.recv().await {
+                Ok(update) => {
+                    if update.org_id != target_org {
+                        continue;
+                    }
+                    if let Ok(ev) = SseEvent::default()
+                        .event(update.kind.clone())
+                        .json_data(&update)
+                        && tx.send(Ok(ev)).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
+
+    let sse_stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Ok(no_store_sse(Sse::new(sse_stream)))
+}
+
+/// `POST /api/v1/chat/sessions/{session_id}/read` — advances `last_read_seq` monotonically and
+/// clears `needs_attention` when caught up.
+#[utoipa::path(
+    post,
+    path = "/api/v1/chat/sessions/{session_id}/read",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
+        OrgScopeQuery
+    ),
+    request_body(content = Option<MarkChatSessionReadRequest>, description = "Optional explicit read_seq cursor"),
+    responses(
+        (status = 200, description = "Updated chat session read cursor and attention state", body = MarkChatSessionReadResponse),
+        (status = 400, description = "Invalid session_id or read_seq parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Chat session or organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn mark_chat_session_read(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    body: Bytes,
+) -> Result<Response, OwnerError> {
+    let session_id = parse_chat_session_id(path)?;
+    let query = parse_query(query)?;
+    let body: MarkChatSessionReadRequest = parse_optional_json_bytes(&body)?;
+    let response = state
+        .chat_runtime
+        .mark_session_read(&state.owner, query.org_id.as_deref(), &session_id, body)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `GET /api/v1/chat/sessions/{session_id}/turns/{turn_id}/diff` — returns a bounded,
+/// secret-redacted unified diff for a turn's hidden Git checkpoint vs its parent checkpoint/base.
+#[utoipa::path(
+    get,
+    path = "/api/v1/chat/sessions/{session_id}/turns/{turn_id}/diff",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
+        ("turn_id" = ChatTurnId, Path, description = "Chat turn identifier"),
+        OrgScopeQuery
+    ),
+    responses(
+        (status = 200, description = "Bounded, secret-redacted unified diff for the turn checkpoint", body = ChatTurnDiffResponse),
+        (status = 400, description = "Invalid session_id or turn_id parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Chat session, turn, or organization not found", body = ErrorResponse),
+        (status = 409, description = "Session has no isolated worktree or turn has no recorded checkpoint", body = ErrorResponse)
+    )
+)]
+pub async fn get_chat_turn_diff(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<(String, String)>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let (session_id, turn_id) = parse_chat_session_and_turn_id(path)?;
+    let query = parse_query(query)?;
+    let response = state
+        .chat_runtime
+        .get_turn_diff(
+            &state.owner,
+            &state.ai_chat,
+            query.org_id.as_deref(),
+            &session_id,
+            &turn_id,
+        )
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/chat/sessions/{session_id}/checkpoints/{turn_id}/rollback` — safely restores the
+/// session's isolated Git worktree to the turn's hidden checkpoint ref, rejecting archived
+/// products/sessions or active running turns with `409`, and persists an audit event.
+#[utoipa::path(
+    post,
+    path = "/api/v1/chat/sessions/{session_id}/checkpoints/{turn_id}/rollback",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
+        ("turn_id" = ChatTurnId, Path, description = "Chat turn identifier whose checkpoint will be restored"),
+        OrgScopeQuery
+    ),
+    responses(
+        (status = 200, description = "Session worktree rolled back to target checkpoint ref", body = RollbackChatCheckpointResponse),
+        (status = 400, description = "Invalid session_id or turn_id parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Chat session, turn, or organization not found", body = ErrorResponse),
+        (status = 409, description = "Archived session/product, active running turn, or missing checkpoint", body = ErrorResponse)
+    )
+)]
+pub async fn rollback_chat_checkpoint(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<(String, String)>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let (session_id, turn_id) = parse_chat_session_and_turn_id(path)?;
+    let query = parse_query(query)?;
+    let response = state
+        .chat_runtime
+        .rollback_checkpoint(&state.owner, query.org_id.as_deref(), &session_id, &turn_id)
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }

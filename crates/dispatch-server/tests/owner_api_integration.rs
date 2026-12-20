@@ -5094,3 +5094,1658 @@ async fn interactive_agent_chat_enforces_concurrent_turn_409_disconnect_durabili
     .await;
     assert_eq!(post_disabled_status, StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn live_chat_autonomy_attenuation_providers_and_auth_csrf_guards() {
+    use dispatch_server::runtime::HarnessProviderRegistry;
+
+    let h = setup_harness().await;
+    // Register all 3 default providers explicitly to verify honest capability reporting.
+    let registry = HarnessProviderRegistry::default_unconfigured();
+    let app =
+        build_router(h.state.clone().with_chat_provider_registry(registry)).expect("build router");
+
+    // 1. GET /api/v1/chat/providers requires auth, sets no-store, and lists all 3 runtimes.
+    let unauth_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/chat/providers")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let prov_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/chat/providers")
+                .header(header::AUTHORIZATION, format!("Bearer {}", h.owner_bearer))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prov_resp.status(), StatusCode::OK);
+    assert_eq!(
+        prov_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let prov_body: Value =
+        serde_json::from_slice(&to_bytes(prov_resp.into_body(), usize::MAX).await.unwrap())
+            .unwrap();
+    let providers = prov_body["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 3);
+    let mut kinds: Vec<&str> = providers
+        .iter()
+        .map(|p| p["runtime_kind"].as_str().unwrap())
+        .collect();
+    kinds.sort_unstable();
+    assert_eq!(kinds, vec!["antigravity", "codex", "cursor_cloud"]);
+    let codex_desc = providers
+        .iter()
+        .find(|p| p["runtime_kind"] == "codex")
+        .unwrap();
+    assert_eq!(codex_desc["capabilities"]["supports_steer"], true);
+    assert_eq!(codex_desc["capabilities"]["supports_mcp"], true);
+    let cursor_desc = providers
+        .iter()
+        .find(|p| p["runtime_kind"] == "cursor_cloud")
+        .unwrap();
+    assert_eq!(cursor_desc["capabilities"]["supports_steer"], false);
+
+    // 2. POST /api/v1/agents creates an agent with hire-time `chat_autonomy_mode` and CSRF guard.
+    let csrf_fail_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/agents")
+                .header(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={}", h.web_cookie),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "org_id": h.org_a.as_str(),
+                        "team_id": h.team_a.as_str(),
+                        "name": "CSRF Blocked Agent",
+                        "role": "planner",
+                        "runtime_kind": "codex",
+                        "chat_autonomy_mode": "plan_read_only"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csrf_fail_resp.status(), StatusCode::FORBIDDEN);
+
+    let (create_agent_status, created_agent) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "team_id": h.team_a.as_str(),
+            "name": "Policy Planner",
+            "role": "planner",
+            "runtime_kind": "codex",
+            "chat_autonomy_mode": "approval_required"
+        })),
+    )
+    .await;
+    assert_eq!(create_agent_status, StatusCode::CREATED);
+    let new_agent_id = created_agent["id"].as_str().unwrap().to_string();
+    assert_eq!(created_agent["chat_autonomy_mode"], "approval_required");
+
+    // GET /api/v1/agents exposes `chat_autonomy_mode`.
+    let (list_agents_status, list_agents_body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/agents?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(list_agents_status, StatusCode::OK);
+    let found_agent = list_agents_body["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == new_agent_id)
+        .expect("newly created agent must appear in GET /api/v1/agents");
+    assert_eq!(found_agent["chat_autonomy_mode"], "approval_required");
+
+    // 3. Monotonic attenuation: session cannot escalate above agent's `approval_required`.
+    let (esc_status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": new_agent_id,
+            "autonomy_override": "auto_edit"
+        })),
+    )
+    .await;
+    assert_eq!(
+        esc_status,
+        StatusCode::FORBIDDEN,
+        "session autonomy_override must never escalate above agent.chat_autonomy_mode"
+    );
+
+    // Step-down override (`plan_read_only` <= `approval_required`) succeeds.
+    let (stepdown_status, stepdown_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": new_agent_id,
+            "autonomy_override": "plan_read_only"
+        })),
+    )
+    .await;
+    assert_eq!(stepdown_status, StatusCode::CREATED);
+    let session_id = stepdown_body["session"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        stepdown_body["session"]["agent_chat_autonomy_mode"],
+        "approval_required"
+    );
+    assert_eq!(
+        stepdown_body["session"]["autonomy_override"],
+        "plan_read_only"
+    );
+    assert_eq!(
+        stepdown_body["session"]["effective_autonomy_mode"],
+        "plan_read_only"
+    );
+
+    // PATCH session rejecting escalation with 403, allowing clearing override cleanly.
+    let (patch_esc_status, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/chat/sessions/{session_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "autonomy_override": "auto_edit" })),
+    )
+    .await;
+    assert_eq!(patch_esc_status, StatusCode::FORBIDDEN);
+
+    let (patch_clear_status, patch_clear_body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/chat/sessions/{session_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "clear_autonomy_override": true })),
+    )
+    .await;
+    assert_eq!(patch_clear_status, StatusCode::OK);
+    assert!(patch_clear_body["autonomy_override"].is_null());
+    assert_eq!(
+        patch_clear_body["effective_autonomy_mode"],
+        "approval_required"
+    );
+
+    // 4. Read-only ProductPolicy caps an `auto_edit` agent down to `plan_read_only`,
+    //    and disallowed repositories are rejected with 403.
+    let (patch_agent_status, patch_agent_body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{new_agent_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "chat_autonomy_mode": "auto_edit" })),
+    )
+    .await;
+    assert_eq!(patch_agent_status, StatusCode::OK);
+    assert_eq!(patch_agent_body["chat_autonomy_mode"], "auto_edit");
+
+    let (ro_prod_status, ro_prod) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/products",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "name": "ReadOnly Audit Product",
+            "allowed_repositories": ["acme/audit"],
+            "allowed_actions": ["read_repo"]
+        })),
+    )
+    .await;
+    assert_eq!(ro_prod_status, StatusCode::CREATED);
+    let ro_prod_id = ro_prod["product_id"].as_str().unwrap().to_string();
+
+    let (bad_repo_status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": new_agent_id,
+            "scope_kind": "product",
+            "product_id": ro_prod_id,
+            "repository": "acme/unlisted"
+        })),
+    )
+    .await;
+    assert_eq!(bad_repo_status, StatusCode::FORBIDDEN);
+
+    let (ro_sess_status, ro_sess) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": new_agent_id,
+            "scope_kind": "product",
+            "product_id": ro_prod_id,
+            "repository": "acme/audit"
+        })),
+    )
+    .await;
+    assert_eq!(ro_sess_status, StatusCode::CREATED);
+    assert_eq!(
+        ro_sess["session"]["agent_chat_autonomy_mode"], "auto_edit",
+        "agent ceiling is auto_edit"
+    );
+    assert_eq!(
+        ro_sess["session"]["effective_autonomy_mode"], "plan_read_only",
+        "read-only product policy must attenuate effective autonomy to plan_read_only"
+    );
+
+    // 5. Unknown fields on turn creation return 400 Bad Request, and cookie mutations require CSRF.
+    let (bad_turn_status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/turns?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "hi", "extra_field": 123 })),
+    )
+    .await;
+    assert_eq!(bad_turn_status, StatusCode::BAD_REQUEST);
+
+    let turn_csrf_fail = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/chat/sessions/{session_id}/turns?org_id={}",
+                    h.org_a
+                ))
+                .header(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={}", h.web_cookie),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "content": "hi" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(turn_csrf_fail.status(), StatusCode::FORBIDDEN);
+
+    let read_csrf_fail = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/chat/sessions/{session_id}/read?org_id={}",
+                    h.org_a
+                ))
+                .header(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={}", h.web_cookie),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_csrf_fail.status(), StatusCode::FORBIDDEN);
+
+    let read_csrf_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/chat/sessions/{session_id}/read?org_id={}",
+                    h.org_a
+                ))
+                .header(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={}", h.web_cookie),
+                )
+                .header(header::ORIGIN, WEB_ORIGIN)
+                .header(CSRF_HEADER_NAME, &h.csrf_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_csrf_ok.status(), StatusCode::OK);
+    assert_eq!(
+        read_csrf_ok
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+}
+
+#[tokio::test]
+async fn live_chat_turn_queue_steer_interrupt_handle_recreate_and_approval_inbox() {
+    use dispatch_server::runtime::{
+        ChatTurnEvent, HarnessCapabilities, HarnessProviderRegistry, MockHarnessProvider,
+        MockTurnBehavior,
+    };
+    use std::time::Duration;
+
+    let h = setup_harness().await;
+
+    // Codex mock supports full streaming + resume + MCP + steer + interrupt.
+    let codex_mock = Arc::new(MockHarnessProvider::new(
+        RuntimeKind::Codex,
+        HarnessCapabilities {
+            supports_streaming: true,
+            supports_session_resume: true,
+            supports_mcp: true,
+            supports_steer: true,
+            supports_interrupt: true,
+            supports_worktree_edits: true,
+        },
+    ));
+    // CursorCloud mock honestly reports `supports_steer: false`.
+    let cursor_mock = Arc::new(MockHarnessProvider::new(
+        RuntimeKind::CursorCloud,
+        HarnessCapabilities {
+            supports_streaming: false,
+            supports_session_resume: false,
+            supports_mcp: false,
+            supports_steer: false,
+            supports_interrupt: true,
+            supports_worktree_edits: true,
+        },
+    ));
+
+    let mut registry = HarnessProviderRegistry::new();
+    registry.register(codex_mock.clone());
+    registry.register(cursor_mock.clone());
+
+    let app =
+        build_router(h.state.clone().with_chat_provider_registry(registry)).expect("build router");
+
+    // Helper to poll turns until predicate matches.
+    async fn wait_for_turn_status(
+        app: &Router,
+        org_id: &OrgId,
+        session_id: &str,
+        turn_id: &str,
+        expected: &[&str],
+    ) -> Value {
+        for _ in 0..100 {
+            let (status, body) = send_json(
+                app,
+                Method::GET,
+                &format!("/api/v1/chat/sessions/{session_id}/turns?org_id={org_id}"),
+                Some(&format!(
+                    "{NATIVE_OWNER_TOKEN_PREFIX}test_native_owner_token_001"
+                )),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            if let Some(turn) = body["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == turn_id)
+            {
+                let st = turn["status"].as_str().unwrap();
+                if expected.contains(&st) {
+                    return turn.clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for turn {turn_id} to reach {expected:?}");
+    }
+
+    // Create a product-scoped Codex chat session (so Decision Inbox cards have product context).
+    let (s_status, s_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "scope_kind": "product",
+            "product_id": h.product_a.as_str()
+        })),
+    )
+    .await;
+    assert_eq!(s_status, StatusCode::CREATED);
+    let session_id = s_body["session"]["id"].as_str().unwrap().to_string();
+
+    // --- Part A: Serial queue + scoped MCP bridge + handle persistence + HandleExpired recreate ---
+    // Turn 1: slow completion (120ms) saving handle `hdl_v1`.
+    codex_mock.push_behavior(MockTurnBehavior::Complete {
+        events: vec![
+            ChatTurnEvent::ToolCallStarted {
+                call_id: "call_1".into(),
+                tool_name: "read_repo".into(),
+                summary: Some("Reading Cargo.toml".into()),
+            },
+            ChatTurnEvent::ToolCallCompleted {
+                call_id: "call_1".into(),
+                tool_name: "read_repo".into(),
+                succeeded: true,
+                summary: Some("Read complete".into()),
+            },
+        ],
+        final_text: "Turn 1 done".into(),
+        model: Some("codex-live".into()),
+        new_handle: Some(json!({ "thread_id": "hdl_v1" })),
+        delay: Duration::from_millis(120),
+    });
+    // Turn 2: first attempt expires handle `hdl_v1`, engine auto-retries with `None` and succeeds!
+    codex_mock.push_behavior(MockTurnBehavior::ExpireHandleOnce {
+        reason: "upstream thread expired".into(),
+    });
+    codex_mock.push_behavior(MockTurnBehavior::Complete {
+        events: Vec::new(),
+        final_text: "Turn 2 recovered after handle recreate".into(),
+        model: Some("codex-live".into()),
+        new_handle: Some(json!({ "thread_id": "hdl_v2" })),
+        delay: Duration::ZERO,
+    });
+
+    // Enqueue Turn 1 and immediately enqueue Turn 2 (must queue durably without 409!).
+    let (t1_status, t1_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/turns?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "First queued prompt" })),
+    )
+    .await;
+    assert_eq!(t1_status, StatusCode::ACCEPTED);
+    let turn1_id = t1_body["turn"]["id"].as_str().unwrap().to_string();
+    assert_eq!(t1_body["turn"]["turn_seq"], 1);
+
+    let (t2_status, t2_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/turns?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Second queued prompt" })),
+    )
+    .await;
+    assert_eq!(t2_status, StatusCode::ACCEPTED);
+    let turn2_id = t2_body["turn"]["id"].as_str().unwrap().to_string();
+    assert_eq!(t2_body["turn"]["turn_seq"], 2);
+    assert_eq!(t2_body["turn"]["status"], "queued");
+
+    let t1_done =
+        wait_for_turn_status(&app, &h.org_a, &session_id, &turn1_id, &["completed"]).await;
+    let t2_done =
+        wait_for_turn_status(&app, &h.org_a, &session_id, &turn2_id, &["completed"]).await;
+    assert_eq!(t1_done["status"], "completed");
+    assert_eq!(t2_done["status"], "completed");
+
+    // Inspect recorded mock calls: 3 calls total (Turn 1, Turn 2 expired attempt, Turn 2 fresh retry).
+    let calls = codex_mock.calls();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[0].has_mcp_bridge, "MCP bridge must be attached");
+    assert_eq!(
+        calls[0]
+            .mcp_extra_env
+            .get("DISPATCH_CHAT_SESSION_ID")
+            .map(String::as_str),
+        Some(session_id.as_str())
+    );
+    assert_eq!(
+        calls[0]
+            .mcp_extra_env
+            .get("DISPATCH_CHAT_AUTONOMY_MODE")
+            .map(String::as_str),
+        Some("approval_required")
+    );
+    assert_eq!(calls[0].existing_handle, None);
+    assert_eq!(
+        calls[1].existing_handle,
+        Some(json!({ "thread_id": "hdl_v1" })),
+        "Turn 2 must attempt to resume saved handle hdl_v1"
+    );
+    assert_eq!(
+        calls[2].existing_handle, None,
+        "after HandleExpired, engine must retry cleanly with fresh session handle"
+    );
+
+    // --- Part B: Steer on supported provider vs 409 on unsupported provider ---
+    codex_mock.push_behavior(MockTurnBehavior::WaitForControl {
+        initial_events: Vec::new(),
+        partial_text: "Starting plan...".into(),
+        max_wait: Duration::from_secs(5),
+        new_handle: Some(json!({ "thread_id": "hdl_v3" })),
+    });
+    let (t3_status, t3_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/turns?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Draft architecture" })),
+    )
+    .await;
+    assert_eq!(t3_status, StatusCode::ACCEPTED);
+    let turn3_id = t3_body["turn"]["id"].as_str().unwrap().to_string();
+    let _ = wait_for_turn_status(&app, &h.org_a, &session_id, &turn3_id, &["running"]).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let (steer_status, steer_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/turns/{turn3_id}/steer?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Focus on Rust backend only" })),
+    )
+    .await;
+    assert_eq!(steer_status, StatusCode::OK);
+    assert_eq!(steer_body["delivered"], true);
+    let _ = wait_for_turn_status(&app, &h.org_a, &session_id, &turn3_id, &["completed"]).await;
+    assert_eq!(codex_mock.recorded_steers().len(), 1);
+    assert_eq!(
+        codex_mock.recorded_steers()[0].2,
+        "Focus on Rust backend only"
+    );
+
+    // CursorCloud does not support steer -> 409 Conflict.
+    let (cs_status, cs_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_cursor.as_str()
+        })),
+    )
+    .await;
+    assert_eq!(cs_status, StatusCode::CREATED);
+    let cursor_sess_id = cs_body["session"]["id"].as_str().unwrap().to_string();
+
+    cursor_mock.push_behavior(MockTurnBehavior::WaitForControl {
+        initial_events: Vec::new(),
+        partial_text: "Running remote task...".into(),
+        max_wait: Duration::from_secs(5),
+        new_handle: None,
+    });
+    let (ct_status, ct_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{cursor_sess_id}/turns?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Inspect PR" })),
+    )
+    .await;
+    assert_eq!(ct_status, StatusCode::ACCEPTED);
+    let cursor_turn_id = ct_body["turn"]["id"].as_str().unwrap().to_string();
+    let _ = wait_for_turn_status(
+        &app,
+        &h.org_a,
+        &cursor_sess_id,
+        &cursor_turn_id,
+        &["running"],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let (unsup_steer_status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{cursor_sess_id}/turns/{cursor_turn_id}/steer?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Try steering unsupported provider" })),
+    )
+    .await;
+    assert_eq!(unsup_steer_status, StatusCode::CONFLICT);
+    // Cleanly interrupt the waiting cursor turn.
+    let (c_int_status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{cursor_sess_id}/turns/{cursor_turn_id}/interrupt?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "reason": "cleanup" })),
+    )
+    .await;
+    assert_eq!(c_int_status, StatusCode::OK);
+    let _ = wait_for_turn_status(
+        &app,
+        &h.org_a,
+        &cursor_sess_id,
+        &cursor_turn_id,
+        &["interrupted"],
+    )
+    .await;
+
+    // --- Part C: Interrupt running turn (redacted partial text) + cancel queued turn + advance queue ---
+    let leaked_secret = "ghp_secretvalue1234567890abcdef1234567890";
+    codex_mock.push_behavior(MockTurnBehavior::WaitForControl {
+        initial_events: Vec::new(),
+        partial_text: format!("Partial output leaking {leaked_secret}"),
+        max_wait: Duration::from_secs(5),
+        new_handle: None,
+    });
+    codex_mock.push_behavior(MockTurnBehavior::Complete {
+        events: Vec::new(),
+        final_text: "Turn 6 ran cleanly after interrupt".into(),
+        model: Some("codex-live".into()),
+        new_handle: None,
+        delay: Duration::ZERO,
+    });
+
+    let (_, t4_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/turns?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Long turn to interrupt" })),
+    )
+    .await;
+    let turn4_id = t4_body["turn"]["id"].as_str().unwrap().to_string();
+    let _ = wait_for_turn_status(&app, &h.org_a, &session_id, &turn4_id, &["running"]).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Queue Turn 5 (will cancel while queued) and Turn 6 (will run after Turn 4 is interrupted).
+    let (_, t5_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/turns?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Queued turn to cancel" })),
+    )
+    .await;
+    let turn5_id = t5_body["turn"]["id"].as_str().unwrap().to_string();
+
+    let (_, t6_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/turns?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Queued turn to run next" })),
+    )
+    .await;
+    let turn6_id = t6_body["turn"]["id"].as_str().unwrap().to_string();
+
+    // Cancel queued Turn 5 first.
+    let (cancel5_status, cancel5_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/turns/{turn5_id}/interrupt?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "reason": "no longer needed" })),
+    )
+    .await;
+    assert_eq!(cancel5_status, StatusCode::OK);
+    assert_eq!(cancel5_body["turn"]["status"], "interrupted");
+
+    // Interrupt running Turn 4.
+    let (int4_status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/turns/{turn4_id}/interrupt?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "reason": "owner interrupted" })),
+    )
+    .await;
+    assert_eq!(int4_status, StatusCode::OK);
+
+    let _ = wait_for_turn_status(&app, &h.org_a, &session_id, &turn4_id, &["interrupted"]).await;
+    let _ = wait_for_turn_status(&app, &h.org_a, &session_id, &turn6_id, &["completed"]).await;
+
+    // Verify partial message from Turn 4 was persisted and secret-redacted!
+    let (detail_status, detail_body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{session_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(detail_status, StatusCode::OK);
+    let msgs = detail_body["messages"].as_array().unwrap();
+    let partial_msg = msgs
+        .iter()
+        .find(|m| {
+            m["role"] == "agent"
+                && m["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Partial output leaking")
+        })
+        .expect("partial reply must be persisted on TurnInterrupted");
+    assert!(
+        !partial_msg["content"]
+            .as_str()
+            .unwrap()
+            .contains(leaked_secret),
+        "secret in partial interrupted output must be redacted"
+    );
+
+    // --- Part D: Decision Inbox Approval Card linkage (`ApprovalRequested` -> resolve -> `ApprovalResolved`) ---
+    codex_mock.push_behavior(MockTurnBehavior::Complete {
+        events: vec![ChatTurnEvent::ApprovalRequested {
+            action: ActionType::OpenPullRequest,
+            summary: "Agent wants to edit deployment.yaml".into(),
+            repository: Some("acme/core".into()),
+            decision_card_id: None,
+        }],
+        final_text: "Paused pending approval.".into(),
+        model: Some("codex-live".into()),
+        new_handle: None,
+        delay: Duration::ZERO,
+    });
+
+    let (_, t7_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/turns?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Update deployment config" })),
+    )
+    .await;
+    let turn7_id = t7_body["turn"]["id"].as_str().unwrap().to_string();
+    let _ = wait_for_turn_status(&app, &h.org_a, &session_id, &turn7_id, &["completed"]).await;
+
+    // Session should now have `needs_attention == true` and an `approval_requested` event with `decision_card_id`.
+    let (_, evs_body) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/events?org_id={}&since_seq=0",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    let appr_ev = evs_body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event_type"] == "approval_requested")
+        .expect("approval_requested event must be persisted");
+    let card_id = appr_ev["payload"]["decision_card_id"]
+        .as_str()
+        .expect("decision_card_id must be linked on approval_requested event")
+        .to_string();
+
+    let (inbox_status, inbox_body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/inbox?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(inbox_status, StatusCode::OK);
+    assert!(
+        inbox_body["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == card_id),
+        "linked DecisionCard must appear in GET /api/v1/inbox"
+    );
+
+    let (_, sess_before_read) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{session_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(sess_before_read["session"]["needs_attention"], true);
+
+    // Resolve the DecisionCard -> emits `approval_resolved` event on the session!
+    let (res_status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card_id}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({
+            "action": "accept",
+            "note": "Approved for staging"
+        })),
+    )
+    .await;
+    assert_eq!(res_status, StatusCode::OK);
+
+    let (_, evs_after_res) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{session_id}/events?org_id={}&since_seq=0",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    let resolved_ev = evs_after_res["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event_type"] == "approval_resolved")
+        .expect("approval_resolved event must be emitted after resolving linked DecisionCard");
+    assert_eq!(resolved_ev["payload"]["decision_card_id"], card_id);
+    assert_eq!(resolved_ev["payload"]["approved"], true);
+
+    // --- Part E: `snoozed_until`, `clear_snoozed_until`, and `POST /read` ---
+    let snooze_iso = (Utc::now() + ChronoDuration::hours(3)).to_rfc3339();
+    let (sn_status, sn_body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/chat/sessions/{session_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "snoozed_until": snooze_iso })),
+    )
+    .await;
+    assert_eq!(sn_status, StatusCode::OK);
+    assert!(sn_body["snoozed_until"].is_string());
+
+    let (cl_status, cl_body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/chat/sessions/{session_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "clear_snoozed_until": true })),
+    )
+    .await;
+    assert_eq!(cl_status, StatusCode::OK);
+    assert!(cl_body["snoozed_until"].is_null());
+
+    let (rd_status, rd_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{session_id}/read?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(rd_status, StatusCode::OK);
+    assert_eq!(rd_body["session"]["needs_attention"], false);
+    assert!(rd_body["session"]["last_read_seq"].as_i64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn live_chat_sse_and_websocket_streaming_with_since_seq_replay() {
+    use dispatch_server::runtime::{
+        HarnessCapabilities, HarnessProviderRegistry, MockHarnessProvider, MockTurnBehavior,
+    };
+    use futures_util::StreamExt;
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let h = setup_harness().await;
+    let codex_mock = Arc::new(MockHarnessProvider::new(
+        RuntimeKind::Codex,
+        HarnessCapabilities {
+            supports_streaming: true,
+            supports_session_resume: true,
+            supports_mcp: true,
+            supports_steer: true,
+            supports_interrupt: true,
+            supports_worktree_edits: true,
+        },
+    ));
+    codex_mock.push_behavior(MockTurnBehavior::Complete {
+        events: Vec::new(),
+        final_text: "Initial replayable turn".into(),
+        model: Some("codex-stream".into()),
+        new_handle: None,
+        delay: Duration::ZERO,
+    });
+    codex_mock.push_behavior(MockTurnBehavior::Complete {
+        events: Vec::new(),
+        final_text: "Live streamed follow-up".into(),
+        model: Some("codex-stream".into()),
+        new_handle: None,
+        delay: Duration::from_millis(50),
+    });
+
+    let mut registry = HarnessProviderRegistry::new();
+    registry.register(codex_mock);
+    let app =
+        build_router(h.state.clone().with_chat_provider_registry(registry)).expect("build router");
+
+    // Bind on an ephemeral localhost port for real SSE & WebSocket transport testing.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let http = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Create a session and complete Turn 1 so durable events exist for `since_seq` replay.
+    let created: Value = http
+        .post(format!("{base}/api/v1/chat/sessions"))
+        .bearer_auth(&h.owner_bearer)
+        .json(&json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = created["session"]["id"].as_str().unwrap().to_string();
+
+    let t1_resp = http
+        .post(format!(
+            "{base}/api/v1/chat/sessions/{session_id}/turns?org_id={}",
+            h.org_a
+        ))
+        .bearer_auth(&h.owner_bearer)
+        .json(&json!({ "content": "Produce initial events" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(t1_resp.status(), reqwest::StatusCode::ACCEPTED);
+
+    // Wait for Turn 1 events (`turn_started`, `delta_text`, `turn_completed`) to settle.
+    let mut initial_events = Vec::new();
+    for _ in 0..50 {
+        let body: Value = http
+            .get(format!(
+                "{base}/api/v1/chat/sessions/{session_id}/events?org_id={}&since_seq=0",
+                h.org_a
+            ))
+            .bearer_auth(&h.owner_bearer)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let arr = body["events"].as_array().unwrap();
+        if arr.iter().any(|e| e["event_type"] == "turn_completed") {
+            initial_events = arr.clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        initial_events.len() >= 3,
+        "Turn 1 must emit turn_started, delta_text, and turn_completed"
+    );
+    let last_t1_seq = initial_events.last().unwrap()["seq"].as_i64().unwrap();
+
+    // 1. SSE session stream (`since_seq=1`) verifies headers, replay of `seq > 1`, and live tail!
+    let sse_resp = http
+        .get(format!(
+            "{base}/api/v1/chat/sessions/{session_id}/stream?org_id={}&since_seq=1",
+            h.org_a
+        ))
+        .bearer_auth(&h.owner_bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        sse_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        sse_resp
+            .headers()
+            .get("x-accel-buffering")
+            .and_then(|v| v.to_str().ok()),
+        Some("no")
+    );
+
+    // 2. Org-level SSE stream verifies headers & initial snapshot.
+    let org_sse_resp = http
+        .get(format!("{base}/api/v1/chat/stream?org_id={}", h.org_a))
+        .bearer_auth(&h.owner_bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(org_sse_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        org_sse_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        org_sse_resp
+            .headers()
+            .get("x-accel-buffering")
+            .and_then(|v| v.to_str().ok()),
+        Some("no")
+    );
+    let mut org_stream = org_sse_resp.bytes_stream();
+    let first_org_chunk = tokio::time::timeout(Duration::from_secs(3), org_stream.next())
+        .await
+        .expect("org SSE snapshot must arrive promptly")
+        .expect("stream item")
+        .expect("bytes");
+    let first_org_text = String::from_utf8_lossy(&first_org_chunk);
+    assert!(first_org_text.contains("session_snapshot"));
+    assert!(first_org_text.contains(&session_id));
+
+    // 3. Unauthenticated WebSocket upgrade must be rejected with 401 Unauthorized.
+    let unauth_ws_url = format!(
+        "ws://{addr}/api/v1/chat/sessions/{session_id}/ws?org_id={}&since_seq=1",
+        h.org_a
+    );
+    let unauth_ws_err = tokio_tungstenite::connect_async(&unauth_ws_url)
+        .await
+        .expect_err("unauthenticated WebSocket must fail");
+    let err_str = unauth_ws_err.to_string();
+    assert!(
+        err_str.contains("401"),
+        "expected HTTP 401 on unauthenticated WS upgrade, got: {err_str}"
+    );
+
+    // 4. Authenticated WebSocket (`since_seq=1`) replays `seq > 1` AND receives live frames for Turn 2!
+    let mut ws_req = unauth_ws_url.into_client_request().unwrap();
+    ws_req.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", h.owner_bearer).parse().unwrap(),
+    );
+    let (mut ws_stream, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("authenticated WS connect");
+
+    // Read replayed Turn 1 events (`seq > 1` up to `last_t1_seq`).
+    let mut replayed_ws_seqs = Vec::new();
+    while replayed_ws_seqs.last().copied().unwrap_or(0) < last_t1_seq {
+        let frame = tokio::time::timeout(Duration::from_secs(3), ws_stream.next())
+            .await
+            .expect("WS replay frame timeout")
+            .expect("WS open")
+            .expect("WS ok");
+        if let TungsteniteMessage::Text(txt) = frame {
+            let parsed: Value = serde_json::from_str(&txt).unwrap();
+            let seq = parsed["seq"].as_i64().unwrap();
+            assert!(seq > 1, "since_seq=1 must skip seq 1");
+            replayed_ws_seqs.push(seq);
+        }
+    }
+    assert_eq!(*replayed_ws_seqs.last().unwrap(), last_t1_seq);
+
+    // Trigger Turn 2 and assert BOTH SSE and WebSocket deliver the live `turn_completed` frame!
+    let t2_resp = http
+        .post(format!(
+            "{base}/api/v1/chat/sessions/{session_id}/turns?org_id={}",
+            h.org_a
+        ))
+        .bearer_auth(&h.owner_bearer)
+        .json(&json!({ "content": "Trigger live stream" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(t2_resp.status(), reqwest::StatusCode::ACCEPTED);
+
+    // Collect live WS frames until we observe `turn_completed` with `seq > last_t1_seq`.
+    let mut saw_live_ws_completed = false;
+    for _ in 0..20 {
+        let frame = tokio::time::timeout(Duration::from_secs(3), ws_stream.next())
+            .await
+            .expect("live WS frame timeout")
+            .expect("WS open")
+            .expect("WS ok");
+        if let TungsteniteMessage::Text(txt) = frame {
+            let parsed: Value = serde_json::from_str(&txt).unwrap();
+            let seq = parsed["seq"].as_i64().unwrap();
+            if seq > last_t1_seq && parsed["event_type"] == "turn_completed" {
+                saw_live_ws_completed = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_live_ws_completed,
+        "WebSocket must deliver live turn_completed event"
+    );
+
+    // Collect SSE text chunks until we observe the live Turn 2 delta text & `turn_completed`.
+    let mut sse_stream = sse_resp.bytes_stream();
+    let mut sse_buf = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_millis(500), sse_stream.next()).await
+        {
+            sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+            if sse_buf.contains("Live streamed follow-up")
+                && sse_buf.matches("turn_completed").count() >= 2
+            {
+                break;
+            }
+        }
+    }
+    assert!(
+        sse_buf.contains("Live streamed follow-up"),
+        "SSE stream must deliver live Turn 2 delta text; got: {sse_buf}"
+    );
+    assert!(
+        !sse_buf.contains("\"seq\":1,"),
+        "SSE stream with since_seq=1 must skip seq 1"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn live_chat_opt_in_git_worktrees_hidden_checkpoints_redacted_diff_and_rollback() {
+    use async_trait::async_trait;
+    use dispatch_core::{ChatSessionId, ChatTurnId};
+    use dispatch_server::owner::{ChatWorktreeConfig, GitChatWorktreeManager};
+    use dispatch_server::runtime::{
+        ChatProviderError, ChatProviderTurnOutput, ChatProviderTurnRequest, ChatTurnEvent,
+        HarnessCapabilities, HarnessProvider, HarnessProviderDescriptor, HarnessProviderRegistry,
+    };
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    // Custom HarnessProvider that writes deterministic file edits into `req.working_directory`.
+    struct FileEditingProvider {
+        step: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl HarnessProvider for FileEditingProvider {
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Codex
+        }
+
+        fn descriptor(&self) -> HarnessProviderDescriptor {
+            HarnessProviderDescriptor {
+                runtime_kind: RuntimeKind::Codex,
+                provider_id: "test-file-editor".into(),
+                display_name: "Test File Editor".into(),
+                configured: true,
+                models: vec!["editor-v1".into()],
+                capabilities: HarnessCapabilities {
+                    supports_streaming: true,
+                    supports_session_resume: false,
+                    supports_mcp: false,
+                    supports_steer: false,
+                    supports_interrupt: true,
+                    supports_worktree_edits: true,
+                },
+            }
+        }
+
+        async fn run_turn(
+            &self,
+            req: ChatProviderTurnRequest,
+            event_tx: mpsc::Sender<ChatTurnEvent>,
+        ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+            let _ = event_tx
+                .send(ChatTurnEvent::TurnStarted {
+                    runtime_kind: RuntimeKind::Codex,
+                    model: Some("editor-v1".into()),
+                    resumed_session: false,
+                })
+                .await;
+            let reply = if let Some(workdir) = req.working_directory.as_deref() {
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                let target = Path::new(workdir).join("app.txt");
+                if n == 0 {
+                    std::fs::write(&target, "version = 1\nstatus = clean\n").unwrap();
+                    "Applied v1 edit.".to_string()
+                } else {
+                    std::fs::write(
+                        &target,
+                        "version = 2\ntoken = ghp_1234567890abcdef1234567890abcdef1234\n",
+                    )
+                    .unwrap();
+                    "Applied v2 edit.".to_string()
+                }
+            } else {
+                "Planning reply without worktree.".to_string()
+            };
+            let _ = event_tx
+                .send(ChatTurnEvent::DeltaText {
+                    delta: reply.clone(),
+                })
+                .await;
+            Ok(ChatProviderTurnOutput {
+                new_handle: None,
+                final_text: Some(reply),
+                model: Some("editor-v1".into()),
+                interrupted: false,
+            })
+        }
+
+        async fn steer_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _guidance: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::UnsupportedCapability("no steer"))
+        }
+
+        async fn interrupt_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _reason: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::TurnNotRunning)
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let source_repo = tmp.path().join("source-repo");
+    let worktree_root = tmp.path().join("worktrees");
+    std::fs::create_dir_all(&source_repo).unwrap();
+    std::fs::create_dir_all(&worktree_root).unwrap();
+
+    run_git(&source_repo, &["init", "-b", "main"]);
+    run_git(&source_repo, &["config", "user.name", "Dispatch Test"]);
+    run_git(
+        &source_repo,
+        &["config", "user.email", "dispatch-test@localhost"],
+    );
+    std::fs::write(source_repo.join("app.txt"), "version = 0\n").unwrap();
+    run_git(&source_repo, &["add", "app.txt"]);
+    run_git(&source_repo, &["commit", "-m", "initial commit"]);
+
+    let repo_ident = RepoIdentifier::parse("acme/core").unwrap();
+    let wt_manager = Arc::new(GitChatWorktreeManager::new(
+        ChatWorktreeConfig::new(worktree_root.clone()).with_repo_source(&repo_ident, source_repo),
+    ));
+
+    let h = setup_harness().await;
+    let mut registry = HarnessProviderRegistry::new();
+    registry.register(Arc::new(FileEditingProvider {
+        step: AtomicUsize::new(0),
+    }));
+    let app = build_router(
+        h.state
+            .clone()
+            .with_chat_provider_registry(registry)
+            .with_chat_worktree_manager(wt_manager),
+    )
+    .expect("build router");
+
+    // 1. Unbound workspace chat provisions ZERO worktrees!
+    let (unbound_s, unbound_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str()
+        })),
+    )
+    .await;
+    assert_eq!(unbound_s, StatusCode::CREATED);
+    let unbound_id = unbound_body["session"]["id"].as_str().unwrap().to_string();
+    let (ut_s, ut_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{unbound_id}/turns?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Just planning" })),
+    )
+    .await;
+    assert_eq!(ut_s, StatusCode::ACCEPTED);
+    let ut_id = ut_body["turn"]["id"].as_str().unwrap().to_string();
+
+    for _ in 0..60 {
+        let (_, turns_body) = send_json(
+            &app,
+            Method::GET,
+            &format!(
+                "/api/v1/chat/sessions/{unbound_id}/turns?org_id={}",
+                h.org_a
+            ),
+            Some(&h.owner_bearer),
+            None,
+        )
+        .await;
+        if turns_body["turns"][0]["id"] == ut_id && turns_body["turns"][0]["status"] == "completed"
+        {
+            assert!(turns_body["turns"][0]["checkpoint_ref"].is_null());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        std::fs::read_dir(&worktree_root).unwrap().count(),
+        0,
+        "unbound chat sessions must never provision a git worktree"
+    );
+
+    // 2. Repo-bound product session lazily provisions worktree, creates hidden checkpoints,
+    //    redacts secrets in unified diff, and safely rolls back!
+    let (prod_s, prod_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/products",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "name": "Core Repo Product",
+            "allowed_repositories": ["acme/core"],
+            "allowed_actions": ["read_repo", "open_pull_request"]
+        })),
+    )
+    .await;
+    assert_eq!(prod_s, StatusCode::CREATED);
+    let core_prod_id = prod_body["product_id"].as_str().unwrap().to_string();
+
+    let (repo_s, repo_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "scope_kind": "product",
+            "product_id": core_prod_id,
+            "repository": "acme/core",
+            "base_ref": "main"
+        })),
+    )
+    .await;
+    assert_eq!(repo_s, StatusCode::CREATED);
+    let repo_sess_id = repo_body["session"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        repo_body["session"]["worktree_active"], false,
+        "worktree must be provisioned lazily on first turn, not on session create"
+    );
+
+    // Turn 1 -> writes v1 & creates checkpoint ref `refs/dispatch/checkpoints/<session_id>/1`.
+    let (rt1_s, rt1_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{repo_sess_id}/turns?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Apply v1 edit" })),
+    )
+    .await;
+    assert_eq!(rt1_s, StatusCode::ACCEPTED);
+    let rt1_id = rt1_body["turn"]["id"].as_str().unwrap().to_string();
+
+    let expected_cp1 = format!("refs/dispatch/checkpoints/{repo_sess_id}/1");
+    let mut cp1_seen = false;
+    for _ in 0..80 {
+        let (_, turns_body) = send_json(
+            &app,
+            Method::GET,
+            &format!(
+                "/api/v1/chat/sessions/{repo_sess_id}/turns?org_id={}",
+                h.org_a
+            ),
+            Some(&h.owner_bearer),
+            None,
+        )
+        .await;
+        if let Some(t) = turns_body["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == rt1_id && t["status"] == "completed")
+        {
+            assert_eq!(t["checkpoint_ref"], expected_cp1);
+            cp1_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(cp1_seen, "Turn 1 must complete with hidden checkpoint ref");
+
+    // Turn 2 -> writes v2 (including a secret token) & creates checkpoint 2.
+    let (rt2_s, rt2_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{repo_sess_id}/turns?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Apply v2 edit" })),
+    )
+    .await;
+    assert_eq!(rt2_s, StatusCode::ACCEPTED);
+    let rt2_id = rt2_body["turn"]["id"].as_str().unwrap().to_string();
+
+    let expected_cp2 = format!("refs/dispatch/checkpoints/{repo_sess_id}/2");
+    let mut cp2_seen = false;
+    for _ in 0..80 {
+        let (_, turns_body) = send_json(
+            &app,
+            Method::GET,
+            &format!(
+                "/api/v1/chat/sessions/{repo_sess_id}/turns?org_id={}",
+                h.org_a
+            ),
+            Some(&h.owner_bearer),
+            None,
+        )
+        .await;
+        if let Some(t) = turns_body["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == rt2_id && t["status"] == "completed")
+        {
+            assert_eq!(t["checkpoint_ref"], expected_cp2);
+            cp2_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(cp2_seen, "Turn 2 must complete with hidden checkpoint ref");
+
+    // Confirm worktree_active is now true and hidden ref exists in git.
+    let (_, sess_after) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{repo_sess_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(sess_after["session"]["worktree_active"], true);
+
+    let wt_dir = worktree_root.join(&repo_sess_id);
+    assert!(
+        std::fs::read_to_string(wt_dir.join("app.txt"))
+            .unwrap()
+            .contains("version = 2")
+    );
+
+    // GET /turns/{rt2_id}/diff must show v1 -> v2 change AND redact the embedded `ghp_...` token!
+    let (diff_s, diff_body) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{repo_sess_id}/turns/{rt2_id}/diff?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(diff_s, StatusCode::OK);
+    assert_eq!(diff_body["checkpoint_ref"], expected_cp2);
+    assert_eq!(diff_body["base_ref"], expected_cp1);
+    let unified = diff_body["unified_diff"].as_str().unwrap();
+    assert!(unified.contains("+version = 2"));
+    assert!(
+        !unified.contains("ghp_1234567890abcdef1234567890abcdef1234"),
+        "unified diff must redact secrets before returning to owner"
+    );
+
+    // POST /checkpoints/{rt1_id}/rollback restores `app.txt` to v1 and emits audit event!
+    let (rb_s, rb_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{repo_sess_id}/checkpoints/{rt1_id}/rollback?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(rb_s, StatusCode::OK);
+    assert_eq!(rb_body["checkpoint_ref"], expected_cp1);
+    assert_eq!(
+        std::fs::read_to_string(wt_dir.join("app.txt")).unwrap(),
+        "version = 1\nstatus = clean\n"
+    );
+
+    let (_, evs_after_rb) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{repo_sess_id}/events?org_id={}&since_seq=0",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert!(
+        evs_after_rb["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["event_type"] == "checkpoint_rolled_back"
+                && e["payload"]["checkpoint_ref"] == expected_cp1),
+        "rollback must record an audit event"
+    );
+
+    // Archiving the session blocks subsequent rollbacks with 409 Conflict.
+    let (arch_s, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/chat/sessions/{repo_sess_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "status": "archived" })),
+    )
+    .await;
+    assert_eq!(arch_s, StatusCode::OK);
+
+    let (rb_archived_s, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{repo_sess_id}/checkpoints/{rt1_id}/rollback?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(rb_archived_s, StatusCode::CONFLICT);
+}

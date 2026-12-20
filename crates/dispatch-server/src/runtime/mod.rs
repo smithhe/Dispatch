@@ -3,6 +3,7 @@
 
 pub mod antigravity;
 pub mod antigravity_transport;
+pub mod chat_provider;
 pub mod codex;
 pub mod cursor_cloud;
 pub mod store;
@@ -23,6 +24,12 @@ pub use antigravity::{
     AcpPermissionPolicy, AcpProcessTransport, AntigravityAdapter, AntigravityAdapterConfig,
     ForceKillResult, GracefulCancelResult, MockAcpProcessTransport, MockProcessBehavior,
     ProcessLaunchSpec, ProcessProbeState, ProcessSpawnReceipt, StdAcpProcessTransport,
+};
+pub use chat_provider::{
+    AntigravityChatProvider, ChatProviderError, ChatProviderTurnOutput, ChatProviderTurnRequest,
+    ChatTurnEvent, CodexChatProvider, CursorCloudChatProvider, HarnessCapabilities,
+    HarnessProvider, HarnessProviderDescriptor, HarnessProviderRegistry, MockHarnessProvider,
+    MockTurnBehavior, RecordedMockTurnCall, normalize_codex_notification,
 };
 pub use codex::{CodexAdapter, CodexAdapterConfig};
 pub use cursor_cloud::{CursorCloudAdapter, CursorCloudAdapterConfig, normalize_cursor_repository};

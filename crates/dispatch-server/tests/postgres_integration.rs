@@ -6169,6 +6169,9 @@ async fn migration_0011_agent_chat_sessions_enforces_schema_fks_seq_ordering_and
                 ticket_id: None,
                 title: "Cannot talk to disabled".into(),
                 pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: None,
             })
             .await,
         Err(dispatch_server::owner::OwnerError::Conflict(_))
@@ -6185,6 +6188,9 @@ async fn migration_0011_agent_chat_sessions_enforces_schema_fks_seq_ordering_and
                 ticket_id: None,
                 title: "Mismatched project/product".into(),
                 pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: None,
             })
             .await,
         Err(dispatch_server::owner::OwnerError::Conflict(_))
@@ -6201,6 +6207,9 @@ async fn migration_0011_agent_chat_sessions_enforces_schema_fks_seq_ordering_and
                 ticket_id: Some(tkt_a.clone()),
                 title: "Mismatched ticket hierarchy".into(),
                 pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: None,
             })
             .await,
         Err(dispatch_server::owner::OwnerError::Conflict(_))
@@ -6223,6 +6232,9 @@ async fn migration_0011_agent_chat_sessions_enforces_schema_fks_seq_ordering_and
             ticket_id: None,
             title: "General Ops".into(),
             pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
         })
         .await
         .expect("create workspace chat");
@@ -6238,6 +6250,9 @@ async fn migration_0011_agent_chat_sessions_enforces_schema_fks_seq_ordering_and
             ticket_id: None,
             title: "Alpha Core Architecture".into(),
             pinned: true,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
         })
         .await
         .expect("create pinned product chat");
@@ -6253,6 +6268,9 @@ async fn migration_0011_agent_chat_sessions_enforces_schema_fks_seq_ordering_and
             ticket_id: None,
             title: "Ship Chat Plan".into(),
             pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
         })
         .await
         .expect("create project chat");
@@ -6268,6 +6286,9 @@ async fn migration_0011_agent_chat_sessions_enforces_schema_fks_seq_ordering_and
             ticket_id: Some(tkt_a.clone()),
             title: "Migration Review".into(),
             pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
         })
         .await
         .expect("create ticket chat");
@@ -6392,6 +6413,9 @@ async fn migration_0011_agent_chat_sessions_enforces_schema_fks_seq_ordering_and
                 ticket_id: None,
                 title: "Blocked".into(),
                 pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: None,
             })
             .await,
         Err(dispatch_server::owner::OwnerError::Conflict(_))
@@ -6436,6 +6460,7 @@ async fn migration_0011_agent_chat_sessions_enforces_schema_fks_seq_ordering_and
                     status: Some(ChatSessionStatus::Archived),
                     pinned: Some(false),
                     title: None,
+                    ..Default::default()
                 },
             )
             .await,
@@ -6515,6 +6540,9 @@ async fn migration_0011_agent_chat_sessions_enforces_schema_fks_seq_ordering_and
                 ticket_id: None,
                 title: title.into(),
                 pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: None,
             })
             .await
             .unwrap();
@@ -6618,6 +6646,659 @@ async fn migration_0011_agent_chat_sessions_enforces_schema_fks_seq_ordering_and
             .await,
         Err(dispatch_server::owner::OwnerError::Conflict(_))
     ));
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards() {
+    use dispatch_core::{
+        ChatAutonomyMode, ChatMessageId, ChatMessageRole, ChatMessageStatus, ChatScopeKind,
+        ChatSessionId, ChatSessionStatus, ChatTurnId, ChatTurnMode, ChatTurnStatus,
+    };
+    use dispatch_server::owner::backend::{
+        AgentChatRuntimeHandleRecord, AgentConfigMutation, AppendChatEventInput,
+        AppendChatMessageInput, ChatSessionMutation, CompleteChatTurnInput, EnqueueChatTurnInput,
+        NewChatSessionInput, OwnerBackend, ProductMutation,
+    };
+    use dispatch_server::owner::{OwnerError, PostgresOwnerBackend};
+
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+    let repos = db.repos();
+    let backend = PostgresOwnerBackend::new(repos.clone());
+
+    let org_a = OrgId::new("org_lcr_a").unwrap();
+    let org_b = OrgId::new("org_lcr_b").unwrap();
+    let team_a = TeamId::new("team_lcr_a").unwrap();
+    let team_b = TeamId::new("team_lcr_b").unwrap();
+    let prod_a = ProductId::new("prod_lcr_a").unwrap();
+    let agent_a = AgentId::new("agt_lcr_a").unwrap();
+    let agent_b = AgentId::new("agt_lcr_b").unwrap();
+
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_a.clone(), "Live Chat A", "lcr-a").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_b.clone(), "Live Chat B", "lcr-b").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_a.clone(), org_a.clone(), "Core", "COR").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_b.clone(), org_b.clone(), "Ops", "OPS").unwrap())
+        .await
+        .unwrap();
+
+    // 1. Agent hire-time `chat_autonomy_mode` round-trip, default, mutation, and CHECK constraint.
+    backend
+        .create_agent(
+            &Agent::new(
+                agent_a.clone(),
+                org_a.clone(),
+                team_a.clone(),
+                "Builder A",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap()
+            .with_chat_autonomy_mode(ChatAutonomyMode::ApprovalRequired),
+            None,
+            None,
+        )
+        .await
+        .expect("create agent_a");
+    let created_agent_a = backend
+        .get_agent(&org_a, &agent_a)
+        .await
+        .unwrap()
+        .expect("agent_a persisted");
+    assert_eq!(
+        created_agent_a.chat_autonomy_mode(),
+        ChatAutonomyMode::ApprovalRequired
+    );
+
+    backend
+        .create_agent(
+            &Agent::new(
+                agent_b.clone(),
+                org_b.clone(),
+                team_b.clone(),
+                "Planner B",
+                "planner",
+                RuntimeKind::CursorCloud,
+            )
+            .unwrap()
+            .with_chat_autonomy_mode(ChatAutonomyMode::PlanReadOnly),
+            None,
+            None,
+        )
+        .await
+        .expect("create agent_b");
+    let created_agent_b = backend
+        .get_agent(&org_b, &agent_b)
+        .await
+        .unwrap()
+        .expect("agent_b persisted");
+    assert_eq!(
+        created_agent_b.chat_autonomy_mode(),
+        ChatAutonomyMode::PlanReadOnly
+    );
+
+    // Invalid `agents.chat_autonomy_mode` fails Postgres CHECK constraint (23514).
+    let bad_mode_err = sqlx::query(
+        r#"UPDATE agents SET chat_autonomy_mode = 'root_shell' WHERE org_id = $1 AND id = $2"#,
+    )
+    .bind(org_a.as_str())
+    .bind(agent_a.as_str())
+    .execute(&db.pool)
+    .await
+    .expect_err("invalid chat_autonomy_mode must fail CHECK constraint");
+    assert_eq!(
+        bad_mode_err
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23514")
+    );
+
+    // Mutate agent_a chat_autonomy_mode via `mutate_agent_config`.
+    assert!(
+        backend
+            .mutate_agent_config(
+                &org_a,
+                &agent_a,
+                &AgentConfigMutation {
+                    chat_autonomy_mode: Some(ChatAutonomyMode::AutoEdit),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("update agent chat_autonomy_mode")
+    );
+    let updated_agent = backend
+        .get_agent(&org_a, &agent_a)
+        .await
+        .unwrap()
+        .expect("agent exists");
+    assert_eq!(
+        updated_agent.chat_autonomy_mode(),
+        ChatAutonomyMode::AutoEdit
+    );
+    // Reset to ApprovalRequired so we can verify monotonic attenuation below.
+    backend
+        .mutate_agent_config(
+            &org_a,
+            &agent_a,
+            &AgentConfigMutation {
+                chat_autonomy_mode: Some(ChatAutonomyMode::ApprovalRequired),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Seed product with explicit `allowed_repositories = ["acme/core"]`.
+    let allowed_repo = RepoIdentifier::parse("acme/core").unwrap();
+    let policy_a = ProductPolicy::new(
+        org_a.clone(),
+        prod_a.clone(),
+        PolicyScope::new(
+            vec![allowed_repo.clone()],
+            vec![],
+            vec![ActionType::ReadRepo, ActionType::OpenPullRequest],
+        )
+        .unwrap(),
+    );
+    backend
+        .create_product_with_policy(&sample_product(&org_a, &prod_a), &policy_a, &[])
+        .await
+        .expect("create prod_a");
+
+    // 2. Monotonic autonomy attenuation & allowed_repositories guard on session create/mutate.
+    let escalation_err = backend
+        .create_chat_session(&NewChatSessionInput {
+            id: ChatSessionId::new("chat_lcr_escalate").unwrap(),
+            org_id: org_a.clone(),
+            agent_id: agent_a.clone(),
+            scope_kind: ChatScopeKind::Product,
+            product_id: Some(prod_a.clone()),
+            project_id: None,
+            ticket_id: None,
+            title: "Escalated".into(),
+            pinned: false,
+            repository: Some(allowed_repo.as_str().to_string()),
+            base_ref: Some("main".into()),
+            autonomy_override: Some(ChatAutonomyMode::AutoEdit),
+        })
+        .await
+        .expect_err("escalating autonomy_override above agent ceiling must fail");
+    assert!(matches!(escalation_err, OwnerError::Forbidden(_)));
+
+    let disallowed_repo_err = backend
+        .create_chat_session(&NewChatSessionInput {
+            id: ChatSessionId::new("chat_lcr_bad_repo").unwrap(),
+            org_id: org_a.clone(),
+            agent_id: agent_a.clone(),
+            scope_kind: ChatScopeKind::Product,
+            product_id: Some(prod_a.clone()),
+            project_id: None,
+            ticket_id: None,
+            title: "Disallowed Repo".into(),
+            pinned: false,
+            repository: Some("acme/secret-repo".into()),
+            base_ref: None,
+            autonomy_override: None,
+        })
+        .await
+        .expect_err("disallowed product repository must fail");
+    assert!(matches!(disallowed_repo_err, OwnerError::Forbidden(_)));
+
+    // Step-down override (`plan_read_only` <= `approval_required`) and allowed repo succeed.
+    let sess_a = ChatSessionId::new("chat_lcr_a1").unwrap();
+    let created_sess = backend
+        .create_chat_session(&NewChatSessionInput {
+            id: sess_a.clone(),
+            org_id: org_a.clone(),
+            agent_id: agent_a.clone(),
+            scope_kind: ChatScopeKind::Product,
+            product_id: Some(prod_a.clone()),
+            project_id: None,
+            ticket_id: None,
+            title: "Repo Bound Session".into(),
+            pinned: false,
+            repository: Some(allowed_repo.as_str().to_string()),
+            base_ref: Some("main".into()),
+            autonomy_override: Some(ChatAutonomyMode::PlanReadOnly),
+        })
+        .await
+        .expect("create valid repo-bound session");
+    assert_eq!(created_sess.repository.as_deref(), Some("acme/core"));
+    assert_eq!(created_sess.base_ref.as_deref(), Some("main"));
+    assert_eq!(
+        created_sess.autonomy_override,
+        Some(ChatAutonomyMode::PlanReadOnly)
+    );
+    assert_eq!(created_sess.last_read_seq, 0);
+    assert!(!created_sess.needs_attention);
+
+    let sess_b = ChatSessionId::new("chat_lcr_b1").unwrap();
+    backend
+        .create_chat_session(&NewChatSessionInput {
+            id: sess_b.clone(),
+            org_id: org_b.clone(),
+            agent_id: agent_b.clone(),
+            scope_kind: ChatScopeKind::Workspace,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            title: "Org B Session".into(),
+            pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
+        })
+        .await
+        .expect("create org_b session");
+
+    // 3. Durable turns (`enqueue`, `claim`, `complete`, `cancel_queued`) & composite FK guards.
+    let turn1_id = ChatTurnId::new("turn_lcr_1").unwrap();
+    let msg1_id = ChatMessageId::new("cmsg_lcr_owner_1").unwrap();
+    let (_s_after_q1, owner_msg_1, turn_1) = backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: turn1_id.clone(),
+            owner_message_id: msg1_id.clone(),
+            org_id: org_a.clone(),
+            session_id: sess_a.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Queued,
+            content: "Inspect Cargo.toml".into(),
+        })
+        .await
+        .expect("enqueue turn 1");
+    assert_eq!(turn_1.turn_seq, 1);
+    assert_eq!(turn_1.status, ChatTurnStatus::Queued);
+    assert_eq!(turn_1.owner_message_id.as_ref(), Some(&owner_msg_1.id));
+
+    let turn2_id = ChatTurnId::new("turn_lcr_2").unwrap();
+    let (_s_after_q2, _owner_msg_2, turn_2) = backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: turn2_id.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_lcr_owner_2").unwrap(),
+            org_id: org_a.clone(),
+            session_id: sess_a.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Queued,
+            content: "Cancel me while queued".into(),
+        })
+        .await
+        .expect("enqueue turn 2");
+    assert_eq!(turn_2.turn_seq, 2);
+    assert_eq!(turn_2.status, ChatTurnStatus::Queued);
+
+    // Claim next queued turn -> claims turn 1 (`turn_seq = 1`) and transitions to `running`.
+    let claimed = backend
+        .claim_next_queued_chat_turn(&org_a, &sess_a)
+        .await
+        .expect("claim turn 1")
+        .expect("turn 1 claimed");
+    assert_eq!(claimed.id, turn1_id);
+    assert_eq!(claimed.status, ChatTurnStatus::Running);
+    assert!(claimed.started_at.is_some());
+
+    // While turn 1 is running, `claim_next_queued_chat_turn` returns `None` (serial per session).
+    assert!(
+        backend
+            .claim_next_queued_chat_turn(&org_a, &sess_a)
+            .await
+            .expect("serial claim check")
+            .is_none()
+    );
+
+    // Cancel queued turn 2 while turn 1 is running.
+    let cancelled_2 = backend
+        .cancel_queued_chat_turn(&org_a, &sess_a, &turn2_id, "cancelled before start")
+        .await
+        .expect("cancel queued turn 2")
+        .expect("turn 2 cancelled");
+    assert_eq!(cancelled_2.status, ChatTurnStatus::Interrupted);
+    assert_eq!(
+        cancelled_2.error_summary.as_deref(),
+        Some("cancelled before start")
+    );
+
+    // Complete turn 1 with agent reply + checkpoint ref.
+    let (sess_done, completed_1, agent_msg_1) = backend
+        .complete_chat_turn(&CompleteChatTurnInput {
+            org_id: org_a.clone(),
+            session_id: sess_a.clone(),
+            turn_id: turn1_id.clone(),
+            status: ChatTurnStatus::Completed,
+            agent_message: Some(AppendChatMessageInput {
+                id: ChatMessageId::new("cmsg_lcr_agent_1").unwrap(),
+                org_id: org_a.clone(),
+                session_id: sess_a.clone(),
+                role: ChatMessageRole::Agent,
+                content: "Cargo.toml looks healthy.".into(),
+                model: Some("codex-test".into()),
+                status: ChatMessageStatus::Completed,
+            }),
+            checkpoint_ref: Some("refs/dispatch/checkpoints/chat_lcr_a1/1".into()),
+            error_summary: None,
+            mark_needs_attention: false,
+        })
+        .await
+        .expect("complete turn 1");
+    assert_eq!(completed_1.status, ChatTurnStatus::Completed);
+    assert_eq!(
+        completed_1.checkpoint_ref.as_deref(),
+        Some("refs/dispatch/checkpoints/chat_lcr_a1/1")
+    );
+    assert!(agent_msg_1.is_some());
+    assert_eq!(sess_done.message_count, 3);
+
+    // Duplicate (session_id, turn_seq) fails Postgres UNIQUE constraint (23505).
+    let dup_turn_err = sqlx::query(
+        r#"
+        INSERT INTO agent_chat_turns (id, org_id, session_id, turn_seq, mode, status)
+        VALUES ('turn_dup_seq', $1, $2, 1, 'send', 'queued')
+        "#,
+    )
+    .bind(org_a.as_str())
+    .bind(sess_a.as_str())
+    .execute(&db.pool)
+    .await
+    .expect_err("duplicate (session_id, turn_seq) must fail with 23505");
+    assert_eq!(
+        dup_turn_err
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23505")
+    );
+
+    // Cross-org FK on `agent_chat_turns` fails with 23503.
+    let cross_org_turn_err = sqlx::query(
+        r#"
+        INSERT INTO agent_chat_turns (id, org_id, session_id, turn_seq, mode, status)
+        VALUES ('turn_cross_org', $1, $2, 99, 'send', 'queued')
+        "#,
+    )
+    .bind(org_b.as_str())
+    .bind(sess_a.as_str())
+    .execute(&db.pool)
+    .await
+    .expect_err("cross-org session_id on agent_chat_turns must fail FK 23503");
+    assert_eq!(
+        cross_org_turn_err
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23503")
+    );
+
+    // 4. `agent_chat_events`: ordered append, `since_seq`, JSON object CHECK, cross-session turn FK.
+    let ev1 = backend
+        .append_chat_event(&AppendChatEventInput {
+            org_id: org_a.clone(),
+            session_id: sess_a.clone(),
+            turn_id: Some(turn1_id.clone()),
+            event_type: "turn_started".into(),
+            payload_json: json!({ "runtime_kind": "codex" }),
+            mark_needs_attention: false,
+        })
+        .await
+        .expect("append event 1");
+    assert_eq!(ev1.seq, 1);
+
+    let ev2 = backend
+        .append_chat_event(&AppendChatEventInput {
+            org_id: org_a.clone(),
+            session_id: sess_a.clone(),
+            turn_id: Some(turn1_id.clone()),
+            event_type: "turn_completed".into(),
+            payload_json: json!({ "checkpoint_ref": "refs/dispatch/checkpoints/chat_lcr_a1/1" }),
+            mark_needs_attention: false,
+        })
+        .await
+        .expect("append event 2");
+    assert_eq!(ev2.seq, 2);
+
+    let tail = backend
+        .list_chat_events_since(&org_a, &sess_a, 1)
+        .await
+        .expect("list events since seq 1");
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].seq, 2);
+    assert_eq!(tail[0].event_type, "turn_completed");
+
+    // Cross-org read returns empty.
+    assert!(
+        backend
+            .list_chat_events_since(&org_b, &sess_a, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Non-object `payload_json` fails Postgres CHECK (23514).
+    let non_obj_event_err = sqlx::query(
+        r#"
+        INSERT INTO agent_chat_events (org_id, session_id, seq, event_type, payload_json)
+        VALUES ($1, $2, 99, 'bad_payload', '["not-an-object"]'::jsonb)
+        "#,
+    )
+    .bind(org_a.as_str())
+    .bind(sess_a.as_str())
+    .execute(&db.pool)
+    .await
+    .expect_err("non-object payload_json must fail CHECK 23514");
+    assert_eq!(
+        non_obj_event_err
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23514")
+    );
+
+    // Cross-session `turn_id` on `agent_chat_events` fails composite FK (23503).
+    let cross_sess_ev_err = sqlx::query(
+        r#"
+        INSERT INTO agent_chat_events (org_id, session_id, seq, turn_id, event_type, payload_json)
+        VALUES ($1, $2, 1, $3, 'turn_started', '{}'::jsonb)
+        "#,
+    )
+    .bind(org_b.as_str())
+    .bind(sess_b.as_str())
+    .bind(turn1_id.as_str())
+    .execute(&db.pool)
+    .await
+    .expect_err("cross-session turn_id on agent_chat_events must fail FK 23503");
+    assert_eq!(
+        cross_sess_ev_err
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23503")
+    );
+
+    // 5. `agent_chat_runtime_handles`: upsert, get, delete, org isolation, JSON object CHECK.
+    let now = Utc::now();
+    backend
+        .upsert_chat_runtime_handle(&AgentChatRuntimeHandleRecord {
+            org_id: org_a.clone(),
+            session_id: sess_a.clone(),
+            runtime_kind: RuntimeKind::Codex,
+            handle_json: json!({ "thread_id": "thr_1" }),
+            updated_at: now,
+        })
+        .await
+        .expect("upsert handle");
+    let loaded_handle = backend
+        .get_chat_runtime_handle(&org_a, &sess_a)
+        .await
+        .expect("get handle")
+        .expect("handle exists");
+    assert_eq!(loaded_handle.handle_json["thread_id"], "thr_1");
+    assert!(
+        backend
+            .get_chat_runtime_handle(&org_b, &sess_a)
+            .await
+            .unwrap()
+            .is_none(),
+        "org_b must not read org_a runtime handle"
+    );
+
+    // Upsert replaces handle_json cleanly.
+    backend
+        .upsert_chat_runtime_handle(&AgentChatRuntimeHandleRecord {
+            org_id: org_a.clone(),
+            session_id: sess_a.clone(),
+            runtime_kind: RuntimeKind::Codex,
+            handle_json: json!({ "thread_id": "thr_2" }),
+            updated_at: Utc::now(),
+        })
+        .await
+        .expect("upsert handle v2");
+    assert_eq!(
+        backend
+            .get_chat_runtime_handle(&org_a, &sess_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .handle_json["thread_id"],
+        "thr_2"
+    );
+    assert!(
+        backend
+            .delete_chat_runtime_handle(&org_a, &sess_a)
+            .await
+            .unwrap()
+    );
+    assert!(
+        backend
+            .get_chat_runtime_handle(&org_a, &sess_a)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 6. `needs_attention`, `snoozed_until`, `worktree_path`, and `mark_chat_session_read`.
+    let snooze_ts = Utc::now() + ChronoDuration::hours(2);
+    let updated_meta = backend
+        .mutate_chat_session(
+            &org_a,
+            &sess_a,
+            &ChatSessionMutation {
+                snoozed_until: Some(Some(snooze_ts)),
+                needs_attention: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("set snoozed_until & needs_attention")
+        .expect("session exists");
+    assert!(updated_meta.needs_attention);
+    assert!(updated_meta.snoozed_until.is_some());
+
+    // Monotonic read cursor clears `needs_attention` once caught up to latest event seq (2).
+    let after_read = backend
+        .mark_chat_session_read(&org_a, &sess_a, Some(2))
+        .await
+        .expect("mark read")
+        .expect("session exists");
+    assert_eq!(after_read.last_read_seq, 2);
+    assert!(!after_read.needs_attention);
+
+    // Lower read_seq does not regress `last_read_seq`.
+    let after_lower_read = backend
+        .mark_chat_session_read(&org_a, &sess_a, Some(1))
+        .await
+        .expect("mark read lower")
+        .expect("session exists");
+    assert_eq!(after_lower_read.last_read_seq, 2);
+
+    // Negative `last_read_seq` fails CHECK constraint (23514).
+    let neg_read_err = sqlx::query(
+        r#"UPDATE agent_chat_sessions SET last_read_seq = -1 WHERE org_id = $1 AND id = $2"#,
+    )
+    .bind(org_a.as_str())
+    .bind(sess_a.as_str())
+    .execute(&db.pool)
+    .await
+    .expect_err("negative last_read_seq must fail CHECK 23514");
+    assert_eq!(
+        neg_read_err
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23514")
+    );
+
+    // 7. Archived product (`products FOR SHARE`) blocks `enqueue_chat_turn` and non-archive updates,
+    //    while still permitting defensive archive-only update.
+    backend
+        .mutate_product(
+            &org_a,
+            &prod_a,
+            &ProductMutation {
+                status: Some(ProductStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("archive prod_a");
+
+    assert!(matches!(
+        backend
+            .enqueue_chat_turn(&EnqueueChatTurnInput {
+                turn_id: ChatTurnId::new("turn_lcr_archived").unwrap(),
+                owner_message_id: ChatMessageId::new("cmsg_lcr_archived").unwrap(),
+                org_id: org_a.clone(),
+                session_id: sess_a.clone(),
+                mode: ChatTurnMode::Send,
+                initial_status: ChatTurnStatus::Queued,
+                content: "Blocked on archived product".into(),
+            })
+            .await,
+        Err(OwnerError::Conflict(_))
+    ));
+
+    assert!(matches!(
+        backend
+            .mutate_chat_session(
+                &org_a,
+                &sess_a,
+                &ChatSessionMutation {
+                    needs_attention: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await,
+        Err(OwnerError::Conflict(_))
+    ));
+
+    let def_archived = backend
+        .mutate_chat_session(
+            &org_a,
+            &sess_a,
+            &ChatSessionMutation {
+                status: Some(ChatSessionStatus::Archived),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("defensive archive-only update must succeed")
+        .expect("session exists");
+    assert_eq!(def_archived.status, ChatSessionStatus::Archived);
 
     db.cleanup().await;
 }

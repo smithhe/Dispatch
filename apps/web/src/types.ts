@@ -66,6 +66,8 @@ export type ResolveInboxCardResponse =
   components["schemas"]["ResolveInboxCardResponse"];
 
 export type OwnerAgentStatus = components["schemas"]["OwnerAgentStatus"];
+export type ChatAutonomyMode = components["schemas"]["ChatAutonomyMode"];
+export type CreateAgentRequest = components["schemas"]["CreateAgentRequest"];
 export type AgentWorkerTokenMetadata =
   components["schemas"]["AgentWorkerTokenMetadata"];
 export type OwnerTeamItem = components["schemas"]["OwnerTeamItem"];
@@ -144,6 +146,41 @@ export type PostChatMessageRequest =
   components["schemas"]["PostChatMessageRequest"];
 export type PostChatMessageResponse =
   components["schemas"]["PostChatMessageResponse"];
+export type ChatTurnMode = components["schemas"]["ChatTurnMode"];
+export type ChatTurnStatus = components["schemas"]["ChatTurnStatus"];
+export type ChatTurnEventKind = components["schemas"]["ChatTurnEventKind"];
+export type HarnessCapabilities = components["schemas"]["HarnessCapabilities"];
+export type HarnessProviderDescriptor =
+  components["schemas"]["HarnessProviderDescriptor"];
+export type ChatProvidersResponse =
+  components["schemas"]["ChatProvidersResponse"];
+export type AgentChatTurnItem = components["schemas"]["AgentChatTurnItem"];
+export type ChatTurnListResponse =
+  components["schemas"]["ChatTurnListResponse"];
+export type CreateChatTurnRequest =
+  components["schemas"]["CreateChatTurnRequest"];
+export type CreateChatTurnResponse =
+  components["schemas"]["CreateChatTurnResponse"];
+export type InterruptChatTurnRequest =
+  components["schemas"]["InterruptChatTurnRequest"];
+export type InterruptChatTurnResponse =
+  components["schemas"]["InterruptChatTurnResponse"];
+export type SteerChatTurnRequest =
+  components["schemas"]["SteerChatTurnRequest"];
+export type SteerChatTurnResponse =
+  components["schemas"]["SteerChatTurnResponse"];
+export type AgentChatEventItem = components["schemas"]["AgentChatEventItem"];
+export type ChatEventsListResponse =
+  components["schemas"]["ChatEventsListResponse"];
+export type MarkChatSessionReadRequest =
+  components["schemas"]["MarkChatSessionReadRequest"];
+export type MarkChatSessionReadResponse =
+  components["schemas"]["MarkChatSessionReadResponse"];
+export type ChatTurnDiffResponse =
+  components["schemas"]["ChatTurnDiffResponse"];
+export type RollbackChatCheckpointResponse =
+  components["schemas"]["RollbackChatCheckpointResponse"];
+export type OrgChatStreamEvent = components["schemas"]["OrgChatStreamEvent"];
 
 export const ALL_ACTION_TYPES: readonly ActionType[] = [
   "read_repo",

@@ -69,6 +69,41 @@
         ],
         "type": "object"
       },
+      "AgentChatEventItem": {
+        "description": "Single ordered event persisted in `agent_chat_events` and streamed over SSE / WebSocket.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "event_type": {
+            "type": "string"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "payload": {},
+          "seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "session_id": {
+            "$ref": "#/components/schemas/ChatSessionId"
+          },
+          "turn_id": {
+            "$ref": "#/components/schemas/ChatTurnId"
+          }
+        },
+        "required": [
+          "org_id",
+          "session_id",
+          "seq",
+          "event_type",
+          "payload",
+          "created_at"
+        ],
+        "type": "object"
+      },
       "AgentChatMessageItem": {
         "description": "Single persisted message turn within an interactive agent chat session.",
         "properties": {
@@ -132,6 +167,9 @@
       "AgentChatSessionSummary": {
         "description": "Summary metadata for a persistent interactive agent chat session.",
         "properties": {
+          "agent_chat_autonomy_mode": {
+            "$ref": "#/components/schemas/ChatAutonomyMode"
+          },
           "agent_id": {
             "$ref": "#/components/schemas/AgentId"
           },
@@ -150,9 +188,18 @@
           "agent_status": {
             "$ref": "#/components/schemas/OwnerAgentStatus"
           },
+          "autonomy_override": {
+            "$ref": "#/components/schemas/ChatAutonomyMode"
+          },
+          "base_ref": {
+            "type": "string"
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "effective_autonomy_mode": {
+            "$ref": "#/components/schemas/ChatAutonomyMode"
           },
           "id": {
             "$ref": "#/components/schemas/ChatSessionId"
@@ -164,10 +211,21 @@
           "last_message_preview": {
             "type": "string"
           },
+          "last_read_seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "latest_event_seq": {
+            "format": "int64",
+            "type": "integer"
+          },
           "message_count": {
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "needs_attention": {
+            "type": "boolean"
           },
           "org_id": {
             "$ref": "#/components/schemas/OrgId"
@@ -184,8 +242,15 @@
           "project_id": {
             "$ref": "#/components/schemas/ProjectId"
           },
+          "repository": {
+            "type": "string"
+          },
           "scope_kind": {
             "$ref": "#/components/schemas/ChatScopeKind"
+          },
+          "snoozed_until": {
+            "format": "date-time",
+            "type": "string"
           },
           "status": {
             "$ref": "#/components/schemas/ChatSessionStatus"
@@ -199,6 +264,9 @@
           "updated_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "worktree_active": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -217,6 +285,60 @@
           "created_at",
           "updated_at",
           "last_message_at"
+        ],
+        "type": "object"
+      },
+      "AgentChatTurnItem": {
+        "description": "Single durable chat turn returned by `/api/v1/chat/sessions/{session_id}/turns*`.",
+        "properties": {
+          "agent_message_id": {
+            "$ref": "#/components/schemas/ChatMessageId"
+          },
+          "checkpoint_ref": {
+            "type": "string"
+          },
+          "completed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "error_summary": {
+            "type": "string"
+          },
+          "id": {
+            "$ref": "#/components/schemas/ChatTurnId"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ChatTurnMode"
+          },
+          "owner_message_id": {
+            "$ref": "#/components/schemas/ChatMessageId"
+          },
+          "session_id": {
+            "$ref": "#/components/schemas/ChatSessionId"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ChatTurnStatus"
+          },
+          "turn_seq": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "session_id",
+          "turn_seq",
+          "mode",
+          "status",
+          "created_at"
         ],
         "type": "object"
       },
@@ -472,6 +594,39 @@
         ],
         "type": "string"
       },
+      "ChatAutonomyMode": {
+        "description": "Per-agent hire-time chat autonomy mode with monotonic attenuation semantics:\n`PlanReadOnly < ApprovalRequired < AutoEdit`.\n\nEffective chat session autonomy is strictly capped by `agent.chat_autonomy_mode` AND any\nattached [`ProductPolicy`]. An individual chat session may optionally step down via\n`autonomy_override`, but can never escalate above the hired agent's mode or product policy.",
+        "enum": [
+          "plan_read_only",
+          "approval_required",
+          "auto_edit"
+        ],
+        "type": "string"
+      },
+      "ChatEventsListResponse": {
+        "description": "Response returned by `GET /api/v1/chat/sessions/{session_id}/events`.",
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/AgentChatEventItem"
+            },
+            "type": "array"
+          },
+          "latest_seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "session_id": {
+            "$ref": "#/components/schemas/ChatSessionId"
+          }
+        },
+        "required": [
+          "session_id",
+          "events",
+          "latest_seq"
+        ],
+        "type": "object"
+      },
       "ChatMessageId": {
         "description": "Strongly typed interactive agent chat message identifier.",
         "maxLength": 128,
@@ -496,6 +651,21 @@
           "error"
         ],
         "type": "string"
+      },
+      "ChatProvidersResponse": {
+        "description": "Response returned by `GET /api/v1/chat/providers`.",
+        "properties": {
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/HarnessProviderDescriptor"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "providers"
+        ],
+        "type": "object"
       },
       "ChatScopeKind": {
         "description": "Entity scope kind attached to a persistent interactive agent chat session.",
@@ -540,12 +710,203 @@
         ],
         "type": "string"
       },
+      "ChatTurnDiffResponse": {
+        "description": "Bounded, secret-redacted unified diff for a turn checkpoint returned by\n`GET /api/v1/chat/sessions/{session_id}/turns/{turn_id}/diff`.",
+        "properties": {
+          "base_ref": {
+            "type": "string"
+          },
+          "checkpoint_ref": {
+            "type": "string"
+          },
+          "redaction_applied": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "$ref": "#/components/schemas/ChatSessionId"
+          },
+          "stat": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "turn_id": {
+            "$ref": "#/components/schemas/ChatTurnId"
+          },
+          "unified_diff": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "turn_id",
+          "checkpoint_ref",
+          "base_ref",
+          "stat",
+          "unified_diff",
+          "truncated",
+          "redaction_applied"
+        ],
+        "type": "object"
+      },
+      "ChatTurnEventKind": {
+        "description": "Normalized event kinds emitted by live chat harness providers and persisted in\n`agent_chat_events`.",
+        "enum": [
+          "turn_started",
+          "delta_text",
+          "tool_call_started",
+          "tool_call_completed",
+          "approval_requested",
+          "approval_resolved",
+          "checkpoint_created",
+          "turn_completed",
+          "turn_interrupted",
+          "turn_failed"
+        ],
+        "type": "string"
+      },
+      "ChatTurnId": {
+        "description": "Strongly typed interactive agent chat turn identifier.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
+      },
+      "ChatTurnListResponse": {
+        "description": "Response returned by `GET /api/v1/chat/sessions/{session_id}/turns`.",
+        "properties": {
+          "session_id": {
+            "$ref": "#/components/schemas/ChatSessionId"
+          },
+          "turns": {
+            "items": {
+              "$ref": "#/components/schemas/AgentChatTurnItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "session_id",
+          "turns"
+        ],
+        "type": "object"
+      },
+      "ChatTurnMode": {
+        "description": "Submission mode for a durable interactive chat turn.",
+        "enum": [
+          "send",
+          "steer"
+        ],
+        "type": "string"
+      },
+      "ChatTurnStatus": {
+        "description": "Durable execution lifecycle status of a chat turn in `agent_chat_turns`.",
+        "enum": [
+          "queued",
+          "running",
+          "completed",
+          "interrupted",
+          "failed",
+          "unavailable"
+        ],
+        "type": "string"
+      },
+      "CreateAgentRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /api/v1/agents`.",
+        "properties": {
+          "chat_autonomy_mode": {
+            "$ref": "#/components/schemas/ChatAutonomyMode",
+            "description": "Per-agent hire-time chat autonomy ceiling (defaults to `approval_required`)."
+          },
+          "host_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HostId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "org_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OrgId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reports_to": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "role": {
+            "type": "string"
+          },
+          "runtime_kind": {
+            "$ref": "#/components/schemas/RuntimeKind"
+          },
+          "team_id": {
+            "$ref": "#/components/schemas/TeamId"
+          }
+        },
+        "required": [
+          "team_id",
+          "name",
+          "role",
+          "runtime_kind"
+        ],
+        "type": "object"
+      },
       "CreateChatSessionRequest": {
         "additionalProperties": false,
         "description": "Request body for `POST /api/v1/chat/sessions`.",
         "properties": {
           "agent_id": {
             "$ref": "#/components/schemas/AgentId"
+          },
+          "autonomy_override": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ChatAutonomyMode",
+                "description": "Optional monotonic step-down autonomy override (must not exceed the agent's hired mode)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "base_ref": {
+            "description": "Optional Git base ref for the opt-in worktree (defaults to `main`/`HEAD` when omitted).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "org_id": {
             "oneOf": [
@@ -584,6 +945,13 @@
               }
             ]
           },
+          "repository": {
+            "description": "Optional opt-in `<owner>/<repo>` binding to provision an isolated worktree & checkpoints.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "scope_kind": {
             "$ref": "#/components/schemas/ChatScopeKind"
           },
@@ -607,6 +975,42 @@
         },
         "required": [
           "agent_id"
+        ],
+        "type": "object"
+      },
+      "CreateChatTurnRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /api/v1/chat/sessions/{session_id}/turns`.",
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ChatTurnMode"
+          }
+        },
+        "required": [
+          "content"
+        ],
+        "type": "object"
+      },
+      "CreateChatTurnResponse": {
+        "description": "Response returned by `POST /api/v1/chat/sessions/{session_id}/turns` (`202 Accepted`).",
+        "properties": {
+          "owner_message": {
+            "$ref": "#/components/schemas/AgentChatMessageItem"
+          },
+          "session": {
+            "$ref": "#/components/schemas/AgentChatSessionSummary"
+          },
+          "turn": {
+            "$ref": "#/components/schemas/AgentChatTurnItem"
+          }
+        },
+        "required": [
+          "session",
+          "turn",
+          "owner_message"
         ],
         "type": "object"
       },
@@ -815,6 +1219,16 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ProductId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "proposed_chat_autonomy_mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ChatAutonomyMode"
               },
               {
                 "type": "null"
@@ -1364,6 +1778,33 @@
         ],
         "type": "object"
       },
+      "EffectiveChatAutonomy": {
+        "description": "Evaluated effective autonomy for a chat session after applying monotonic attenuation across\nthe hired agent mode, optional session `autonomy_override`, and attached [`ProductPolicy`].",
+        "properties": {
+          "agent_mode": {
+            "$ref": "#/components/schemas/ChatAutonomyMode"
+          },
+          "can_auto_merge": {
+            "type": "boolean"
+          },
+          "capped_by_policy": {
+            "type": "boolean"
+          },
+          "effective_mode": {
+            "$ref": "#/components/schemas/ChatAutonomyMode"
+          },
+          "session_override": {
+            "$ref": "#/components/schemas/ChatAutonomyMode"
+          }
+        },
+        "required": [
+          "agent_mode",
+          "effective_mode",
+          "capped_by_policy",
+          "can_auto_merge"
+        ],
+        "type": "object"
+      },
       "EnvironmentTier": {
         "description": "Explicit operational tier of a [`TargetEnvironment`], replacing string-prefix heuristics.",
         "enum": [
@@ -1465,6 +1906,73 @@
           "project_guardrails",
           "object_store_backend",
           "log_retention_days"
+        ],
+        "type": "object"
+      },
+      "HarnessCapabilities": {
+        "description": "Capability flags honestly declared by a [`HarnessProvider`] instance.",
+        "properties": {
+          "supports_interrupt": {
+            "type": "boolean"
+          },
+          "supports_mcp": {
+            "type": "boolean"
+          },
+          "supports_session_resume": {
+            "type": "boolean"
+          },
+          "supports_steer": {
+            "type": "boolean"
+          },
+          "supports_streaming": {
+            "type": "boolean"
+          },
+          "supports_worktree_edits": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "supports_streaming",
+          "supports_session_resume",
+          "supports_mcp",
+          "supports_steer",
+          "supports_interrupt",
+          "supports_worktree_edits"
+        ],
+        "type": "object"
+      },
+      "HarnessProviderDescriptor": {
+        "description": "Public secret-free descriptor returned by `GET /api/v1/chat/providers`.",
+        "properties": {
+          "capabilities": {
+            "$ref": "#/components/schemas/HarnessCapabilities"
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "provider_id": {
+            "type": "string"
+          },
+          "runtime_kind": {
+            "$ref": "#/components/schemas/RuntimeKind"
+          }
+        },
+        "required": [
+          "runtime_kind",
+          "provider_id",
+          "display_name",
+          "configured",
+          "models",
+          "capabilities"
         ],
         "type": "object"
       },
@@ -1748,6 +2256,35 @@
         ],
         "type": "string"
       },
+      "InterruptChatTurnRequest": {
+        "additionalProperties": false,
+        "description": "Optional request body for `POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/interrupt`.",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "InterruptChatTurnResponse": {
+        "description": "Response returned by `POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/interrupt`.",
+        "properties": {
+          "interrupt_requested": {
+            "type": "boolean"
+          },
+          "turn": {
+            "$ref": "#/components/schemas/AgentChatTurnItem"
+          }
+        },
+        "required": [
+          "turn",
+          "interrupt_requested"
+        ],
+        "type": "object"
+      },
       "IssueWorkerTokenRequest": {
         "description": "Request payload to issue a revocable worker bearer token bound to an organization and agent.",
         "properties": {
@@ -1855,6 +2392,34 @@
         ],
         "type": "object"
       },
+      "MarkChatSessionReadRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /api/v1/chat/sessions/{session_id}/read`.",
+        "properties": {
+          "read_seq": {
+            "description": "Optional explicit sequence cursor; defaults to the session's latest event sequence.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "MarkChatSessionReadResponse": {
+        "description": "Response returned by `POST /api/v1/chat/sessions/{session_id}/read`.",
+        "properties": {
+          "session": {
+            "$ref": "#/components/schemas/AgentChatSessionSummary"
+          }
+        },
+        "required": [
+          "session"
+        ],
+        "type": "object"
+      },
       "MetaResponse": {
         "description": "Public server architecture capabilities, defaults, and guardrails metadata.",
         "properties": {
@@ -1943,6 +2508,55 @@
         ],
         "type": "object"
       },
+      "OrgChatStreamEvent": {
+        "description": "Org-level chat thread status / attention / unread update emitted over `GET /api/v1/chat/stream`.",
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "last_read_seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "latest_event_seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "needs_attention": {
+            "type": "boolean"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "session_id": {
+            "$ref": "#/components/schemas/ChatSessionId"
+          },
+          "snoozed_until": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "turn_id": {
+            "$ref": "#/components/schemas/ChatTurnId"
+          },
+          "turn_status": {
+            "$ref": "#/components/schemas/ChatTurnStatus"
+          }
+        },
+        "required": [
+          "org_id",
+          "session_id",
+          "kind",
+          "needs_attention",
+          "last_read_seq",
+          "latest_event_seq",
+          "timestamp"
+        ],
+        "type": "object"
+      },
       "OrgId": {
         "description": "Strongly typed organization identifier.",
         "maxLength": 128,
@@ -1955,6 +2569,9 @@
         "properties": {
           "active_execution": {
             "$ref": "#/components/schemas/ActiveExecutionSummary"
+          },
+          "chat_autonomy_mode": {
+            "$ref": "#/components/schemas/ChatAutonomyMode"
           },
           "credential_grants": {
             "items": {
@@ -2055,6 +2672,9 @@
         "properties": {
           "active_ticket_id": {
             "$ref": "#/components/schemas/TicketId"
+          },
+          "chat_autonomy_mode": {
+            "$ref": "#/components/schemas/ChatAutonomyMode"
           },
           "id": {
             "$ref": "#/components/schemas/AgentId"
@@ -3099,6 +3719,35 @@
         ],
         "type": "object"
       },
+      "RollbackChatCheckpointResponse": {
+        "description": "Response returned by `POST /api/v1/chat/sessions/{session_id}/checkpoints/{turn_id}/rollback`.",
+        "properties": {
+          "audit_event_seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "checkpoint_ref": {
+            "type": "string"
+          },
+          "restored_commit_sha": {
+            "type": "string"
+          },
+          "session": {
+            "$ref": "#/components/schemas/AgentChatSessionSummary"
+          },
+          "turn_id": {
+            "$ref": "#/components/schemas/ChatTurnId"
+          }
+        },
+        "required": [
+          "session",
+          "turn_id",
+          "checkpoint_ref",
+          "restored_commit_sha",
+          "audit_event_seq"
+        ],
+        "type": "object"
+      },
       "RosterChangeAction": {
         "description": "Roster change action submitted via `POST /api/v1/agents/roster-requests`.",
         "enum": [
@@ -3481,6 +4130,47 @@
         "required": [
           "stage",
           "count"
+        ],
+        "type": "object"
+      },
+      "SteerChatTurnRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/steer`.",
+        "properties": {
+          "content": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "content"
+        ],
+        "type": "object"
+      },
+      "SteerChatTurnResponse": {
+        "description": "Response returned by `POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/steer`.",
+        "properties": {
+          "delivered": {
+            "type": "boolean"
+          },
+          "owner_message": {
+            "$ref": "#/components/schemas/AgentChatMessageItem"
+          },
+          "session": {
+            "$ref": "#/components/schemas/AgentChatSessionSummary"
+          },
+          "steer_turn": {
+            "$ref": "#/components/schemas/AgentChatTurnItem"
+          },
+          "target_turn_id": {
+            "$ref": "#/components/schemas/ChatTurnId"
+          }
+        },
+        "required": [
+          "session",
+          "target_turn_id",
+          "steer_turn",
+          "owner_message",
+          "delivered"
         ],
         "type": "object"
       },
@@ -3951,6 +4641,17 @@
               }
             ]
           },
+          "chat_autonomy_mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ChatAutonomyMode",
+                "description": "Optional updated per-agent hire-time chat autonomy ceiling."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "clear_host_id": {
             "description": "Set `true` to remove the agent's host binding.",
             "type": "boolean"
@@ -4020,9 +4721,43 @@
         "additionalProperties": false,
         "description": "Request body for `PATCH /api/v1/chat/sessions/{session_id}`.",
         "properties": {
+          "autonomy_override": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ChatAutonomyMode",
+                "description": "Optional monotonic step-down autonomy override (never escalates above agent mode)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "clear_autonomy_override": {
+            "description": "Set `true` to clear a session-level `autonomy_override`.",
+            "type": "boolean"
+          },
+          "clear_snoozed_until": {
+            "description": "Set `true` to clear an existing `snoozed_until` timestamp.",
+            "type": "boolean"
+          },
+          "needs_attention": {
+            "description": "Optional attention flag update.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "pinned": {
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "snoozed_until": {
+            "description": "Optional snooze-until timestamp.",
+            "format": "date-time",
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -5404,6 +6139,94 @@
         "tags": [
           "owner"
         ]
+      },
+      "post": {
+        "operationId": "create_agent",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAgentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerAgentDetail"
+                }
+              }
+            },
+            "description": "Created persistent agent roster entry"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid agent attributes or request body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization, team, or reporting manager not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Agent conflict or roster invariant violation"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/agents` — creates a persistent agent in the organization roster with an explicit\nhire-time `chat_autonomy_mode` ceiling (`plan_read_only`, `approval_required`, or `auto_edit`).",
+        "tags": [
+          "owner"
+        ]
       }
     },
     "/api/v1/agents/roster-requests": {
@@ -6328,6 +7151,45 @@
         ]
       }
     },
+    "/api/v1/chat/providers": {
+      "get": {
+        "operationId": "list_chat_providers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatProvidersResponse"
+                }
+              }
+            },
+            "description": "Registered chat harness providers and declared capabilities"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/chat/providers` — lists registered chat `HarnessProvider` runtimes, configuration\nstatus, model catalogs, and declared `HarnessCapabilities`.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
     "/api/v1/chat/sessions": {
       "get": {
         "operationId": "list_chat_sessions",
@@ -6727,6 +7589,204 @@
         ]
       }
     },
+    "/api/v1/chat/sessions/{session_id}/checkpoints/{turn_id}/rollback": {
+      "post": {
+        "operationId": "rollback_chat_checkpoint",
+        "parameters": [
+          {
+            "description": "Interactive chat session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatSessionId"
+            }
+          },
+          {
+            "description": "Chat turn identifier whose checkpoint will be restored",
+            "in": "path",
+            "name": "turn_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatTurnId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RollbackChatCheckpointResponse"
+                }
+              }
+            },
+            "description": "Session worktree rolled back to target checkpoint ref"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid session_id or turn_id parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session, turn, or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Archived session/product, active running turn, or missing checkpoint"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/chat/sessions/{session_id}/checkpoints/{turn_id}/rollback` — safely restores the\nsession's isolated Git worktree to the turn's hidden checkpoint ref, rejecting archived\nproducts/sessions or active running turns with `409`, and persists an audit event.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions/{session_id}/events": {
+      "get": {
+        "operationId": "list_chat_events",
+        "parameters": [
+          {
+            "description": "Interactive chat session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatSessionId"
+            }
+          },
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Return only events with strictly greater sequence (`seq > since_seq`, default `0`).",
+            "in": "query",
+            "name": "since_seq",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatEventsListResponse"
+                }
+              }
+            },
+            "description": "Ordered chat events since the requested sequence"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid session_id or since_seq parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session or organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/chat/sessions/{session_id}/events` — returns persisted ordered chat events with\n`seq > since_seq` for JSON catch-up replay.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
     "/api/v1/chat/sessions/{session_id}/messages": {
       "post": {
         "operationId": "post_chat_message",
@@ -6832,6 +7892,876 @@
           }
         ],
         "summary": "`POST /api/v1/chat/sessions/{session_id}/messages` — durably appends an owner message, invokes\nthe sandboxed agent chat harness with grounded agent and entity context, and persists the\nresulting agent reply or honest unavailable/error status.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions/{session_id}/read": {
+      "post": {
+        "operationId": "mark_chat_session_read",
+        "parameters": [
+          {
+            "description": "Interactive chat session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatSessionId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/MarkChatSessionReadRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          "description": "Optional explicit read_seq cursor"
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarkChatSessionReadResponse"
+                }
+              }
+            },
+            "description": "Updated chat session read cursor and attention state"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid session_id or read_seq parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session or organization not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/chat/sessions/{session_id}/read` — advances `last_read_seq` monotonically and\nclears `needs_attention` when caught up.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions/{session_id}/stream": {
+      "get": {
+        "operationId": "stream_chat_session_events",
+        "parameters": [
+          {
+            "description": "Interactive chat session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatSessionId"
+            }
+          },
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Return only events with strictly greater sequence (`seq > since_seq`, default `0`).",
+            "in": "query",
+            "name": "since_seq",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {}
+            },
+            "description": "Live SSE stream of ordered AgentChatEventItem payloads"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid session_id or since_seq parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session or organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/chat/sessions/{session_id}/stream` — live Server-Sent Events (SSE) stream replaying\npersisted events with `seq > since_seq` and tailing live turn events with keepalive heartbeats.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions/{session_id}/turns": {
+      "get": {
+        "operationId": "list_chat_turns",
+        "parameters": [
+          {
+            "description": "Interactive chat session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatSessionId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatTurnListResponse"
+                }
+              }
+            },
+            "description": "Ordered durable chat turns for the session"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid session_id or org_id parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session or organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/chat/sessions/{session_id}/turns` — lists durable turns (`turn_seq ASC`) with\nlifecycle status and recorded Git checkpoint refs.",
+        "tags": [
+          "owner"
+        ]
+      },
+      "post": {
+        "operationId": "create_chat_turn",
+        "parameters": [
+          {
+            "description": "Interactive chat session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatSessionId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateChatTurnRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateChatTurnResponse"
+                }
+              }
+            },
+            "description": "Durable chat turn accepted for execution"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid session_id or message content"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Archived session/product, disabled agent, or unsupported steer capability"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/chat/sessions/{session_id}/turns` — durably enqueues a `send` turn (or delivers\nmid-turn `steer` guidance) and returns `202 Accepted` while server-owned workers execute turns\nserially per session.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions/{session_id}/turns/{turn_id}/diff": {
+      "get": {
+        "operationId": "get_chat_turn_diff",
+        "parameters": [
+          {
+            "description": "Interactive chat session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatSessionId"
+            }
+          },
+          {
+            "description": "Chat turn identifier",
+            "in": "path",
+            "name": "turn_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatTurnId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatTurnDiffResponse"
+                }
+              }
+            },
+            "description": "Bounded, secret-redacted unified diff for the turn checkpoint"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid session_id or turn_id parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session, turn, or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Session has no isolated worktree or turn has no recorded checkpoint"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/chat/sessions/{session_id}/turns/{turn_id}/diff` — returns a bounded,\nsecret-redacted unified diff for a turn's hidden Git checkpoint vs its parent checkpoint/base.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions/{session_id}/turns/{turn_id}/interrupt": {
+      "post": {
+        "operationId": "interrupt_chat_turn",
+        "parameters": [
+          {
+            "description": "Interactive chat session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatSessionId"
+            }
+          },
+          {
+            "description": "Chat turn identifier to interrupt",
+            "in": "path",
+            "name": "turn_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatTurnId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InterruptChatTurnRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          "description": "Optional interrupt reason"
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InterruptChatTurnResponse"
+                }
+              }
+            },
+            "description": "Chat turn interrupted or interrupt requested"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid path or body payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session, turn, or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat turn is already terminal"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/interrupt` — gracefully interrupts a\n`queued` or `running` turn, preserving any redacted partial output and advancing the queue.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions/{session_id}/turns/{turn_id}/steer": {
+      "post": {
+        "operationId": "steer_chat_turn",
+        "parameters": [
+          {
+            "description": "Interactive chat session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatSessionId"
+            }
+          },
+          {
+            "description": "Running chat turn identifier to steer",
+            "in": "path",
+            "name": "turn_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatTurnId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SteerChatTurnRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SteerChatTurnResponse"
+                }
+              }
+            },
+            "description": "Mid-turn steering guidance delivered"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid steer content or parameters"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session, turn, or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Turn is not running or provider does not support mid-turn steer"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/steer` — delivers mid-turn guidance to\nan actively running turn when the runtime provider declares `supports_steer`.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions/{session_id}/ws": {
+      "get": {
+        "operationId": "ws_chat_session_events",
+        "parameters": [
+          {
+            "description": "Interactive chat session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatSessionId"
+            }
+          },
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Return only events with strictly greater sequence (`seq > since_seq`, default `0`).",
+            "in": "query",
+            "name": "since_seq",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching Protocols to authenticated live chat WebSocket stream"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid session_id or since_seq parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session or organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/chat/sessions/{session_id}/ws` — authenticated WebSocket stream with identical\n`since_seq` replay and live event frames as the SSE stream.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/chat/stream": {
+      "get": {
+        "operationId": "stream_org_chat_events",
+        "parameters": [
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {}
+            },
+            "description": "Org-level live SSE feed of OrgChatStreamEvent updates"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid org_id parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Requested organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/chat/stream` — org-level live SSE feed emitting thread status, attention, and\nunread sequence updates across the organization's chat sessions.",
         "tags": [
           "owner"
         ]
