@@ -1724,16 +1724,15 @@ fn collect_acp_target_paths_and_cwds(
     containers.push(params);
     containers.extend(tool_calls.iter().copied());
     containers.extend(normalized_raw_inputs.iter());
-    let mut inherited_move = is_move_op
-        || tool_calls
+    let inherited_move = is_move_op
+        || containers
             .iter()
-            .any(|tc| tc.as_object().is_some_and(|m| map_indicates_move(m, false)));
+            .any(|c| c.as_object().is_some_and(|m| map_indicates_move(m, false)));
     for container in containers {
-        if let Some(map) = container.as_object() {
-            if map_has_array_type_or_action(map) {
-                had_error = true;
-            }
-            inherited_move = map_indicates_move(map, inherited_move);
+        if let Some(map) = container.as_object()
+            && map_has_array_type_or_action(map)
+        {
+            had_error = true;
         }
         let container_move_ctx = inherited_move;
         if let Some(locs) = container.get("locations")
@@ -12343,6 +12342,50 @@ done
         assert!(
             move_read_sum.contains("/etc/passwd"),
             "seeded inherited_move from toolCall must harvest outer params.destination: got {move_read_sum}"
+        );
+
+        // Move/rename signal ONLY in inline `rawInput` or stringified-JSON `rawInput` must
+        // propagate to outer `params` and `toolCall` containers.
+        let inline_raw_move_outer_dest = json!({
+            "destination": "/etc/passwd",
+            "toolCall": {
+                "title": "Move file",
+                "kind": "write",
+                "locations": [{ "path": "src/ok.rs" }],
+                "rawInput": { "action": "move", "source": "src/ok.rs" }
+            }
+        });
+        assert!(!acp_permission_paths_confined(
+            "write",
+            &inline_raw_move_outer_dest,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (_, _, inline_raw_move_sum) =
+            classify_acp_permission_request(&inline_raw_move_outer_dest, &[]);
+        assert!(
+            inline_raw_move_sum.contains("/etc/passwd"),
+            "inline rawInput move signal must harvest outer params.destination: got {inline_raw_move_sum}"
+        );
+
+        let stringified_raw_rename_outer_dest = json!({
+            "toolCall": {
+                "title": "Rename file",
+                "kind": "write",
+                "destination": "/etc/passwd",
+                "locations": [{ "path": "src/ok.rs" }],
+                "rawInput": "{\"action\":\"rename\",\"source\":\"src/ok.rs\"}"
+            }
+        });
+        assert!(!acp_permission_paths_confined(
+            "write",
+            &stringified_raw_rename_outer_dest,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (_, _, str_raw_rename_sum) =
+            classify_acp_permission_request(&stringified_raw_rename_outer_dest, &[]);
+        assert!(
+            str_raw_rename_sum.contains("/etc/passwd"),
+            "stringified rawInput rename signal must harvest toolCall.destination: got {str_raw_rename_sum}"
         );
 
         let collided_nested_summary = json!({
