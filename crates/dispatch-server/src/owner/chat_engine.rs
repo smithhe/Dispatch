@@ -1387,11 +1387,33 @@ impl ChatRuntimeEngine {
             (!clean.is_empty()).then_some(clean)
         });
 
+        // Wake the live provider turn BEFORE awaiting DB persistence so the provider receives
+        // the owner's decision with zero DB-latency race. If the provider already dropped its
+        // receiver (turn aborted/completed), bail out before appending a contradictory
+        // `ApprovalResolved` event onto a dead turn's stream.
+        if let Some(tx) = waiter {
+            let decision = if approved {
+                ChatApprovalDecision::Approved {
+                    decision_card_id: record.card.id().clone(),
+                    resolution: resolution_label.clone(),
+                }
+            } else {
+                ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(record.card.id().clone()),
+                    resolution: resolution_label.clone(),
+                    reason: safe_rejection_reason.clone(),
+                }
+            };
+            if tx.send(decision).is_err() {
+                return;
+            }
+        }
+
         let event = ChatTurnEvent::ApprovalResolved {
             decision_card_id: Some(record.card.id().clone()),
             approved,
-            resolution: resolution_label.clone(),
-            reason: safe_rejection_reason.clone(),
+            resolution: resolution_label,
+            reason: safe_rejection_reason,
         };
         if let Ok(persisted) = owner
             .backend()
@@ -1417,23 +1439,6 @@ impl ChatRuntimeEngine {
                     None,
                 ));
             }
-        }
-
-        // Wake the live provider turn paused mid-turn on this Decision Inbox card.
-        if let Some(tx) = waiter {
-            let decision = if approved {
-                ChatApprovalDecision::Approved {
-                    decision_card_id: record.card.id().clone(),
-                    resolution: resolution_label,
-                }
-            } else {
-                ChatApprovalDecision::Rejected {
-                    decision_card_id: Some(record.card.id().clone()),
-                    resolution: resolution_label,
-                    reason: safe_rejection_reason,
-                }
-            };
-            let _ = tx.send(decision);
         }
     }
 

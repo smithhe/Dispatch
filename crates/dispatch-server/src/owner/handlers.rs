@@ -1512,6 +1512,7 @@ pub async fn update_chat_session(
     let session_id = parse_chat_session_id(path)?;
     let query = parse_query(query)?;
     let body = parse_json(payload)?;
+    let autonomy_changed = body.autonomy_override.is_some() || body.clear_autonomy_override;
     let response = state
         .owner
         .update_chat_session(query.org_id.as_deref(), &session_id, body)
@@ -1522,7 +1523,7 @@ pub async fn update_chat_session(
         .get_chat_session(&response.org_id, &response.id)
         .await
     {
-        if rec.status.is_archived() {
+        if rec.status.is_archived() || autonomy_changed {
             state
                 .chat_runtime
                 .evict_session_runtime(&rec.org_id, &rec.id)

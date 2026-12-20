@@ -756,7 +756,9 @@ fn extract_command_value(val: &Value) -> Option<String> {
     None
 }
 
-/// Extracts a compact summary of file-change paths/descriptions from Codex `params.changes`.
+/// Extracts a compact summary of file-change paths/descriptions from Codex `params.changes`,
+/// handling strings, arrays, single-change objects (`{ "path": "...", "diff": "..." }`), and
+/// path-keyed maps (`{ "src/a.rs": { "kind": "update" } }`).
 fn extract_changes_value(val: &Value) -> Option<String> {
     match val {
         Value::String(s) => {
@@ -764,35 +766,308 @@ fn extract_changes_value(val: &Value) -> Option<String> {
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         }
         Value::Array(arr) => {
-            let parts: Vec<String> = arr
-                .iter()
-                .filter_map(|item| match item {
-                    Value::String(s) => {
-                        let t = s.trim();
-                        (!t.is_empty()).then(|| t.to_string())
-                    }
-                    Value::Object(map) => map
-                        .get("path")
-                        .or_else(|| map.get("file"))
-                        .or_else(|| map.get("filename"))
-                        .or_else(|| map.get("summary"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .or_else(|| Some(item.to_string())),
-                    _ => None,
-                })
-                .collect();
+            let parts: Vec<String> = arr.iter().filter_map(extract_changes_value).collect();
             (!parts.is_empty()).then(|| parts.join(", "))
         }
         Value::Object(map) => {
-            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
-            keys.sort_unstable();
-            (!keys.is_empty()).then(|| keys.join(", "))
+            let mut direct_parts: Vec<String> = Vec::new();
+            for field in [
+                "path",
+                "file",
+                "filename",
+                "oldPath",
+                "newPath",
+                "targetPath",
+                "summary",
+            ] {
+                if let Some(s) = map
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    direct_parts.push(s.to_string());
+                }
+            }
+            if !direct_parts.is_empty() {
+                return Some(direct_parts.join(", "));
+            }
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            let mut parts: Vec<String> = Vec::new();
+            for (k, v) in entries {
+                let key_trimmed = k.trim();
+                if !key_trimmed.is_empty() {
+                    parts.push(key_trimmed.to_string());
+                }
+                if matches!(v, Value::Object(_) | Value::Array(_))
+                    && let Some(nested) = extract_changes_value(v)
+                    && nested != key_trimmed
+                {
+                    parts.push(nested);
+                }
+            }
+            (!parts.is_empty()).then(|| parts.join(", "))
         }
         _ => None,
     }
+}
+
+/// Lexically normalizes an absolute path without requiring filesystem existence, returning `None`
+/// if `..` traversal attempts to escape above the root or if the path is not absolute.
+fn normalize_absolute_lexical_path(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    let mut saw_root = false;
+    let mut depth: usize = 0;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => {
+                normalized.push(comp.as_os_str());
+                saw_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth == 0 {
+                    return None;
+                }
+                normalized.pop();
+                depth -= 1;
+            }
+            Component::Normal(seg) => {
+                normalized.push(seg);
+                depth += 1;
+            }
+        }
+    }
+    saw_root.then_some(normalized)
+}
+
+/// Returns `true` when `raw_path` resolves strictly within `workspace_root` (rejecting empty/NUL
+/// paths, `..` traversal escaping `workspace_root`, absolute paths outside `workspace_root`, and
+/// symlink escapes when `workspace_root` exists on disk).
+fn is_path_strictly_within_workspace(raw_path: &str, workspace_root: &Path) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    let Some(norm_root) = normalize_absolute_lexical_path(workspace_root) else {
+        return false;
+    };
+    let candidate = Path::new(trimmed);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        norm_root.join(candidate)
+    };
+    let Some(norm_target) = normalize_absolute_lexical_path(&joined) else {
+        return false;
+    };
+    if !norm_target.starts_with(&norm_root) {
+        return false;
+    }
+    // Also reject relative paths that traverse above `workspace_root` mid-path even if they walk
+    // back into it (e.g., `../wt-alpha/foo`).
+    if !candidate.is_absolute() {
+        use std::path::Component;
+        let mut rel_depth: usize = 0;
+        for comp in candidate.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(_) => rel_depth += 1,
+                Component::ParentDir => {
+                    if rel_depth == 0 {
+                        return false;
+                    }
+                    rel_depth -= 1;
+                }
+                Component::RootDir | Component::Prefix(_) => return false,
+            }
+        }
+    }
+    // When `workspace_root` exists on disk, also guard against symlink escapes on the target or
+    // its nearest existing ancestor.
+    if let Ok(canon_root) = std::fs::canonicalize(&norm_root) {
+        let mut probe = norm_target.as_path();
+        loop {
+            if probe.exists() {
+                let Ok(canon_probe) = std::fs::canonicalize(probe) else {
+                    return false;
+                };
+                if !canon_probe.starts_with(&canon_root) {
+                    return false;
+                }
+                break;
+            }
+            let Some(parent) = probe.parent() else {
+                return false;
+            };
+            probe = parent;
+        }
+    }
+    true
+}
+
+/// Extracts all file paths referenced by a Codex `changes` JSON value (`String`, `Array`,
+/// single-change `Object`, or top-level path-keyed `Object` map). Returns `Err(())` when a
+/// non-empty structure is present whose paths cannot be verified.
+fn collect_target_paths_from_changes(
+    val: &Value,
+    out: &mut Vec<String>,
+    allow_path_keyed_map: bool,
+) -> Result<(), ()> {
+    match val {
+        Value::Null => Ok(()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(());
+            }
+            out.push(trimmed.to_string());
+            Ok(())
+        }
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return Ok(());
+            }
+            for item in arr {
+                let before = out.len();
+                collect_target_paths_from_changes(item, out, false)?;
+                if out.len() == before {
+                    return Err(());
+                }
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                return Ok(());
+            }
+            let mut found_direct = false;
+            for field in [
+                "path",
+                "file",
+                "filePath",
+                "file_path",
+                "filename",
+                "oldPath",
+                "newPath",
+                "targetPath",
+                "target_file",
+                "targetFile",
+            ] {
+                if let Some(v) = map.get(field) {
+                    let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return Err(());
+                    };
+                    out.push(s.to_string());
+                    found_direct = true;
+                }
+            }
+            if found_direct {
+                return Ok(());
+            }
+            if let Some(files) = map.get("files").or_else(|| map.get("paths")) {
+                return collect_target_paths_from_changes(files, out, false);
+            }
+            if !allow_path_keyed_map {
+                return Err(());
+            }
+            // Top-level path-keyed map shape: `{ "src/lib.rs": { "kind": "update" } }`.
+            for (k, v) in map {
+                let trimmed = k.trim();
+                if trimmed.is_empty() || !matches!(v, Value::Object(_) | Value::String(_)) {
+                    return Err(());
+                }
+                out.push(trimmed.to_string());
+            }
+            Ok(())
+        }
+        _ => Err(()),
+    }
+}
+
+/// Verifies all target paths in a Codex file-change approval request remain strictly confined to
+/// `workspace_root` (failing closed if any path escapes or if `changes` cannot be verified).
+fn codex_file_change_paths_confined(params: &Value, workspace_root: Option<&str>) -> bool {
+    let Some(ws_str) = workspace_root else {
+        return false;
+    };
+    let ws = Path::new(ws_str);
+    let mut paths = Vec::new();
+    if let Some(changes) = params.get("changes")
+        && collect_target_paths_from_changes(changes, &mut paths, true).is_err()
+    {
+        return false;
+    }
+    for field in ["path", "file", "filePath", "filename", "targetPath", "cwd"] {
+        if let Some(v) = params.get(field)
+            && !v.is_null()
+        {
+            let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            paths.push(s.to_string());
+        }
+    }
+    if paths.is_empty() {
+        return false;
+    }
+    paths
+        .iter()
+        .all(|p| is_path_strictly_within_workspace(p, ws))
+}
+
+/// Verifies any file paths declared on an ACP `session/request_permission` payload (`locations`,
+/// `path`, `file`, `rawInput`) remain strictly confined to `workspace_root`.
+fn acp_permission_paths_confined(params: &Value, workspace_root: Option<&str>) -> bool {
+    let Some(ws_str) = workspace_root else {
+        return false;
+    };
+    let ws = Path::new(ws_str);
+    let mut paths = Vec::new();
+    let tc = params.get("toolCall");
+    for container in [Some(params), tc, tc.and_then(|t| t.get("rawInput"))]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(locs) = container.get("locations")
+            && !locs.is_null()
+            && collect_target_paths_from_changes(locs, &mut paths, false).is_err()
+        {
+            return false;
+        }
+        if let Some(changes) = container.get("changes")
+            && !changes.is_null()
+            && collect_target_paths_from_changes(changes, &mut paths, true).is_err()
+        {
+            return false;
+        }
+        for field in [
+            "path",
+            "file",
+            "filePath",
+            "file_path",
+            "filename",
+            "targetFile",
+            "target_file",
+            "targetPath",
+            "cwd",
+        ] {
+            if let Some(v) = container.get(field)
+                && !v.is_null()
+            {
+                let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                paths.push(s.to_string());
+            }
+        }
+    }
+    paths
+        .iter()
+        .all(|p| is_path_strictly_within_workspace(p, ws))
 }
 
 /// Classifies a Codex server-to-client approval RPC by inspecting all relevant fields (`reason`,
@@ -972,6 +1247,8 @@ const ACP_CHAT_STDERR_DIAG_BYTES: usize = 4096;
 const ACP_CHAT_TERM_GRACE: Duration = Duration::from_millis(150);
 const ACP_CHAT_KILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const ACP_CHAT_KILL_REAP_POLL: Duration = Duration::from_millis(20);
+const MAX_PAUSED_BUFFERED_FRAMES: usize = 512;
+const MAX_PAUSED_BUFFERED_BYTES: usize = 2 * 1024 * 1024;
 
 fn is_acp_chat_env_key_allowed(key: &str) -> bool {
     let upper = key.trim().to_ascii_uppercase();
@@ -2421,7 +2698,8 @@ impl HarnessProvider for AntigravityChatProvider {
         }
 
         let mut accumulated = String::new();
-        let mut buffered_acp_frames: VecDeque<Value> = VecDeque::new();
+        let mut buffered_acp_frames: VecDeque<(Value, usize)> = VecDeque::new();
+        let mut buffered_acp_bytes: usize = 0;
         let cancel_grace = config.cancel_grace;
         let approval_timeout = req.approval_timeout.unwrap_or(req.timeout);
 
@@ -2519,7 +2797,8 @@ impl HarnessProvider for AntigravityChatProvider {
                 });
             }
 
-            let frame = if let Some(buffered) = buffered_acp_frames.pop_front() {
+            let frame = if let Some((buffered, bytes)) = buffered_acp_frames.pop_front() {
+                buffered_acp_bytes = buffered_acp_bytes.saturating_sub(bytes);
                 buffered
             } else {
                 tokio::select! {
@@ -2610,7 +2889,13 @@ impl HarnessProvider for AntigravityChatProvider {
                                 &tool_kind,
                                 action,
                                 effective_handle_cwd.is_some(),
-                            ) =>
+                            ) && (matches!(
+                                tool_kind.trim().to_ascii_lowercase().as_str(),
+                                "read" | "search"
+                            ) || acp_permission_paths_confined(
+                                &params,
+                                effective_handle_cwd.as_deref(),
+                            )) =>
                         {
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
@@ -2676,7 +2961,23 @@ impl HarnessProvider for AntigravityChatProvider {
                                                 child_res = live.conn.recv_frame() => {
                                                     match child_res {
                                                         Ok(Some(extra_frame)) => {
-                                                            buffered_acp_frames.push_back(extra_frame);
+                                                            let frame_bytes = serde_json::to_vec(&extra_frame)
+                                                                .map(|v| v.len())
+                                                                .unwrap_or(0);
+                                                            if buffered_acp_frames.len() >= MAX_PAUSED_BUFFERED_FRAMES
+                                                                || buffered_acp_bytes.saturating_add(frame_bytes)
+                                                                    > MAX_PAUSED_BUFFERED_BYTES
+                                                            {
+                                                                break AcpApprovalWaitOutcome::TransportClosed(
+                                                                    ChatProviderError::Unavailable {
+                                                                        reason: "antigravity ACP buffered frame/byte limit exceeded while awaiting approval".to_string(),
+                                                                        retryable: true,
+                                                                    },
+                                                                );
+                                                            }
+                                                            buffered_acp_bytes =
+                                                                buffered_acp_bytes.saturating_add(frame_bytes);
+                                                            buffered_acp_frames.push_back((extra_frame, frame_bytes));
                                                         }
                                                         Ok(None) => {
                                                             break AcpApprovalWaitOutcome::TransportClosed(
@@ -2693,13 +2994,14 @@ impl HarnessProvider for AntigravityChatProvider {
                                                 }
                                             }
                                         };
-                                        let removed_waiter = pending.take_waiter();
                                         match wait_outcome {
                                             AcpApprovalWaitOutcome::Decided(approved) => {
+                                                let _ = pending.take_waiter();
                                                 drop(pending);
                                                 approved
                                             }
                                             AcpApprovalWaitOutcome::Interrupted(reason) => {
+                                                let removed_waiter = pending.take_waiter();
                                                 drop(pending);
                                                 let _ = bridge
                                                     .cancel_approval(
@@ -2738,6 +3040,7 @@ impl HarnessProvider for AntigravityChatProvider {
                                                 .await);
                                             }
                                             AcpApprovalWaitOutcome::TransportClosed(err) => {
+                                                let removed_waiter = pending.take_waiter();
                                                 drop(pending);
                                                 let _ = bridge
                                                     .cancel_approval(
@@ -2763,37 +3066,77 @@ impl HarnessProvider for AntigravityChatProvider {
                                                 return Err(err);
                                             }
                                             AcpApprovalWaitOutcome::TimedOut => {
-                                                if !removed_waiter
-                                                    && let Ok(Ok(decision)) = timeout(
-                                                        Duration::from_millis(200),
-                                                        pending.receiver_mut(),
+                                                // Use DB CAS (`cancel_approval`) as the single source
+                                                // of truth before removing the waiter: if the owner
+                                                // already won the DB CAS, await their decision instead
+                                                // of emitting a contradictory timeout decline.
+                                                let timeout_won_cas = bridge
+                                                    .cancel_approval(
+                                                        &card_id,
+                                                        "timed_out",
+                                                        "approval request timed out",
                                                     )
-                                                    .await
-                                                {
-                                                    drop(pending);
-                                                    decision.is_approved()
-                                                } else {
-                                                    drop(pending);
-                                                    let _ = bridge
-                                                        .cancel_approval(
-                                                            &card_id,
-                                                            "timed_out",
-                                                            "approval request timed out",
+                                                    .await;
+                                                if !timeout_won_cas {
+                                                    let drain_wait = deadline
+                                                        .saturating_duration_since(
+                                                            tokio::time::Instant::now(),
                                                         )
-                                                        .await;
-                                                    if removed_waiter {
-                                                        let _ = event_tx
-                                                            .send(ChatTurnEvent::ApprovalResolved {
-                                                                decision_card_id: Some(card_id),
-                                                                approved: false,
-                                                                resolution: "timed_out".to_string(),
-                                                                reason: Some(
-                                                                    "approval request timed out"
+                                                        .min(Duration::from_secs(10))
+                                                        .max(Duration::from_millis(500));
+                                                    if let Ok(Ok(decision)) =
+                                                        timeout(drain_wait, pending.receiver_mut())
+                                                            .await
+                                                    {
+                                                        let _ = pending.take_waiter();
+                                                        drop(pending);
+                                                        decision.is_approved()
+                                                    } else {
+                                                        let _ = pending.take_waiter();
+                                                        drop(pending);
+                                                        if tokio::time::Instant::now() >= deadline {
+                                                            let reject_reply =
+                                                                build_acp_chat_permission_response(
+                                                                    req_id, &params, false,
+                                                                );
+                                                            let _ = live
+                                                                .conn
+                                                                .send_frame(reject_reply)
+                                                                .await;
+                                                            let cancel_note = json!({
+                                                                "jsonrpc": "2.0",
+                                                                "method": "session/cancel",
+                                                                "params": { "sessionId": live.acp_session_id }
+                                                            });
+                                                            let _ = live
+                                                                .conn
+                                                                .send_frame(cancel_note)
+                                                                .await;
+                                                            live.conn.terminate().await;
+                                                            return Err(
+                                                                ChatProviderError::Unavailable {
+                                                                    reason: "antigravity ACP chat turn timed out waiting for approval"
                                                                         .to_string(),
-                                                                ),
-                                                            })
-                                                            .await;
+                                                                    retryable: true,
+                                                                },
+                                                            );
+                                                        }
+                                                        false
                                                     }
+                                                } else {
+                                                    let _ = pending.take_waiter();
+                                                    drop(pending);
+                                                    let _ = event_tx
+                                                        .send(ChatTurnEvent::ApprovalResolved {
+                                                            decision_card_id: Some(card_id),
+                                                            approved: false,
+                                                            resolution: "timed_out".to_string(),
+                                                            reason: Some(
+                                                                "approval request timed out"
+                                                                    .to_string(),
+                                                            ),
+                                                        })
+                                                        .await;
                                                     if tokio::time::Instant::now() >= deadline {
                                                         let reject_reply =
                                                             build_acp_chat_permission_response(
@@ -3083,10 +3426,11 @@ enum CodexControlCmd {
 }
 
 impl CodexControlCmd {
-    fn is_ack_closed(&self) -> bool {
-        match self {
-            Self::Steer { ack, .. } | Self::Interrupt { ack, .. } => ack.is_closed(),
-        }
+    /// Returns `true` ONLY for a `Steer` whose caller has already dropped its ack receiver.
+    /// Never skips `Interrupt` commands so owner cancellations are always dispatched even if the
+    /// HTTP caller disconnected or its ack wait timed out.
+    fn is_stale_steer(&self) -> bool {
+        matches!(self, Self::Steer { ack, .. } if ack.is_closed())
     }
 }
 
@@ -3436,6 +3780,7 @@ impl HarnessProvider for CodexChatProvider {
             HashMap::new();
         let mut accumulated = String::new();
         let mut buffered_ws_frames: VecDeque<String> = VecDeque::new();
+        let mut buffered_ws_bytes: usize = 0;
         let mut final_model = req.model.clone();
         let mut interrupted_reason: Option<String> = None;
         let deadline = tokio::time::Instant::now() + req.timeout;
@@ -3517,11 +3862,12 @@ impl HarnessProvider for CodexChatProvider {
             let next_text_frame: Option<String> = if let Some(buffered) =
                 buffered_ws_frames.pop_front()
             {
+                buffered_ws_bytes = buffered_ws_bytes.saturating_sub(buffered.len());
                 Some(buffered)
             } else {
                 tokio::select! {
                     Some(cmd) = ctrl_rx.recv() => {
-                        if cmd.is_ack_closed() {
+                        if cmd.is_stale_steer() {
                             continue;
                         }
                         if let Some(ref rtid) = remote_turn_id {
@@ -3636,7 +3982,7 @@ impl HarnessProvider for CodexChatProvider {
                     {
                         remote_turn_id = Some(tid.to_string());
                         while let Some(queued_cmd) = pending_controls.pop_front() {
-                            if queued_cmd.is_ack_closed() {
+                            if queued_cmd.is_stale_steer() {
                                 continue;
                             }
                             let (rpc_id, payload, ack) = dispatch_control(
@@ -3692,6 +4038,11 @@ impl HarnessProvider for CodexChatProvider {
 
                         let mut interrupt_cmd_during_approval: Option<CodexControlCmd> = None;
                         let mut ws_closed_during_approval: Option<ChatProviderError> = None;
+                        let has_grant_root = params.get("grantRoot").is_some_and(|v| match v {
+                            Value::Null => false,
+                            Value::String(s) => !s.trim().is_empty(),
+                            _ => true,
+                        });
                         let decision = match req.effective_autonomy {
                             ChatAutonomyMode::PlanReadOnly => {
                                 let _ = event_tx
@@ -3708,11 +4059,16 @@ impl HarnessProvider for CodexChatProvider {
                                 "decline"
                             }
                             ChatAutonomyMode::AutoEdit
-                                if should_auto_approve_in_auto_edit(
-                                    method,
-                                    action,
-                                    req.working_directory.is_some(),
-                                ) =>
+                                if !has_grant_root
+                                    && should_auto_approve_in_auto_edit(
+                                        method,
+                                        action,
+                                        req.working_directory.is_some(),
+                                    )
+                                    && codex_file_change_paths_confined(
+                                        &params,
+                                        req.working_directory.as_deref(),
+                                    ) =>
                             {
                                 let _ = event_tx
                                     .send(ChatTurnEvent::ApprovalResolved {
@@ -3794,6 +4150,19 @@ impl HarnessProvider for CodexChatProvider {
                                                                 .await;
                                                             }
                                                             Some(Ok(Message::Text(txt))) => {
+                                                                if buffered_ws_frames.len() >= MAX_PAUSED_BUFFERED_FRAMES
+                                                                    || buffered_ws_bytes.saturating_add(txt.len())
+                                                                        > MAX_PAUSED_BUFFERED_BYTES
+                                                                {
+                                                                    break CodexApprovalWaitOutcome::WsClosed(
+                                                                        ChatProviderError::Unavailable {
+                                                                            reason: "codex websocket buffered frame/byte limit exceeded while awaiting approval".to_string(),
+                                                                            retryable: true,
+                                                                        },
+                                                                    );
+                                                                }
+                                                                buffered_ws_bytes =
+                                                                    buffered_ws_bytes.saturating_add(txt.len());
                                                                 buffered_ws_frames.push_back(txt.to_string());
                                                             }
                                                             None | Some(Ok(Message::Close(_))) => {
@@ -3817,57 +4186,65 @@ impl HarnessProvider for CodexChatProvider {
                                                     }
                                                 }
                                             };
-                                            let removed_waiter = pending.take_waiter();
                                             match wait_outcome {
                                                 CodexApprovalWaitOutcome::Decided(d) => {
+                                                    let _ = pending.take_waiter();
                                                     drop(pending);
                                                     d
                                                 }
                                                 CodexApprovalWaitOutcome::TimedOut => {
-                                                    if !removed_waiter
-                                                        && let Ok(Ok(decision)) = timeout(
-                                                            Duration::from_millis(200),
+                                                    // Use DB CAS (`cancel_approval`) as the single
+                                                    // source of truth before removing the waiter:
+                                                    // if the owner already won the DB CAS, await
+                                                    // their decision instead of declining.
+                                                    let timeout_won_cas = bridge
+                                                        .cancel_approval(
+                                                            &card_id,
+                                                            "timed_out",
+                                                            "approval request timed out",
+                                                        )
+                                                        .await;
+                                                    if !timeout_won_cas {
+                                                        let drain_wait = deadline
+                                                            .saturating_duration_since(
+                                                                tokio::time::Instant::now(),
+                                                            )
+                                                            .min(Duration::from_secs(10))
+                                                            .max(Duration::from_millis(500));
+                                                        let res = timeout(
+                                                            drain_wait,
                                                             pending.receiver_mut(),
                                                         )
-                                                        .await
-                                                    {
+                                                        .await;
+                                                        let _ = pending.take_waiter();
                                                         drop(pending);
-                                                        if decision.is_approved() {
-                                                            "accept"
-                                                        } else {
-                                                            "decline"
+                                                        match res {
+                                                            Ok(Ok(decision))
+                                                                if decision.is_approved() =>
+                                                            {
+                                                                "accept"
+                                                            }
+                                                            _ => "decline",
                                                         }
                                                     } else {
+                                                        let _ = pending.take_waiter();
                                                         drop(pending);
-                                                        let _ = bridge
-                                                            .cancel_approval(
-                                                                &card_id,
-                                                                "timed_out",
-                                                                "approval request timed out",
-                                                            )
+                                                        let _ = event_tx
+                                                            .send(ChatTurnEvent::ApprovalResolved {
+                                                                decision_card_id: Some(card_id),
+                                                                approved: false,
+                                                                resolution: "timed_out".to_string(),
+                                                                reason: Some(
+                                                                    "approval request timed out"
+                                                                        .to_string(),
+                                                                ),
+                                                            })
                                                             .await;
-                                                        if removed_waiter {
-                                                            let _ = event_tx
-                                                                .send(
-                                                                    ChatTurnEvent::ApprovalResolved {
-                                                                        decision_card_id: Some(
-                                                                            card_id,
-                                                                        ),
-                                                                        approved: false,
-                                                                        resolution: "timed_out"
-                                                                            .to_string(),
-                                                                        reason: Some(
-                                                                            "approval request timed out"
-                                                                                .to_string(),
-                                                                        ),
-                                                                    },
-                                                                )
-                                                                .await;
-                                                        }
                                                         "decline"
                                                     }
                                                 }
                                                 CodexApprovalWaitOutcome::Interrupted(cmd) => {
+                                                    let removed_waiter = pending.take_waiter();
                                                     drop(pending);
                                                     let _ = bridge
                                                         .cancel_approval(
@@ -3893,6 +4270,7 @@ impl HarnessProvider for CodexChatProvider {
                                                     "decline"
                                                 }
                                                 CodexApprovalWaitOutcome::WsClosed(err) => {
+                                                    let removed_waiter = pending.take_waiter();
                                                     drop(pending);
                                                     let _ = bridge
                                                         .cancel_approval(
@@ -3959,9 +4337,7 @@ impl HarnessProvider for CodexChatProvider {
                         }
 
                         let interrupted_during_approval = interrupt_cmd_during_approval.is_some();
-                        if let Some(int_cmd) = interrupt_cmd_during_approval
-                            && !int_cmd.is_ack_closed()
-                        {
+                        if let Some(int_cmd) = interrupt_cmd_during_approval {
                             if let Some(ref rtid) = remote_turn_id {
                                 let (rpc_id, payload, ack) = dispatch_control(
                                     int_cmd,
@@ -4008,7 +4384,7 @@ impl HarnessProvider for CodexChatProvider {
                         }
                         if let Some(ref rtid) = remote_turn_id {
                             while let Some(queued_cmd) = pending_controls.pop_front() {
-                                if queued_cmd.is_ack_closed() {
+                                if queued_cmd.is_stale_steer() {
                                     continue;
                                 }
                                 let (rpc_id, payload, ack) = dispatch_control(
@@ -5144,7 +5520,10 @@ impl HarnessProvider for CursorCloudChatProvider {
         let mut poll_interval = Duration::from_millis(250);
         let mut saw_non_terminal = !resumed_session;
         let mut stale_finished_since: Option<tokio::time::Instant> = None;
-        let stale_finished_grace = cfg.request_timeout.min(Duration::from_secs(5));
+        let stale_finished_grace = cfg
+            .request_timeout
+            .min(Duration::from_secs(15))
+            .min(req.timeout);
 
         let (final_reply, final_watermark) = loop {
             if *cancel_rx.borrow() || cancel_rx.has_changed().unwrap_or(false) {
@@ -5209,6 +5588,7 @@ impl HarnessProvider for CursorCloudChatProvider {
                             let started =
                                 *stale_finished_since.get_or_insert_with(tokio::time::Instant::now);
                             if started.elapsed() >= stale_finished_grace {
+                                stop_remote(base_url, &remote_id, client, &auth_val).await;
                                 return Err(ChatProviderError::Unavailable {
                                     reason: "cursor cloud followup remained in stale FINISHED state without a newer assistant reply".to_string(),
                                     retryable: true,
@@ -7865,6 +8245,29 @@ done
                                 .unwrap()
                                 .push(v["result"]["decision"].as_str().unwrap().to_string());
                         }
+                        // 3. File change with non-empty `grantRoot` (out-of-workspace write) -> MUST NOT auto-approve!
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 503,
+                                "method": "item/fileChange/requestApproval",
+                                "params": {
+                                    "changes": [{ "path": "/etc/hosts" }],
+                                    "grantRoot": "/etc"
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        if let Some(Ok(Message::Text(r3))) = ws.next().await {
+                            let v: Value = serde_json::from_str(&r3).unwrap();
+                            dec_clone
+                                .lock()
+                                .unwrap()
+                                .push(v["result"]["decision"].as_str().unwrap().to_string());
+                        }
                         ws.send(Message::Text(
                             json!({
                                 "jsonrpc": "2.0",
@@ -7889,7 +8292,10 @@ done
         let out = codex.run_turn(req, tx).await.expect("codex auto_edit");
         assert_eq!(out.final_text.as_deref(), Some("AutoEdit verified"));
         server.await.unwrap();
-        assert_eq!(*decisions.lock().unwrap(), vec!["accept", "decline"]);
+        assert_eq!(
+            *decisions.lock().unwrap(),
+            vec!["accept", "decline", "decline"]
+        );
 
         // ACP AutoEdit: arbitrary `execute` command (`curl | sh`) MUST NOT auto-approve!
         let transport = Arc::new(ScriptedAcpTransport::new());
@@ -7986,6 +8392,28 @@ done
         );
         assert_eq!(a5, ActionType::ModifyInfrastructure);
         assert!(s5.contains("infra/terraform/main.tf"));
+
+        // Single-change object `{ "path": "...", "diff": "..." }` and path-keyed map.
+        let (a6, s6) = classify_codex_approval_request(
+            "item/fileChange/requestApproval",
+            &json!({
+                "reason": "Edit file",
+                "changes": { "path": "infra/terraform/main.tf", "diff": "+resource" }
+            }),
+            &[],
+        );
+        assert_eq!(a6, ActionType::ModifyInfrastructure);
+        assert!(s6.contains("infra/terraform/main.tf"));
+
+        let (a7, s7) = classify_codex_approval_request(
+            "item/fileChange/requestApproval",
+            &json!({
+                "changes": { "infra/terraform/main.tf": { "kind": "update" } }
+            }),
+            &[],
+        );
+        assert_eq!(a7, ActionType::ModifyInfrastructure);
+        assert!(s7.contains("infra/terraform/main.tf"));
     }
 
     #[tokio::test]
@@ -8510,5 +8938,561 @@ done
         );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_closed_ack_interrupt_still_dispatches_turn_interrupt() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let turn_started = Arc::new(tokio::sync::Notify::new());
+        let ts_c = Arc::clone(&turn_started);
+        let saw_interrupt = Arc::new(AtomicBool::new(false));
+        let si_c = Arc::clone(&saw_interrupt);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/start") => {
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": val["id"],
+                                "result": { "thread": { "id": "thr_closed_int" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": val["id"],
+                                "result": { "turn": { "id": "rt_closed_int" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ts_c.notify_one();
+                    }
+                    Some("turn/interrupt") => {
+                        si_c.store(true, Ordering::SeqCst);
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/interrupted",
+                                "params": { "reason": "caller disconnected" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let provider = Arc::new(
+            CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
+                .expect("valid codex"),
+        );
+        let req = sample_turn_request("turn_closed_int", 1, ChatAutonomyMode::ApprovalRequired);
+        let key = (req.session_id.clone(), req.turn_id.clone());
+        let (tx, _rx) = mpsc::channel(16);
+        let p_run = Arc::clone(&provider);
+        let run_task = tokio::spawn(async move { p_run.run_turn(req, tx).await });
+
+        turn_started.notified().await;
+        // Simulate an HTTP caller whose ack receiver has already been dropped BEFORE the turn loop
+        // pops the control command: the Interrupt MUST still be dispatched!
+        let ctrl_tx = {
+            let map = provider.active_turns.lock().unwrap();
+            map.get(&key).cloned().expect("active turn registered")
+        };
+        let (ack_tx, ack_rx) = oneshot::channel();
+        drop(ack_rx);
+        ctrl_tx
+            .send(CodexControlCmd::Interrupt {
+                reason: "caller disconnected".to_string(),
+                ack: ack_tx,
+            })
+            .unwrap();
+
+        let err = run_task.await.unwrap().expect_err("must be interrupted");
+        assert!(matches!(err, ChatProviderError::Interrupted { .. }));
+        server.await.unwrap();
+        assert!(
+            saw_interrupt.load(Ordering::SeqCst),
+            "Interrupt with closed ack receiver must still dispatch turn/interrupt"
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_pause_caps_buffered_frames_and_cancels_pending_card() {
+        struct CountingCancelBridge {
+            cancelled: Arc<AtomicBool>,
+            _hold_tx: StdMutex<Option<oneshot::Sender<ChatApprovalDecision>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for CountingCancelBridge {
+            async fn request_approval(
+                &self,
+                _req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                let (tx, rx) = oneshot::channel();
+                *self._hold_tx.lock().unwrap() = Some(tx);
+                Some(PendingChatApproval::new(
+                    DecisionCardId::new("card_flood").unwrap(),
+                    rx,
+                    || true,
+                ))
+            }
+
+            async fn cancel_approval(
+                &self,
+                _decision_card_id: &DecisionCardId,
+                _resolution: &str,
+                _reason: &str,
+            ) -> bool {
+                self.cancelled.store(true, Ordering::SeqCst);
+                true
+            }
+        }
+
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                .await
+                .unwrap();
+            let snew = rx.recv().await.unwrap();
+            tx.send(
+                json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "s_flood" } }),
+            )
+            .await
+            .unwrap();
+            let _prompt = rx.recv().await.unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": 88,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": { "title": "Run tool", "kind": "execute" },
+                    "options": [{ "optionId": "allow_1", "kind": "allow_once" }]
+                }
+            }))
+            .await
+            .unwrap();
+            // Flood more than MAX_PAUSED_BUFFERED_FRAMES notifications during the approval pause.
+            for i in 0..=(MAX_PAUSED_BUFFERED_FRAMES + 5) {
+                if tx
+                    .send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "s_flood",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": format!("spam-{i}") }
+                            }
+                        }
+                    }))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let bridge = Arc::new(CountingCancelBridge {
+            cancelled: Arc::clone(&cancelled),
+            _hold_tx: StdMutex::new(None),
+        });
+        let provider = AntigravityChatProvider::with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("turn_flood", 1, ChatAutonomyMode::ApprovalRequired);
+        req.approval_bridge = Some(bridge);
+        let (tx, _rx) = mpsc::channel(16);
+        let err = provider
+            .run_turn(req, tx)
+            .await
+            .expect_err("frame flood during approval pause must fail closed");
+        assert!(matches!(err, ChatProviderError::Unavailable { .. }));
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "exceeding MAX_PAUSED_BUFFERED_FRAMES must cancel the pending DecisionCard"
+        );
+        assert_eq!(transport.terminated_flags(), vec![true]);
+    }
+
+    #[tokio::test]
+    async fn cursor_cloud_stale_finished_grace_expiry_invokes_stop_remote() {
+        use axum::routing::{get, post};
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_c = Arc::clone(&stopped);
+
+        let app = axum::Router::new()
+            .route(
+                "/v0/agents/cur_stuck_1/followup",
+                post(|| async {
+                    axum::Json(json!({
+                        "id": "cur_stuck_1",
+                        "status": "FINISHED",
+                        "summary": "Turn 1 stale summary"
+                    }))
+                }),
+            )
+            .route(
+                "/v0/agents/cur_stuck_1",
+                get(|| async {
+                    axum::Json(json!({
+                        "id": "cur_stuck_1",
+                        "status": "FINISHED",
+                        "summary": "Turn 1 stale summary"
+                    }))
+                }),
+            )
+            .route(
+                "/v0/agents/cur_stuck_1/conversation",
+                get(|| async {
+                    axum::Json(json!({
+                        "messages": [
+                            { "id": "u1", "type": "user_message", "text": "Turn 1" },
+                            { "id": "a1", "type": "assistant_message", "text": "Turn 1 reply" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/v0/agents/cur_stuck_1/stop",
+                post(move || {
+                    let s = Arc::clone(&stopped_c);
+                    async move {
+                        s.store(true, Ordering::SeqCst);
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg =
+            CursorCloudAdapterConfig::new(format!("http://{addr}"), RuntimeSecret::new("cur_key"));
+        cfg.request_timeout = Duration::from_millis(300);
+        let provider = CursorCloudChatProvider::new(cfg).expect("valid config");
+
+        let mut req = sample_turn_request("t_stuck", 2, ChatAutonomyMode::ApprovalRequired);
+        req.working_directory = None;
+        req.timeout = Duration::from_secs(5);
+        req.existing_handle = Some(json!({
+            "provider": "cursor_cloud",
+            "agent_id": "cur_stuck_1",
+            "repository": "acme/core",
+            "base_ref": "main",
+            "last_assistant_message_id": "a1",
+            "assistant_message_count": 1,
+            "message_count": 2
+        }));
+        let (tx, _rx) = mpsc::channel(8);
+        let err = provider
+            .run_turn(req, tx)
+            .await
+            .expect_err("permanently stale FINISHED must fail after grace window");
+        assert!(matches!(
+            err,
+            ChatProviderError::Unavailable {
+                retryable: true,
+                ..
+            }
+        ));
+        assert!(
+            stopped.load(Ordering::SeqCst),
+            "stale FINISHED grace expiry must invoke POST /v0/agents/{{id}}/stop"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn approval_timeout_honors_owner_decision_when_owner_wins_db_cas() {
+        // Simulates the exact race where the approval timer expires right as the owner wins
+        // the DB CAS (`cancel_approval` returns `false`), and `on_decision_card_resolved`
+        // delivers `Approved` on the oneshot shortly thereafter.
+        struct OwnerWinsCasBridge {
+            decision_tx: StdMutex<Option<oneshot::Sender<ChatApprovalDecision>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for OwnerWinsCasBridge {
+            async fn request_approval(
+                &self,
+                _req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                let (tx, rx) = oneshot::channel();
+                *self.decision_tx.lock().unwrap() = Some(tx);
+                Some(PendingChatApproval::new(
+                    DecisionCardId::new("card_owner_cas").unwrap(),
+                    rx,
+                    || true,
+                ))
+            }
+
+            async fn cancel_approval(
+                &self,
+                _decision_card_id: &DecisionCardId,
+                _resolution: &str,
+                _reason: &str,
+            ) -> bool {
+                // Owner already won the DB CAS; spawn delayed delivery of owner's decision.
+                if let Some(tx) = self.decision_tx.lock().unwrap().take() {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        let _ = tx.send(ChatApprovalDecision::Approved {
+                            decision_card_id: DecisionCardId::new("card_owner_cas").unwrap(),
+                            resolution: "approved".to_string(),
+                        });
+                    });
+                }
+                false
+            }
+        }
+
+        // 1. ACP provider: honors owner's `Approved` decision (`allow_cas`) instead of declining/emitting `timed_out`.
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let acp_choice = Arc::new(StdMutex::new(String::new()));
+        let acp_choice_c = Arc::clone(&acp_choice);
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let acp_choice_c = Arc::clone(&acp_choice_c);
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "s_cas" } }))
+                    .await
+                    .unwrap();
+                let prompt = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 91,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": { "title": "Run cargo test", "kind": "execute" },
+                        "options": [
+                            { "optionId": "allow_cas", "kind": "allow_once" },
+                            { "optionId": "reject_cas", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let reply = rx.recv().await.unwrap();
+                *acp_choice_c.lock().unwrap() = reply["result"]["outcome"]["optionId"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "Owner CAS honored" }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+
+        let agy = AntigravityChatProvider::with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req_acp = sample_turn_request("t_cas_acp", 1, ChatAutonomyMode::ApprovalRequired);
+        req_acp.approval_timeout = Some(Duration::from_millis(30));
+        req_acp.approval_bridge = Some(Arc::new(OwnerWinsCasBridge {
+            decision_tx: StdMutex::new(None),
+        }));
+        let (tx_a, mut rx_a) = mpsc::channel(16);
+        let out_a = agy.run_turn(req_acp, tx_a).await.expect("ACP CAS turn");
+        assert_eq!(out_a.final_text.as_deref(), Some("Owner CAS honored"));
+        assert_eq!(*acp_choice.lock().unwrap(), "allow_cas");
+        while let Ok(ev) = rx_a.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved { resolution, .. } = ev {
+                assert_ne!(
+                    resolution, "timed_out",
+                    "must not emit timed_out when owner won DB CAS"
+                );
+            }
+        }
+
+        // 2. Codex provider: honors owner's `Approved` decision (`accept`) instead of declining/emitting `timed_out`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let codex_choice = Arc::new(StdMutex::new(String::new()));
+        let cc_c = Arc::clone(&codex_choice);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/start") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "thread": { "id": "thr_cas" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "turn": { "id": "rt_cas" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 701,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": { "command": "cargo test" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        if let Some(Ok(Message::Text(reply))) = ws.next().await {
+                            let rv: Value = serde_json::from_str(&reply).unwrap();
+                            *cc_c.lock().unwrap() =
+                                rv["result"]["decision"].as_str().unwrap().to_string();
+                        }
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "status": "completed", "finalText": "Codex CAS honored" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let codex = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
+            .expect("valid codex");
+        let mut req_c = sample_turn_request("t_cas_codex", 1, ChatAutonomyMode::ApprovalRequired);
+        req_c.approval_timeout = Some(Duration::from_millis(30));
+        req_c.approval_bridge = Some(Arc::new(OwnerWinsCasBridge {
+            decision_tx: StdMutex::new(None),
+        }));
+        let (tx_c, mut rx_c) = mpsc::channel(16);
+        let out_c = codex.run_turn(req_c, tx_c).await.expect("Codex CAS turn");
+        assert_eq!(out_c.final_text.as_deref(), Some("Codex CAS honored"));
+        server.await.unwrap();
+        assert_eq!(*codex_choice.lock().unwrap(), "accept");
+        while let Ok(ev) = rx_c.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved { resolution, .. } = ev {
+                assert_ne!(
+                    resolution, "timed_out",
+                    "Codex must not emit timed_out when owner won DB CAS"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn auto_edit_file_change_path_confinement_blocks_traversal_and_outside_absolute_paths() {
+        let ws = Some("/tmp/wt-alpha");
+        // Strictly within workspace -> confined.
+        assert!(codex_file_change_paths_confined(
+            &json!({ "changes": [{ "path": "src/lib.rs" }, { "path": "/tmp/wt-alpha/Cargo.toml" }] }),
+            ws,
+        ));
+        assert!(acp_permission_paths_confined(
+            &json!({ "toolCall": { "locations": [{ "path": "src/main.rs" }] } }),
+            ws,
+        ));
+
+        // Parent traversal `../outside.txt` -> NOT confined.
+        assert!(!codex_file_change_paths_confined(
+            &json!({ "changes": [{ "path": "../outside.txt" }] }),
+            ws,
+        ));
+        assert!(!codex_file_change_paths_confined(
+            &json!({ "changes": { "sub/../../outside.txt": { "kind": "update" } } }),
+            ws,
+        ));
+        assert!(!acp_permission_paths_confined(
+            &json!({ "toolCall": { "rawInput": { "path": "../outside.txt" } } }),
+            ws,
+        ));
+
+        // Outside absolute path `/etc/hosts` -> NOT confined.
+        assert!(!codex_file_change_paths_confined(
+            &json!({ "changes": [{ "path": "/etc/hosts" }] }),
+            ws,
+        ));
+        assert!(!acp_permission_paths_confined(
+            &json!({ "toolCall": { "locations": [{ "path": "/etc/hosts" }] } }),
+            ws,
+        ));
+
+        // Missing or unverifiable target paths on Codex fileChange -> fail closed.
+        assert!(!codex_file_change_paths_confined(&json!({}), ws));
+        assert!(!codex_file_change_paths_confined(
+            &json!({ "changes": [{ "unknown": 123 }] }),
+            ws,
+        ));
     }
 }
