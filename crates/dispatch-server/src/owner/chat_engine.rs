@@ -2789,7 +2789,9 @@ impl ChatApprovalBridge for EngineChatApprovalBridge {
             .await
         {
             Ok(_) => CancelApprovalOutcome::Cancelled,
-            Err(OwnerError::Conflict(_)) => CancelApprovalOutcome::AlreadyResolved,
+            Err(OwnerError::Conflict("decision card is already resolved")) => {
+                CancelApprovalOutcome::AlreadyResolved
+            }
             Err(_) => CancelApprovalOutcome::Failed,
         }
     }

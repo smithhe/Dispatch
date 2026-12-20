@@ -766,6 +766,7 @@ fn extract_command_value(val: &Value) -> Option<String> {
     None
 }
 
+/// Unambiguous file-path JSON keys checked across file-change / permission payloads.
 const DIRECT_CHANGE_PATH_FIELDS: &[&str] = &[
     "path",
     "file",
@@ -781,11 +782,11 @@ const DIRECT_CHANGE_PATH_FIELDS: &[&str] = &[
     "targetPath",
     "targetFile",
     "target_file",
-    "source",
-    "destination",
-    "to",
-    "from",
 ];
+
+/// Generic source/destination keys checked ONLY for explicit `move` operations so text-replacement
+/// payloads like `{ "from": "old text", "to": "new text" }` are never mistaken for file paths.
+const MOVE_OPERATION_PATH_FIELDS: &[&str] = &["from", "to", "source", "destination"];
 
 fn extract_direct_change_fields(
     map: &serde_json::Map<String, Value>,
@@ -800,6 +801,20 @@ fn extract_direct_change_fields(
             .filter(|s| !s.is_empty())
         {
             parts.push(s.to_string());
+        }
+    }
+    // Codex v2 `FileUpdateChange` nests `move_path` inside `kind` (e.g.
+    // `{ "path": "src/lib.rs", "kind": { "type": "update", "move_path": "..." } }`).
+    if let Some(kind_map) = map.get("kind").and_then(Value::as_object) {
+        for field in DIRECT_CHANGE_PATH_FIELDS {
+            if let Some(s) = kind_map
+                .get(*field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(s.to_string());
+            }
         }
     }
     if include_summary
@@ -1004,6 +1019,20 @@ fn collect_target_paths_from_changes(
                     found_known = true;
                 }
             }
+            // Inspect nested `kind` objects (Codex v2 `FileUpdateChange` embeds `move_path` under `kind`).
+            if let Some(kind_map) = map.get("kind").and_then(Value::as_object) {
+                for field in DIRECT_CHANGE_PATH_FIELDS {
+                    if let Some(v) = kind_map.get(*field)
+                        && !v.is_null()
+                    {
+                        let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                            return Err(());
+                        };
+                        out.push(s.to_string());
+                        found_known = true;
+                    }
+                }
+            }
             // Check BOTH `files` AND `paths` without short-circuiting on `found_known` or `.or_else()`.
             for batch_field in ["files", "paths"] {
                 if let Some(batch_val) = map.get(batch_field)
@@ -1040,6 +1069,20 @@ fn collect_target_paths_from_changes(
                             return Err(());
                         };
                         out.push(s.to_string());
+                    }
+                }
+                if let Some(kind_map) = val_map.get("kind").and_then(Value::as_object) {
+                    for field in DIRECT_CHANGE_PATH_FIELDS {
+                        if let Some(target_v) = kind_map.get(*field)
+                            && !target_v.is_null()
+                        {
+                            let Some(s) =
+                                target_v.as_str().map(str::trim).filter(|s| !s.is_empty())
+                            else {
+                                return Err(());
+                            };
+                            out.push(s.to_string());
+                        }
                     }
                 }
             }
@@ -1094,11 +1137,19 @@ fn codex_file_change_paths_confined(params: &Value, workspace_root: Option<&str>
 /// Verifies all file paths declared on an ACP `session/request_permission` payload (`locations`,
 /// `changes`, direct path fields, and object or stringified-JSON `rawInput`) remain strictly
 /// confined to `workspace_root` (failing closed when no verifiable target paths are present).
-fn acp_permission_paths_confined(params: &Value, workspace_root: Option<&str>) -> bool {
+///
+/// Generic `from`/`to`/`source`/`destination` keys are inspected ONLY when `tool_kind == "move"`
+/// so text-replace inputs (`{ "from": "old text", "to": "new text" }`) never satisfy path checks.
+fn acp_permission_paths_confined(
+    tool_kind: &str,
+    params: &Value,
+    workspace_root: Option<&str>,
+) -> bool {
     let Some(ws_str) = workspace_root else {
         return false;
     };
     let ws = Path::new(ws_str);
+    let is_move_op = tool_kind.trim().eq_ignore_ascii_case("move");
     let mut paths = Vec::new();
     let tc = params.get("toolCall");
     let raw_input_val = tc.and_then(|t| t.get("rawInput"));
@@ -1166,6 +1217,18 @@ fn acp_permission_paths_confined(params: &Value, workspace_root: Option<&str>) -
                     return false;
                 };
                 paths.push(s.to_string());
+            }
+        }
+        if is_move_op {
+            for field in MOVE_OPERATION_PATH_FIELDS {
+                if let Some(v) = container.get(*field)
+                    && !v.is_null()
+                {
+                    let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return false;
+                    };
+                    paths.push(s.to_string());
+                }
             }
         }
     }
@@ -2997,6 +3060,7 @@ impl HarnessProvider for AntigravityChatProvider {
                                 action,
                                 effective_handle_cwd.is_some(),
                             ) && acp_permission_paths_confined(
+                                &tool_kind,
                                 &params,
                                 effective_handle_cwd.as_deref(),
                             ) =>
@@ -3181,11 +3245,22 @@ impl HarnessProvider for AntigravityChatProvider {
                                                         "approval request timed out",
                                                     )
                                                     .await;
+                                                let (removed_early, should_drain) =
+                                                    match cancel_outcome {
+                                                        CancelApprovalOutcome::AlreadyResolved => {
+                                                            (None, true)
+                                                        }
+                                                        CancelApprovalOutcome::Failed => {
+                                                            let removed = pending.take_waiter();
+                                                            (Some(removed), !removed)
+                                                        }
+                                                        CancelApprovalOutcome::Cancelled => {
+                                                            (Some(pending.take_waiter()), false)
+                                                        }
+                                                    };
                                                 let mut interrupted_during_drain: Option<String> =
                                                     None;
-                                                let owner_decision = if cancel_outcome
-                                                    == CancelApprovalOutcome::AlreadyResolved
-                                                {
+                                                let owner_decision = if should_drain {
                                                     let drain_wait = deadline
                                                         .saturating_duration_since(
                                                             tokio::time::Instant::now(),
@@ -3211,7 +3286,8 @@ impl HarnessProvider for AntigravityChatProvider {
                                                 } else {
                                                     None
                                                 };
-                                                let removed_waiter = pending.take_waiter();
+                                                let removed_waiter = removed_early
+                                                    .unwrap_or_else(|| pending.take_waiter());
                                                 drop(pending);
                                                 if let Some(reason) = interrupted_during_drain {
                                                     if removed_waiter {
@@ -4329,9 +4405,20 @@ impl HarnessProvider for CodexChatProvider {
                                                             "approval request timed out",
                                                         )
                                                         .await;
-                                                    let owner_decision = if cancel_outcome
-                                                        == CancelApprovalOutcome::AlreadyResolved
-                                                    {
+                                                    let (removed_early, should_drain) =
+                                                        match cancel_outcome {
+                                                            CancelApprovalOutcome::AlreadyResolved => {
+                                                                (None, true)
+                                                            }
+                                                            CancelApprovalOutcome::Failed => {
+                                                                let removed = pending.take_waiter();
+                                                                (Some(removed), !removed)
+                                                            }
+                                                            CancelApprovalOutcome::Cancelled => {
+                                                                (Some(pending.take_waiter()), false)
+                                                            }
+                                                        };
+                                                    let owner_decision = if should_drain {
                                                         let drain_deadline =
                                                             (tokio::time::Instant::now()
                                                                 + Duration::from_secs(10))
@@ -4367,7 +4454,8 @@ impl HarnessProvider for CodexChatProvider {
                                                     } else {
                                                         None
                                                     };
-                                                    let removed_waiter = pending.take_waiter();
+                                                    let removed_waiter = removed_early
+                                                        .unwrap_or_else(|| pending.take_waiter());
                                                     drop(pending);
                                                     if interrupt_cmd_during_approval.is_some() {
                                                         if removed_waiter {
@@ -9637,6 +9725,7 @@ done
             ws,
         ));
         assert!(acp_permission_paths_confined(
+            "edit",
             &json!({ "toolCall": { "locations": [{ "path": "src/main.rs" }] } }),
             ws,
         ));
@@ -9651,6 +9740,7 @@ done
             ws,
         ));
         assert!(!acp_permission_paths_confined(
+            "edit",
             &json!({ "toolCall": { "rawInput": { "path": "../outside.txt" } } }),
             ws,
         ));
@@ -9661,6 +9751,7 @@ done
             ws,
         ));
         assert!(!acp_permission_paths_confined(
+            "edit",
             &json!({ "toolCall": { "locations": [{ "path": "/etc/hosts" }] } }),
             ws,
         ));
@@ -9673,6 +9764,7 @@ done
         ));
         assert!(
             !acp_permission_paths_confined(
+                "edit",
                 &json!({ "toolCall": { "title": "Edit file", "kind": "edit" } }),
                 ws,
             ),
@@ -9680,18 +9772,41 @@ done
         );
         assert!(
             !acp_permission_paths_confined(
+                "edit",
                 &json!({ "toolCall": { "kind": "edit", "locations": [] } }),
                 ws,
             ),
             "ACP edit with empty locations must fail closed under AutoEdit"
         );
+        // Generic text-replace keys (`from`/`to`) on `edit` MUST NOT satisfy path confinement!
+        assert!(
+            !acp_permission_paths_confined(
+                "edit",
+                &json!({ "toolCall": { "kind": "edit", "rawInput": { "from": "old text", "to": "new text" } } }),
+                ws,
+            ),
+            "edit payload with only text-replace from/to keys must fail closed"
+        );
+        // On explicit `move` operations, `from`/`to`/`source`/`destination` ARE checked and confined.
+        assert!(acp_permission_paths_confined(
+            "move",
+            &json!({ "toolCall": { "kind": "move", "rawInput": { "from": "src/a.rs", "to": "src/b.rs" } } }),
+            ws,
+        ));
+        assert!(!acp_permission_paths_confined(
+            "move",
+            &json!({ "toolCall": { "kind": "move", "rawInput": { "source": "src/a.rs", "destination": "/etc/passwd" } } }),
+            ws,
+        ));
 
         // Stringified JSON `rawInput` is parsed and confined.
         assert!(acp_permission_paths_confined(
+            "edit",
             &json!({ "toolCall": { "kind": "edit", "rawInput": "{\"path\":\"src/app.rs\"}" } }),
             ws,
         ));
         assert!(!acp_permission_paths_confined(
+            "edit",
             &json!({ "toolCall": { "kind": "edit", "rawInput": "{\"move_path\":\"/etc/hosts\"}" } }),
             ws,
         ));
@@ -9708,6 +9823,32 @@ done
             ),
             "path-keyed map with outside move_path must fail closed"
         );
+        // Codex v2 nested `kind: { type: "update", move_path: ... }` -> fails confinement & classifies privileged infra!
+        assert!(
+            !codex_file_change_paths_confined(
+                &json!({
+                    "changes": [{
+                        "path": "src/lib.rs",
+                        "kind": { "type": "update", "move_path": "/etc/hosts" }
+                    }]
+                }),
+                ws,
+            ),
+            "Codex v2 nested kind.move_path outside workspace must fail closed"
+        );
+        let (nested_kind_action, nested_kind_summary) = classify_codex_approval_request(
+            "item/fileChange/requestApproval",
+            &json!({
+                "changes": [{
+                    "path": "src/lib.rs",
+                    "kind": { "type": "update", "move_path": "infra/terraform/main.tf" }
+                }]
+            }),
+            &[],
+        );
+        assert_eq!(nested_kind_action, ActionType::ModifyInfrastructure);
+        assert!(nested_kind_summary.contains("infra/terraform/main.tf"));
+
         // Single-change object with `move_path` outside workspace & string-valued unknown map -> fail closed.
         assert!(!codex_file_change_paths_confined(
             &json!({ "changes": { "move_path": "/etc/hosts", "kind": "delete" } }),
@@ -9731,6 +9872,7 @@ done
         );
         assert!(
             !acp_permission_paths_confined(
+                "edit",
                 &json!({
                     "toolCall": {
                         "kind": "edit",
@@ -9745,10 +9887,12 @@ done
 
         // Non-object or invalid-JSON string `rawInput` must fail closed.
         assert!(!acp_permission_paths_confined(
+            "edit",
             &json!({ "toolCall": { "kind": "edit", "locations": [{ "path": "src/lib.rs" }], "rawInput": "[\"/etc/passwd\"]" } }),
             ws,
         ));
         assert!(!acp_permission_paths_confined(
+            "edit",
             &json!({ "toolCall": { "kind": "edit", "locations": [{ "path": "src/lib.rs" }], "rawInput": "{invalid-json" } }),
             ws,
         ));
@@ -9765,16 +9909,19 @@ done
             ws,
         ));
 
-        // ACP `read` / `search` batch fields (`files`, `paths`, `source`) must also stay confined.
+        // ACP `read` / `search` batch fields (`files`, `paths`) must also stay confined.
         assert!(acp_permission_paths_confined(
+            "read",
             &json!({ "toolCall": { "kind": "read", "rawInput": { "files": ["src/lib.rs"] } } }),
             ws,
         ));
         assert!(!acp_permission_paths_confined(
+            "read",
             &json!({ "toolCall": { "kind": "read", "rawInput": { "files": ["/etc/passwd"] } } }),
             ws,
         ));
         assert!(!acp_permission_paths_confined(
+            "read",
             &json!({ "toolCall": { "kind": "read", "rawInput": { "source": "/etc/passwd" } } }),
             ws,
         ));
@@ -10121,5 +10268,115 @@ done
                 "reject_search_out"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn approval_timeout_honors_in_flight_owner_decision_when_cancel_failed_and_waiter_already_claimed()
+     {
+        // Simulates a transient DB error (`CancelApprovalOutcome::Failed`) while
+        // `on_decision_card_resolved` has ALREADY claimed the waiter (`take_waiter()` returns `false`)
+        // and delivers `Approved` over the oneshot. The provider MUST honor `Approved` instead of
+        // declining and creating split-brain.
+        struct FailedCancelOwnerClaimedBridge {
+            decision_tx: StdMutex<Option<oneshot::Sender<ChatApprovalDecision>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for FailedCancelOwnerClaimedBridge {
+            async fn request_approval(
+                &self,
+                _req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                let (tx, rx) = oneshot::channel();
+                *self.decision_tx.lock().unwrap() = Some(tx);
+                // Return `false` from `on_drop` to simulate `on_decision_card_resolved` having
+                // already popped the waiter from `pending_approvals`.
+                Some(PendingChatApproval::new(
+                    DecisionCardId::new("card_fail_claimed").unwrap(),
+                    rx,
+                    || false,
+                ))
+            }
+
+            async fn cancel_approval(
+                &self,
+                _decision_card_id: &DecisionCardId,
+                _resolution: &str,
+                _reason: &str,
+            ) -> CancelApprovalOutcome {
+                if let Some(tx) = self.decision_tx.lock().unwrap().take() {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        let _ = tx.send(ChatApprovalDecision::Approved {
+                            decision_card_id: DecisionCardId::new("card_fail_claimed").unwrap(),
+                            resolution: "approved".to_string(),
+                        });
+                    });
+                }
+                CancelApprovalOutcome::Failed
+            }
+        }
+
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let acp_choice = Arc::new(StdMutex::new(String::new()));
+        let acp_choice_c = Arc::clone(&acp_choice);
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let acp_choice_c = Arc::clone(&acp_choice_c);
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "s_fc" } }))
+                    .await
+                    .unwrap();
+                let prompt = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 401,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": { "title": "Run cargo test", "kind": "execute" },
+                        "options": [
+                            { "optionId": "allow_fc", "kind": "allow_once" },
+                            { "optionId": "reject_fc", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let reply = rx.recv().await.unwrap();
+                *acp_choice_c.lock().unwrap() = reply["result"]["outcome"]["optionId"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "No split-brain" }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+
+        let agy = AntigravityChatProvider::with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_fc", 1, ChatAutonomyMode::ApprovalRequired);
+        req.approval_timeout = Some(Duration::from_millis(25));
+        req.approval_bridge = Some(Arc::new(FailedCancelOwnerClaimedBridge {
+            decision_tx: StdMutex::new(None),
+        }));
+        let (tx, mut rx) = mpsc::channel(16);
+        let out = agy.run_turn(req, tx).await.expect("ACP turn succeeds");
+        assert_eq!(out.final_text.as_deref(), Some("No split-brain"));
+        assert_eq!(*acp_choice.lock().unwrap(), "allow_fc");
+        while let Ok(ev) = rx.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved { resolution, .. } = ev {
+                assert_ne!(resolution, "timed_out");
+            }
+        }
     }
 }
