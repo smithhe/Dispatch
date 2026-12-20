@@ -5154,13 +5154,37 @@ async fn live_chat_autonomy_attenuation_providers_and_auth_csrf_guards() {
         .iter()
         .find(|p| p["runtime_kind"] == "codex")
         .unwrap();
-    assert_eq!(codex_desc["capabilities"]["supports_steer"], true);
+    assert_eq!(codex_desc["capabilities"]["supports_streaming"], true);
+    assert_eq!(codex_desc["capabilities"]["supports_session_resume"], true);
     assert_eq!(codex_desc["capabilities"]["supports_mcp"], true);
+    assert_eq!(codex_desc["capabilities"]["supports_steer"], true);
+    assert_eq!(codex_desc["capabilities"]["supports_interrupt"], true);
+    assert_eq!(codex_desc["capabilities"]["supports_worktree_edits"], true);
+
+    let agy_desc = providers
+        .iter()
+        .find(|p| p["runtime_kind"] == "antigravity")
+        .unwrap();
+    assert_eq!(agy_desc["capabilities"]["supports_streaming"], true);
+    assert_eq!(agy_desc["capabilities"]["supports_session_resume"], true);
+    assert_eq!(agy_desc["capabilities"]["supports_mcp"], true);
+    assert_eq!(agy_desc["capabilities"]["supports_steer"], false);
+    assert_eq!(agy_desc["capabilities"]["supports_interrupt"], true);
+    assert_eq!(agy_desc["capabilities"]["supports_worktree_edits"], true);
+
     let cursor_desc = providers
         .iter()
         .find(|p| p["runtime_kind"] == "cursor_cloud")
         .unwrap();
+    assert_eq!(cursor_desc["capabilities"]["supports_streaming"], false);
+    assert_eq!(cursor_desc["capabilities"]["supports_session_resume"], true);
+    assert_eq!(cursor_desc["capabilities"]["supports_mcp"], false);
     assert_eq!(cursor_desc["capabilities"]["supports_steer"], false);
+    assert_eq!(cursor_desc["capabilities"]["supports_interrupt"], true);
+    assert_eq!(
+        cursor_desc["capabilities"]["supports_worktree_edits"],
+        false
+    );
 
     // 2. POST /api/v1/agents creates an agent with hire-time `chat_autonomy_mode` and CSRF guard.
     let csrf_fail_resp = app
@@ -7423,4 +7447,747 @@ async fn live_chat_hardening_cswsh_policy_recovery_diff_boundary_lineage_and_cro
         !d3_text.contains("state = v2"),
         "post-rollback turn diff must NOT compare against superseded turn 2"
     );
+}
+
+#[tokio::test]
+async fn live_mid_turn_approval_pause_resume_codex_antigravity_and_cursor_followup() {
+    use async_trait::async_trait;
+    use dispatch_server::runtime::{
+        AcpChatConnection, AcpChatTransport, AntigravityChatProvider, ChatProviderError,
+        CodexAdapterConfig, CodexChatProvider, CursorCloudAdapterConfig, CursorCloudChatProvider,
+        HarnessProviderRegistry, RuntimeSecret,
+    };
+    use dispatch_server::writing::AcpHarnessConfig;
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::collections::VecDeque;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let h = setup_harness().await;
+
+    // -----------------------------------------------------------------------
+    // 1. Codex loopback WebSocket mock exercising 4 live mid-turn approval paths:
+    //    Turn 1: Approve -> provider sends `accept` -> tool proceeds -> `turn_completed`.
+    //    Turn 2: Reject  -> provider sends `decline` -> `approval_resolved(approved=false)`.
+    //    Turn 3: Interrupt while paused -> provider sends `decline` + `turn/interrupt` -> `interrupted`.
+    //    Turn 4: Approval timeout -> provider sends `decline` + `timed_out` -> `turn_completed`.
+    // -----------------------------------------------------------------------
+    let codex_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind codex mock");
+    let codex_addr = codex_listener.local_addr().unwrap();
+    let codex_decisions: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let codex_decisions_srv = Arc::clone(&codex_decisions);
+
+    let codex_server = tokio::spawn(async move {
+        for turn_idx in 1..=4usize {
+            let (stream, _) = codex_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut got_approval_reply = false;
+            while let Some(Ok(WsMessage::Text(txt))) = ws.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws.send(WsMessage::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/start") | Some("thread/resume") => {
+                        ws.send(WsMessage::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": val["id"],
+                                "result": { "thread": { "id": "thr_live_appr" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        ws.send(WsMessage::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": val["id"],
+                                "result": { "turn": { "id": format!("rt_appr_{turn_idx}") } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(WsMessage::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 500 + turn_idx as u64,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": { "command": format!("cargo test --step {turn_idx}") }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/interrupt") => {
+                        ws.send(WsMessage::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(WsMessage::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/interrupted",
+                                "params": { "reason": "interrupted while awaiting approval" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    None if val.get("id").and_then(Value::as_u64)
+                        == Some(500 + turn_idx as u64) =>
+                    {
+                        let decision = val["result"]["decision"]
+                            .as_str()
+                            .unwrap_or("missing")
+                            .to_string();
+                        codex_decisions_srv.lock().unwrap().push(decision.clone());
+                        got_approval_reply = true;
+                        if turn_idx != 3 {
+                            let final_text = if decision == "accept" {
+                                format!("Codex turn {turn_idx} executed approved tool")
+                            } else {
+                                format!("Codex turn {turn_idx} respected decline")
+                            };
+                            ws.send(WsMessage::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "turn/completed",
+                                    "params": { "status": "completed", "finalText": final_text }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                got_approval_reply,
+                "Codex server must receive approval JSON-RPC response on turn {turn_idx}"
+            );
+        }
+    });
+
+    // -----------------------------------------------------------------------
+    // 2. Antigravity in-process mock ACP stdio transport exercising live mid-turn
+    //    `session/request_permission` approve & reject round-trips + AutoEdit policy bounds.
+    // -----------------------------------------------------------------------
+    struct IntegrationAcpConn {
+        to_server: mpsc::Sender<Value>,
+        from_server: mpsc::Receiver<Value>,
+        alive: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl AcpChatConnection for IntegrationAcpConn {
+        async fn send_frame(&mut self, frame: Value) -> Result<(), ChatProviderError> {
+            self.to_server
+                .send(frame)
+                .await
+                .map_err(|_| ChatProviderError::Unavailable {
+                    reason: "mock acp closed".into(),
+                    retryable: true,
+                })
+        }
+        async fn recv_frame(&mut self) -> Result<Option<Value>, ChatProviderError> {
+            Ok(self.from_server.recv().await)
+        }
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+        async fn terminate(&mut self) {
+            self.alive.store(false, Ordering::SeqCst);
+        }
+    }
+
+    type IntegrationAcpScript = Box<
+        dyn FnOnce(
+                mpsc::Receiver<Value>,
+                mpsc::Sender<Value>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            + Send,
+    >;
+
+    struct IntegrationAcpTransport {
+        scripts: StdMutex<VecDeque<IntegrationAcpScript>>,
+    }
+
+    #[async_trait]
+    impl AcpChatTransport for IntegrationAcpTransport {
+        async fn connect(
+            &self,
+            working_directory: Option<&Path>,
+        ) -> Result<(Box<dyn AcpChatConnection>, PathBuf), ChatProviderError> {
+            let script = self
+                .scripts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted ACP connection");
+            let (ctx, srx) = mpsc::channel(32);
+            let (stx, crx) = mpsc::channel(32);
+            let alive = Arc::new(AtomicBool::new(true));
+            let alive_t = Arc::clone(&alive);
+            tokio::spawn(async move {
+                script(srx, stx).await;
+                alive_t.store(false, Ordering::SeqCst);
+            });
+            Ok((
+                Box::new(IntegrationAcpConn {
+                    to_server: ctx,
+                    from_server: crx,
+                    alive,
+                }),
+                working_directory
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("/tmp/acp-int-ephemeral")),
+            ))
+        }
+    }
+
+    let acp_decisions: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let mut acp_scripts: VecDeque<IntegrationAcpScript> = VecDeque::new();
+    for (idx, tool_title) in [(1usize, "Run unit tests"), (2usize, "Edit config file")] {
+        let decs = Arc::clone(&acp_decisions);
+        acp_scripts.push_back(Box::new(move |mut rx, tx| {
+            Box::pin(async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                    .await
+                    .unwrap();
+                let sreq = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": sreq["id"],
+                    "result": { "sessionId": "acp_live_appr_1" }
+                }))
+                .await
+                .unwrap();
+                let prompt = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 700 + idx as u64,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "acp_live_appr_1",
+                        "toolCall": {
+                            "toolCallId": format!("tc_acp_{idx}"),
+                            "title": tool_title,
+                            "kind": "execute"
+                        },
+                        "options": [
+                            { "optionId": "allow_once_id", "kind": "allow_once" },
+                            { "optionId": "reject_once_id", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let perm = rx.recv().await.unwrap();
+                let opt = perm["result"]["outcome"]["optionId"]
+                    .as_str()
+                    .unwrap_or("cancelled")
+                    .to_string();
+                decs.lock().unwrap().push(opt.clone());
+                let reply = if opt == "allow_once_id" {
+                    format!("ACP turn {idx} proceeded after allow")
+                } else {
+                    format!("ACP turn {idx} aborted tool after reject")
+                };
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "acp_live_appr_1",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": reply }
+                        }
+                    }
+                }))
+                .await
+                .unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn" }
+                }))
+                .await
+                .unwrap();
+            })
+        }));
+    }
+
+    let acp_provider = AntigravityChatProvider::with_transport(
+        AcpHarnessConfig::default(),
+        Arc::new(IntegrationAcpTransport {
+            scripts: StdMutex::new(acp_scripts),
+        }),
+    );
+
+    // -----------------------------------------------------------------------
+    // 3. Cursor Cloud loopback HTTP mock exercising Turn 1 launch -> handle ->
+    //    Turn 2 `/followup` returning 410 Gone (`HandleExpired`) -> automatic
+    //    engine retry with fresh `POST /v0/agents` -> `/conversation` extraction!
+    // -----------------------------------------------------------------------
+    let cur_launches = Arc::new(AtomicUsize::new(0));
+    let cur_followups = Arc::new(AtomicUsize::new(0));
+    let cl_srv = Arc::clone(&cur_launches);
+    let cf_srv = Arc::clone(&cur_followups);
+    let cursor_app = axum::Router::new()
+        .route(
+            "/v0/agents",
+            axum::routing::post(move || {
+                let cl = Arc::clone(&cl_srv);
+                async move {
+                    let n = cl.fetch_add(1, Ordering::SeqCst) + 1;
+                    axum::Json(json!({
+                        "id": format!("cur_int_{n}"),
+                        "status": "FINISHED",
+                        "summary": format!("Summary {n}")
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v0/agents/cur_int_1/followup",
+            axum::routing::post(move || {
+                let cf = Arc::clone(&cf_srv);
+                async move {
+                    cf.fetch_add(1, Ordering::SeqCst);
+                    (axum::http::StatusCode::GONE, "agent expired")
+                }
+            }),
+        )
+        .route(
+            "/v0/agents/{id}/conversation",
+            axum::routing::get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+                axum::Json(json!({
+                    "id": id,
+                    "messages": [
+                        { "id": "u1", "type": "user_message", "text": "go" },
+                        { "id": "a1", "type": "assistant_message", "text": format!("Conversation reply from {id}") }
+                    ]
+                }))
+            }),
+        );
+    let cur_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind cursor mock");
+    let cur_addr = cur_listener.local_addr().unwrap();
+    let cur_server = tokio::spawn(async move {
+        let _ = axum::serve(cur_listener, cursor_app).await;
+    });
+
+    let codex_provider =
+        CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{codex_addr}")))
+            .expect("codex provider");
+    let cursor_provider = CursorCloudChatProvider::new(CursorCloudAdapterConfig::new(
+        format!("http://{cur_addr}"),
+        RuntimeSecret::new("cur_int_secret"),
+    ))
+    .expect("cursor provider");
+
+    let mut registry = HarnessProviderRegistry::new();
+    registry.register(Arc::new(codex_provider));
+    registry.register(Arc::new(acp_provider));
+    registry.register(Arc::new(cursor_provider));
+
+    // Short approval timeout (600ms) so Turn 4 timeout test finishes quickly while giving turns 1-3
+    // plenty of headroom for resolving cards!
+    let state = h
+        .state
+        .clone()
+        .with_chat_provider_registry(registry)
+        .with_chat_approval_timeout(Duration::from_millis(600));
+    let app = build_router(state.clone()).expect("build router");
+
+    // Helper: create a product with `acme/core` and `read_repo` + `run_tests` + `push_code`.
+    let (_, prod_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/products",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "name": "Three Runtime Product",
+            "allowed_repositories": ["acme/core"],
+            "allowed_actions": ["read_repo", "run_tests", "push_code"]
+        })),
+    )
+    .await;
+    let prod_id = prod_res["product_id"].as_str().unwrap().to_string();
+
+    async fn wait_for_approval_card_id(
+        app: &Router,
+        org: &OrgId,
+        bearer: &str,
+        session_id: &str,
+        turn_id: &str,
+    ) -> String {
+        for _ in 0..80 {
+            let (_, evs) = send_json(
+                app,
+                Method::GET,
+                &format!("/api/v1/chat/sessions/{session_id}/events?org_id={org}&since_seq=0"),
+                Some(bearer),
+                None,
+            )
+            .await;
+            if let Some(ev) = evs["events"].as_array().unwrap().iter().find(|e| {
+                e["turn_id"] == turn_id
+                    && e["event_type"] == "approval_requested"
+                    && e["payload"]["decision_card_id"].is_string()
+            }) {
+                return ev["payload"]["decision_card_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        panic!("timed out waiting for approval_requested card on turn {turn_id}");
+    }
+
+    async fn wait_turn_terminal(
+        app: &Router,
+        org: &OrgId,
+        bearer: &str,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Value {
+        for _ in 0..120 {
+            let (_, tb) = send_json(
+                app,
+                Method::GET,
+                &format!("/api/v1/chat/sessions/{session_id}/turns?org_id={org}"),
+                Some(bearer),
+                None,
+            )
+            .await;
+            if let Some(t) = tb["turns"].as_array().unwrap().iter().find(|t| {
+                t["id"] == turn_id
+                    && matches!(
+                        t["status"].as_str(),
+                        Some("completed" | "interrupted" | "failed" | "unavailable")
+                    )
+            }) {
+                return t.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for terminal turn {turn_id}");
+    }
+
+    // --- Codex live mid-turn approval tests (Turns 1..=4) ---
+    let (cs_st, cs_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "scope_kind": "product",
+            "product_id": prod_id,
+            "repository": "acme/core",
+            "autonomy_override": "approval_required"
+        })),
+    )
+    .await;
+    assert_eq!(cs_st, StatusCode::CREATED);
+    let codex_sid = cs_body["session"]["id"].as_str().unwrap().to_string();
+
+    // Codex Turn 1: Approve -> accept -> tool proceeds -> completed.
+    let (_, ct1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{codex_sid}/turns?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Run step 1" })),
+    )
+    .await;
+    let ct1_id = ct1["turn"]["id"].as_str().unwrap().to_string();
+    let card1 =
+        wait_for_approval_card_id(&app, &h.org_a, &h.owner_bearer, &codex_sid, &ct1_id).await;
+    assert_eq!(state.chat_runtime.pending_approval_count(), 1);
+    let (r1_st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card1}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "action": "accept", "note": "looks safe" })),
+    )
+    .await;
+    assert_eq!(r1_st, StatusCode::OK);
+    let t1_done = wait_turn_terminal(&app, &h.org_a, &h.owner_bearer, &codex_sid, &ct1_id).await;
+    assert_eq!(t1_done["status"], "completed");
+    assert_eq!(state.chat_runtime.pending_approval_count(), 0);
+
+    // Codex Turn 2: Reject -> decline -> ApprovalResolved(approved=false) -> completed.
+    let (_, ct2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{codex_sid}/turns?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Run step 2" })),
+    )
+    .await;
+    let ct2_id = ct2["turn"]["id"].as_str().unwrap().to_string();
+    let card2 =
+        wait_for_approval_card_id(&app, &h.org_a, &h.owner_bearer, &codex_sid, &ct2_id).await;
+    let (r2_st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card2}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "action": "request_changes", "note": "not now" })),
+    )
+    .await;
+    assert_eq!(r2_st, StatusCode::OK);
+    let t2_done = wait_turn_terminal(&app, &h.org_a, &h.owner_bearer, &codex_sid, &ct2_id).await;
+    assert_eq!(t2_done["status"], "completed");
+    assert_eq!(state.chat_runtime.pending_approval_count(), 0);
+
+    // Codex Turn 3: Interrupt while paused on approval -> fail-closed decline + interrupted + waiter cleaned up.
+    let (_, ct3) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{codex_sid}/turns?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Run step 3" })),
+    )
+    .await;
+    let ct3_id = ct3["turn"]["id"].as_str().unwrap().to_string();
+    let _card3 =
+        wait_for_approval_card_id(&app, &h.org_a, &h.owner_bearer, &codex_sid, &ct3_id).await;
+    assert_eq!(state.chat_runtime.pending_approval_count(), 1);
+    let (int3_st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{codex_sid}/turns/{ct3_id}/interrupt?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "reason": "owner cancelled during approval" })),
+    )
+    .await;
+    assert_eq!(int3_st, StatusCode::OK);
+    let t3_done = wait_turn_terminal(&app, &h.org_a, &h.owner_bearer, &codex_sid, &ct3_id).await;
+    assert_eq!(t3_done["status"], "interrupted");
+    assert_eq!(state.chat_runtime.pending_approval_count(), 0);
+
+    // Codex Turn 4: Approval timeout -> fail-closed decline + `timed_out` event + waiter cleaned up.
+    let (_, ct4) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{codex_sid}/turns?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Run step 4" })),
+    )
+    .await;
+    let ct4_id = ct4["turn"]["id"].as_str().unwrap().to_string();
+    let _card4 =
+        wait_for_approval_card_id(&app, &h.org_a, &h.owner_bearer, &codex_sid, &ct4_id).await;
+    let t4_done = wait_turn_terminal(&app, &h.org_a, &h.owner_bearer, &codex_sid, &ct4_id).await;
+    assert_eq!(t4_done["status"], "completed");
+    assert_eq!(state.chat_runtime.pending_approval_count(), 0);
+    let (_, codex_evs) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{codex_sid}/events?org_id={}&since_seq=0",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert!(
+        codex_evs["events"].as_array().unwrap().iter().any(|e| {
+            e["turn_id"] == ct4_id
+                && e["event_type"] == "approval_resolved"
+                && e["payload"]["resolution"] == "timed_out"
+        }),
+        "approval timeout must emit non-terminal ApprovalResolved(timed_out)"
+    );
+
+    codex_server.await.unwrap();
+    assert_eq!(
+        *codex_decisions.lock().unwrap(),
+        vec!["accept", "decline", "decline", "decline"]
+    );
+
+    // --- Antigravity ACP live mid-turn permission approve & reject round-trips ---
+    let (as_st, as_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_antigravity.as_str(),
+            "scope_kind": "product",
+            "product_id": prod_id,
+            "repository": "acme/core",
+            "autonomy_override": "approval_required"
+        })),
+    )
+    .await;
+    assert_eq!(as_st, StatusCode::CREATED);
+    let agy_sid = as_body["session"]["id"].as_str().unwrap().to_string();
+
+    // ACP Turn 1: Approve -> allow_once_id -> completed.
+    let (_, at1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{agy_sid}/turns?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "ACP approve test" })),
+    )
+    .await;
+    let at1_id = at1["turn"]["id"].as_str().unwrap().to_string();
+    let acard1 =
+        wait_for_approval_card_id(&app, &h.org_a, &h.owner_bearer, &agy_sid, &at1_id).await;
+    let (ar1_st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/inbox/{acard1}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "action": "accept" })),
+    )
+    .await;
+    assert_eq!(ar1_st, StatusCode::OK);
+    let at1_done = wait_turn_terminal(&app, &h.org_a, &h.owner_bearer, &agy_sid, &at1_id).await;
+    assert_eq!(at1_done["status"], "completed");
+
+    // ACP Turn 2: Reject -> reject_once_id -> completed.
+    let (_, at2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{agy_sid}/turns?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "ACP reject test" })),
+    )
+    .await;
+    let at2_id = at2["turn"]["id"].as_str().unwrap().to_string();
+    let acard2 =
+        wait_for_approval_card_id(&app, &h.org_a, &h.owner_bearer, &agy_sid, &at2_id).await;
+    let (ar2_st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/inbox/{acard2}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "action": "request_changes", "note": "denied" })),
+    )
+    .await;
+    assert_eq!(ar2_st, StatusCode::OK);
+    let at2_done = wait_turn_terminal(&app, &h.org_a, &h.owner_bearer, &agy_sid, &at2_id).await;
+    assert_eq!(at2_done["status"], "completed");
+    assert_eq!(state.chat_runtime.pending_approval_count(), 0);
+    assert_eq!(
+        *acp_decisions.lock().unwrap(),
+        vec!["allow_once_id", "reject_once_id"]
+    );
+
+    // --- Cursor Cloud multi-turn followup + expired 410 HandleExpired engine retry ---
+    let (cur_s_st, cur_s_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_cursor.as_str(),
+            "scope_kind": "product",
+            "product_id": prod_id,
+            "repository": "acme/core"
+        })),
+    )
+    .await;
+    assert_eq!(cur_s_st, StatusCode::CREATED);
+    let cur_sid = cur_s_body["session"]["id"].as_str().unwrap().to_string();
+
+    let (_, curt1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{cur_sid}/turns?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Cursor turn 1" })),
+    )
+    .await;
+    let curt1_id = curt1["turn"]["id"].as_str().unwrap().to_string();
+    let curt1_done = wait_turn_terminal(&app, &h.org_a, &h.owner_bearer, &cur_sid, &curt1_id).await;
+    assert_eq!(curt1_done["status"], "completed");
+
+    // Turn 2 hits `/v0/agents/cur_int_1/followup` -> 410 Gone -> engine deletes stale handle and
+    // automatically retries via `POST /v0/agents` -> `cur_int_2` -> `/conversation`!
+    let (_, curt2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{cur_sid}/turns?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Cursor turn 2 after expiry" })),
+    )
+    .await;
+    let curt2_id = curt2["turn"]["id"].as_str().unwrap().to_string();
+    let curt2_done = wait_turn_terminal(&app, &h.org_a, &h.owner_bearer, &cur_sid, &curt2_id).await;
+    assert_eq!(curt2_done["status"], "completed");
+    assert_eq!(cur_followups.load(Ordering::SeqCst), 1);
+    assert_eq!(cur_launches.load(Ordering::SeqCst), 2);
+
+    let (_, cur_detail) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{cur_sid}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    let cur_msgs = cur_detail["messages"].as_array().unwrap();
+    assert!(
+        cur_msgs
+            .iter()
+            .any(|m| m["content"] == "Conversation reply from cur_int_1"),
+        "turn 1 must persist /conversation assistant message"
+    );
+    assert!(
+        cur_msgs
+            .iter()
+            .any(|m| m["content"] == "Conversation reply from cur_int_2"),
+        "turn 2 retry after HandleExpired must persist /conversation reply from fresh agent"
+    );
+
+    cur_server.abort();
 }

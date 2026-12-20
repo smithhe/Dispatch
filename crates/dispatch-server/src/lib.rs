@@ -316,6 +316,12 @@ impl AppState {
         self.chat_runtime = self.chat_runtime.with_worktree_manager(worktrees);
         self
     }
+
+    /// Overrides the per-approval wait timeout for live mid-turn chat approvals.
+    pub fn with_chat_approval_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.chat_runtime = self.chat_runtime.with_approval_timeout(timeout);
+        self
+    }
 }
 
 /// Liveness health check response payload.
