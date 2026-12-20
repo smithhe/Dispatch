@@ -29,11 +29,12 @@ use super::OwnerError;
 use super::backend::{
     AgentChatEventRecord, AgentChatMessageRecord, AgentChatRuntimeHandleRecord,
     AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentMetadata,
-    AppendChatEventInput, AppendChatMessageInput, ChatSessionMutation, CompleteChatTurnInput,
-    DecisionCardRecord, DecisionCardResolutionPlan, EnqueueChatTurnInput, NewChatSessionInput,
-    OwnerBackend, ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput,
-    ResolveDecisionCardOutcome, RoutineMutation, TicketMutation, format_chat_message_preview,
-    merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
+    AppendChatEventInput, AppendChatMessageInput, ChatSessionMutation, ClaimNextChatTurnResult,
+    CompleteChatTurnInput, DecisionCardRecord, DecisionCardResolutionPlan, EnqueueChatTurnInput,
+    NewChatSessionInput, OwnerBackend, ProductMutation, ProductPolicyMutation,
+    ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation, TicketMutation,
+    format_chat_message_preview, merge_locked_product_policy, resolve_locked_decision_card,
+    resolve_locked_workflow,
 };
 
 /// PostgreSQL-backed [`OwnerBackend`] wired into `AppState::with_postgres`.
@@ -3402,7 +3403,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         &self,
         org_id: &OrgId,
         session_id: &ChatSessionId,
-    ) -> Result<Option<AgentChatTurnRecord>, OwnerError> {
+    ) -> Result<ClaimNextChatTurnResult, OwnerError> {
         let mut tx = self
             .repos
             .pool()
@@ -3420,7 +3421,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                 .await
                 .map_err(|e| map_db_err(e.into()))?;
         let Some(pre_row) = pre_row else {
-            return Ok(None);
+            return Ok(ClaimNextChatTurnResult::default());
         };
         let pre_product_id: Option<String> = pre_row
             .try_get("product_id")
@@ -3453,7 +3454,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         .await
         .map_err(|e| map_db_err(e.into()))?;
         let Some(session_row) = session_row else {
-            return Ok(None);
+            return Ok(ClaimNextChatTurnResult::default());
         };
         let status_str: String = session_row
             .try_get("status")
@@ -3489,24 +3490,38 @@ impl OwnerBackend for PostgresOwnerBackend {
 
         if let Some(reason) = blocked_reason {
             let now = Utc::now();
-            sqlx::query(
+            let cancelled_rows = sqlx::query(
                 r#"
                 UPDATE agent_chat_turns
                 SET status = 'interrupted',
                     error_summary = COALESCE(error_summary, $3),
                     completed_at = COALESCE(completed_at, $4)
                 WHERE org_id = $1 AND session_id = $2 AND status = 'queued'
+                RETURNING
+                    id, org_id, session_id, turn_seq, mode, status,
+                    owner_message_id, agent_message_id, checkpoint_ref, error_summary,
+                    created_at, started_at, completed_at
                 "#,
             )
             .bind(org_id.as_str())
             .bind(session_id.as_str())
             .bind(reason)
             .bind(now)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await
             .map_err(|e| map_db_err(map_write_error(e)))?;
             tx.commit().await.map_err(|e| map_db_err(e.into()))?;
-            return Ok(None);
+            let mut interrupted: Vec<AgentChatTurnRecord> = cancelled_rows
+                .iter()
+                .map(map_chat_turn_row)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_db_err)?;
+            interrupted.sort_by_key(|t| t.turn_seq);
+            return Ok(ClaimNextChatTurnResult {
+                claimed: None,
+                interrupted,
+                interrupted_reason: Some(reason.to_string()),
+            });
         }
 
         let running = sqlx::query(
@@ -3518,7 +3533,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         .await
         .map_err(|e| map_db_err(e.into()))?;
         if running.is_some() {
-            return Ok(None);
+            return Ok(ClaimNextChatTurnResult::default());
         }
 
         let next_row = sqlx::query(
@@ -3541,7 +3556,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         .map_err(|e| map_db_err(e.into()))?;
 
         let Some(next_row) = next_row else {
-            return Ok(None);
+            return Ok(ClaimNextChatTurnResult::default());
         };
         let mut turn = map_chat_turn_row(&next_row).map_err(map_db_err)?;
         let now = Utc::now();
@@ -3563,7 +3578,11 @@ impl OwnerBackend for PostgresOwnerBackend {
         tx.commit().await.map_err(|e| map_db_err(e.into()))?;
         turn.status = ChatTurnStatus::Running;
         turn.started_at = Some(now);
-        Ok(Some(turn))
+        Ok(ClaimNextChatTurnResult {
+            claimed: Some(turn),
+            interrupted: Vec::new(),
+            interrupted_reason: None,
+        })
     }
 
     async fn complete_chat_turn(

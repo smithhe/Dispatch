@@ -28,11 +28,12 @@ use super::OwnerError;
 use super::backend::{
     AgentChatEventRecord, AgentChatMessageRecord, AgentChatRuntimeHandleRecord,
     AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentMetadata,
-    AppendChatEventInput, AppendChatMessageInput, ChatSessionMutation, CompleteChatTurnInput,
-    DecisionCardRecord, DecisionCardResolutionPlan, EnqueueChatTurnInput, NewChatSessionInput,
-    OwnerBackend, ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput,
-    ResolveDecisionCardOutcome, RoutineMutation, TicketMutation, format_chat_message_preview,
-    merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
+    AppendChatEventInput, AppendChatMessageInput, ChatSessionMutation, ClaimNextChatTurnResult,
+    CompleteChatTurnInput, DecisionCardRecord, DecisionCardResolutionPlan, EnqueueChatTurnInput,
+    NewChatSessionInput, OwnerBackend, ProductMutation, ProductPolicyMutation,
+    ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation, TicketMutation,
+    format_chat_message_preview, merge_locked_product_policy, resolve_locked_decision_card,
+    resolve_locked_workflow,
 };
 
 #[derive(Default)]
@@ -2398,11 +2399,11 @@ impl OwnerBackend for InMemoryOwnerBackend {
         &self,
         org_id: &OrgId,
         session_id: &ChatSessionId,
-    ) -> Result<Option<AgentChatTurnRecord>, OwnerError> {
+    ) -> Result<ClaimNextChatTurnResult, OwnerError> {
         let mut guard = self.inner.write().await;
         let key = (org_id.clone(), session_id.clone());
         let Some(session) = guard.chat_sessions.get(&key).cloned() else {
-            return Ok(None);
+            return Ok(ClaimNextChatTurnResult::default());
         };
 
         let mut blocked_reason: Option<&'static str> = None;
@@ -2436,10 +2437,11 @@ impl OwnerBackend for InMemoryOwnerBackend {
         }
 
         let Some(turns) = guard.chat_turns.get_mut(&key) else {
-            return Ok(None);
+            return Ok(ClaimNextChatTurnResult::default());
         };
         if let Some(reason) = blocked_reason {
             let now = Utc::now();
+            let mut interrupted = Vec::new();
             for t in turns
                 .iter_mut()
                 .filter(|t| t.status == ChatTurnStatus::Queued)
@@ -2451,23 +2453,33 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 if t.completed_at.is_none() {
                     t.completed_at = Some(now);
                 }
+                interrupted.push(t.clone());
             }
-            return Ok(None);
+            interrupted.sort_by_key(|t| t.turn_seq);
+            return Ok(ClaimNextChatTurnResult {
+                claimed: None,
+                interrupted,
+                interrupted_reason: Some(reason.to_string()),
+            });
         }
 
         if turns.iter().any(|t| t.status == ChatTurnStatus::Running) {
-            return Ok(None);
+            return Ok(ClaimNextChatTurnResult::default());
         }
         let Some(next) = turns
             .iter_mut()
             .filter(|t| t.status == ChatTurnStatus::Queued)
             .min_by_key(|t| t.turn_seq)
         else {
-            return Ok(None);
+            return Ok(ClaimNextChatTurnResult::default());
         };
         next.status = ChatTurnStatus::Running;
         next.started_at = Some(Utc::now());
-        Ok(Some(next.clone()))
+        Ok(ClaimNextChatTurnResult {
+            claimed: Some(next.clone()),
+            interrupted: Vec::new(),
+            interrupted_reason: None,
+        })
     }
 
     async fn complete_chat_turn(

@@ -18,7 +18,7 @@ use dispatch_core::{
 use rand::TryRngCore as _;
 use rand::rngs::OsRng;
 use serde_json::{Value, json};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
 
 use crate::auth::AuthService;
 use crate::runtime::{
@@ -30,8 +30,8 @@ use super::OwnerError;
 use super::ai::{WorkspaceAiHarnessError, WorkspaceAiService};
 use super::backend::{
     AgentChatEventRecord, AgentChatRuntimeHandleRecord, AgentChatSessionRecord,
-    AgentChatTurnRecord, AppendChatEventInput, AppendChatMessageInput, CompleteChatTurnInput,
-    DecisionCardRecord, EnqueueChatTurnInput, OwnerBackend,
+    AgentChatTurnRecord, AppendChatEventInput, AppendChatMessageInput, ClaimNextChatTurnResult,
+    CompleteChatTurnInput, DecisionCardRecord, EnqueueChatTurnInput, OwnerBackend,
 };
 use super::service::OwnerService;
 use super::types::{
@@ -58,12 +58,18 @@ const MAX_CHAT_MODEL_NAME_BYTES: usize = 128;
 #[derive(Clone)]
 struct ActiveTurnControl {
     turn_id: ChatTurnId,
-    runtime_kind: RuntimeKind,
+    runtime_kind: Option<RuntimeKind>,
     interrupt_requested: Arc<AtomicBool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionSlotKind {
+    Draining,
+    ExclusiveNonDraining,
+}
+
 type SessionBusMap = HashMap<(OrgId, ChatSessionId), broadcast::Sender<AgentChatEventItem>>;
-type SessionSetLock = Arc<StdMutex<HashSet<(OrgId, ChatSessionId)>>>;
+type SessionSlotMap = Arc<StdMutex<HashMap<(OrgId, ChatSessionId), SessionSlotKind>>>;
 
 /// Pruned subscription wrapper around a per-session broadcast receiver.
 ///
@@ -100,8 +106,8 @@ impl Drop for SessionBusSubscription {
 
 /// RAII slot guard holding exclusive per-session turn/worker ownership in `ChatRuntimeEngine`.
 pub struct SessionWorkerGuard {
-    active_workers: SessionSetLock,
-    legacy_in_flight: Option<SessionSetLock>,
+    session_slots: SessionSlotMap,
+    slot_released: Arc<Notify>,
     key: (OrgId, ChatSessionId),
     released: bool,
 }
@@ -112,15 +118,10 @@ impl SessionWorkerGuard {
             return;
         }
         self.released = true;
-        if let Some(ref legacy) = self.legacy_in_flight {
-            let mut lguard = legacy.lock().unwrap_or_else(|e| e.into_inner());
-            lguard.remove(&self.key);
-        }
-        let mut active = self
-            .active_workers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        active.remove(&self.key);
+        let mut slots = self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots.remove(&self.key);
+        drop(slots);
+        self.slot_released.notify_waiters();
     }
 }
 
@@ -184,8 +185,8 @@ pub struct ChatRuntimeEngine {
     session_buses: Arc<StdMutex<SessionBusMap>>,
     org_bus: broadcast::Sender<OrgChatStreamEvent>,
     stream_permits: Arc<Semaphore>,
-    active_workers: Arc<StdMutex<HashSet<(OrgId, ChatSessionId)>>>,
-    legacy_in_flight: Arc<StdMutex<HashSet<(OrgId, ChatSessionId)>>>,
+    session_slots: SessionSlotMap,
+    slot_released: Arc<Notify>,
     active_turns: Arc<StdMutex<HashMap<(OrgId, ChatSessionId), ActiveTurnControl>>>,
     turn_timeout: Duration,
 }
@@ -231,8 +232,8 @@ impl ChatRuntimeEngine {
             session_buses: Arc::new(StdMutex::new(HashMap::new())),
             org_bus,
             stream_permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_STREAMS)),
-            active_workers: Arc::new(StdMutex::new(HashSet::new())),
-            legacy_in_flight: Arc::new(StdMutex::new(HashSet::new())),
+            session_slots: Arc::new(StdMutex::new(HashMap::new())),
+            slot_released: Arc::new(Notify::new()),
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
         }
@@ -328,21 +329,14 @@ impl ChatRuntimeEngine {
         session_id: &ChatSessionId,
     ) -> Option<SessionWorkerGuard> {
         let key = (org_id.clone(), session_id.clone());
-        let mut active = self
-            .active_workers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !active.insert(key.clone()) {
+        let mut slots = self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.contains_key(&key) {
             return None;
         }
-        let mut legacy = self
-            .legacy_in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        legacy.insert(key.clone());
+        slots.insert(key.clone(), SessionSlotKind::ExclusiveNonDraining);
         Some(SessionWorkerGuard {
-            active_workers: Arc::clone(&self.active_workers),
-            legacy_in_flight: Some(Arc::clone(&self.legacy_in_flight)),
+            session_slots: Arc::clone(&self.session_slots),
+            slot_released: Arc::clone(&self.slot_released),
             key,
             released: false,
         })
@@ -376,6 +370,9 @@ impl ChatRuntimeEngine {
                     let is_locally_owned = {
                         let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
                         map.get(&key).is_some_and(|a| a.turn_id == turn.id)
+                    } || {
+                        let slots = self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
+                        slots.get(&key) == Some(&SessionSlotKind::Draining)
                     };
                     if is_locally_owned {
                         continue;
@@ -553,13 +550,14 @@ impl ChatRuntimeEngine {
         }
 
         if self
-            .legacy_in_flight
+            .session_slots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&(org_id.clone(), session_id.clone()))
+            .get(&(org_id.clone(), session_id.clone()))
+            == Some(&SessionSlotKind::ExclusiveNonDraining)
         {
             return Err(OwnerError::Conflict(
-                "another synchronous chat message turn is already in progress for this session",
+                "another exclusive session operation is already in progress for this session",
             ));
         }
 
@@ -575,7 +573,12 @@ impl ChatRuntimeEngine {
                     "cannot steer chat session: no turn is currently running",
                 ));
             };
-            let Some(provider) = self.providers.get(active.runtime_kind) else {
+            let Some(runtime_kind) = active.runtime_kind else {
+                return Err(OwnerError::Conflict(
+                    "target chat turn is still initializing and cannot be steered yet",
+                ));
+            };
+            let Some(provider) = self.providers.get(runtime_kind) else {
                 return Err(OwnerError::Conflict(
                     "runtime provider is not registered for mid-turn steer",
                 ));
@@ -739,7 +742,12 @@ impl ChatRuntimeEngine {
                 "target chat turn is not actively running on this server",
             ));
         };
-        let Some(provider) = self.providers.get(active.runtime_kind) else {
+        let Some(runtime_kind) = active.runtime_kind else {
+            return Err(OwnerError::Conflict(
+                "target chat turn is still initializing and cannot be steered yet",
+            ));
+        };
+        let Some(provider) = self.providers.get(runtime_kind) else {
             return Err(OwnerError::Conflict(
                 "runtime provider is not registered for mid-turn steer",
             ));
@@ -875,13 +883,15 @@ impl ChatRuntimeEngine {
         }
 
         // Running turn interrupt path.
+        let key = (org_id.clone(), session_id.clone());
         let active = {
             let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&(org_id.clone(), session_id.clone())).cloned()
+            map.get(&key).cloned()
         };
         if let Some(active) = active.filter(|a| &a.turn_id == turn_id) {
             active.interrupt_requested.store(true, Ordering::SeqCst);
-            if let Some(provider) = self.providers.get(active.runtime_kind)
+            if let Some(runtime_kind) = active.runtime_kind
+                && let Some(provider) = self.providers.get(runtime_kind)
                 && provider.capabilities().supports_interrupt
             {
                 let _ = provider
@@ -889,6 +899,23 @@ impl ChatRuntimeEngine {
                     .await;
             }
         } else {
+            let session_draining = {
+                let slots = self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
+                slots.get(&key) == Some(&SessionSlotKind::Draining)
+            };
+            if session_draining {
+                // A live draining worker owns this session (e.g., transitioning between claim
+                // and completion). Do not finalize it as orphaned out from under the worker.
+                let latest = owner
+                    .backend()
+                    .get_chat_turn(&org_id, session_id, turn_id)
+                    .await?
+                    .unwrap_or(turn);
+                return Ok(InterruptChatTurnResponse {
+                    turn: format_chat_turn(latest),
+                    interrupt_requested: true,
+                });
+            }
             // No live worker owns this DB-`running` turn (e.g. orphaned after restart) —
             // finalize it durably right now instead of returning a silent 200 OK no-op.
             let finalized = self
@@ -1086,23 +1113,21 @@ impl ChatRuntimeEngine {
             ));
         }
 
-        // Hold the per-session worker slot across rollback so no concurrent turn worker or
-        // legacy message turn can mutate the worktree mid-rollback.
+        // Hold the exclusive non-draining per-session slot across rollback so no concurrent
+        // turn submission, turn worker, or legacy message turn can mutate the worktree mid-rollback.
         let key = (org_id.clone(), session_id.clone());
         {
-            let mut active = self
-                .active_workers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if !active.insert(key.clone()) {
+            let mut slots = self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
+            if slots.contains_key(&key) {
                 return Err(OwnerError::Conflict(
                     "cannot roll back checkpoint while a session worker is active",
                 ));
             }
+            slots.insert(key.clone(), SessionSlotKind::ExclusiveNonDraining);
         }
         let _rollback_slot_guard = SessionWorkerGuard {
-            active_workers: Arc::clone(&self.active_workers),
-            legacy_in_flight: None,
+            session_slots: Arc::clone(&self.session_slots),
+            slot_released: Arc::clone(&self.slot_released),
             key,
             released: false,
         };
@@ -1235,9 +1260,10 @@ impl ChatRuntimeEngine {
         };
 
         let event = ChatTurnEvent::ApprovalResolved {
-            decision_card_id: record.card.id().clone(),
+            decision_card_id: Some(record.card.id().clone()),
             approved,
             resolution: resolution_label,
+            reason: None,
         };
         if let Ok(persisted) = owner
             .backend()
@@ -1276,18 +1302,40 @@ impl ChatRuntimeEngine {
         session_id: ChatSessionId,
     ) {
         let key = (org_id.clone(), session_id.clone());
-        {
-            let mut active = self
-                .active_workers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if !active.insert(key.clone()) {
-                return;
+        let acquired = {
+            let mut slots = self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
+            match slots.get(&key) {
+                Some(SessionSlotKind::Draining) => return,
+                Some(SessionSlotKind::ExclusiveNonDraining) => false,
+                None => {
+                    slots.insert(key.clone(), SessionSlotKind::Draining);
+                    true
+                }
             }
-        }
+        };
 
         let engine = self.clone();
         tokio::spawn(async move {
+            if !acquired {
+                loop {
+                    let notified = engine.slot_released.notified();
+                    {
+                        let mut slots = engine
+                            .session_slots
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        match slots.get(&key) {
+                            Some(SessionSlotKind::Draining) => return,
+                            Some(SessionSlotKind::ExclusiveNonDraining) => {}
+                            None => {
+                                slots.insert(key.clone(), SessionSlotKind::Draining);
+                                break;
+                            }
+                        }
+                    }
+                    notified.await;
+                }
+            }
             engine
                 .run_session_drain_loop(owner, auth, ai_service, org_id, org_name, session_id)
                 .await;
@@ -1305,18 +1353,18 @@ impl ChatRuntimeEngine {
     ) {
         let key = (org_id.clone(), session_id.clone());
         let mut worker_guard = SessionWorkerGuard {
-            active_workers: Arc::clone(&self.active_workers),
-            legacy_in_flight: None,
+            session_slots: Arc::clone(&self.session_slots),
+            slot_released: Arc::clone(&self.slot_released),
             key: key.clone(),
             released: false,
         };
         loop {
-            let claimed = match owner
+            let claim_result = match owner
                 .backend()
                 .claim_next_queued_chat_turn(&org_id, &session_id)
                 .await
             {
-                Ok(turn) => turn,
+                Ok(res) => res,
                 Err(err) => {
                     tracing::error!(
                         org_id = %org_id,
@@ -1324,11 +1372,52 @@ impl ChatRuntimeEngine {
                         error = ?err,
                         "failed to claim next queued chat turn"
                     );
-                    None
+                    ClaimNextChatTurnResult::default()
                 }
             };
 
-            let Some(turn) = claimed else {
+            if !claim_result.interrupted.is_empty() {
+                let fallback_reason = claim_result.interrupted_reason.as_deref().unwrap_or(
+                    "Queued turn interrupted because session, product, or agent is unavailable",
+                );
+                for cancelled_turn in claim_result.interrupted {
+                    let reason = cancelled_turn
+                        .error_summary
+                        .as_deref()
+                        .unwrap_or(fallback_reason)
+                        .to_string();
+                    let ev = ChatTurnEvent::TurnInterrupted {
+                        partial_text: None,
+                        reason,
+                    };
+                    if let Ok(persisted) = owner
+                        .backend()
+                        .append_chat_event(&AppendChatEventInput {
+                            org_id: org_id.clone(),
+                            session_id: session_id.clone(),
+                            turn_id: Some(cancelled_turn.id.clone()),
+                            event_type: ev.kind().as_str().to_string(),
+                            payload_json: ev.to_payload_json(),
+                            mark_needs_attention: false,
+                        })
+                        .await
+                    {
+                        self.publish_session_event(&format_chat_event(persisted));
+                    }
+                    if let Ok(Some(session_rec)) =
+                        owner.backend().get_chat_session(&org_id, &session_id).await
+                    {
+                        self.publish_org_event(org_event_from_session(
+                            &session_rec,
+                            "turn_interrupted",
+                            Some(cancelled_turn.id),
+                            Some(ChatTurnStatus::Interrupted),
+                        ));
+                    }
+                }
+            }
+
+            let Some(turn) = claim_result.claimed else {
                 // Release worker slot and re-check once to prevent missed-wakeup races.
                 worker_guard.release();
                 let has_more = owner
@@ -1338,16 +1427,34 @@ impl ChatRuntimeEngine {
                     .map(|turns| turns.iter().any(|t| t.status == ChatTurnStatus::Queued))
                     .unwrap_or(false);
                 if has_more {
-                    let mut active = self
-                        .active_workers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if active.insert(key.clone()) {
+                    let mut slots = self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
+                    if !slots.contains_key(&key) {
+                        slots.insert(key.clone(), SessionSlotKind::Draining);
                         worker_guard.released = false;
                         continue;
                     }
                 }
                 break;
+            };
+
+            // Register active turn control IMMEDIATELY on claim (before any `.await`) so
+            // `interrupt_turn` never misclassifies this live turn as orphaned while session/agent
+            // metadata is being loaded.
+            let interrupt_flag = Arc::new(AtomicBool::new(false));
+            {
+                let mut active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                active.insert(
+                    key.clone(),
+                    ActiveTurnControl {
+                        turn_id: turn.id.clone(),
+                        runtime_kind: None,
+                        interrupt_requested: Arc::clone(&interrupt_flag),
+                    },
+                );
+            }
+            let _active_turn_guard = ActiveTurnGuard {
+                active_turns: Arc::clone(&self.active_turns),
+                key: key.clone(),
             };
 
             self.execute_single_turn(
@@ -1358,6 +1465,7 @@ impl ChatRuntimeEngine {
                 &org_name,
                 &session_id,
                 turn,
+                interrupt_flag,
             )
             .await;
         }
@@ -1433,6 +1541,7 @@ impl ChatRuntimeEngine {
         org_name: &str,
         session_id: &ChatSessionId,
         turn: AgentChatTurnRecord,
+        interrupt_flag: Arc<AtomicBool>,
     ) {
         let backend = owner.backend();
         let Some(mut session) = backend
@@ -1494,23 +1603,15 @@ impl ChatRuntimeEngine {
             .and_then(|mut map| map.remove(agent.id()));
 
         let runtime_kind = agent.runtime();
-        let interrupt_flag = Arc::new(AtomicBool::new(false));
         let key = (org_id.clone(), session_id.clone());
         {
             let mut active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-            active.insert(
-                key.clone(),
-                ActiveTurnControl {
-                    turn_id: turn.id.clone(),
-                    runtime_kind,
-                    interrupt_requested: Arc::clone(&interrupt_flag),
-                },
-            );
+            if let Some(ctrl) = active.get_mut(&key)
+                && ctrl.turn_id == turn.id
+            {
+                ctrl.runtime_kind = Some(runtime_kind);
+            }
         }
-        let _active_turn_guard = ActiveTurnGuard {
-            active_turns: Arc::clone(&self.active_turns),
-            key: key.clone(),
-        };
 
         self.publish_org_event(org_event_from_session(
             &session,
@@ -1839,9 +1940,17 @@ impl ChatRuntimeEngine {
                             if let Some(cid) = persisted_card {
                                 *decision_card_id = Some(cid);
                             } else {
-                                safe_ev = ChatTurnEvent::TurnFailed {
-                                    error: "approval request blocked: missing required product or policy target context".to_string(),
-                                    retryable: false,
+                                // Emit a non-terminal ApprovalResolved (declined) event instead of
+                                // a mid-turn TurnFailed so live streams preserve the single
+                                // terminal event invariant per turn.
+                                safe_ev = ChatTurnEvent::ApprovalResolved {
+                                    decision_card_id: None,
+                                    approved: false,
+                                    resolution: "declined".to_string(),
+                                    reason: Some(
+                                        "approval request blocked: missing required product or policy target context"
+                                            .to_string(),
+                                    ),
                                 };
                                 needs_attn = true;
                             }
@@ -2346,11 +2455,13 @@ fn sanitize_chat_event(
             decision_card_id,
             approved,
             resolution,
+            reason,
         } => (
             ChatTurnEvent::ApprovalResolved {
                 decision_card_id,
                 approved,
                 resolution: redact(&resolution, 256),
+                reason: reason.map(|r| redact(&r, 512)),
             },
             false,
         ),

@@ -6949,6 +6949,7 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
         .claim_next_queued_chat_turn(&org_a, &sess_a)
         .await
         .expect("claim turn 1")
+        .claimed
         .expect("turn 1 claimed");
     assert_eq!(claimed.id, turn1_id);
     assert_eq!(claimed.status, ChatTurnStatus::Running);
@@ -6960,6 +6961,7 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
             .claim_next_queued_chat_turn(&org_a, &sess_a)
             .await
             .expect("serial claim check")
+            .claimed
             .is_none()
     );
 
@@ -7364,7 +7366,10 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
         backend.claim_next_queued_chat_turn(&org_b, &sess_b),
         backend.claim_next_queued_chat_turn(&org_b, &sess_b),
     );
-    let claimed_count = [c1.unwrap(), c2.unwrap()].into_iter().flatten().count();
+    let claimed_count = [c1.unwrap().claimed, c2.unwrap().claimed]
+        .into_iter()
+        .flatten()
+        .count();
     assert_eq!(
         claimed_count, 1,
         "only one concurrent claim_next_queued_chat_turn may transition a turn to running"
@@ -7382,13 +7387,17 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
         )
         .await
         .unwrap();
-    assert!(
-        backend
-            .claim_next_queued_chat_turn(&org_b, &sess_b)
-            .await
-            .unwrap()
-            .is_none()
+    let arch_claim = backend
+        .claim_next_queued_chat_turn(&org_b, &sess_b)
+        .await
+        .unwrap();
+    assert!(arch_claim.claimed.is_none());
+    assert_eq!(
+        arch_claim.interrupted.len(),
+        2,
+        "remaining queued turns must be returned as interrupted when session is archived"
     );
+    assert!(arch_claim.interrupted_reason.is_some());
 
     db.cleanup().await;
 }

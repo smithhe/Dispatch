@@ -7049,7 +7049,8 @@ async fn live_chat_hardening_cswsh_policy_recovery_diff_boundary_lineage_and_cro
         "recover_stale_turns must interrupt stale running turn and drain queued turn"
     );
 
-    // `claim_next_queued_chat_turn` refuses to claim & interrupts queued turns after archiving session.
+    // `recover_stale_turns` draining a queued turn on an archived session cancels it AND emits a
+    // durable `turn_interrupted` event so SSE/WS subscribers observe the terminal transition.
     let q_before_arch = ChatTurnId::new("turn_before_archive").unwrap();
     h.backend
         .enqueue_chat_turn(&EnqueueChatTurnInput {
@@ -7072,13 +7073,30 @@ async fn live_chat_hardening_cswsh_policy_recovery_diff_boundary_lineage_and_cro
     )
     .await;
     assert_eq!(arch_s, StatusCode::OK);
-    assert!(
-        h.backend
-            .claim_next_queued_chat_turn(&h.org_a, &ro_sid_typed)
+    let _ = state
+        .chat_runtime
+        .recover_stale_turns(&state.owner, &state.auth, &state.ai_chat)
+        .await
+        .expect("recover_stale_turns on archived queued turn");
+    // Poll briefly for the spawned drain worker to cancel the queued turn & append `turn_interrupted`.
+    let mut saw_interrupted_event = false;
+    for _ in 0..40 {
+        let evs = h
+            .backend
+            .list_chat_events_since(&h.org_a, &ro_sid_typed, 0)
             .await
-            .unwrap()
-            .is_none(),
-        "claim_next_queued_chat_turn must refuse archived sessions"
+            .unwrap();
+        if evs.iter().any(|e| {
+            e.turn_id.as_ref() == Some(&q_before_arch) && e.event_type == "turn_interrupted"
+        }) {
+            saw_interrupted_event = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_interrupted_event,
+        "drain loop must emit durable turn_interrupted event when claim_next_queued_chat_turn cancels queued turns"
     );
     let cancelled_turn = h
         .backend

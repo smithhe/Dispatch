@@ -670,7 +670,7 @@ pub trait OwnerBackend: Send + Sync {
         &self,
         org_id: &OrgId,
         session_id: &ChatSessionId,
-    ) -> Result<Option<AgentChatTurnRecord>, OwnerError>;
+    ) -> Result<ClaimNextChatTurnResult, OwnerError>;
 
     async fn complete_chat_turn(
         &self,
@@ -985,6 +985,17 @@ pub struct EnqueueChatTurnInput {
     pub mode: ChatTurnMode,
     pub initial_status: ChatTurnStatus,
     pub content: String,
+}
+
+/// Result returned by [`OwnerBackend::claim_next_queued_chat_turn`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaimNextChatTurnResult {
+    /// The next queued turn claimed and transitioned to `running`, if any.
+    pub claimed: Option<AgentChatTurnRecord>,
+    /// Queued turns cleanly interrupted because the session, product, or agent became inactive.
+    pub interrupted: Vec<AgentChatTurnRecord>,
+    /// Human-readable reason recorded on `interrupted` turns.
+    pub interrupted_reason: Option<String>,
 }
 
 /// Validated input for finalizing a running chat turn and optionally persisting an agent reply.

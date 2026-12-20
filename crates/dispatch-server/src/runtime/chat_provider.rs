@@ -98,9 +98,12 @@ pub enum ChatTurnEvent {
         repository: Option<String>,
     },
     ApprovalResolved {
-        decision_card_id: DecisionCardId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        decision_card_id: Option<DecisionCardId>,
         approved: bool,
         resolution: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     CheckpointCreated {
         checkpoint_ref: String,
@@ -604,7 +607,12 @@ impl HarnessProvider for AntigravityChatProvider {
 
         match acp_result {
             Ok(resp) => {
-                let redacted_text = redact_secrets(&resp.refined_text, &[]);
+                let redacted_text = String::from_utf8_lossy(
+                    &Redactor::new()
+                        .redact_str(&resp.refined_text)
+                        .redacted_bytes,
+                )
+                .into_owned();
                 if was_cancelled {
                     return Err(ChatProviderError::Interrupted {
                         partial_text: (!redacted_text.trim().is_empty()).then_some(redacted_text),
@@ -907,15 +915,22 @@ impl HarnessProvider for CodexChatProvider {
         )
         .await?;
 
-        // 2. Resume existing thread (refreshing ephemeral MCP credentials) or start a new thread.
+        // 2. Resume existing thread (refreshing ephemeral MCP credentials) or start a new thread
+        //    whenever `working_directory` or MCP attachment changed (e.g. across PlanReadOnly <->
+        //    ApprovalRequired/AutoEdit transitions).
         let (sandbox_mode, approval_policy) =
             codex_autonomy_params(req.effective_autonomy, req.working_directory.is_some());
-        let existing_thread_id = req
-            .existing_handle
-            .as_ref()
-            .and_then(|v| v.get("thread_id"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let desired_has_mcp = req.mcp_bridge.is_some();
+        let existing_thread_id = req.existing_handle.as_ref().and_then(|v| {
+            let tid = v.get("thread_id").and_then(Value::as_str)?;
+            let handle_cwd = v.get("cwd").and_then(Value::as_str);
+            let cwd_matches = handle_cwd == req.working_directory.as_deref();
+            let mcp_matches = match v.get("has_mcp").and_then(Value::as_bool) {
+                Some(prev_has_mcp) => prev_has_mcp == desired_has_mcp,
+                None => desired_has_mcp,
+            };
+            (cwd_matches && mcp_matches).then(|| tid.to_string())
+        });
 
         let mcp_config = req
             .mcp_bridge
@@ -1016,7 +1031,6 @@ impl HarnessProvider for CodexChatProvider {
             "method": "turn/start",
             "params": {
                 "threadId": thread_id,
-                "sandbox": sandbox_mode,
                 "approvalPolicy": approval_policy,
                 "input": [{ "type": "text", "text": build_harness_prompt(&req) }],
             }
@@ -1180,7 +1194,12 @@ impl HarnessProvider for CodexChatProvider {
                             let Ok(val) = serde_json::from_str::<Value>(&text) else {
                                 continue;
                             };
-                            if let Some(resp_id) = val.get("id").and_then(Value::as_u64) {
+                            // Client-bound JSON-RPC responses carry `id` and NO `method`.
+                            // Server-to-client requests carry both `method` and `id` and must
+                            // fall through to the request handler even if `id` collides (e.g. 3).
+                            if val.get("method").is_none()
+                                && let Some(resp_id) = val.get("id").and_then(Value::as_u64)
+                            {
                                 if resp_id == 3 {
                                     if let Some(err) = val.get("error") {
                                         let msg = err
@@ -1324,7 +1343,12 @@ impl HarnessProvider for CodexChatProvider {
                                             redact_secrets(&final_text, &secret_refs)
                                         };
                                         break Ok(ChatProviderTurnOutput {
-                                            new_handle: Some(json!({ "provider": "codex", "thread_id": thread_id })),
+                                            new_handle: Some(json!({
+                                                "provider": "codex",
+                                                "thread_id": thread_id,
+                                                "cwd": req.working_directory,
+                                                "has_mcp": desired_has_mcp,
+                                            })),
                                             final_text: (!resolved_text.trim().is_empty()).then_some(resolved_text),
                                             model: final_model,
                                             interrupted: false,
@@ -1471,7 +1495,9 @@ where
                 let Ok(val) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
-                if val.get("id").and_then(Value::as_u64) != Some(expected_id) {
+                if val.get("method").is_some()
+                    || val.get("id").and_then(Value::as_u64) != Some(expected_id)
+                {
                     continue;
                 }
                 if let Some(err) = val.get("error") {
@@ -1968,6 +1994,16 @@ impl HarnessProvider for CursorCloudChatProvider {
             }
             poll_interval = (poll_interval * 2).min(Duration::from_secs(2));
 
+            let poll_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if poll_remaining.is_zero() {
+                stop_remote(base_url, &remote_id, client, &auth_val).await;
+                return Err(ChatProviderError::Unavailable {
+                    reason: "cursor cloud chat turn timed out waiting for terminal status"
+                        .to_string(),
+                    retryable: true,
+                });
+            }
+
             let poll_fut = client
                 .get(status_url.clone())
                 .header(AUTHORIZATION, auth_val.clone())
@@ -1980,7 +2016,7 @@ impl HarnessProvider for CursorCloudChatProvider {
                         reason: "interrupted by owner".to_string(),
                     });
                 }
-                res = timeout(remaining, poll_fut) => match res {
+                res = timeout(poll_remaining, poll_fut) => match res {
                     Err(_) => {
                         stop_remote(base_url, &remote_id, client, &auth_val).await;
                         return Err(ChatProviderError::Unavailable {
@@ -1989,6 +2025,7 @@ impl HarnessProvider for CursorCloudChatProvider {
                         });
                     }
                     Ok(Err(err)) => {
+                        stop_remote(base_url, &remote_id, client, &auth_val).await;
                         return Err(ChatProviderError::Unavailable {
                             reason: redact_secrets(&err.to_string(), &secrets),
                             retryable: true,
@@ -1999,29 +2036,70 @@ impl HarnessProvider for CursorCloudChatProvider {
             };
             if !poll_resp.status().is_success() {
                 let status = poll_resp.status().as_u16();
-                let snippet = read_redacted_error_snippet(&mut poll_resp, &secrets).await;
+                let snippet = timeout(
+                    Duration::from_secs(5),
+                    read_redacted_error_snippet(&mut poll_resp, &secrets),
+                )
+                .await
+                .unwrap_or_else(|_| "error body read timed out".to_string());
+                stop_remote(base_url, &remote_id, client, &auth_val).await;
                 return Err(ChatProviderError::Unavailable {
                     reason: format!("cursor cloud poll HTTP {status}: {snippet}"),
                     retryable: status >= 500 || status == 429,
                 });
             }
-            let poll_bytes = read_bounded_http_body(
-                &mut poll_resp,
-                cfg.max_response_bytes,
-                RuntimeKind::CursorCloud,
-                &secrets,
-            )
-            .await
-            .map_err(|err| ChatProviderError::Unavailable {
-                reason: err.to_string(),
-                retryable: true,
-            })?;
-            latest_payload = serde_json::from_slice(&poll_bytes).map_err(|_| {
-                ChatProviderError::Unavailable {
-                    reason: "cursor cloud poll returned invalid JSON".to_string(),
+            let body_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if body_remaining.is_zero() {
+                stop_remote(base_url, &remote_id, client, &auth_val).await;
+                return Err(ChatProviderError::Unavailable {
+                    reason: "cursor cloud poll body timed out".to_string(),
                     retryable: true,
+                });
+            }
+            let poll_bytes = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    stop_remote(base_url, &remote_id, client, &auth_val).await;
+                    return Err(ChatProviderError::Interrupted {
+                        partial_text: None,
+                        reason: "interrupted by owner".to_string(),
+                    });
                 }
-            })?;
+                res = timeout(
+                    body_remaining,
+                    read_bounded_http_body(
+                        &mut poll_resp,
+                        cfg.max_response_bytes,
+                        RuntimeKind::CursorCloud,
+                        &secrets,
+                    ),
+                ) => match res {
+                    Err(_) => {
+                        stop_remote(base_url, &remote_id, client, &auth_val).await;
+                        return Err(ChatProviderError::Unavailable {
+                            reason: "cursor cloud poll body timed out".to_string(),
+                            retryable: true,
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        stop_remote(base_url, &remote_id, client, &auth_val).await;
+                        return Err(ChatProviderError::Unavailable {
+                            reason: err.to_string(),
+                            retryable: true,
+                        });
+                    }
+                    Ok(Ok(bytes)) => bytes,
+                }
+            };
+            latest_payload = match serde_json::from_slice(&poll_bytes) {
+                Ok(val) => val,
+                Err(_) => {
+                    stop_remote(base_url, &remote_id, client, &auth_val).await;
+                    return Err(ChatProviderError::Unavailable {
+                        reason: "cursor cloud poll returned invalid JSON".to_string(),
+                        retryable: true,
+                    });
+                }
+            };
         };
 
         let _ = event_tx
@@ -2768,5 +2846,404 @@ mod tests {
         );
 
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_provider_handles_colliding_approval_id_3_and_restarts_on_cwd_or_mcp_mismatch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            // Connection 1: server-to-client approval RPC reuses id=3 (same id as client turn/start).
+            // Also verify turn/start does NOT send redundant `sandbox`.
+            let (stream1, _) = listener.accept().await.unwrap();
+            let mut ws1 = tokio_tungstenite::accept_async(stream1).await.unwrap();
+            let mut saw_declined_id_3 = false;
+            let mut saw_no_sandbox_on_turn_start = false;
+            while let Some(Ok(Message::Text(txt))) = ws1.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws1.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/start") => {
+                        ws1.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": val["id"],
+                                "result": { "thread": { "id": "thr_collide_1" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        saw_no_sandbox_on_turn_start = val["params"].get("sandbox").is_none();
+                        ws1.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": val["id"],
+                                "result": { "turn": { "id": "rt_collide_1" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        // Send server-to-client approval request with colliding id=3!
+                        ws1.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 3,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": { "command": "git push --force" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    None if val.get("id").and_then(Value::as_u64) == Some(3) => {
+                        saw_declined_id_3 = val["result"]["decision"] == "decline";
+                        ws1.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "status": "completed", "finalText": "Collision handled" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                saw_no_sandbox_on_turn_start,
+                "turn/start should not send redundant sandbox parameter"
+            );
+            assert!(
+                saw_declined_id_3,
+                "server-to-client approval RPC with colliding id=3 must receive decline response"
+            );
+
+            // Connection 2: MCP removed (has_mcp true -> false) -> MUST call thread/start, NOT thread/resume.
+            let (stream2, _) = listener.accept().await.unwrap();
+            let mut ws2 = tokio_tungstenite::accept_async(stream2).await.unwrap();
+            let mut saw_thread_start_2 = false;
+            while let Some(Ok(Message::Text(txt))) = ws2.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws2.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/resume") => {
+                        panic!("must not call thread/resume when MCP attachment changed");
+                    }
+                    Some("thread/start") => {
+                        saw_thread_start_2 = true;
+                        assert!(val["params"].get("config").is_none());
+                        ws2.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": val["id"],
+                                "result": { "thread": { "id": "thr_fresh_nomcp" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        ws2.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": val["id"],
+                                "result": { "turn": { "id": "rt_2" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws2.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "status": "completed", "finalText": "Fresh thread ok" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                saw_thread_start_2,
+                "expected fresh thread/start after MCP removal"
+            );
+
+            // Connection 3: working_directory changed -> MUST call thread/start, NOT thread/resume.
+            let (stream3, _) = listener.accept().await.unwrap();
+            let mut ws3 = tokio_tungstenite::accept_async(stream3).await.unwrap();
+            let mut saw_thread_start_3 = false;
+            while let Some(Ok(Message::Text(txt))) = ws3.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws3.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/resume") => {
+                        panic!("must not call thread/resume when working_directory changed");
+                    }
+                    Some("thread/start") => {
+                        saw_thread_start_3 = true;
+                        assert_eq!(val["params"]["cwd"], "/tmp/wt-b");
+                        ws3.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": val["id"],
+                                "result": { "thread": { "id": "thr_fresh_cwd" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        ws3.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": val["id"],
+                                "result": { "turn": { "id": "rt_3" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws3.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "status": "completed", "finalText": "New cwd ok" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                saw_thread_start_3,
+                "expected fresh thread/start after working_directory change"
+            );
+        });
+
+        let provider = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
+            .expect("valid loopback codex config");
+
+        let req1 = ChatProviderTurnRequest {
+            org_id: OrgId::new("org_1").unwrap(),
+            session_id: ChatSessionId::new("chat_1").unwrap(),
+            turn_id: ChatTurnId::new("turn_1").unwrap(),
+            turn_seq: 1,
+            agent_id: AgentId::new("agent_1").unwrap(),
+            agent_name: "Codex".into(),
+            agent_role: "Engineer".into(),
+            model: None,
+            profile: None,
+            prompt: "Run".into(),
+            workspace_context: String::new(),
+            history: Vec::new(),
+            effective_autonomy: ChatAutonomyMode::ApprovalRequired,
+            working_directory: Some("/tmp/wt-a".into()),
+            repository: Some("acme/core".into()),
+            base_ref: None,
+            existing_handle: None,
+            mcp_bridge: Some(McpBridgeConfig::new(
+                "https://dispatch.example.test",
+                RuntimeSecret::new("dsp_wrk_tok_1"),
+            )),
+            timeout: Duration::from_secs(5),
+        };
+
+        let (tx1, mut rx1) = mpsc::channel(16);
+        let out1 = provider
+            .run_turn(req1.clone(), tx1)
+            .await
+            .expect("turn 1 should succeed");
+        assert_eq!(out1.final_text.as_deref(), Some("Collision handled"));
+        let mut saw_approval = false;
+        while let Ok(ev) = rx1.try_recv() {
+            if matches!(ev, ChatTurnEvent::ApprovalRequested { .. }) {
+                saw_approval = true;
+            }
+        }
+        assert!(
+            saw_approval,
+            "ApprovalRequested must be emitted for colliding id=3"
+        );
+        let handle1 = out1.new_handle.expect("handle1");
+        assert_eq!(handle1["cwd"], "/tmp/wt-a");
+        assert_eq!(handle1["has_mcp"], true);
+
+        // Turn 2: drop MCP bridge -> must trigger fresh thread/start.
+        let mut req2 = req1.clone();
+        req2.turn_id = ChatTurnId::new("turn_2").unwrap();
+        req2.turn_seq = 2;
+        req2.existing_handle = Some(handle1);
+        req2.mcp_bridge = None;
+        let (tx2, _rx2) = mpsc::channel(16);
+        let out2 = provider
+            .run_turn(req2, tx2)
+            .await
+            .expect("turn 2 should succeed");
+        let handle2 = out2.new_handle.expect("handle2");
+        assert_eq!(handle2["thread_id"], "thr_fresh_nomcp");
+        assert_eq!(handle2["has_mcp"], false);
+
+        // Turn 3: change working_directory -> must trigger fresh thread/start.
+        let mut req3 = req1;
+        req3.turn_id = ChatTurnId::new("turn_3").unwrap();
+        req3.turn_seq = 3;
+        req3.existing_handle = Some(handle2);
+        req3.mcp_bridge = None;
+        req3.working_directory = Some("/tmp/wt-b".into());
+        let (tx3, _rx3) = mpsc::channel(16);
+        let out3 = provider
+            .run_turn(req3, tx3)
+            .await
+            .expect("turn 3 should succeed");
+        let handle3 = out3.new_handle.expect("handle3");
+        assert_eq!(handle3["thread_id"], "thr_fresh_cwd");
+        assert_eq!(handle3["cwd"], "/tmp/wt-b");
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cursor_cloud_provider_stops_remote_agent_on_poll_http_error() {
+        use axum::routing::{get, post};
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_clone = Arc::clone(&stopped);
+
+        let app = axum::Router::new()
+            .route(
+                "/v0/agents",
+                post(|| async {
+                    axum::Json(json!({
+                        "id": "cur_agent_42",
+                        "status": "RUNNING"
+                    }))
+                }),
+            )
+            .route(
+                "/v0/agents/cur_agent_42",
+                get(|| async {
+                    (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "upstream failure",
+                    )
+                }),
+            )
+            .route(
+                "/v0/agents/cur_agent_42/stop",
+                post(move || {
+                    let flag = Arc::clone(&stopped_clone);
+                    async move {
+                        flag.store(true, Ordering::SeqCst);
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = CursorCloudAdapterConfig::new(
+            format!("http://{addr}"),
+            RuntimeSecret::new("cur_test_key"),
+        );
+        let provider = CursorCloudChatProvider::new(cfg).expect("valid cursor cloud config");
+
+        let req = ChatProviderTurnRequest {
+            org_id: OrgId::new("org_1").unwrap(),
+            session_id: ChatSessionId::new("chat_1").unwrap(),
+            turn_id: ChatTurnId::new("turn_1").unwrap(),
+            turn_seq: 1,
+            agent_id: AgentId::new("agent_1").unwrap(),
+            agent_name: "Cursor".into(),
+            agent_role: "Engineer".into(),
+            model: None,
+            profile: None,
+            prompt: "Investigate".into(),
+            workspace_context: String::new(),
+            history: Vec::new(),
+            effective_autonomy: ChatAutonomyMode::ApprovalRequired,
+            working_directory: None,
+            repository: Some("acme/core".into()),
+            base_ref: Some("main".into()),
+            existing_handle: None,
+            mcp_bridge: None,
+            timeout: Duration::from_secs(5),
+        };
+        let (tx, _rx) = mpsc::channel(8);
+        let err = provider
+            .run_turn(req, tx)
+            .await
+            .expect_err("HTTP 500 poll must fail");
+        assert!(
+            matches!(err, ChatProviderError::Unavailable { .. }),
+            "expected Unavailable, got: {err:?}"
+        );
+        assert!(
+            stopped.load(Ordering::SeqCst),
+            "CursorCloudChatProvider must invoke /stop on post-launch poll HTTP errors"
+        );
+
+        server.abort();
     }
 }

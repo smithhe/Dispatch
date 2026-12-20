@@ -598,5 +598,10 @@ describe("createApiClient", () => {
     expect(relWs).toMatch(
       /^wss?:\/\/[^/]+\/api\/v1\/chat\/sessions\/chat_live_1\/ws$/,
     );
+    const subpathClient = createApiClient({ baseUrl: "/dispatch", fetchImpl });
+    const subpathWs = subpathClient.chatSessionWsUrl("chat_live_1");
+    expect(subpathWs).toMatch(
+      /^wss?:\/\/[^/]+\/dispatch\/api\/v1\/chat\/sessions\/chat_live_1\/ws$/,
+    );
   });
 });
