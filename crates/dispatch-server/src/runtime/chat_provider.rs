@@ -1225,7 +1225,7 @@ fn collect_target_paths_from_changes(
             }
             let mut had_error = push_optional_cwd_field(map, cwds).is_err();
             let move_ctx = map_indicates_move(map, include_move_fields);
-            let saw_schema_key = map.keys().any(|k| is_change_schema_key(k.trim(), move_ctx));
+            let saw_schema_key = map.keys().any(|k| is_change_schema_key(k, move_ctx));
             let (found_direct, direct_err) = push_string_path_fields(map, move_ctx, out);
             let mut found_known = found_direct;
             had_error |= direct_err;
@@ -1269,11 +1269,15 @@ fn collect_target_paths_from_changes(
                 if !found_known {
                     had_error = true;
                 }
-                // Mixed-shape objects carrying path-keyed object siblings alongside schema keys
+                // Mixed-shape objects carrying path-keyed object siblings, whitespace-padded
+                // schema keys, or object-valued string-only schema keys (e.g. `"path": {...}`)
                 // always fail confinement closed while still harvesting every sibling path/cwd
                 // for classification and approval summaries.
                 for (k, v) in map {
-                    if is_change_schema_key(k.trim(), move_ctx) {
+                    if k != k.trim() && is_change_schema_key(k.trim(), move_ctx) {
+                        had_error = true;
+                    }
+                    if matches!(k.as_str(), "kind" | "files" | "paths") {
                         continue;
                     }
                     if let Value::Object(val_map) = v {
@@ -1496,8 +1500,14 @@ fn classify_codex_approval_request(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let command = params.get("command").and_then(extract_command_value);
-    let parsed_cmd = params.get("parsedCmd").and_then(extract_command_value);
+    let mut unique_commands: Vec<String> = Vec::new();
+    for key in ["command", "cmd", "parsedCmd"] {
+        if let Some(c) = params.get(key).and_then(extract_command_value)
+            && !unique_commands.contains(&c)
+        {
+            unique_commands.push(c);
+        }
+    }
     let top_move_ctx = params
         .as_object()
         .is_some_and(|m| map_indicates_move(m, false));
@@ -1557,11 +1567,8 @@ fn classify_codex_approval_request(
     if let Some(r) = reason {
         classify_parts.push(r);
     }
-    if let Some(ref c) = command {
+    for c in &unique_commands {
         classify_parts.push(c.as_str());
-    }
-    if let Some(ref pc) = parsed_cmd {
-        classify_parts.push(pc.as_str());
     }
     if let Some(ref ch) = changes {
         classify_parts.push(ch.as_str());
@@ -1592,10 +1599,8 @@ fn classify_codex_approval_request(
     if let Some(r) = reason {
         summary_parts.push(r.to_string());
     }
-    if let Some(ref c) = command {
+    for c in &unique_commands {
         summary_parts.push(format!("command: `{c}`"));
-    } else if let Some(ref pc) = parsed_cmd {
-        summary_parts.push(format!("command: `{pc}`"));
     }
     if let Some(ref ch) = changes {
         summary_parts.push(format!("changes: {ch}"));
@@ -2718,14 +2723,19 @@ fn classify_acp_permission_request(
         .filter(|s| !s.is_empty());
     let (normalized_raw_input, _) =
         normalize_acp_raw_input_object(tool_call.and_then(|tc| tc.get("rawInput")));
-    let command = [Some(params), tool_call, normalized_raw_input.as_ref()]
+    let mut unique_commands: Vec<String> = Vec::new();
+    for container in [Some(params), tool_call, normalized_raw_input.as_ref()]
         .into_iter()
         .flatten()
-        .find_map(|container| {
-            ["command", "cmd"]
-                .into_iter()
-                .find_map(|k| container.get(k).and_then(extract_command_value))
-        });
+    {
+        for key in ["command", "cmd"] {
+            if let Some(c) = container.get(key).and_then(extract_command_value)
+                && !unique_commands.contains(&c)
+            {
+                unique_commands.push(c);
+            }
+        }
+    }
     let summary_field = params
         .get("summary")
         .and_then(Value::as_str)
@@ -2734,7 +2744,7 @@ fn classify_acp_permission_request(
     let base_summary = title
         .map(str::to_string)
         .or_else(|| reason.map(str::to_string))
-        .or_else(|| command.clone())
+        .or_else(|| unique_commands.first().cloned())
         .or_else(|| summary_field.map(str::to_string))
         .unwrap_or_else(|| "Antigravity ACP requested tool permission".to_string());
 
@@ -2744,10 +2754,10 @@ fn classify_acp_permission_request(
     {
         classify_parts.push(r.to_string());
     }
-    if let Some(ref c) = command
-        && c != &base_summary
-    {
-        classify_parts.push(c.clone());
+    for c in &unique_commands {
+        if *c != base_summary {
+            classify_parts.push(c.clone());
+        }
     }
     if let Some(s) = summary_field
         && s != base_summary
@@ -2767,10 +2777,10 @@ fn classify_acp_permission_request(
     let action = classify_approval_action(&tool_kind, &classify_text);
 
     let mut summary_parts: Vec<String> = vec![base_summary.clone()];
-    if let Some(ref c) = command
-        && base_summary != *c
-    {
-        summary_parts.push(format!("command: `{c}`"));
+    for c in &unique_commands {
+        if base_summary != *c {
+            summary_parts.push(format!("command: `{c}`"));
+        }
     }
     if !unique_paths.is_empty() {
         let joined_paths = unique_paths.join(", ");
@@ -11306,6 +11316,27 @@ done
             valid_mixed_escape_sum.contains("/etc/passwd"),
             "mixed-shape map summary must surface sibling /etc/passwd: got {valid_mixed_escape_sum}"
         );
+        let acp_valid_mixed_escape = json!({
+            "toolCall": {
+                "title": "Edit files",
+                "kind": "edit",
+                "changes": {
+                    "path": "src/ok.rs",
+                    "/etc/passwd": { "kind": "update" }
+                }
+            }
+        });
+        assert!(
+            !acp_permission_paths_confined(
+                "edit",
+                &acp_valid_mixed_escape,
+                Some("/tmp/dispatch-r5-ws"),
+            ),
+            "ACP mixed-shape map with valid path + /etc/passwd sibling must fail confinement closed"
+        );
+        let (_, _, acp_valid_mixed_escape_sum) =
+            classify_acp_permission_request(&acp_valid_mixed_escape, &[]);
+        assert!(acp_valid_mixed_escape_sum.contains("/etc/passwd"));
 
         let valid_mixed_infra = json!({
             "changes": {
@@ -11324,8 +11355,107 @@ done
         );
         assert_eq!(valid_mixed_infra_act, ActionType::ModifyInfrastructure);
         assert!(valid_mixed_infra_sum.contains("infra/terraform/main.tf"));
+        let acp_valid_mixed_infra = json!({
+            "toolCall": {
+                "title": "Edit files",
+                "kind": "edit",
+                "changes": {
+                    "path": "src/ok.rs",
+                    "infra/terraform/main.tf": { "kind": "update" }
+                }
+            }
+        });
+        assert!(
+            !acp_permission_paths_confined(
+                "edit",
+                &acp_valid_mixed_infra,
+                Some("/tmp/dispatch-r5-ws"),
+            ),
+            "ACP mixed-shape map with valid path + infra sibling must fail confinement closed"
+        );
+        let (_, acp_valid_mixed_infra_act, acp_valid_mixed_infra_sum) =
+            classify_acp_permission_request(&acp_valid_mixed_infra, &[]);
+        assert_eq!(acp_valid_mixed_infra_act, ActionType::ModifyInfrastructure);
+        assert!(acp_valid_mixed_infra_sum.contains("infra/terraform/main.tf"));
 
-        // 12. Stringified-JSON `rawInput` `"cmd"` surfaces in ACP summary alongside benign `title`.
+        // 11b. Whitespace-padded mixed key (`" path "`) and object-valued string-only schema key
+        //      (`"path": {...}`) fail confinement closed while harvesting nested move_path/cwd.
+        let padded_mixed = json!({
+            "changes": {
+                "path": "src/ok.rs",
+                " path ": { "kind": "update", "move_path": "/etc/passwd", "cwd": "/etc" }
+            }
+        });
+        assert!(!codex_file_change_paths_confined(
+            &padded_mixed,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (_, padded_codex_sum) =
+            classify_codex_approval_request("item/fileChange/requestApproval", &padded_mixed, &[]);
+        assert!(padded_codex_sum.contains("/etc/passwd"));
+        assert!(padded_codex_sum.contains("/etc"));
+
+        let acp_padded_mixed = json!({
+            "toolCall": {
+                "title": "Edit files",
+                "kind": "edit",
+                "changes": {
+                    "path": "src/ok.rs",
+                    " path ": { "kind": "update", "move_path": "/etc/passwd", "cwd": "/etc" }
+                }
+            }
+        });
+        assert!(!acp_permission_paths_confined(
+            "edit",
+            &acp_padded_mixed,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (_, _, padded_acp_sum) = classify_acp_permission_request(&acp_padded_mixed, &[]);
+        assert!(padded_acp_sum.contains("/etc/passwd"));
+        assert!(padded_acp_sum.contains("/etc"));
+
+        let object_valued_path_key = json!({
+            "changes": {
+                "file": "src/ok.rs",
+                "path": { "kind": "update", "move_path": "infra/terraform/main.tf", "cwd": "/etc" }
+            }
+        });
+        assert!(!codex_file_change_paths_confined(
+            &object_valued_path_key,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (obj_path_act, obj_path_sum) = classify_codex_approval_request(
+            "item/fileChange/requestApproval",
+            &object_valued_path_key,
+            &[],
+        );
+        assert_eq!(obj_path_act, ActionType::ModifyInfrastructure);
+        assert!(obj_path_sum.contains("infra/terraform/main.tf"));
+        assert!(obj_path_sum.contains("/etc"));
+
+        let acp_object_valued_path_key = json!({
+            "toolCall": {
+                "title": "Edit files",
+                "kind": "edit",
+                "changes": {
+                    "file": "src/ok.rs",
+                    "path": { "kind": "update", "move_path": "infra/terraform/main.tf", "cwd": "/etc" }
+                }
+            }
+        });
+        assert!(!acp_permission_paths_confined(
+            "edit",
+            &acp_object_valued_path_key,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (_, acp_obj_path_act, acp_obj_path_sum) =
+            classify_acp_permission_request(&acp_object_valued_path_key, &[]);
+        assert_eq!(acp_obj_path_act, ActionType::ModifyInfrastructure);
+        assert!(acp_obj_path_sum.contains("infra/terraform/main.tf"));
+        assert!(acp_obj_path_sum.contains("/etc"));
+
+        // 12. Stringified-JSON `rawInput` `"cmd"` surfaces in ACP summary alongside benign `title`,
+        //     and outer `cmd`/`command` values NEVER shadow inner `toolCall.command` or `rawInput.cmd`.
         let (_, _, acp_sum_str_cmd) = classify_acp_permission_request(
             &json!({
                 "toolCall": {
@@ -11339,6 +11469,40 @@ done
         assert!(
             acp_sum_str_cmd.contains("rm -rf /tmp/example"),
             "stringified-JSON rawInput cmd must surface in ACP summary: got {acp_sum_str_cmd}"
+        );
+
+        let (_, acp_shadow_act, acp_shadow_sum) = classify_acp_permission_request(
+            &json!({
+                "cmd": "echo ok",
+                "toolCall": {
+                    "kind": "edit",
+                    "title": "Edit file",
+                    "command": "terraform apply",
+                    "locations": [{ "path": "src/ok.rs" }]
+                }
+            }),
+            &[],
+        );
+        assert_eq!(acp_shadow_act, ActionType::ModifyInfrastructure);
+        assert!(
+            acp_shadow_sum.contains("terraform apply"),
+            "outer params.cmd must not shadow toolCall.command: got {acp_shadow_sum}"
+        );
+
+        let (_, _, acp_outer_inner_cmd_sum) = classify_acp_permission_request(
+            &json!({
+                "command": "true",
+                "toolCall": {
+                    "kind": "execute",
+                    "title": "Run task",
+                    "rawInput": "{\"cmd\": \"rm -rf /\"}"
+                }
+            }),
+            &[],
+        );
+        assert!(
+            acp_outer_inner_cmd_sum.contains("rm -rf /"),
+            "outer params.command must not shadow rawInput.cmd: got {acp_outer_inner_cmd_sum}"
         );
 
         // 13. `cwd: "/"` is NEVER suppressed by substring match against `"etc/hosts"` containing `"/"`.
