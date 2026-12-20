@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 use thiserror::Error;
 
+use crate::chat::ChatAutonomyMode;
 use crate::domain::{ActionType, RuntimeKind};
 use crate::ids::{AgentId, CredentialId, HostId, OrgId, TeamId};
 
@@ -261,6 +262,8 @@ struct RawAgent {
     execution_permissions: BTreeSet<ActionType>,
     #[serde(default)]
     status: AgentStatus,
+    #[serde(default)]
+    chat_autonomy_mode: ChatAutonomyMode,
 }
 
 /// Persistent agent identity with explicit, non-inheritable credential grants and permissions.
@@ -282,6 +285,7 @@ pub struct Agent {
     credential_grants: BTreeSet<CredentialId>,
     execution_permissions: BTreeSet<ActionType>,
     status: AgentStatus,
+    chat_autonomy_mode: ChatAutonomyMode,
 }
 
 impl TryFrom<RawAgent> for Agent {
@@ -316,6 +320,7 @@ impl TryFrom<RawAgent> for Agent {
         agent.credential_grants = raw.credential_grants;
         agent.execution_permissions = raw.execution_permissions;
         agent.status = raw.status;
+        agent.chat_autonomy_mode = raw.chat_autonomy_mode;
         Ok(agent)
     }
 }
@@ -371,6 +376,7 @@ impl Agent {
             credential_grants: BTreeSet::new(),
             execution_permissions: BTreeSet::new(),
             status: AgentStatus::Active,
+            chat_autonomy_mode: ChatAutonomyMode::default(),
         })
     }
 
@@ -399,6 +405,11 @@ impl Agent {
 
     pub fn with_status(mut self, status: AgentStatus) -> Self {
         self.status = status;
+        self
+    }
+
+    pub fn with_chat_autonomy_mode(mut self, mode: ChatAutonomyMode) -> Self {
+        self.chat_autonomy_mode = mode;
         self
     }
 
@@ -444,6 +455,10 @@ impl Agent {
 
     pub const fn status(&self) -> AgentStatus {
         self.status
+    }
+
+    pub const fn chat_autonomy_mode(&self) -> ChatAutonomyMode {
+        self.chat_autonomy_mode
     }
 }
 

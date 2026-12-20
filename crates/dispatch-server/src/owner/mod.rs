@@ -5,12 +5,14 @@
 
 pub mod ai;
 pub mod backend;
+pub mod chat_engine;
 pub mod handlers;
 pub mod memory;
 pub mod postgres;
 pub mod service;
 pub mod types;
 pub mod workspace_ops;
+pub mod worktree;
 
 use axum::Json;
 use axum::http::header::{CACHE_CONTROL, PRAGMA};
@@ -26,10 +28,16 @@ pub use ai::{
     WorkspaceAiPromptRequest, WorkspaceAiPromptResponse, WorkspaceAiService,
 };
 pub use backend::OwnerBackend;
+pub use chat_engine::ChatRuntimeEngine;
 pub use memory::InMemoryOwnerBackend;
 pub use postgres::PostgresOwnerBackend;
 pub use service::OwnerService;
 pub use types::*;
+pub use worktree::{
+    ChatWorktreeConfig, ChatWorktreeManager, CheckpointDiff, CheckpointSnapshot,
+    DEFAULT_MAX_CHECKPOINT_DIFF_BYTES, GitChatWorktreeManager, NoopChatWorktreeManager,
+    WorktreeError,
+};
 
 /// Secret-free errors produced by owner workspace API handlers and [`OwnerService`].
 #[derive(Debug, Error)]
@@ -37,9 +45,13 @@ pub enum OwnerError {
     #[error("{0}")]
     BadRequest(&'static str),
     #[error("{0}")]
+    Forbidden(&'static str),
+    #[error("{0}")]
     NotFound(&'static str),
     #[error("{0}")]
     Conflict(&'static str),
+    #[error("{0}")]
+    ServiceUnavailable(&'static str),
     #[error("internal owner API error")]
     Internal,
 }
@@ -48,8 +60,12 @@ impl IntoResponse for OwnerError {
     fn into_response(self) -> Response {
         let (status, code, message) = match self {
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg),
+            Self::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg),
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg),
             Self::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg),
+            Self::ServiceUnavailable(msg) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable", msg)
+            }
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",

@@ -294,6 +294,10 @@ export interface DispatchApiClient {
     orgId?: string,
     signal?: AbortSignal,
   ): Promise<JsonResponse<"/api/v1/agents", "get">>;
+  createAgent(
+    body: JsonRequestBody<"/api/v1/agents", "post">,
+    options?: MutationRequestOptions,
+  ): Promise<JsonResponse<"/api/v1/agents", "post", 201>>;
   updateAgentConfig(
     agentId: components["schemas"]["AgentId"],
     body: JsonRequestBody<"/api/v1/agents/{agent_id}", "patch">,
@@ -404,6 +408,86 @@ export interface DispatchApiClient {
   ): Promise<
     JsonResponse<"/api/v1/chat/sessions/{session_id}/messages", "post">
   >;
+  listChatProviders(
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/chat/providers", "get">>;
+  createChatTurn(
+    sessionId: components["schemas"]["ChatSessionId"],
+    body: JsonRequestBody<"/api/v1/chat/sessions/{session_id}/turns", "post">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<
+    JsonResponse<"/api/v1/chat/sessions/{session_id}/turns", "post", 202>
+  >;
+  listChatTurns(
+    sessionId: components["schemas"]["ChatSessionId"],
+    orgId?: string,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/chat/sessions/{session_id}/turns", "get">>;
+  interruptChatTurn(
+    sessionId: components["schemas"]["ChatSessionId"],
+    turnId: components["schemas"]["ChatTurnId"],
+    body?: components["schemas"]["InterruptChatTurnRequest"],
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<
+    JsonResponse<
+      "/api/v1/chat/sessions/{session_id}/turns/{turn_id}/interrupt",
+      "post"
+    >
+  >;
+  steerChatTurn(
+    sessionId: components["schemas"]["ChatSessionId"],
+    turnId: components["schemas"]["ChatTurnId"],
+    body: JsonRequestBody<
+      "/api/v1/chat/sessions/{session_id}/turns/{turn_id}/steer",
+      "post"
+    >,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<
+    JsonResponse<
+      "/api/v1/chat/sessions/{session_id}/turns/{turn_id}/steer",
+      "post"
+    >
+  >;
+  listChatEvents(
+    sessionId: components["schemas"]["ChatSessionId"],
+    params?: { orgId?: string; sinceSeq?: number },
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/chat/sessions/{session_id}/events", "get">>;
+  markChatSessionRead(
+    sessionId: components["schemas"]["ChatSessionId"],
+    body?: components["schemas"]["MarkChatSessionReadRequest"],
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/chat/sessions/{session_id}/read", "post">>;
+  getChatTurnDiff(
+    sessionId: components["schemas"]["ChatSessionId"],
+    turnId: components["schemas"]["ChatTurnId"],
+    orgId?: string,
+    signal?: AbortSignal,
+  ): Promise<
+    JsonResponse<
+      "/api/v1/chat/sessions/{session_id}/turns/{turn_id}/diff",
+      "get"
+    >
+  >;
+  rollbackChatCheckpoint(
+    sessionId: components["schemas"]["ChatSessionId"],
+    turnId: components["schemas"]["ChatTurnId"],
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<
+    JsonResponse<
+      "/api/v1/chat/sessions/{session_id}/checkpoints/{turn_id}/rollback",
+      "post"
+    >
+  >;
+  chatSessionStreamUrl(
+    sessionId: components["schemas"]["ChatSessionId"],
+    params?: { orgId?: string; sinceSeq?: number },
+  ): string;
+  chatSessionWsUrl(
+    sessionId: components["schemas"]["ChatSessionId"],
+    params?: { orgId?: string; sinceSeq?: number },
+  ): string;
+  orgChatStreamUrl(orgId?: string): string;
 }
 
 export function createApiClient(
@@ -798,6 +882,15 @@ export function createApiClient(
         signal,
       });
     },
+    createAgent(body, opts) {
+      return requestJson("/api/v1/agents", {
+        method: "POST",
+        auth: "owner",
+        body,
+        csrfToken: opts?.csrfToken,
+        signal: opts?.signal,
+      });
+    },
     async updateAgentConfig(agentId, body, opts) {
       assertValidDomainId(agentId, "agentId");
       const qs = buildQueryString({ org_id: opts?.orgId });
@@ -1058,6 +1151,167 @@ export function createApiClient(
           signal: opts?.signal,
         },
       );
+    },
+    listChatProviders(signal) {
+      return requestJson("/api/v1/chat/providers", {
+        method: "GET",
+        auth: "owner",
+        signal,
+      });
+    },
+    async createChatTurn(sessionId, body, opts) {
+      assertValidDomainId(sessionId, "sessionId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/turns${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    async listChatTurns(sessionId, orgId, signal) {
+      assertValidDomainId(sessionId, "sessionId");
+      const qs = buildQueryString({ org_id: orgId });
+      return requestJson(
+        `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/turns${qs}`,
+        {
+          method: "GET",
+          auth: "owner",
+          signal,
+        },
+      );
+    },
+    async interruptChatTurn(sessionId, turnId, body = {}, opts) {
+      assertValidDomainId(sessionId, "sessionId");
+      assertValidDomainId(turnId, "turnId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/interrupt${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    async steerChatTurn(sessionId, turnId, body, opts) {
+      assertValidDomainId(sessionId, "sessionId");
+      assertValidDomainId(turnId, "turnId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/steer${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    async listChatEvents(sessionId, params, signal) {
+      assertValidDomainId(sessionId, "sessionId");
+      const qs = buildQueryString({
+        org_id: params?.orgId,
+        since_seq: params?.sinceSeq,
+      });
+      return requestJson(
+        `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/events${qs}`,
+        {
+          method: "GET",
+          auth: "owner",
+          signal,
+        },
+      );
+    },
+    async markChatSessionRead(sessionId, body = {}, opts) {
+      assertValidDomainId(sessionId, "sessionId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/read${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    async getChatTurnDiff(sessionId, turnId, orgId, signal) {
+      assertValidDomainId(sessionId, "sessionId");
+      assertValidDomainId(turnId, "turnId");
+      const qs = buildQueryString({ org_id: orgId });
+      return requestJson(
+        `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/diff${qs}`,
+        {
+          method: "GET",
+          auth: "owner",
+          signal,
+        },
+      );
+    },
+    async rollbackChatCheckpoint(sessionId, turnId, opts) {
+      assertValidDomainId(sessionId, "sessionId");
+      assertValidDomainId(turnId, "turnId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(turnId)}/rollback${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    chatSessionStreamUrl(sessionId, params) {
+      assertValidDomainId(sessionId, "sessionId");
+      const qs = buildQueryString({
+        org_id: params?.orgId,
+        since_seq: params?.sinceSeq,
+      });
+      return `${baseUrl}/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/stream${qs}`;
+    },
+    chatSessionWsUrl(sessionId, params) {
+      assertValidDomainId(sessionId, "sessionId");
+      const qs = buildQueryString({
+        org_id: params?.orgId,
+        since_seq: params?.sinceSeq,
+      });
+      let wsBase: string;
+      if (/^https:\/\//i.test(baseUrl)) {
+        wsBase = `wss://${baseUrl.slice("https://".length)}`;
+      } else if (/^http:\/\//i.test(baseUrl)) {
+        wsBase = `ws://${baseUrl.slice("http://".length)}`;
+      } else if (baseUrl.startsWith("//")) {
+        const wsProto =
+          typeof globalThis.location !== "undefined" &&
+          globalThis.location?.protocol === "https:"
+            ? "wss:"
+            : "ws:";
+        wsBase = `${wsProto}${baseUrl}`;
+      } else if (
+        (baseUrl === "" || (baseUrl.startsWith("/") && !baseUrl.startsWith("//"))) &&
+        typeof globalThis.location !== "undefined" &&
+        globalThis.location?.host
+      ) {
+        const wsProto = globalThis.location.protocol === "https:" ? "wss:" : "ws:";
+        wsBase = `${wsProto}//${globalThis.location.host}${baseUrl}`;
+      } else {
+        wsBase = baseUrl;
+      }
+      return `${wsBase}/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/ws${qs}`;
+    },
+    orgChatStreamUrl(orgId) {
+      const qs = buildQueryString({ org_id: orgId });
+      return `${baseUrl}/api/v1/chat/stream${qs}`;
     },
   };
 }

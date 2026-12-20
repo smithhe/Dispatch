@@ -1,8 +1,8 @@
 //! Organization, team, and persistent agent roster repository.
 
 use dispatch_core::{
-    Agent, AgentId, AgentStatus, CredentialId, HostId, OrgId, OrgRoster, Organization, RosterError,
-    Team, TeamId,
+    Agent, AgentId, AgentStatus, ChatAutonomyMode, CredentialId, HostId, OrgId, OrgRoster,
+    Organization, RosterError, Team, TeamId,
 };
 use sqlx::{PgPool, Row};
 
@@ -144,9 +144,10 @@ impl RosterRepository {
                 reports_to,
                 credential_grants,
                 execution_permissions,
-                status
+                status,
+                chat_autonomy_mode
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             "#,
         )
         .bind(agent.id().as_str())
@@ -160,6 +161,7 @@ impl RosterRepository {
         .bind(&credentials)
         .bind(&permissions)
         .bind(agent_status_to_str(agent.status()))
+        .bind(agent.chat_autonomy_mode().as_str())
         .execute(&self.pool)
         .await
         .map_err(map_write_error)?;
@@ -184,7 +186,8 @@ impl RosterRepository {
                 reports_to,
                 credential_grants,
                 execution_permissions,
-                status
+                status,
+                chat_autonomy_mode
             FROM agents
             WHERE org_id = $1 AND id = $2
             "#,
@@ -211,7 +214,8 @@ impl RosterRepository {
                 reports_to,
                 credential_grants,
                 execution_permissions,
-                status
+                status,
+                chat_autonomy_mode
             FROM agents
             WHERE org_id = $1
             ORDER BY id ASC
@@ -388,7 +392,8 @@ impl RosterRepository {
             r#"
             SELECT
                 id, org_id, team_id, name, role, runtime_kind,
-                host_id, reports_to, credential_grants, execution_permissions, status
+                host_id, reports_to, credential_grants, execution_permissions, status,
+                chat_autonomy_mode
             FROM agents
             ORDER BY id ASC
             "#,
@@ -434,7 +439,8 @@ async fn load_org_roster_in_tx(
         r#"
         SELECT
             id, org_id, team_id, name, role, runtime_kind,
-            host_id, reports_to, credential_grants, execution_permissions, status
+            host_id, reports_to, credential_grants, execution_permissions, status,
+            chat_autonomy_mode
         FROM agents
         WHERE org_id = $1
         ORDER BY id ASC
@@ -444,7 +450,8 @@ async fn load_org_roster_in_tx(
         r#"
         SELECT
             id, org_id, team_id, name, role, runtime_kind,
-            host_id, reports_to, credential_grants, execution_permissions, status
+            host_id, reports_to, credential_grants, execution_permissions, status,
+            chat_autonomy_mode
         FROM agents
         WHERE org_id = $1
         ORDER BY id ASC
@@ -546,6 +553,10 @@ fn map_agent_row_split_manager(
         permissions.push(action_type_from_str(&raw)?);
     }
     let status = agent_status_from_str(&row.try_get::<String, _>("status")?)?;
+    let chat_autonomy_mode: ChatAutonomyMode = row
+        .try_get::<String, _>("chat_autonomy_mode")?
+        .parse()
+        .map_err(|e: dispatch_core::ChatError| DbError::InvalidData(e.to_string()))?;
 
     let agent = match host_id {
         Some(host) => Agent::new_with_host(id, org_id, team_id, name, role, runtime, host)?,
@@ -553,7 +564,8 @@ fn map_agent_row_split_manager(
     }
     .with_credentials(credentials)
     .with_permissions(permissions)
-    .with_status(status);
+    .with_status(status)
+    .with_chat_autonomy_mode(chat_autonomy_mode);
 
     if let Some(ref manager_id) = reports_to
         && manager_id == agent.id()

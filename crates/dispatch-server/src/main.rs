@@ -53,7 +53,24 @@ async fn main() -> anyhow::Result<()> {
             }
         }));
 
-        AppState::with_postgres(Arc::new(config), pool)
+        let state = AppState::with_postgres(Arc::new(config), pool);
+        match state
+            .chat_runtime
+            .recover_stale_turns(&state.owner, &state.auth, &state.ai_chat)
+            .await
+        {
+            Ok(0) => {}
+            Ok(recovered) => {
+                tracing::info!(recovered, "recovered stale chat turns after startup");
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = ?err,
+                    "failed to recover stale chat turns during startup"
+                );
+            }
+        }
+        state
     } else {
         tracing::warn!(
             "DATABASE_URL is not configured; using in-memory session and worker token stores"

@@ -1,0 +1,2832 @@
+//! Server-owned, event-sourced live chat turn runtime, scoped MCP bridge provisioning,
+//! approval card routing, opt-in Git checkpoint orchestration, and live event pub/sub.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use dispatch_core::{
+    ActionType, AgentStatus, ChatAutonomyMode, ChatMessageId, ChatMessageRole, ChatMessageStatus,
+    ChatSessionId, ChatTurnId, ChatTurnMode, ChatTurnStatus, CredentialId, DecisionCard,
+    DecisionCardId, DecisionCardKind, DecisionResolution, EnvironmentTier, OrgId, RepoIdentifier,
+    RuntimeKind, compute_effective_chat_autonomy, validate_chat_message_content,
+};
+use rand::TryRngCore as _;
+use rand::rngs::OsRng;
+use serde_json::{Value, json};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
+
+use crate::auth::AuthService;
+use crate::runtime::{
+    ChatProviderError, ChatProviderTurnRequest, ChatTurnEvent, HarnessProvider,
+    HarnessProviderDescriptor, HarnessProviderRegistry, McpBridgeConfig, RuntimeSecret,
+};
+
+use super::OwnerError;
+use super::ai::{WorkspaceAiHarnessError, WorkspaceAiService};
+use super::backend::{
+    AgentChatEventRecord, AgentChatRuntimeHandleRecord, AgentChatSessionRecord,
+    AgentChatTurnRecord, AppendChatEventInput, AppendChatMessageInput, ClaimNextChatTurnResult,
+    CompleteChatTurnInput, DecisionCardRecord, EnqueueChatTurnInput, OwnerBackend,
+};
+use super::service::OwnerService;
+use super::types::{
+    AgentChatEventItem, AgentChatMessageItem, AgentChatTurnItem, ChatEventsListResponse,
+    ChatProvidersResponse, ChatTurnDiffResponse, ChatTurnListResponse, CreateChatTurnRequest,
+    CreateChatTurnResponse, InterruptChatTurnRequest, InterruptChatTurnResponse,
+    MarkChatSessionReadRequest, MarkChatSessionReadResponse, OrgChatStreamEvent,
+    RollbackChatCheckpointResponse, SteerChatTurnRequest, SteerChatTurnResponse,
+};
+use super::worktree::{
+    ChatWorktreeConfig, ChatWorktreeManager, GitChatWorktreeManager, NoopChatWorktreeManager,
+    WorktreeError,
+};
+
+const SESSION_BUS_CAPACITY: usize = 256;
+const ORG_BUS_CAPACITY: usize = 512;
+const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 256;
+const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(120);
+const EPHEMERAL_CHAT_MCP_TOKEN_TTL_SECS: i64 = 900;
+const MAX_CHAT_HISTORY_TURNS: usize = 20;
+const MAX_CHAT_HISTORY_TURN_BYTES: usize = 4096;
+const MAX_CHAT_MODEL_NAME_BYTES: usize = 128;
+
+#[derive(Clone)]
+struct ActiveTurnControl {
+    turn_id: ChatTurnId,
+    runtime_kind: Option<RuntimeKind>,
+    interrupt_requested: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionSlotKind {
+    Draining,
+    ExclusiveNonDraining,
+}
+
+type SessionBusMap = HashMap<(OrgId, ChatSessionId), broadcast::Sender<AgentChatEventItem>>;
+type SessionSlotMap = Arc<StdMutex<HashMap<(OrgId, ChatSessionId), SessionSlotKind>>>;
+
+/// Pruned subscription wrapper around a per-session broadcast receiver.
+///
+/// When the last live subscriber for `(org_id, session_id)` drops, the corresponding
+/// `session_buses` entry is automatically removed to prevent unbounded memory growth.
+pub struct SessionBusSubscription {
+    buses: Arc<StdMutex<SessionBusMap>>,
+    key: (OrgId, ChatSessionId),
+    rx: Option<broadcast::Receiver<AgentChatEventItem>>,
+}
+
+impl SessionBusSubscription {
+    /// Receives the next live event on this session stream.
+    pub async fn recv(&mut self) -> Result<AgentChatEventItem, broadcast::error::RecvError> {
+        match self.rx.as_mut() {
+            Some(rx) => rx.recv().await,
+            None => Err(broadcast::error::RecvError::Closed),
+        }
+    }
+}
+
+impl Drop for SessionBusSubscription {
+    fn drop(&mut self) {
+        // Drop the broadcast receiver FIRST so `receiver_count()` reflects our departure.
+        let _ = self.rx.take();
+        let mut map = self.buses.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = map.get(&self.key)
+            && tx.receiver_count() == 0
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+/// RAII slot guard holding exclusive per-session turn/worker ownership in `ChatRuntimeEngine`.
+pub struct SessionWorkerGuard {
+    session_slots: SessionSlotMap,
+    slot_released: Arc<Notify>,
+    key: (OrgId, ChatSessionId),
+    released: bool,
+}
+
+impl SessionWorkerGuard {
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let mut slots = self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots.remove(&self.key);
+        drop(slots);
+        self.slot_released.notify_waiters();
+    }
+}
+
+impl Drop for SessionWorkerGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[derive(Default)]
+struct ActiveTurnState {
+    turns: HashMap<(OrgId, ChatSessionId), ActiveTurnControl>,
+    pending_interrupts: HashSet<(OrgId, ChatSessionId, ChatTurnId)>,
+    claiming_sessions: HashSet<(OrgId, ChatSessionId)>,
+}
+
+struct ActiveTurnGuard {
+    active_turns: Arc<StdMutex<ActiveTurnState>>,
+    key: (OrgId, ChatSessionId),
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        let mut guard = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+        guard.turns.remove(&self.key);
+    }
+}
+
+struct ClaimingSessionGuard {
+    active_turns: Arc<StdMutex<ActiveTurnState>>,
+    key: (OrgId, ChatSessionId),
+    disarmed: bool,
+}
+
+impl Drop for ClaimingSessionGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let mut guard = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            guard.claiming_sessions.remove(&self.key);
+            guard
+                .pending_interrupts
+                .retain(|(o, s, _)| o != &self.key.0 || s != &self.key.1);
+        }
+    }
+}
+
+struct McpTokenRevokeGuard {
+    auth: AuthService,
+    token_id: Option<CredentialId>,
+}
+
+impl McpTokenRevokeGuard {
+    fn new(auth: AuthService, token_id: CredentialId) -> Self {
+        Self {
+            auth,
+            token_id: Some(token_id),
+        }
+    }
+
+    async fn revoke_now(&mut self) {
+        if let Some(token_id) = self.token_id.take() {
+            let _ = self.auth.revoke_worker_token(&token_id).await;
+        }
+    }
+}
+
+impl Drop for McpTokenRevokeGuard {
+    fn drop(&mut self) {
+        if let Some(token_id) = self.token_id.take() {
+            let auth = self.auth.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = auth.revoke_worker_token(&token_id).await;
+                });
+            }
+        }
+    }
+}
+
+/// Server-owned async coordinator driving durable queued chat turns, live streaming events,
+/// scoped MCP bridge credentials, Decision Inbox approval cards, and opt-in Git checkpoints.
+#[derive(Clone)]
+pub struct ChatRuntimeEngine {
+    providers: Arc<HarnessProviderRegistry>,
+    worktrees: Arc<dyn ChatWorktreeManager>,
+    session_buses: Arc<StdMutex<SessionBusMap>>,
+    org_bus: broadcast::Sender<OrgChatStreamEvent>,
+    stream_permits: Arc<Semaphore>,
+    session_slots: SessionSlotMap,
+    slot_released: Arc<Notify>,
+    active_turns: Arc<StdMutex<ActiveTurnState>>,
+    turn_timeout: Duration,
+}
+
+impl fmt::Debug for ChatRuntimeEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChatRuntimeEngine")
+            .field("providers", &self.providers.list_descriptors())
+            .field("worktrees_configured", &self.worktrees.is_configured())
+            .field("turn_timeout", &self.turn_timeout)
+            .finish()
+    }
+}
+
+impl ChatRuntimeEngine {
+    /// Initializes a [`ChatRuntimeEngine`] from environment variables.
+    pub fn from_env() -> Self {
+        let env: HashMap<String, String> = std::env::vars().collect();
+        Self::from_env_map(&env)
+    }
+
+    /// Initializes a [`ChatRuntimeEngine`] from an explicit environment key/value map.
+    pub fn from_env_map(env: &HashMap<String, String>) -> Self {
+        let providers = HarnessProviderRegistry::from_env_map(env);
+        let wt_cfg = ChatWorktreeConfig::from_env_map(env);
+        let worktrees: Arc<dyn ChatWorktreeManager> = if wt_cfg.root_dir.is_some() {
+            Arc::new(GitChatWorktreeManager::new(wt_cfg))
+        } else {
+            Arc::new(NoopChatWorktreeManager)
+        };
+        Self::new(providers, worktrees)
+    }
+
+    /// Constructs a [`ChatRuntimeEngine`] with explicit provider registry and worktree manager.
+    pub fn new(
+        providers: HarnessProviderRegistry,
+        worktrees: Arc<dyn ChatWorktreeManager>,
+    ) -> Self {
+        let (org_bus, _) = broadcast::channel(ORG_BUS_CAPACITY);
+        Self {
+            providers: Arc::new(providers),
+            worktrees,
+            session_buses: Arc::new(StdMutex::new(HashMap::new())),
+            org_bus,
+            stream_permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_STREAMS)),
+            session_slots: Arc::new(StdMutex::new(HashMap::new())),
+            slot_released: Arc::new(Notify::new()),
+            active_turns: Arc::new(StdMutex::new(ActiveTurnState::default())),
+            turn_timeout: DEFAULT_TURN_TIMEOUT,
+        }
+    }
+
+    /// Replaces the entire [`HarnessProviderRegistry`].
+    pub fn with_provider_registry(mut self, registry: HarnessProviderRegistry) -> Self {
+        self.providers = Arc::new(registry);
+        self
+    }
+
+    /// Registers or replaces a single [`HarnessProvider`] in the registry.
+    pub fn with_provider(mut self, provider: Arc<dyn HarnessProvider>) -> Self {
+        let mut next = (*self.providers).clone();
+        next.register(provider);
+        self.providers = Arc::new(next);
+        self
+    }
+
+    /// Replaces the [`ChatWorktreeManager`].
+    pub fn with_worktree_manager(mut self, worktrees: Arc<dyn ChatWorktreeManager>) -> Self {
+        self.worktrees = worktrees;
+        self
+    }
+
+    /// Overrides the per-turn execution timeout.
+    pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
+        self.turn_timeout = timeout.max(Duration::from_millis(50));
+        self
+    }
+
+    /// Returns descriptors for all registered chat harness providers.
+    pub fn list_providers(&self) -> ChatProvidersResponse {
+        ChatProvidersResponse {
+            providers: self.providers.list_descriptors(),
+        }
+    }
+
+    /// Returns the registered provider descriptor list.
+    pub fn provider_descriptors(&self) -> Vec<HarnessProviderDescriptor> {
+        self.providers.list_descriptors()
+    }
+
+    /// Looks up a configured live provider for `runtime_kind`, returning `None` when unconfigured.
+    pub fn configured_provider(
+        &self,
+        runtime_kind: RuntimeKind,
+    ) -> Option<Arc<dyn HarnessProvider>> {
+        self.providers
+            .get(runtime_kind)
+            .filter(|p| p.descriptor().configured)
+    }
+
+    /// Subscribes to live ordered events for `(org_id, session_id)` with automatic pruning on drop.
+    pub fn subscribe_session(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> SessionBusSubscription {
+        let key = (org_id.clone(), session_id.clone());
+        let rx = {
+            let mut map = self.session_buses.lock().unwrap_or_else(|e| e.into_inner());
+            let sender = map
+                .entry(key.clone())
+                .or_insert_with(|| broadcast::channel(SESSION_BUS_CAPACITY).0);
+            sender.subscribe()
+        };
+        SessionBusSubscription {
+            buses: Arc::clone(&self.session_buses),
+            key,
+            rx: Some(rx),
+        }
+    }
+
+    /// Subscribes to org-level thread status, attention, and unread updates.
+    pub fn subscribe_org(&self) -> broadcast::Receiver<OrgChatStreamEvent> {
+        self.org_bus.subscribe()
+    }
+
+    /// Acquires a bounded concurrent stream/WebSocket permit, returning `503 Service Unavailable`
+    /// when the server's live stream cap is saturated.
+    pub fn try_acquire_stream_permit(&self) -> Result<OwnedSemaphorePermit, OwnerError> {
+        Arc::clone(&self.stream_permits)
+            .try_acquire_owned()
+            .map_err(|_| OwnerError::ServiceUnavailable("live chat stream capacity exceeded"))
+    }
+
+    /// Acquires an exclusive per-session slot for legacy synchronous `POST /messages` calls so
+    /// they never race with queued/running turns in [`ChatRuntimeEngine`].
+    pub fn try_acquire_legacy_session_slot(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Option<SessionWorkerGuard> {
+        let key = (org_id.clone(), session_id.clone());
+        let mut slots = self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.contains_key(&key) {
+            return None;
+        }
+        slots.insert(key.clone(), SessionSlotKind::ExclusiveNonDraining);
+        Some(SessionWorkerGuard {
+            session_slots: Arc::clone(&self.session_slots),
+            slot_released: Arc::clone(&self.slot_released),
+            key,
+            released: false,
+        })
+    }
+
+    /// Publishes an org-level chat stream lifecycle update (e.g. session created, updated, or
+    /// legacy message posted).
+    pub fn publish_session_lifecycle_event(&self, session: &AgentChatSessionRecord, kind: &str) {
+        self.publish_org_event(org_event_from_session(session, kind, None, None));
+    }
+
+    /// Recovers stale `running` turns left behind by a prior server crash/restart (finalizing them
+    /// as `interrupted` with a durable terminal event) and restarts serial drain workers for any
+    /// sessions that still have `queued` turns.
+    pub async fn recover_stale_turns(
+        &self,
+        owner: &OwnerService,
+        auth: &AuthService,
+        ai_service: &WorkspaceAiService,
+    ) -> Result<usize, OwnerError> {
+        let backend = owner.backend();
+        let active_turns = backend.list_active_chat_turns().await?;
+        let mut recovered_count = 0usize;
+        let mut queued_sessions: Vec<(OrgId, ChatSessionId)> = Vec::new();
+        let mut seen_sessions: HashSet<(OrgId, ChatSessionId)> = HashSet::new();
+
+        for turn in active_turns {
+            let key = (turn.org_id.clone(), turn.session_id.clone());
+            match turn.status {
+                ChatTurnStatus::Running => {
+                    let is_locally_owned = {
+                        let st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                        st.turns.get(&key).is_some_and(|a| a.turn_id == turn.id)
+                            || st.claiming_sessions.contains(&key)
+                    };
+                    if is_locally_owned {
+                        continue;
+                    }
+                    let reason = "Interrupted by server restart";
+                    if self
+                        .finalize_orphaned_running_turn(
+                            owner,
+                            &turn.org_id,
+                            &turn.session_id,
+                            &turn.id,
+                            reason,
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        recovered_count += 1;
+                    }
+                }
+                ChatTurnStatus::Queued if seen_sessions.insert(key.clone()) => {
+                    queued_sessions.push(key);
+                }
+                _ => {}
+            }
+        }
+
+        for (org_id, session_id) in queued_sessions {
+            let org_name = backend
+                .get_organization(&org_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|o| o.name().to_string())
+                .unwrap_or_else(|| org_id.as_str().to_string());
+            self.ensure_session_worker_running(
+                owner.clone(),
+                auth.clone(),
+                ai_service.clone(),
+                org_id,
+                org_name,
+                session_id,
+            );
+            recovered_count += 1;
+        }
+
+        Ok(recovered_count)
+    }
+
+    async fn finalize_orphaned_running_turn(
+        &self,
+        owner: &OwnerService,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+        reason: &str,
+    ) -> Result<AgentChatTurnRecord, OwnerError> {
+        let backend = owner.backend();
+        let (updated_session, updated_turn, _) = backend
+            .complete_chat_turn(&CompleteChatTurnInput {
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                status: ChatTurnStatus::Interrupted,
+                agent_message: None,
+                checkpoint_ref: None,
+                error_summary: Some(reason.to_string()),
+                mark_needs_attention: false,
+            })
+            .await?;
+
+        let ev = ChatTurnEvent::TurnInterrupted {
+            partial_text: None,
+            reason: reason.to_string(),
+        };
+        if let Ok(persisted) = backend
+            .append_chat_event(&AppendChatEventInput {
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                turn_id: Some(turn_id.clone()),
+                event_type: ev.kind().as_str().to_string(),
+                payload_json: ev.to_payload_json(),
+                mark_needs_attention: false,
+            })
+            .await
+        {
+            self.publish_session_event(&format_chat_event(persisted));
+        }
+        self.publish_org_event(org_event_from_session(
+            &updated_session,
+            "turn_interrupted",
+            Some(turn_id.clone()),
+            Some(ChatTurnStatus::Interrupted),
+        ));
+        Ok(updated_turn)
+    }
+
+    async fn verify_session_mutable_for_steer(
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<(), OwnerError> {
+        let Some(session) = backend.get_chat_session(org_id, session_id).await? else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        if session.status.is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot steer a turn on an archived chat session",
+            ));
+        }
+        if let Some(ref pid) = session.product_id
+            && let Some(prod) = backend.get_product(org_id, pid).await?
+            && prod.product.status().is_archived()
+        {
+            return Err(OwnerError::Conflict(
+                "cannot steer a turn under an archived product",
+            ));
+        }
+        let Some(agent) = backend.get_agent(org_id, &session.agent_id).await? else {
+            return Err(OwnerError::NotFound("agent not found in organization"));
+        };
+        if agent.status() == AgentStatus::Disabled {
+            return Err(OwnerError::Conflict(
+                "cannot steer a turn with a disabled agent",
+            ));
+        }
+        Ok(())
+    }
+
+    fn publish_session_event(&self, item: &AgentChatEventItem) {
+        let sender = {
+            let map = self.session_buses.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&(item.org_id.clone(), item.session_id.clone()))
+                .cloned()
+        };
+        if let Some(tx) = sender {
+            let _ = tx.send(item.clone());
+        }
+    }
+
+    fn publish_org_event(&self, event: OrgChatStreamEvent) {
+        let _ = self.org_bus.send(event);
+    }
+
+    /// `POST /api/v1/chat/sessions/{session_id}/turns`
+    pub async fn submit_turn(
+        &self,
+        owner: &OwnerService,
+        auth: &AuthService,
+        ai_service: &WorkspaceAiService,
+        requested_org_id: Option<&str>,
+        session_id: &ChatSessionId,
+        req: CreateChatTurnRequest,
+    ) -> Result<CreateChatTurnResponse, OwnerError> {
+        let content = validate_chat_message_content(&req.content).map_err(|err| match err {
+            dispatch_core::ChatError::EmptyField { .. } => {
+                OwnerError::BadRequest("message content must not be empty")
+            }
+            dispatch_core::ChatError::TooLong { .. } => {
+                OwnerError::BadRequest("message content exceeds maximum length")
+            }
+            _ => OwnerError::BadRequest("invalid chat message content"),
+        })?;
+
+        let Some((org_id, org_name)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+
+        let (redacted_content, _) = ai_service.redact_text(&content);
+        let safe_content = truncate_utf8_bytes(
+            redacted_content.replace('\0', "").trim(),
+            dispatch_core::MAX_CHAT_MESSAGE_CONTENT_LEN,
+        );
+        if safe_content.is_empty() {
+            return Err(OwnerError::BadRequest("message content must not be empty"));
+        }
+
+        if self
+            .session_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(org_id.clone(), session_id.clone()))
+            == Some(&SessionSlotKind::ExclusiveNonDraining)
+        {
+            return Err(OwnerError::Conflict(
+                "another exclusive session operation is already in progress for this session",
+            ));
+        }
+
+        if req.mode == ChatTurnMode::Steer {
+            Self::verify_session_mutable_for_steer(owner.backend().as_ref(), &org_id, session_id)
+                .await?;
+            let active = {
+                let st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                st.turns.get(&(org_id.clone(), session_id.clone())).cloned()
+            };
+            let Some(active) = active else {
+                return Err(OwnerError::Conflict(
+                    "cannot steer chat session: no turn is currently running",
+                ));
+            };
+            let Some(runtime_kind) = active.runtime_kind else {
+                return Err(OwnerError::Conflict(
+                    "target chat turn is still initializing and cannot be steered yet",
+                ));
+            };
+            let Some(provider) = self.providers.get(runtime_kind) else {
+                return Err(OwnerError::Conflict(
+                    "runtime provider is not registered for mid-turn steer",
+                ));
+            };
+            if !provider.capabilities().supports_steer {
+                return Err(OwnerError::Conflict(
+                    "runtime provider does not support mid-turn steer",
+                ));
+            }
+            provider
+                .steer_turn(session_id, &active.turn_id, &safe_content)
+                .await
+                .map_err(map_provider_control_err)?;
+
+            let turn_id = ChatTurnId::new(generate_random_hex_id("turn_")?)
+                .map_err(|_| OwnerError::Internal)?;
+            let owner_msg_id = ChatMessageId::new(generate_random_hex_id("cmsg_")?)
+                .map_err(|_| OwnerError::Internal)?;
+
+            let (session_rec, owner_msg, turn_rec) = owner
+                .backend()
+                .enqueue_chat_turn(&EnqueueChatTurnInput {
+                    turn_id,
+                    owner_message_id: owner_msg_id,
+                    org_id: org_id.clone(),
+                    session_id: session_id.clone(),
+                    mode: ChatTurnMode::Steer,
+                    initial_status: ChatTurnStatus::Completed,
+                    content: safe_content,
+                })
+                .await?;
+
+            self.publish_org_event(org_event_from_session(
+                &session_rec,
+                "turn_steered",
+                Some(turn_rec.id.clone()),
+                Some(turn_rec.status),
+            ));
+
+            let summary = owner.format_chat_session(&org_id, &session_rec).await?;
+            return Ok(CreateChatTurnResponse {
+                session: summary,
+                turn: format_chat_turn(turn_rec),
+                owner_message: format_chat_message(owner_msg),
+            });
+        }
+
+        let turn_id =
+            ChatTurnId::new(generate_random_hex_id("turn_")?).map_err(|_| OwnerError::Internal)?;
+        let owner_msg_id = ChatMessageId::new(generate_random_hex_id("cmsg_")?)
+            .map_err(|_| OwnerError::Internal)?;
+
+        let (session_rec, owner_msg, turn_rec) = owner
+            .backend()
+            .enqueue_chat_turn(&EnqueueChatTurnInput {
+                turn_id,
+                owner_message_id: owner_msg_id,
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                mode: ChatTurnMode::Send,
+                initial_status: ChatTurnStatus::Queued,
+                content: safe_content,
+            })
+            .await?;
+
+        self.publish_org_event(org_event_from_session(
+            &session_rec,
+            "turn_queued",
+            Some(turn_rec.id.clone()),
+            Some(turn_rec.status),
+        ));
+
+        self.ensure_session_worker_running(
+            owner.clone(),
+            auth.clone(),
+            ai_service.clone(),
+            org_id.clone(),
+            org_name,
+            session_id.clone(),
+        );
+
+        let summary = owner.format_chat_session(&org_id, &session_rec).await?;
+        Ok(CreateChatTurnResponse {
+            session: summary,
+            turn: format_chat_turn(turn_rec),
+            owner_message: format_chat_message(owner_msg),
+        })
+    }
+
+    /// `GET /api/v1/chat/sessions/{session_id}/turns`
+    pub async fn list_turns(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        session_id: &ChatSessionId,
+    ) -> Result<ChatTurnListResponse, OwnerError> {
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        if owner
+            .backend()
+            .get_chat_session(&org_id, session_id)
+            .await?
+            .is_none()
+        {
+            return Err(OwnerError::NotFound("chat session not found"));
+        }
+        let turns = owner
+            .backend()
+            .list_chat_turns_for_session(&org_id, session_id)
+            .await?;
+        Ok(ChatTurnListResponse {
+            session_id: session_id.clone(),
+            turns: turns.into_iter().map(format_chat_turn).collect(),
+        })
+    }
+
+    /// `POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/steer`
+    pub async fn steer_turn(
+        &self,
+        owner: &OwnerService,
+        ai_service: &WorkspaceAiService,
+        requested_org_id: Option<&str>,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+        req: SteerChatTurnRequest,
+    ) -> Result<SteerChatTurnResponse, OwnerError> {
+        let content = validate_chat_message_content(&req.content).map_err(|err| match err {
+            dispatch_core::ChatError::EmptyField { .. } => {
+                OwnerError::BadRequest("steer content must not be empty")
+            }
+            dispatch_core::ChatError::TooLong { .. } => {
+                OwnerError::BadRequest("steer content exceeds maximum length")
+            }
+            _ => OwnerError::BadRequest("invalid steer content"),
+        })?;
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        Self::verify_session_mutable_for_steer(owner.backend().as_ref(), &org_id, session_id)
+            .await?;
+        let Some(turn) = owner
+            .backend()
+            .get_chat_turn(&org_id, session_id, turn_id)
+            .await?
+        else {
+            return Err(OwnerError::NotFound("chat turn not found"));
+        };
+        if turn.status != ChatTurnStatus::Running {
+            return Err(OwnerError::Conflict(
+                "only an actively running chat turn can be steered",
+            ));
+        }
+
+        let active = {
+            let st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            st.turns.get(&(org_id.clone(), session_id.clone())).cloned()
+        };
+        let Some(active) = active.filter(|a| &a.turn_id == turn_id) else {
+            return Err(OwnerError::Conflict(
+                "target chat turn is not actively running on this server",
+            ));
+        };
+        let Some(runtime_kind) = active.runtime_kind else {
+            return Err(OwnerError::Conflict(
+                "target chat turn is still initializing and cannot be steered yet",
+            ));
+        };
+        let Some(provider) = self.providers.get(runtime_kind) else {
+            return Err(OwnerError::Conflict(
+                "runtime provider is not registered for mid-turn steer",
+            ));
+        };
+        if !provider.capabilities().supports_steer {
+            return Err(OwnerError::Conflict(
+                "runtime provider does not support mid-turn steer",
+            ));
+        }
+
+        let (redacted_content, _) = ai_service.redact_text(&content);
+        let safe_content = truncate_utf8_bytes(
+            redacted_content.replace('\0', "").trim(),
+            dispatch_core::MAX_CHAT_MESSAGE_CONTENT_LEN,
+        );
+
+        provider
+            .steer_turn(session_id, turn_id, &safe_content)
+            .await
+            .map_err(map_provider_control_err)?;
+
+        let steer_turn_id =
+            ChatTurnId::new(generate_random_hex_id("turn_")?).map_err(|_| OwnerError::Internal)?;
+        let owner_msg_id = ChatMessageId::new(generate_random_hex_id("cmsg_")?)
+            .map_err(|_| OwnerError::Internal)?;
+
+        let (session_rec, owner_msg, steer_turn_rec) = owner
+            .backend()
+            .enqueue_chat_turn(&EnqueueChatTurnInput {
+                turn_id: steer_turn_id,
+                owner_message_id: owner_msg_id,
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                mode: ChatTurnMode::Steer,
+                initial_status: ChatTurnStatus::Completed,
+                content: safe_content,
+            })
+            .await?;
+
+        self.publish_org_event(org_event_from_session(
+            &session_rec,
+            "turn_steered",
+            Some(turn_id.clone()),
+            Some(ChatTurnStatus::Running),
+        ));
+
+        let summary = owner.format_chat_session(&org_id, &session_rec).await?;
+        Ok(SteerChatTurnResponse {
+            session: summary,
+            target_turn_id: turn_id.clone(),
+            steer_turn: format_chat_turn(steer_turn_rec),
+            owner_message: format_chat_message(owner_msg),
+            delivered: true,
+        })
+    }
+
+    /// `POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/interrupt`
+    pub async fn interrupt_turn(
+        &self,
+        owner: &OwnerService,
+        ai_service: &WorkspaceAiService,
+        requested_org_id: Option<&str>,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+        req: InterruptChatTurnRequest,
+    ) -> Result<InterruptChatTurnResponse, OwnerError> {
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        let Some(turn) = owner
+            .backend()
+            .get_chat_turn(&org_id, session_id, turn_id)
+            .await?
+        else {
+            return Err(OwnerError::NotFound("chat turn not found"));
+        };
+        if turn.status.is_terminal() {
+            return Err(OwnerError::Conflict("chat turn is already terminal"));
+        }
+
+        let raw_reason = req
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Interrupted by owner");
+        let (redacted_reason, _) = ai_service.redact_text(raw_reason);
+        let safe_reason: String = redacted_reason
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(256)
+            .collect();
+
+        if turn.status == ChatTurnStatus::Queued
+            && let Some(cancelled) = owner
+                .backend()
+                .cancel_queued_chat_turn(&org_id, session_id, turn_id, &safe_reason)
+                .await?
+        {
+            let ev = ChatTurnEvent::TurnInterrupted {
+                partial_text: None,
+                reason: safe_reason,
+            };
+            let persisted = owner
+                .backend()
+                .append_chat_event(&AppendChatEventInput {
+                    org_id: org_id.clone(),
+                    session_id: session_id.clone(),
+                    turn_id: Some(turn_id.clone()),
+                    event_type: ev.kind().as_str().to_string(),
+                    payload_json: ev.to_payload_json(),
+                    mark_needs_attention: false,
+                })
+                .await?;
+            let item = format_chat_event(persisted);
+            self.publish_session_event(&item);
+            if let Some(session_rec) = owner
+                .backend()
+                .get_chat_session(&org_id, session_id)
+                .await?
+            {
+                self.publish_org_event(org_event_from_session(
+                    &session_rec,
+                    "turn_interrupted",
+                    Some(turn_id.clone()),
+                    Some(ChatTurnStatus::Interrupted),
+                ));
+            }
+            return Ok(InterruptChatTurnResponse {
+                turn: format_chat_turn(cancelled),
+                interrupt_requested: true,
+            });
+        }
+
+        // Running turn interrupt path.
+        enum InterruptLookup {
+            Active(ActiveTurnControl),
+            DrainingHandoff,
+            Orphaned,
+        }
+        let key = (org_id.clone(), session_id.clone());
+        let lookup = {
+            let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ctrl) = st.turns.get(&key).filter(|a| &a.turn_id == turn_id) {
+                InterruptLookup::Active(ctrl.clone())
+            } else if st.claiming_sessions.contains(&key) {
+                // Atomically record a pending interrupt under `active_turns` so the claiming
+                // worker consumes it immediately when moving the claimed turn into `turns`.
+                st.pending_interrupts
+                    .insert((org_id.clone(), session_id.clone(), turn_id.clone()));
+                InterruptLookup::DrainingHandoff
+            } else {
+                InterruptLookup::Orphaned
+            }
+        };
+        match lookup {
+            InterruptLookup::Active(active) => {
+                active.interrupt_requested.store(true, Ordering::SeqCst);
+                if let Some(runtime_kind) = active.runtime_kind
+                    && let Some(provider) = self.providers.get(runtime_kind)
+                    && provider.capabilities().supports_interrupt
+                {
+                    let _ = provider
+                        .interrupt_turn(session_id, turn_id, &safe_reason)
+                        .await;
+                }
+            }
+            InterruptLookup::DrainingHandoff => {
+                // A live draining worker owns this session (e.g., transitioning between claim
+                // and active registration). Do not finalize it as orphaned out from under the worker.
+                let latest = owner
+                    .backend()
+                    .get_chat_turn(&org_id, session_id, turn_id)
+                    .await?
+                    .unwrap_or(turn);
+                if latest.status.is_terminal() {
+                    let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                    st.pending_interrupts.remove(&(
+                        org_id.clone(),
+                        session_id.clone(),
+                        turn_id.clone(),
+                    ));
+                }
+                return Ok(InterruptChatTurnResponse {
+                    turn: format_chat_turn(latest),
+                    interrupt_requested: true,
+                });
+            }
+            InterruptLookup::Orphaned => {
+                // No live worker owns this DB-`running` turn (e.g. orphaned after restart) —
+                // finalize it durably right now instead of returning a silent 200 OK no-op.
+                let finalized = self
+                    .finalize_orphaned_running_turn(
+                        owner,
+                        &org_id,
+                        session_id,
+                        turn_id,
+                        &safe_reason,
+                    )
+                    .await?;
+                return Ok(InterruptChatTurnResponse {
+                    turn: format_chat_turn(finalized),
+                    interrupt_requested: true,
+                });
+            }
+        }
+
+        let latest = owner
+            .backend()
+            .get_chat_turn(&org_id, session_id, turn_id)
+            .await?
+            .unwrap_or(turn);
+        Ok(InterruptChatTurnResponse {
+            turn: format_chat_turn(latest),
+            interrupt_requested: true,
+        })
+    }
+
+    /// `GET /api/v1/chat/sessions/{session_id}/events`
+    pub async fn list_events(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        session_id: &ChatSessionId,
+        since_seq: i64,
+    ) -> Result<ChatEventsListResponse, OwnerError> {
+        if since_seq < 0 {
+            return Err(OwnerError::BadRequest("since_seq must be non-negative"));
+        }
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        let Some(session) = owner
+            .backend()
+            .get_chat_session(&org_id, session_id)
+            .await?
+        else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        let raw_events = owner
+            .backend()
+            .list_chat_events_since(&org_id, session_id, since_seq)
+            .await?;
+        let events: Vec<AgentChatEventItem> =
+            raw_events.into_iter().map(format_chat_event).collect();
+        let latest_seq = events
+            .last()
+            .map(|e| e.seq)
+            .unwrap_or(session.latest_event_seq);
+        Ok(ChatEventsListResponse {
+            session_id: session_id.clone(),
+            events,
+            latest_seq,
+        })
+    }
+
+    /// `POST /api/v1/chat/sessions/{session_id}/read`
+    pub async fn mark_session_read(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        session_id: &ChatSessionId,
+        req: MarkChatSessionReadRequest,
+    ) -> Result<MarkChatSessionReadResponse, OwnerError> {
+        if let Some(seq) = req.read_seq
+            && seq < 0
+        {
+            return Err(OwnerError::BadRequest("read_seq must be non-negative"));
+        }
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        let Some(updated) = owner
+            .backend()
+            .mark_chat_session_read(&org_id, session_id, req.read_seq)
+            .await?
+        else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+
+        self.publish_org_event(org_event_from_session(&updated, "session_read", None, None));
+        let summary = owner.format_chat_session(&org_id, &updated).await?;
+        Ok(MarkChatSessionReadResponse { session: summary })
+    }
+
+    /// `GET /api/v1/chat/sessions/{session_id}/turns/{turn_id}/diff`
+    pub async fn get_turn_diff(
+        &self,
+        owner: &OwnerService,
+        ai_service: &WorkspaceAiService,
+        requested_org_id: Option<&str>,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+    ) -> Result<ChatTurnDiffResponse, OwnerError> {
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        let Some(session) = owner
+            .backend()
+            .get_chat_session(&org_id, session_id)
+            .await?
+        else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        let Some(turn) = owner
+            .backend()
+            .get_chat_turn(&org_id, session_id, turn_id)
+            .await?
+        else {
+            return Err(OwnerError::NotFound("chat turn not found"));
+        };
+        let Some(ref worktree_path) = session.worktree_path else {
+            return Err(OwnerError::Conflict(
+                "chat session does not have an isolated Git worktree",
+            ));
+        };
+        let Some(ref checkpoint_ref) = turn.checkpoint_ref else {
+            return Err(OwnerError::Conflict(
+                "chat turn does not have a recorded Git checkpoint",
+            ));
+        };
+
+        let all_turns = owner
+            .backend()
+            .list_chat_turns_for_session(&org_id, session_id)
+            .await?;
+        let parent_ref = all_turns
+            .iter()
+            .filter(|t| t.turn_seq < turn.turn_seq)
+            .rev()
+            .find_map(|t| t.checkpoint_ref.as_deref());
+
+        let diff = self
+            .worktrees
+            .diff_checkpoint(
+                PathBuf::from(worktree_path).as_path(),
+                checkpoint_ref,
+                parent_ref,
+            )
+            .await
+            .map_err(map_worktree_err)?;
+
+        let (safe_stat, stat_redacted) = ai_service.redact_text(&diff.stat);
+        // Redact secrets BEFORE truncating to `max_diff_bytes` so secrets straddling the
+        // truncation boundary are never sliced past redaction.
+        let (redacted_diff, diff_redacted) = ai_service.redact_text(&diff.unified_diff);
+        let (safe_diff, post_redact_truncated) =
+            super::worktree::truncate_utf8_bytes(&redacted_diff, diff.max_diff_bytes);
+
+        Ok(ChatTurnDiffResponse {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            checkpoint_ref: diff.checkpoint_ref,
+            base_ref: diff.base_ref,
+            stat: safe_stat,
+            unified_diff: safe_diff,
+            truncated: diff.truncated || post_redact_truncated,
+            redaction_applied: stat_redacted || diff_redacted,
+        })
+    }
+
+    /// `POST /api/v1/chat/sessions/{session_id}/checkpoints/{turn_id}/rollback`
+    pub async fn rollback_checkpoint(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+    ) -> Result<RollbackChatCheckpointResponse, OwnerError> {
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        let Some(session) = owner
+            .backend()
+            .get_chat_session(&org_id, session_id)
+            .await?
+        else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        if session.status.is_archived() {
+            return Err(OwnerError::Conflict(
+                "cannot roll back checkpoints on an archived chat session",
+            ));
+        }
+        if let Some(ref pid) = session.product_id
+            && let Some(prod) = owner.backend().get_product(&org_id, pid).await?
+            && prod.product.status().is_archived()
+        {
+            return Err(OwnerError::Conflict(
+                "cannot roll back checkpoints under an archived product",
+            ));
+        }
+
+        // Hold the exclusive non-draining per-session slot across rollback so no concurrent
+        // turn submission, turn worker, or legacy message turn can mutate the worktree mid-rollback.
+        let key = (org_id.clone(), session_id.clone());
+        {
+            let mut slots = self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
+            if slots.contains_key(&key) {
+                return Err(OwnerError::Conflict(
+                    "cannot roll back checkpoint while a session worker is active",
+                ));
+            }
+            slots.insert(key.clone(), SessionSlotKind::ExclusiveNonDraining);
+        }
+        let _rollback_slot_guard = SessionWorkerGuard {
+            session_slots: Arc::clone(&self.session_slots),
+            slot_released: Arc::clone(&self.slot_released),
+            key,
+            released: false,
+        };
+
+        let turns = owner
+            .backend()
+            .list_chat_turns_for_session(&org_id, session_id)
+            .await?;
+        if turns.iter().any(|t| t.status.is_active()) {
+            return Err(OwnerError::Conflict(
+                "cannot roll back checkpoint while a turn is queued or running",
+            ));
+        }
+        let Some(target_turn) = turns.iter().find(|t| &t.id == turn_id) else {
+            return Err(OwnerError::NotFound("chat turn not found"));
+        };
+        let Some(ref worktree_path) = session.worktree_path else {
+            return Err(OwnerError::Conflict(
+                "chat session does not have an isolated Git worktree",
+            ));
+        };
+        let Some(ref checkpoint_ref) = target_turn.checkpoint_ref else {
+            return Err(OwnerError::Conflict(
+                "target turn does not have a recorded Git checkpoint",
+            ));
+        };
+
+        let restored_sha = self
+            .worktrees
+            .rollback_to_checkpoint(PathBuf::from(worktree_path).as_path(), checkpoint_ref)
+            .await
+            .map_err(map_worktree_err)?;
+
+        let sys_msg_id = ChatMessageId::new(generate_random_hex_id("cmsg_")?)
+            .map_err(|_| OwnerError::Internal)?;
+        let (updated_session, _) = owner
+            .backend()
+            .append_agent_chat_reply(&AppendChatMessageInput {
+                id: sys_msg_id,
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                role: ChatMessageRole::System,
+                content: format!(
+                    "Rolled back session worktree to checkpoint `{checkpoint_ref}` (turn {}, commit {restored_sha}).",
+                    target_turn.turn_seq
+                ),
+                model: None,
+                status: ChatMessageStatus::Completed,
+            })
+            .await?;
+
+        let audit_event = owner
+            .backend()
+            .append_chat_event(&AppendChatEventInput {
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                turn_id: Some(turn_id.clone()),
+                event_type: "checkpoint_rolled_back".to_string(),
+                payload_json: json!({
+                    "event_type": "checkpoint_rolled_back",
+                    "turn_id": turn_id.as_str(),
+                    "turn_seq": target_turn.turn_seq,
+                    "checkpoint_ref": checkpoint_ref,
+                    "restored_commit_sha": restored_sha,
+                }),
+                mark_needs_attention: false,
+            })
+            .await?;
+        let ev_item = format_chat_event(audit_event.clone());
+        self.publish_session_event(&ev_item);
+        self.publish_org_event(org_event_from_session(
+            &updated_session,
+            "checkpoint_rolled_back",
+            Some(turn_id.clone()),
+            None,
+        ));
+
+        let summary = owner.format_chat_session(&org_id, &updated_session).await?;
+        Ok(RollbackChatCheckpointResponse {
+            session: summary,
+            turn_id: turn_id.clone(),
+            checkpoint_ref: checkpoint_ref.clone(),
+            restored_commit_sha: restored_sha,
+            audit_event_seq: audit_event.seq,
+        })
+    }
+
+    /// Hook invoked after an owner resolves a Decision Inbox card so any chat-linked approval
+    /// card emits a durable `ApprovalResolved` event on its chat session stream.
+    pub async fn on_decision_card_resolved(
+        &self,
+        owner: &OwnerService,
+        record: &DecisionCardRecord,
+    ) {
+        let Some(chat_meta) = record
+            .inbox_metadata
+            .get("chat_approval")
+            .and_then(Value::as_object)
+        else {
+            return;
+        };
+        let Some(session_id_raw) = chat_meta.get("session_id").and_then(Value::as_str) else {
+            return;
+        };
+        let Ok(session_id) = ChatSessionId::new(session_id_raw) else {
+            return;
+        };
+        let turn_id = chat_meta
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .and_then(|s| ChatTurnId::new(s).ok());
+        let org_id = record.card.org_id().clone();
+
+        let (approved, resolution_label) = match record.card.resolution().map(|r| &r.resolution) {
+            Some(DecisionResolution::Approved { .. }) => (true, "approved".to_string()),
+            Some(DecisionResolution::ExactPlanApproved { .. }) => {
+                (true, "exact_plan_approved".to_string())
+            }
+            Some(DecisionResolution::Answered { .. }) => (true, "answered".to_string()),
+            Some(DecisionResolution::EscalationResolved { .. }) => {
+                (true, "escalation_resolved".to_string())
+            }
+            Some(DecisionResolution::HoldReconciled { .. }) => {
+                (true, "hold_reconciled".to_string())
+            }
+            Some(DecisionResolution::Rejected { .. }) => (false, "rejected".to_string()),
+            Some(DecisionResolution::Superseded { .. }) => (false, "superseded".to_string()),
+            Some(DecisionResolution::Expired) => (false, "expired".to_string()),
+            None => return,
+        };
+
+        let event = ChatTurnEvent::ApprovalResolved {
+            decision_card_id: Some(record.card.id().clone()),
+            approved,
+            resolution: resolution_label,
+            reason: None,
+        };
+        if let Ok(persisted) = owner
+            .backend()
+            .append_chat_event(&AppendChatEventInput {
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                turn_id,
+                event_type: event.kind().as_str().to_string(),
+                payload_json: event.to_payload_json(),
+                mark_needs_attention: false,
+            })
+            .await
+        {
+            let item = format_chat_event(persisted);
+            self.publish_session_event(&item);
+            if let Ok(Some(session_rec)) =
+                owner.backend().get_chat_session(&org_id, &session_id).await
+            {
+                self.publish_org_event(org_event_from_session(
+                    &session_rec,
+                    "approval_resolved",
+                    None,
+                    None,
+                ));
+            }
+        }
+    }
+
+    fn ensure_session_worker_running(
+        &self,
+        owner: OwnerService,
+        auth: AuthService,
+        ai_service: WorkspaceAiService,
+        org_id: OrgId,
+        org_name: String,
+        session_id: ChatSessionId,
+    ) {
+        let key = (org_id.clone(), session_id.clone());
+        let acquired = {
+            let mut slots = self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
+            match slots.get(&key) {
+                Some(SessionSlotKind::Draining) => return,
+                Some(SessionSlotKind::ExclusiveNonDraining) => false,
+                None => {
+                    slots.insert(key.clone(), SessionSlotKind::Draining);
+                    true
+                }
+            }
+        };
+
+        let engine = self.clone();
+        tokio::spawn(async move {
+            if !acquired {
+                loop {
+                    let notified = engine.slot_released.notified();
+                    tokio::pin!(notified);
+                    // Register the waiter BEFORE checking `session_slots` so a concurrent
+                    // `notify_waiters()` cannot fire between the check and `.await`.
+                    notified.as_mut().enable();
+                    {
+                        let mut slots = engine
+                            .session_slots
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        match slots.get(&key) {
+                            Some(SessionSlotKind::Draining) => return,
+                            Some(SessionSlotKind::ExclusiveNonDraining) => {}
+                            None => {
+                                slots.insert(key.clone(), SessionSlotKind::Draining);
+                                break;
+                            }
+                        }
+                    }
+                    notified.await;
+                }
+            }
+            engine
+                .run_session_drain_loop(owner, auth, ai_service, org_id, org_name, session_id)
+                .await;
+        });
+    }
+
+    async fn run_session_drain_loop(
+        self,
+        owner: OwnerService,
+        auth: AuthService,
+        ai_service: WorkspaceAiService,
+        org_id: OrgId,
+        org_name: String,
+        session_id: ChatSessionId,
+    ) {
+        let key = (org_id.clone(), session_id.clone());
+        let mut worker_guard = SessionWorkerGuard {
+            session_slots: Arc::clone(&self.session_slots),
+            slot_released: Arc::clone(&self.slot_released),
+            key: key.clone(),
+            released: false,
+        };
+        loop {
+            {
+                let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                st.claiming_sessions.insert(key.clone());
+            }
+            let mut claim_guard = ClaimingSessionGuard {
+                active_turns: Arc::clone(&self.active_turns),
+                key: key.clone(),
+                disarmed: false,
+            };
+            let claim_result = match owner
+                .backend()
+                .claim_next_queued_chat_turn(&org_id, &session_id)
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    tracing::error!(
+                        org_id = %org_id,
+                        session_id = %session_id,
+                        error = ?err,
+                        "failed to claim next queued chat turn"
+                    );
+                    ClaimNextChatTurnResult::default()
+                }
+            };
+
+            // Atomically hand off from `claiming_sessions` to `turns` (consuming any pending
+            // interrupt) before any further `.await`, or release `claiming_sessions` if nothing
+            // was claimed.
+            let claimed_with_interrupt = if let Some(turn) = claim_result.claimed {
+                let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                let was_pending = st.pending_interrupts.remove(&(
+                    org_id.clone(),
+                    session_id.clone(),
+                    turn.id.clone(),
+                ));
+                let interrupt_flag = Arc::new(AtomicBool::new(was_pending));
+                st.turns.insert(
+                    key.clone(),
+                    ActiveTurnControl {
+                        turn_id: turn.id.clone(),
+                        runtime_kind: None,
+                        interrupt_requested: Arc::clone(&interrupt_flag),
+                    },
+                );
+                st.claiming_sessions.remove(&key);
+                st.pending_interrupts
+                    .retain(|(o, s, _)| o != &key.0 || s != &key.1);
+                claim_guard.disarmed = true;
+                Some((
+                    turn,
+                    interrupt_flag,
+                    ActiveTurnGuard {
+                        active_turns: Arc::clone(&self.active_turns),
+                        key: key.clone(),
+                    },
+                ))
+            } else {
+                drop(claim_guard);
+                None
+            };
+
+            if !claim_result.interrupted.is_empty() {
+                let fallback_reason = claim_result.interrupted_reason.as_deref().unwrap_or(
+                    "Queued turn interrupted because session, product, or agent is unavailable",
+                );
+                for cancelled_turn in claim_result.interrupted {
+                    let reason = cancelled_turn
+                        .error_summary
+                        .as_deref()
+                        .unwrap_or(fallback_reason)
+                        .to_string();
+                    let ev = ChatTurnEvent::TurnInterrupted {
+                        partial_text: None,
+                        reason,
+                    };
+                    if let Ok(persisted) = owner
+                        .backend()
+                        .append_chat_event(&AppendChatEventInput {
+                            org_id: org_id.clone(),
+                            session_id: session_id.clone(),
+                            turn_id: Some(cancelled_turn.id.clone()),
+                            event_type: ev.kind().as_str().to_string(),
+                            payload_json: ev.to_payload_json(),
+                            mark_needs_attention: false,
+                        })
+                        .await
+                    {
+                        self.publish_session_event(&format_chat_event(persisted));
+                    }
+                    if let Ok(Some(session_rec)) =
+                        owner.backend().get_chat_session(&org_id, &session_id).await
+                    {
+                        self.publish_org_event(org_event_from_session(
+                            &session_rec,
+                            "turn_interrupted",
+                            Some(cancelled_turn.id),
+                            Some(ChatTurnStatus::Interrupted),
+                        ));
+                    }
+                }
+            }
+
+            let Some((turn, interrupt_flag, _active_turn_guard)) = claimed_with_interrupt else {
+                // Release worker slot and re-check once to prevent missed-wakeup races.
+                worker_guard.release();
+                let has_more = owner
+                    .backend()
+                    .list_chat_turns_for_session(&org_id, &session_id)
+                    .await
+                    .map(|turns| turns.iter().any(|t| t.status == ChatTurnStatus::Queued))
+                    .unwrap_or(false);
+                if has_more {
+                    enum RecheckAction {
+                        Continue,
+                        Break,
+                        ScheduleWaiter,
+                    }
+                    let action = {
+                        let mut slots =
+                            self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
+                        match slots.get(&key) {
+                            None => {
+                                slots.insert(key.clone(), SessionSlotKind::Draining);
+                                worker_guard.released = false;
+                                RecheckAction::Continue
+                            }
+                            Some(SessionSlotKind::Draining) => RecheckAction::Break,
+                            Some(SessionSlotKind::ExclusiveNonDraining) => {
+                                RecheckAction::ScheduleWaiter
+                            }
+                        }
+                    };
+                    match action {
+                        RecheckAction::Continue => continue,
+                        RecheckAction::Break => break,
+                        RecheckAction::ScheduleWaiter => {
+                            self.ensure_session_worker_running(
+                                owner, auth, ai_service, org_id, org_name, session_id,
+                            );
+                            break;
+                        }
+                    }
+                }
+                break;
+            };
+
+            self.execute_single_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                &org_id,
+                &org_name,
+                &session_id,
+                turn,
+                interrupt_flag,
+            )
+            .await;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_turn_safely(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+        input: CompleteChatTurnInput,
+        event_kind: &str,
+    ) {
+        match backend.complete_chat_turn(&input).await {
+            Ok((updated_session, updated_turn, _)) => {
+                self.publish_org_event(org_event_from_session(
+                    &updated_session,
+                    event_kind,
+                    Some(updated_turn.id),
+                    Some(updated_turn.status),
+                ));
+            }
+            Err(err) => {
+                tracing::error!(
+                    org_id = %org_id,
+                    session_id = %session_id,
+                    turn_id = %turn_id,
+                    error = ?err,
+                    "primary complete_chat_turn failed; falling back to minimal terminal finalization"
+                );
+                let fallback = CompleteChatTurnInput {
+                    org_id: org_id.clone(),
+                    session_id: session_id.clone(),
+                    turn_id: turn_id.clone(),
+                    status: ChatTurnStatus::Failed,
+                    agent_message: None,
+                    checkpoint_ref: None,
+                    error_summary: Some("Turn finalization failed".to_string()),
+                    mark_needs_attention: true,
+                };
+                match backend.complete_chat_turn(&fallback).await {
+                    Ok((updated_session, updated_turn, _)) => {
+                        self.publish_org_event(org_event_from_session(
+                            &updated_session,
+                            "turn_failed",
+                            Some(updated_turn.id),
+                            Some(updated_turn.status),
+                        ));
+                    }
+                    Err(fallback_err) => {
+                        tracing::error!(
+                            org_id = %org_id,
+                            session_id = %session_id,
+                            turn_id = %turn_id,
+                            error = ?fallback_err,
+                            "fallback complete_chat_turn also failed"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_single_turn(
+        &self,
+        owner: &OwnerService,
+        auth: &AuthService,
+        ai_service: &WorkspaceAiService,
+        org_id: &OrgId,
+        org_name: &str,
+        session_id: &ChatSessionId,
+        turn: AgentChatTurnRecord,
+        interrupt_flag: Arc<AtomicBool>,
+    ) {
+        let backend = owner.backend();
+        let Some(mut session) = backend
+            .get_chat_session(org_id, session_id)
+            .await
+            .ok()
+            .flatten()
+        else {
+            self.finalize_turn_safely(
+                backend.as_ref(),
+                org_id,
+                session_id,
+                &turn.id,
+                CompleteChatTurnInput {
+                    org_id: org_id.clone(),
+                    session_id: session_id.clone(),
+                    turn_id: turn.id.clone(),
+                    status: ChatTurnStatus::Failed,
+                    agent_message: None,
+                    checkpoint_ref: None,
+                    error_summary: Some("Chat session unavailable during turn execution".into()),
+                    mark_needs_attention: true,
+                },
+                "turn_failed",
+            )
+            .await;
+            return;
+        };
+        let Some(agent) = backend
+            .get_agent(org_id, &session.agent_id)
+            .await
+            .ok()
+            .flatten()
+        else {
+            self.finalize_turn_safely(
+                backend.as_ref(),
+                org_id,
+                session_id,
+                &turn.id,
+                CompleteChatTurnInput {
+                    org_id: org_id.clone(),
+                    session_id: session_id.clone(),
+                    turn_id: turn.id.clone(),
+                    status: ChatTurnStatus::Failed,
+                    agent_message: None,
+                    checkpoint_ref: None,
+                    error_summary: Some("Assigned agent unavailable during turn execution".into()),
+                    mark_needs_attention: true,
+                },
+                "turn_failed",
+            )
+            .await;
+            return;
+        };
+        let agent_meta = backend
+            .list_agent_metadata_for_org(org_id)
+            .await
+            .ok()
+            .and_then(|mut map| map.remove(agent.id()));
+
+        let runtime_kind = agent.runtime();
+        let key = (org_id.clone(), session_id.clone());
+        {
+            let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ctrl) = st.turns.get_mut(&key)
+                && ctrl.turn_id == turn.id
+            {
+                ctrl.runtime_kind = Some(runtime_kind);
+            }
+        }
+
+        self.publish_org_event(org_event_from_session(
+            &session,
+            "turn_running",
+            Some(turn.id.clone()),
+            Some(ChatTurnStatus::Running),
+        ));
+
+        // Load product policy + project scope + auto-merge repos for monotonic autonomy attenuation.
+        let (policy, auto_merge_repos) = if let Some(ref pid) = session.product_id {
+            let pol = backend.get_product_policy(org_id, pid).await.ok().flatten();
+            let auto_merge = backend
+                .list_product_auto_merge_repos(org_id)
+                .await
+                .ok()
+                .and_then(|mut m| m.remove(pid))
+                .unwrap_or_default();
+            (pol, auto_merge)
+        } else {
+            (None, Vec::new())
+        };
+        let project_scope = if let Some(ref proj_id) = session.project_id {
+            backend
+                .list_project_scopes_for_org(org_id)
+                .await
+                .ok()
+                .and_then(|mut m| m.remove(proj_id))
+        } else {
+            None
+        };
+        let parsed_repo = session
+            .repository
+            .as_deref()
+            .and_then(|r| RepoIdentifier::parse(r).ok());
+        // Re-verify `session.repository` is STILL permitted by both product policy and project
+        // scope (if configured) before provisioning or exposing an isolated worktree.
+        let repo_still_allowed = match (&session.product_id, &parsed_repo) {
+            (Some(_), Some(repo)) => {
+                let prod_ok = policy
+                    .as_ref()
+                    .is_some_and(|p| p.scope.repositories().contains(repo));
+                let proj_ok = project_scope
+                    .as_ref()
+                    .is_none_or(|ps| ps.scope().repositories().contains(repo));
+                prod_ok && proj_ok
+            }
+            _ => false,
+        };
+        let effective = compute_effective_chat_autonomy(
+            agent.chat_autonomy_mode(),
+            session.autonomy_override,
+            policy.as_ref(),
+            &auto_merge_repos,
+            parsed_repo.as_ref(),
+        );
+        let allow_worktree =
+            repo_still_allowed && effective.effective_mode != ChatAutonomyMode::PlanReadOnly;
+
+        // Lazily provision isolated worktree ONLY for policy-allowed repo-bound non-read-only sessions.
+        if allow_worktree
+            && !interrupt_flag.load(Ordering::SeqCst)
+            && let Some(ref repo) = parsed_repo
+            && session.worktree_path.is_none()
+            && self.worktrees.is_configured()
+        {
+            let base_ref = session.base_ref.as_deref().unwrap_or("main");
+            match self
+                .worktrees
+                .ensure_worktree(session_id, repo, base_ref)
+                .await
+            {
+                Ok(wt_path) => {
+                    if let Some(path_str) = wt_path.to_str()
+                        && backend
+                            .set_chat_session_worktree_path(org_id, session_id, path_str)
+                            .await
+                            .is_ok()
+                    {
+                        session.worktree_path = Some(path_str.to_string());
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        session_id = %session_id,
+                        error = %err,
+                        "failed to lazily provision isolated chat worktree"
+                    );
+                }
+            }
+        }
+        let effective_working_dir = if allow_worktree {
+            session.worktree_path.clone()
+        } else {
+            None
+        };
+
+        // Load owner prompt text & bounded conversation history.
+        let all_messages = backend
+            .list_chat_messages_for_session(org_id, session_id)
+            .await
+            .unwrap_or_default();
+        let owner_msg = turn
+            .owner_message_id
+            .as_ref()
+            .and_then(|id| all_messages.iter().find(|m| &m.id == id));
+        let owner_msg_seq = owner_msg.map(|m| m.seq).unwrap_or(i64::MAX);
+        let prompt_text = owner_msg
+            .map(|m| m.content.clone())
+            .unwrap_or_else(|| "Continue.".to_string());
+
+        let history: Vec<(String, String)> = all_messages
+            .iter()
+            .filter(|m| {
+                m.seq < owner_msg_seq
+                    && !(m.role == ChatMessageRole::Agent
+                        && m.status != ChatMessageStatus::Completed)
+            })
+            .rev()
+            .take(MAX_CHAT_HISTORY_TURNS)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|m| {
+                let (safe, _) = ai_service.redact_text(&m.content);
+                (
+                    m.role.as_str().to_string(),
+                    truncate_utf8_bytes(&safe, MAX_CHAT_HISTORY_TURN_BYTES),
+                )
+            })
+            .collect();
+
+        let (persona, grounded_context) = match OwnerService::build_agent_chat_grounding(
+            backend.as_ref(),
+            ai_service,
+            org_id,
+            org_name,
+            &session,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                let fallback_persona = super::ai::AgentChatPersona {
+                    agent_id: agent.id().as_str().to_string(),
+                    name: agent.name().to_string(),
+                    role: agent.role().to_string(),
+                    runtime: crate::db::runtime_kind_to_str(runtime_kind).to_string(),
+                    model: agent_meta.as_ref().and_then(|m| m.model.clone()),
+                    profile: agent_meta.as_ref().and_then(|m| m.profile.clone()),
+                    team_name: None,
+                    reports_to_name: None,
+                    scope_label: session.scope_kind.as_str().to_string(),
+                };
+                (
+                    fallback_persona,
+                    format!("Organization: {org_name} ({org_id})"),
+                )
+            }
+        };
+
+        // Provision scoped short-lived MCP worker token ONLY when the live provider supports MCP
+        // AND effective autonomy is not `plan_read_only` (never mint write-capable worker tokens
+        // for read-only planning sessions).
+        let live_provider = self.configured_provider(runtime_kind);
+        let mut mcp_token_guard: Option<McpTokenRevokeGuard> = None;
+        let mcp_bridge = if !interrupt_flag.load(Ordering::SeqCst)
+            && effective.effective_mode != ChatAutonomyMode::PlanReadOnly
+            && let Some(ref provider) = live_provider
+            && provider.capabilities().supports_mcp
+        {
+            let label = format!("chat:{}:{}", session_id.as_str(), turn.turn_seq);
+            match auth
+                .issue_worker_token(
+                    org_id.clone(),
+                    agent.id().clone(),
+                    Some(label),
+                    Some(EPHEMERAL_CHAT_MCP_TOKEN_TTL_SECS),
+                )
+                .await
+            {
+                Ok(issued) => {
+                    let mut guard = McpTokenRevokeGuard::new(auth.clone(), issued.record.token_id);
+                    // Pass bare server base URL WITHOUT `/api/v1/worker` because `dispatch-mcp`
+                    // appends `/api/v1/worker/...` internally.
+                    let endpoint = owner.public_url().trim_end_matches('/').to_string();
+                    let mut bridge = McpBridgeConfig::new(
+                        endpoint,
+                        RuntimeSecret::new(issued.bearer_token.expose().to_string()),
+                    );
+                    let mut extra = BTreeMap::new();
+                    extra.insert(
+                        "DISPATCH_CHAT_SESSION_ID".to_string(),
+                        session_id.as_str().to_string(),
+                    );
+                    extra.insert(
+                        "DISPATCH_CHAT_TURN_ID".to_string(),
+                        turn.id.as_str().to_string(),
+                    );
+                    extra.insert(
+                        "DISPATCH_CHAT_AUTONOMY_MODE".to_string(),
+                        effective.effective_mode.as_str().to_string(),
+                    );
+                    extra.insert(
+                        "DISPATCH_CHAT_SCOPE_KIND".to_string(),
+                        session.scope_kind.as_str().to_string(),
+                    );
+                    if let Some(ref pid) = session.product_id {
+                        extra.insert("DISPATCH_PRODUCT_ID".to_string(), pid.as_str().to_string());
+                    }
+                    if let Some(ref proj_id) = session.project_id {
+                        extra.insert(
+                            "DISPATCH_PROJECT_ID".to_string(),
+                            proj_id.as_str().to_string(),
+                        );
+                    }
+                    if let Some(ref tid) = session.ticket_id {
+                        extra.insert("DISPATCH_TICKET_ID".to_string(), tid.as_str().to_string());
+                    }
+                    if let Some(ref repo) = session.repository {
+                        extra.insert("DISPATCH_REPOSITORY".to_string(), repo.clone());
+                    }
+                    bridge.extra_env = extra;
+                    if bridge.validate().is_ok() {
+                        mcp_token_guard = Some(guard);
+                        Some(bridge)
+                    } else {
+                        guard.revoke_now().await;
+                        None
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        session_id = %session_id,
+                        error = ?err,
+                        "failed to issue ephemeral scoped MCP chat token"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let existing_handle = backend
+            .get_chat_runtime_handle(org_id, session_id)
+            .await
+            .ok()
+            .flatten()
+            .filter(|h| h.runtime_kind == runtime_kind)
+            .map(|h| h.handle_json);
+
+        // Execute either the configured live HarnessProvider or fall back cleanly to WorkspaceAiService.
+        let (
+            final_turn_status,
+            reply_status,
+            final_reply_text,
+            raw_final_model,
+            raw_error_summary,
+            mark_attention,
+        ) = if interrupt_flag.load(Ordering::SeqCst) {
+            (
+                ChatTurnStatus::Interrupted,
+                ChatMessageStatus::Completed,
+                None,
+                None,
+                Some("Interrupted by owner".to_string()),
+                false,
+            )
+        } else if let Some(provider) = live_provider {
+            let mut current_handle = existing_handle;
+            let mut attempt = 0u8;
+            loop {
+                if interrupt_flag.load(Ordering::SeqCst) {
+                    break (
+                        ChatTurnStatus::Interrupted,
+                        ChatMessageStatus::Completed,
+                        None,
+                        None,
+                        Some("Interrupted by owner".to_string()),
+                        false,
+                    );
+                }
+                attempt += 1;
+                let (ev_tx, mut ev_rx) = mpsc::channel::<ChatTurnEvent>(64);
+                let partial_acc = Arc::new(StdMutex::new(String::new()));
+                let consumer_partial = Arc::clone(&partial_acc);
+                let consumer_engine = self.clone();
+                let consumer_backend = Arc::clone(backend);
+                let consumer_ai = ai_service.clone();
+                let consumer_org = org_id.clone();
+                let consumer_session = session.clone();
+                let consumer_turn_id = turn.id.clone();
+
+                let consumer_handle = tokio::spawn(async move {
+                    while let Some(raw_ev) = ev_rx.recv().await {
+                        let (mut safe_ev, mut needs_attn) =
+                            sanitize_chat_event(&consumer_ai, raw_ev);
+                        if let ChatTurnEvent::DeltaText { ref delta } = safe_ev {
+                            let mut buf =
+                                consumer_partial.lock().unwrap_or_else(|e| e.into_inner());
+                            buf.push_str(delta);
+                        }
+
+                        // Persist linked DecisionCard when provider requests owner approval.
+                        // Fail closed rather than emitting an unresolvable cardless approval event.
+                        if let ChatTurnEvent::ApprovalRequested {
+                            ref mut decision_card_id,
+                            action,
+                            ref summary,
+                            ref repository,
+                        } = safe_ev
+                            && decision_card_id.is_none()
+                        {
+                            let persisted_card = persist_chat_approval_card(
+                                consumer_backend.as_ref(),
+                                &consumer_org,
+                                &consumer_session,
+                                &consumer_turn_id,
+                                action,
+                                summary,
+                                repository.as_deref(),
+                            )
+                            .await;
+                            if let Some(cid) = persisted_card {
+                                *decision_card_id = Some(cid);
+                            } else {
+                                // Emit a non-terminal ApprovalResolved (declined) event instead of
+                                // a mid-turn TurnFailed so live streams preserve the single
+                                // terminal event invariant per turn.
+                                safe_ev = ChatTurnEvent::ApprovalResolved {
+                                    decision_card_id: None,
+                                    approved: false,
+                                    resolution: "declined".to_string(),
+                                    reason: Some(
+                                        "approval request blocked: missing required product or policy target context"
+                                            .to_string(),
+                                    ),
+                                };
+                                needs_attn = true;
+                            }
+                        }
+
+                        if let Ok(persisted) = consumer_backend
+                            .append_chat_event(&AppendChatEventInput {
+                                org_id: consumer_org.clone(),
+                                session_id: consumer_session.id.clone(),
+                                turn_id: Some(consumer_turn_id.clone()),
+                                event_type: safe_ev.kind().as_str().to_string(),
+                                payload_json: safe_ev.to_payload_json(),
+                                mark_needs_attention: needs_attn,
+                            })
+                            .await
+                        {
+                            let item = format_chat_event(persisted);
+                            consumer_engine.publish_session_event(&item);
+                            if needs_attn
+                                && let Ok(Some(s)) = consumer_backend
+                                    .get_chat_session(&consumer_org, &consumer_session.id)
+                                    .await
+                            {
+                                consumer_engine.publish_org_event(org_event_from_session(
+                                    &s,
+                                    safe_ev.kind().as_str(),
+                                    Some(consumer_turn_id.clone()),
+                                    Some(ChatTurnStatus::Running),
+                                ));
+                            }
+                        }
+                    }
+                });
+
+                let provider_req = ChatProviderTurnRequest {
+                    org_id: org_id.clone(),
+                    session_id: session_id.clone(),
+                    turn_id: turn.id.clone(),
+                    turn_seq: turn.turn_seq,
+                    agent_id: agent.id().clone(),
+                    agent_name: agent.name().to_string(),
+                    agent_role: agent.role().to_string(),
+                    model: agent_meta.as_ref().and_then(|m| m.model.clone()),
+                    profile: agent_meta.as_ref().and_then(|m| m.profile.clone()),
+                    prompt: prompt_text.clone(),
+                    workspace_context: grounded_context.clone(),
+                    history: history.clone(),
+                    effective_autonomy: effective.effective_mode,
+                    working_directory: effective_working_dir.clone(),
+                    repository: session.repository.clone(),
+                    base_ref: session.base_ref.clone(),
+                    existing_handle: current_handle.clone(),
+                    mcp_bridge: mcp_bridge.clone(),
+                    timeout: self.turn_timeout,
+                };
+
+                let run_res = provider.run_turn(provider_req, ev_tx).await;
+                let _ = consumer_handle.await;
+
+                match run_res {
+                    Err(ChatProviderError::HandleExpired { .. })
+                        if current_handle.is_some() && attempt == 1 =>
+                    {
+                        let _ = backend.delete_chat_runtime_handle(org_id, session_id).await;
+                        current_handle = None;
+                        continue;
+                    }
+                    Ok(output) => {
+                        if let Some(new_handle) = output.new_handle
+                            && new_handle.is_object()
+                        {
+                            let _ = backend
+                                .upsert_chat_runtime_handle(&AgentChatRuntimeHandleRecord {
+                                    org_id: org_id.clone(),
+                                    session_id: session_id.clone(),
+                                    runtime_kind,
+                                    handle_json: new_handle,
+                                    updated_at: Utc::now(),
+                                })
+                                .await;
+                        }
+                        let buffered = partial_acc
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let raw_final = output.final_text.unwrap_or(buffered);
+                        let (redacted_final, _) = ai_service.redact_text(&raw_final);
+                        let clean_final = truncate_utf8_bytes(
+                            redacted_final.replace('\0', "").trim(),
+                            dispatch_core::MAX_CHAT_MESSAGE_CONTENT_LEN,
+                        );
+                        if output.interrupted || interrupt_flag.load(Ordering::SeqCst) {
+                            break (
+                                ChatTurnStatus::Interrupted,
+                                ChatMessageStatus::Completed,
+                                (!clean_final.is_empty()).then_some(clean_final),
+                                output.model,
+                                Some("Interrupted by owner".to_string()),
+                                false,
+                            );
+                        }
+                        let final_body = if clean_final.is_empty() {
+                            "Turn completed.".to_string()
+                        } else {
+                            clean_final
+                        };
+                        break (
+                            ChatTurnStatus::Completed,
+                            ChatMessageStatus::Completed,
+                            Some(final_body),
+                            output.model,
+                            None,
+                            false,
+                        );
+                    }
+                    Err(ChatProviderError::Interrupted {
+                        partial_text,
+                        reason,
+                    }) => {
+                        let buffered = partial_acc
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let raw_partial = partial_text.unwrap_or(buffered);
+                        let (redacted_partial, _) = ai_service.redact_text(&raw_partial);
+                        let clean_partial = truncate_utf8_bytes(
+                            redacted_partial.replace('\0', "").trim(),
+                            dispatch_core::MAX_CHAT_MESSAGE_CONTENT_LEN,
+                        );
+                        let (redacted_reason, _) = ai_service.redact_text(&reason);
+                        let clean_reason =
+                            truncate_utf8_bytes(redacted_reason.replace('\0', "").trim(), 256);
+                        break (
+                            ChatTurnStatus::Interrupted,
+                            ChatMessageStatus::Completed,
+                            (!clean_partial.is_empty()).then_some(clean_partial),
+                            None,
+                            Some(if clean_reason.is_empty() {
+                                "Interrupted by owner".to_string()
+                            } else {
+                                clean_reason
+                            }),
+                            false,
+                        );
+                    }
+                    Err(ChatProviderError::Unconfigured) => {
+                        break (
+                            ChatTurnStatus::Unavailable,
+                            ChatMessageStatus::Unavailable,
+                            Some(
+                                "The configured runtime harness provider is not configured on this server."
+                                    .to_string(),
+                            ),
+                            None,
+                            Some("provider unconfigured".to_string()),
+                            false,
+                        );
+                    }
+                    Err(err) => {
+                        let (redacted_err, _) = ai_service.redact_text(&err.to_string());
+                        let safe_err =
+                            truncate_utf8_bytes(redacted_err.replace('\0', "").trim(), 512);
+                        break (
+                            ChatTurnStatus::Failed,
+                            ChatMessageStatus::Error,
+                            Some(format!("Turn failed: {safe_err}")),
+                            None,
+                            Some(safe_err),
+                            true,
+                        );
+                    }
+                }
+            }
+        } else {
+            // Fallback to WorkspaceAiService when no live HarnessProvider is configured.
+            let start_ev = ChatTurnEvent::TurnStarted {
+                runtime_kind,
+                model: persona.model.clone(),
+                resumed_session: false,
+            };
+            if let Ok(persisted) = backend
+                .append_chat_event(&AppendChatEventInput {
+                    org_id: org_id.clone(),
+                    session_id: session_id.clone(),
+                    turn_id: Some(turn.id.clone()),
+                    event_type: start_ev.kind().as_str().to_string(),
+                    payload_json: start_ev.to_payload_json(),
+                    mark_needs_attention: false,
+                })
+                .await
+            {
+                self.publish_session_event(&format_chat_event(persisted));
+            }
+
+            if interrupt_flag.load(Ordering::SeqCst) {
+                (
+                    ChatTurnStatus::Interrupted,
+                    ChatMessageStatus::Completed,
+                    None,
+                    None,
+                    Some("Interrupted by owner".to_string()),
+                    false,
+                )
+            } else {
+                let (ai_res, _) = ai_service
+                    .ask_agent(
+                        org_id.as_str().to_string(),
+                        persona,
+                        grounded_context,
+                        history,
+                        prompt_text,
+                    )
+                    .await;
+                if interrupt_flag.load(Ordering::SeqCst) {
+                    let partial = ai_res.ok().and_then(|resp| {
+                        let (r, _) = ai_service.redact_text(&resp.reply);
+                        let clean = truncate_utf8_bytes(
+                            r.replace('\0', "").trim(),
+                            dispatch_core::MAX_CHAT_MESSAGE_CONTENT_LEN,
+                        );
+                        (!clean.is_empty()).then_some(clean)
+                    });
+                    (
+                        ChatTurnStatus::Interrupted,
+                        ChatMessageStatus::Completed,
+                        partial,
+                        None,
+                        Some("Interrupted by owner".to_string()),
+                        false,
+                    )
+                } else {
+                    match ai_res {
+                        Ok(resp) => {
+                            let delta_ev = ChatTurnEvent::DeltaText {
+                                delta: resp.reply.clone(),
+                            };
+                            if let Ok(persisted) = backend
+                                .append_chat_event(&AppendChatEventInput {
+                                    org_id: org_id.clone(),
+                                    session_id: session_id.clone(),
+                                    turn_id: Some(turn.id.clone()),
+                                    event_type: delta_ev.kind().as_str().to_string(),
+                                    payload_json: delta_ev.to_payload_json(),
+                                    mark_needs_attention: false,
+                                })
+                                .await
+                            {
+                                self.publish_session_event(&format_chat_event(persisted));
+                            }
+                            (
+                                ChatTurnStatus::Completed,
+                                ChatMessageStatus::Completed,
+                                Some(resp.reply),
+                                resp.model,
+                                None,
+                                false,
+                            )
+                        }
+                        Err(WorkspaceAiHarnessError::Unconfigured) => (
+                            ChatTurnStatus::Unavailable,
+                            ChatMessageStatus::Unavailable,
+                            Some(
+                                "Interactive agent chat is not configured on this server."
+                                    .to_string(),
+                            ),
+                            None,
+                            Some("provider unconfigured".to_string()),
+                            false,
+                        ),
+                        Err(err) => {
+                            let (redacted_err, _) = ai_service.redact_text(&err.to_string());
+                            let safe_err =
+                                truncate_utf8_bytes(redacted_err.replace('\0', "").trim(), 512);
+                            (
+                                ChatTurnStatus::Failed,
+                                ChatMessageStatus::Error,
+                                Some(format!("Agent turn failed: {safe_err}")),
+                                None,
+                                Some(safe_err),
+                                true,
+                            )
+                        }
+                    }
+                }
+            }
+        };
+
+        let final_model = raw_final_model.and_then(|m| {
+            let (r, _) = ai_service.redact_text(&m);
+            let clean = truncate_utf8_bytes(r.replace('\0', "").trim(), MAX_CHAT_MODEL_NAME_BYTES);
+            (!clean.is_empty()).then_some(clean)
+        });
+        let error_summary = raw_error_summary.and_then(|e| {
+            let clean = truncate_utf8_bytes(e.replace('\0', "").trim(), 512);
+            (!clean.is_empty()).then_some(clean)
+        });
+
+        // Snapshot opt-in isolated Git worktree into a hidden per-turn checkpoint ref.
+        // Pass `parent_checkpoint_ref: None` so `GitChatWorktreeManager` commits on top of the
+        // session's active checkpoint HEAD (`refs/dispatch/checkpoints/<session_id>/HEAD`),
+        // preserving true Git parent lineage across rollbacks.
+        let mut created_checkpoint_ref: Option<String> = None;
+        if let Some(ref worktree_path) = effective_working_dir
+            && self.worktrees.is_configured()
+            && matches!(
+                final_turn_status,
+                ChatTurnStatus::Completed | ChatTurnStatus::Interrupted
+            )
+        {
+            match self
+                .worktrees
+                .create_checkpoint(
+                    PathBuf::from(worktree_path).as_path(),
+                    session_id,
+                    turn.turn_seq,
+                    None,
+                )
+                .await
+            {
+                Ok(snapshot) => {
+                    created_checkpoint_ref = Some(snapshot.checkpoint_ref.clone());
+                    let cp_ev = ChatTurnEvent::CheckpointCreated {
+                        checkpoint_ref: snapshot.checkpoint_ref,
+                        commit_sha: Some(snapshot.commit_sha),
+                        summary: snapshot.summary,
+                    };
+                    if let Ok(persisted) = backend
+                        .append_chat_event(&AppendChatEventInput {
+                            org_id: org_id.clone(),
+                            session_id: session_id.clone(),
+                            turn_id: Some(turn.id.clone()),
+                            event_type: cp_ev.kind().as_str().to_string(),
+                            payload_json: cp_ev.to_payload_json(),
+                            mark_needs_attention: false,
+                        })
+                        .await
+                    {
+                        self.publish_session_event(&format_chat_event(persisted));
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        session_id = %session_id,
+                        turn_id = %turn.id,
+                        error = %err,
+                        "failed to capture hidden git checkpoint for chat turn"
+                    );
+                }
+            }
+        }
+
+        // Persist terminal event into `agent_chat_events`.
+        let terminal_event = match final_turn_status {
+            ChatTurnStatus::Completed => ChatTurnEvent::TurnCompleted {
+                final_text: final_reply_text.clone().unwrap_or_default(),
+                model: final_model.clone(),
+            },
+            ChatTurnStatus::Interrupted => ChatTurnEvent::TurnInterrupted {
+                partial_text: final_reply_text.clone(),
+                reason: error_summary
+                    .clone()
+                    .unwrap_or_else(|| "Interrupted by owner".to_string()),
+            },
+            ChatTurnStatus::Failed | ChatTurnStatus::Unavailable => ChatTurnEvent::TurnFailed {
+                error: error_summary
+                    .clone()
+                    .unwrap_or_else(|| "Turn failed".to_string()),
+                retryable: final_turn_status == ChatTurnStatus::Failed,
+            },
+            ChatTurnStatus::Queued | ChatTurnStatus::Running => ChatTurnEvent::TurnFailed {
+                error: "unexpected non-terminal turn state".to_string(),
+                retryable: true,
+            },
+        };
+        if let Ok(persisted) = backend
+            .append_chat_event(&AppendChatEventInput {
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                turn_id: Some(turn.id.clone()),
+                event_type: terminal_event.kind().as_str().to_string(),
+                payload_json: terminal_event.to_payload_json(),
+                mark_needs_attention: mark_attention,
+            })
+            .await
+        {
+            self.publish_session_event(&format_chat_event(persisted));
+        }
+
+        // Persist agent message & finalize `agent_chat_turns` cleanly without wedging.
+        let agent_message = final_reply_text
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|content| {
+                generate_random_hex_id("cmsg_")
+                    .ok()
+                    .and_then(|raw| ChatMessageId::new(raw).ok())
+                    .map(|id| AppendChatMessageInput {
+                        id,
+                        org_id: org_id.clone(),
+                        session_id: session_id.clone(),
+                        role: ChatMessageRole::Agent,
+                        content,
+                        model: final_model.clone(),
+                        status: reply_status,
+                    })
+            });
+
+        self.finalize_turn_safely(
+            backend.as_ref(),
+            org_id,
+            session_id,
+            &turn.id,
+            CompleteChatTurnInput {
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                turn_id: turn.id.clone(),
+                status: final_turn_status,
+                agent_message,
+                checkpoint_ref: created_checkpoint_ref,
+                error_summary,
+                mark_needs_attention: mark_attention,
+            },
+            terminal_event.kind().as_str(),
+        )
+        .await;
+
+        // Explicitly revoke ephemeral scoped MCP chat token before `_active_turn_guard` drops.
+        if let Some(ref mut guard) = mcp_token_guard {
+            guard.revoke_now().await;
+        }
+    }
+}
+
+fn sanitize_chat_event(
+    ai_service: &WorkspaceAiService,
+    event: ChatTurnEvent,
+) -> (ChatTurnEvent, bool) {
+    let redact = |s: &str, max_bytes: usize| -> String {
+        let (r, _) = ai_service.redact_text(s);
+        truncate_utf8_bytes(&r.replace('\0', ""), max_bytes)
+    };
+    match event {
+        ChatTurnEvent::TurnStarted {
+            runtime_kind,
+            model,
+            resumed_session,
+        } => (
+            ChatTurnEvent::TurnStarted {
+                runtime_kind,
+                model: model.map(|m| redact(&m, 128)),
+                resumed_session,
+            },
+            false,
+        ),
+        ChatTurnEvent::DeltaText { delta } => (
+            ChatTurnEvent::DeltaText {
+                delta: redact(&delta, dispatch_core::MAX_CHAT_MESSAGE_CONTENT_LEN),
+            },
+            false,
+        ),
+        ChatTurnEvent::ToolCallStarted {
+            call_id,
+            tool_name,
+            summary,
+        } => (
+            ChatTurnEvent::ToolCallStarted {
+                call_id: redact(&call_id, 128),
+                tool_name: redact(&tool_name, 128),
+                summary: summary.map(|s| redact(&s, 512)),
+            },
+            false,
+        ),
+        ChatTurnEvent::ToolCallCompleted {
+            call_id,
+            tool_name,
+            succeeded,
+            summary,
+        } => (
+            ChatTurnEvent::ToolCallCompleted {
+                call_id: redact(&call_id, 128),
+                tool_name: redact(&tool_name, 128),
+                succeeded,
+                summary: summary.map(|s| redact(&s, 512)),
+            },
+            false,
+        ),
+        ChatTurnEvent::ApprovalRequested {
+            decision_card_id,
+            action,
+            summary,
+            repository,
+        } => (
+            ChatTurnEvent::ApprovalRequested {
+                decision_card_id,
+                action,
+                summary: redact(&summary, 512),
+                repository: repository.map(|r| redact(&r, 140)),
+            },
+            true,
+        ),
+        ChatTurnEvent::ApprovalResolved {
+            decision_card_id,
+            approved,
+            resolution,
+            reason,
+        } => (
+            ChatTurnEvent::ApprovalResolved {
+                decision_card_id,
+                approved,
+                resolution: redact(&resolution, 256),
+                reason: reason.map(|r| redact(&r, 512)),
+            },
+            false,
+        ),
+        ChatTurnEvent::CheckpointCreated {
+            checkpoint_ref,
+            commit_sha,
+            summary,
+        } => (
+            ChatTurnEvent::CheckpointCreated {
+                checkpoint_ref: redact(&checkpoint_ref, 256),
+                commit_sha: commit_sha.map(|s| redact(&s, 64)),
+                summary: summary.map(|s| redact(&s, 256)),
+            },
+            false,
+        ),
+        ChatTurnEvent::TurnCompleted { final_text, model } => (
+            ChatTurnEvent::TurnCompleted {
+                final_text: redact(&final_text, dispatch_core::MAX_CHAT_MESSAGE_CONTENT_LEN),
+                model: model.map(|m| redact(&m, 128)),
+            },
+            false,
+        ),
+        ChatTurnEvent::TurnInterrupted {
+            partial_text,
+            reason,
+        } => (
+            ChatTurnEvent::TurnInterrupted {
+                partial_text: partial_text
+                    .map(|p| redact(&p, dispatch_core::MAX_CHAT_MESSAGE_CONTENT_LEN)),
+                reason: redact(&reason, 256),
+            },
+            false,
+        ),
+        ChatTurnEvent::TurnFailed { error, retryable } => (
+            ChatTurnEvent::TurnFailed {
+                error: redact(&error, 512),
+                retryable,
+            },
+            true,
+        ),
+    }
+}
+
+async fn persist_chat_approval_card(
+    backend: &dyn OwnerBackend,
+    org_id: &OrgId,
+    session: &AgentChatSessionRecord,
+    turn_id: &ChatTurnId,
+    action: ActionType,
+    summary: &str,
+    repository: Option<&str>,
+) -> Option<DecisionCardId> {
+    // Require an explicit product scope; never attach workspace chats to an arbitrary product.
+    let product_id = session.product_id.clone()?;
+
+    // Never silently downgrade privileged actions (such as ModifyInfrastructure, DeployProduction,
+    // or DeployStaging) into ManageTickets: fail closed when required target context is absent.
+    if action.requires_exact_plan_approval() {
+        return None;
+    }
+
+    let repo_id = repository
+        .or(session.repository.as_deref())
+        .and_then(|r| RepoIdentifier::parse(r).ok());
+    if action.requires_repository() && repo_id.is_none() {
+        return None;
+    }
+
+    let target_environment = if action.requires_environment() {
+        let required_tier = match action {
+            ActionType::DeployStaging => EnvironmentTier::Staging,
+            ActionType::DeployProduction => EnvironmentTier::Production,
+            _ => return None,
+        };
+        let policy = backend
+            .get_product_policy(org_id, &product_id)
+            .await
+            .ok()??;
+        let matched = policy
+            .scope
+            .environments()
+            .iter()
+            .find(|env| env.tier() == required_tier && env.allows_action(action))
+            .cloned()?;
+        Some(matched)
+    } else {
+        None
+    };
+
+    let card_id = DecisionCardId::new(generate_random_hex_id("card_").ok()?).ok()?;
+    let clean_summary = if summary.trim().is_empty() {
+        "Agent requested approval to perform a guarded chat action.".to_string()
+    } else {
+        summary.trim().to_string()
+    };
+    let card = DecisionCard::new(
+        card_id.clone(),
+        org_id.clone(),
+        product_id,
+        format!("Chat Approval Request: {}", session.title),
+        DecisionCardKind::PlanActionApproval {
+            summary: clean_summary.clone(),
+            action,
+            target_environment,
+            repository: if action.requires_repository() {
+                repo_id
+            } else {
+                None
+            },
+        },
+    )
+    .ok()?
+    .with_context(
+        session.project_id.clone(),
+        session.ticket_id.clone(),
+        Some(session.agent_id.clone()),
+    )
+    .ok()?;
+
+    let inbox_metadata = json!({
+        "why_you": "The agent requested owner approval under chat autonomy guardrails before proceeding with a guarded action.",
+        "recommendation": "Review the requested action and approve or reject it in the Decision Inbox.",
+        "impact": clean_summary,
+        "after_your_answer": "Resolving this card records an ApprovalResolved event on the linked chat session stream.",
+        "options": ["Approve action", "Reject action"],
+        "option_outcomes": {
+            "Approve action": "approve",
+            "Reject action": "reject"
+        },
+        "chat_approval": {
+            "session_id": session.id.as_str(),
+            "turn_id": turn_id.as_str(),
+            "agent_id": session.agent_id.as_str(),
+            "action": action,
+        }
+    });
+
+    backend
+        .create_decision_card_with_metadata(&card, &inbox_metadata)
+        .await
+        .ok()?;
+    Some(card_id)
+}
+
+pub(crate) fn format_chat_turn(rec: AgentChatTurnRecord) -> AgentChatTurnItem {
+    AgentChatTurnItem {
+        id: rec.id,
+        session_id: rec.session_id,
+        turn_seq: rec.turn_seq,
+        mode: rec.mode,
+        status: rec.status,
+        owner_message_id: rec.owner_message_id,
+        agent_message_id: rec.agent_message_id,
+        checkpoint_ref: rec.checkpoint_ref,
+        error_summary: rec.error_summary,
+        created_at: rec.created_at,
+        started_at: rec.started_at,
+        completed_at: rec.completed_at,
+    }
+}
+
+pub(crate) fn format_chat_event(rec: AgentChatEventRecord) -> AgentChatEventItem {
+    AgentChatEventItem {
+        org_id: rec.org_id,
+        session_id: rec.session_id,
+        seq: rec.seq,
+        turn_id: rec.turn_id,
+        event_type: rec.event_type,
+        payload: rec.payload_json,
+        created_at: rec.created_at,
+    }
+}
+
+fn format_chat_message(rec: super::backend::AgentChatMessageRecord) -> AgentChatMessageItem {
+    AgentChatMessageItem {
+        id: rec.id,
+        session_id: rec.session_id,
+        seq: rec.seq,
+        role: rec.role,
+        content: rec.content,
+        model: rec.model,
+        status: rec.status,
+        created_at: rec.created_at,
+    }
+}
+
+pub(crate) fn org_event_from_session(
+    session: &AgentChatSessionRecord,
+    kind: &str,
+    turn_id: Option<ChatTurnId>,
+    turn_status: Option<ChatTurnStatus>,
+) -> OrgChatStreamEvent {
+    let unread_count = (session.latest_event_seq - session.last_read_seq).max(0) as u64;
+    OrgChatStreamEvent {
+        org_id: session.org_id.clone(),
+        session_id: session.id.clone(),
+        kind: kind.to_string(),
+        needs_attention: session.needs_attention,
+        last_read_seq: session.last_read_seq,
+        latest_event_seq: session.latest_event_seq,
+        unread_count,
+        snoozed_until: session.snoozed_until,
+        turn_id,
+        turn_status,
+        timestamp: Utc::now(),
+    }
+}
+
+fn map_provider_control_err(err: ChatProviderError) -> OwnerError {
+    match err {
+        ChatProviderError::UnsupportedCapability(_) => {
+            OwnerError::Conflict("runtime provider does not support this capability")
+        }
+        ChatProviderError::TurnNotRunning => {
+            OwnerError::Conflict("target chat turn is not actively running")
+        }
+        ChatProviderError::Unconfigured => {
+            OwnerError::Conflict("runtime provider is not configured")
+        }
+        _ => OwnerError::Conflict("failed to deliver control command to runtime provider"),
+    }
+}
+
+fn map_worktree_err(err: WorktreeError) -> OwnerError {
+    match err {
+        WorktreeError::Unconfigured => {
+            OwnerError::Conflict("isolated chat worktrees are not configured on this server")
+        }
+        WorktreeError::RepositoryUnavailable => {
+            OwnerError::Conflict("repository source is not available on this server")
+        }
+        WorktreeError::InvalidRef(_) => {
+            OwnerError::BadRequest("invalid Git worktree or checkpoint reference")
+        }
+        WorktreeError::GitCommandFailed(_) => {
+            OwnerError::Conflict("git checkpoint operation failed")
+        }
+    }
+}
+
+fn generate_random_hex_id(prefix: &str) -> Result<String, OwnerError> {
+    let mut bytes = [0u8; 8];
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|_| OwnerError::Internal)?;
+    let mut out = String::with_capacity(prefix.len() + 16);
+    out.push_str(prefix);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_string()
+}

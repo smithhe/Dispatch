@@ -27,7 +27,7 @@ all = { level = "warn", priority = -1 }
 dispatch-core = { path = "crates/dispatch-core" }
 anyhow = "1"
 async-trait = "0.1"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }

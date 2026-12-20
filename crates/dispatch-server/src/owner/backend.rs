@@ -5,13 +5,14 @@ use std::collections::{BTreeSet, HashMap};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
-    ActionType, Agent, AgentId, AgentStatus, BlockerState, ChatMessageId, ChatMessageRole,
-    ChatMessageStatus, ChatScopeKind, ChatSessionId, ChatSessionStatus, DecisionCard,
-    DecisionCardId, DecisionCardKind, DecisionError, DecisionResolution, ExecutionGuardrails,
-    ExecutionId, HostId, OrgId, Organization, PolicyScope, Product, ProductId, ProductPolicy,
-    ProductStatus, ProjectGuardrails, ProjectId, ProjectScope, RepoIdentifier, ReviewGate,
-    RuntimeKind, StopControl, TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId,
-    TicketKind, TicketStage, TicketWorkflow, WorkflowError,
+    ActionType, Agent, AgentId, AgentStatus, BlockerState, ChatAutonomyMode, ChatMessageId,
+    ChatMessageRole, ChatMessageStatus, ChatScopeKind, ChatSessionId, ChatSessionStatus,
+    ChatTurnId, ChatTurnMode, ChatTurnStatus, DecisionCard, DecisionCardId, DecisionCardKind,
+    DecisionError, DecisionResolution, ExecutionGuardrails, ExecutionId, HostId, OrgId,
+    Organization, PolicyScope, Product, ProductId, ProductPolicy, ProductStatus, ProjectGuardrails,
+    ProjectId, ProjectScope, RepoIdentifier, ReviewGate, RuntimeKind, StopControl,
+    TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId, TicketKind, TicketStage,
+    TicketWorkflow, WorkflowError,
 };
 use serde_json::{Value, json};
 
@@ -482,6 +483,13 @@ pub trait OwnerBackend: Send + Sync {
         org_id: &OrgId,
     ) -> Result<HashMap<AgentId, AgentMetadata>, OwnerError>;
 
+    async fn create_agent(
+        &self,
+        agent: &Agent,
+        model: Option<&str>,
+        profile: Option<&str>,
+    ) -> Result<(), OwnerError>;
+
     async fn mutate_agent_config(
         &self,
         org_id: &OrgId,
@@ -628,6 +636,104 @@ pub trait OwnerBackend: Send + Sync {
         &self,
         input: &AppendChatMessageInput,
     ) -> Result<(AgentChatSessionRecord, AgentChatMessageRecord), OwnerError>;
+
+    async fn enqueue_chat_turn(
+        &self,
+        input: &EnqueueChatTurnInput,
+    ) -> Result<
+        (
+            AgentChatSessionRecord,
+            AgentChatMessageRecord,
+            AgentChatTurnRecord,
+        ),
+        OwnerError,
+    >;
+
+    async fn list_chat_turns_for_session(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<Vec<AgentChatTurnRecord>, OwnerError>;
+
+    /// Lists all active (`running` or `queued`) chat turns across organizations for startup
+    /// restart recovery, ordered by `(org_id, session_id, turn_seq ASC)`.
+    async fn list_active_chat_turns(&self) -> Result<Vec<AgentChatTurnRecord>, OwnerError>;
+
+    async fn get_chat_turn(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+    ) -> Result<Option<AgentChatTurnRecord>, OwnerError>;
+
+    async fn claim_next_queued_chat_turn(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<ClaimNextChatTurnResult, OwnerError>;
+
+    async fn complete_chat_turn(
+        &self,
+        input: &CompleteChatTurnInput,
+    ) -> Result<
+        (
+            AgentChatSessionRecord,
+            AgentChatTurnRecord,
+            Option<AgentChatMessageRecord>,
+        ),
+        OwnerError,
+    >;
+
+    async fn cancel_queued_chat_turn(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+        reason: &str,
+    ) -> Result<Option<AgentChatTurnRecord>, OwnerError>;
+
+    async fn append_chat_event(
+        &self,
+        input: &AppendChatEventInput,
+    ) -> Result<AgentChatEventRecord, OwnerError>;
+
+    async fn list_chat_events_since(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        since_seq: i64,
+    ) -> Result<Vec<AgentChatEventRecord>, OwnerError>;
+
+    async fn get_chat_runtime_handle(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<Option<AgentChatRuntimeHandleRecord>, OwnerError>;
+
+    async fn upsert_chat_runtime_handle(
+        &self,
+        record: &AgentChatRuntimeHandleRecord,
+    ) -> Result<(), OwnerError>;
+
+    async fn delete_chat_runtime_handle(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<bool, OwnerError>;
+
+    async fn mark_chat_session_read(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        read_seq: Option<i64>,
+    ) -> Result<Option<AgentChatSessionRecord>, OwnerError>;
+
+    async fn set_chat_session_worktree_path(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        worktree_path: &str,
+    ) -> Result<(), OwnerError>;
 }
 
 /// Optional runtime metadata persisted alongside an agent row.
@@ -651,6 +757,8 @@ pub struct AgentConfigMutation {
     pub model: Option<Option<String>>,
     /// `None` leaves `profile` unchanged; `Some(None)` clears; `Some(Some(p))` sets.
     pub profile: Option<Option<String>>,
+    /// Optional updated hire-time chat autonomy ceiling.
+    pub chat_autonomy_mode: Option<ChatAutonomyMode>,
 }
 
 /// Decision card paired with its persisted structured inbox metadata and timestamps.
@@ -735,6 +843,14 @@ pub struct AgentChatSessionRecord {
     pub title: String,
     pub pinned: bool,
     pub status: ChatSessionStatus,
+    pub snoozed_until: Option<DateTime<Utc>>,
+    pub last_read_seq: i64,
+    pub latest_event_seq: i64,
+    pub needs_attention: bool,
+    pub repository: Option<String>,
+    pub base_ref: Option<String>,
+    pub worktree_path: Option<String>,
+    pub autonomy_override: Option<ChatAutonomyMode>,
     pub message_count: u64,
     pub last_message_preview: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -756,6 +872,46 @@ pub struct AgentChatMessageRecord {
     pub created_at: DateTime<Utc>,
 }
 
+/// Persisted durable chat turn row in `agent_chat_turns`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentChatTurnRecord {
+    pub id: ChatTurnId,
+    pub org_id: OrgId,
+    pub session_id: ChatSessionId,
+    pub turn_seq: i64,
+    pub mode: ChatTurnMode,
+    pub status: ChatTurnStatus,
+    pub owner_message_id: Option<ChatMessageId>,
+    pub agent_message_id: Option<ChatMessageId>,
+    pub checkpoint_ref: Option<String>,
+    pub error_summary: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// Persisted ordered chat stream event row in `agent_chat_events`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentChatEventRecord {
+    pub org_id: OrgId,
+    pub session_id: ChatSessionId,
+    pub seq: i64,
+    pub turn_id: Option<ChatTurnId>,
+    pub event_type: String,
+    pub payload_json: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Persisted upstream runtime session handle in `agent_chat_runtime_handles`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentChatRuntimeHandleRecord {
+    pub org_id: OrgId,
+    pub session_id: ChatSessionId,
+    pub runtime_kind: RuntimeKind,
+    pub handle_json: Value,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// Validated input for creating a new persistent interactive agent chat session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewChatSessionInput {
@@ -768,6 +924,9 @@ pub struct NewChatSessionInput {
     pub ticket_id: Option<TicketId>,
     pub title: String,
     pub pinned: bool,
+    pub repository: Option<String>,
+    pub base_ref: Option<String>,
+    pub autonomy_override: Option<ChatAutonomyMode>,
 }
 
 /// Atomic partial update for a persistent interactive agent chat session.
@@ -776,15 +935,31 @@ pub struct ChatSessionMutation {
     pub title: Option<String>,
     pub pinned: Option<bool>,
     pub status: Option<ChatSessionStatus>,
+    /// `None` leaves unchanged; `Some(None)` clears snooze; `Some(Some(ts))` sets snooze.
+    pub snoozed_until: Option<Option<DateTime<Utc>>>,
+    pub needs_attention: Option<bool>,
+    /// `None` leaves unchanged; `Some(None)` clears override; `Some(Some(mode))` steps down mode.
+    pub autonomy_override: Option<Option<ChatAutonomyMode>>,
 }
 
 impl ChatSessionMutation {
     /// Returns `true` when the mutation strictly archives (`status == Some(Archived)`) without
-    /// changing `title` or `pinned`, mirroring defensive pause semantics under an archived product.
+    /// changing any other field, mirroring defensive pause semantics under an archived product.
     pub fn is_defensive_archive_only(&self) -> bool {
-        self.status == Some(ChatSessionStatus::Archived)
-            && self.title.is_none()
-            && self.pinned.is_none()
+        let Self {
+            title,
+            pinned,
+            status,
+            snoozed_until,
+            needs_attention,
+            autonomy_override,
+        } = self;
+        *status == Some(ChatSessionStatus::Archived)
+            && title.is_none()
+            && pinned.is_none()
+            && snoozed_until.is_none()
+            && needs_attention.is_none()
+            && autonomy_override.is_none()
     }
 }
 
@@ -798,6 +973,53 @@ pub struct AppendChatMessageInput {
     pub content: String,
     pub model: Option<String>,
     pub status: ChatMessageStatus,
+}
+
+/// Validated input for durably enqueueing an interactive chat turn paired with an owner message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnqueueChatTurnInput {
+    pub turn_id: ChatTurnId,
+    pub owner_message_id: ChatMessageId,
+    pub org_id: OrgId,
+    pub session_id: ChatSessionId,
+    pub mode: ChatTurnMode,
+    pub initial_status: ChatTurnStatus,
+    pub content: String,
+}
+
+/// Result returned by [`OwnerBackend::claim_next_queued_chat_turn`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaimNextChatTurnResult {
+    /// The next queued turn claimed and transitioned to `running`, if any.
+    pub claimed: Option<AgentChatTurnRecord>,
+    /// Queued turns cleanly interrupted because the session, product, or agent became inactive.
+    pub interrupted: Vec<AgentChatTurnRecord>,
+    /// Human-readable reason recorded on `interrupted` turns.
+    pub interrupted_reason: Option<String>,
+}
+
+/// Validated input for finalizing a running chat turn and optionally persisting an agent reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompleteChatTurnInput {
+    pub org_id: OrgId,
+    pub session_id: ChatSessionId,
+    pub turn_id: ChatTurnId,
+    pub status: ChatTurnStatus,
+    pub agent_message: Option<AppendChatMessageInput>,
+    pub checkpoint_ref: Option<String>,
+    pub error_summary: Option<String>,
+    pub mark_needs_attention: bool,
+}
+
+/// Validated input for appending an ordered event to `agent_chat_events`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendChatEventInput {
+    pub org_id: OrgId,
+    pub session_id: ChatSessionId,
+    pub turn_id: Option<ChatTurnId>,
+    pub event_type: String,
+    pub payload_json: Value,
+    pub mark_needs_attention: bool,
 }
 
 /// Builds a concise single-line preview (up to 140 characters) for session list summaries.

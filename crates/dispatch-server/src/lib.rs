@@ -34,9 +34,10 @@ use utoipa::ToSchema;
 use crate::auth::{AuthPolicy, AuthService, CSRF_HEADER_NAME, system_clock};
 use crate::db::{PostgresSessionStore, PostgresWorkerTokenStore, Repositories};
 use crate::owner::{
-    InMemoryOwnerBackend, OwnerBackend, OwnerService, PostgresOwnerBackend, WorkspaceAiHarness,
-    WorkspaceAiService,
+    ChatRuntimeEngine, ChatWorktreeManager, InMemoryOwnerBackend, OwnerBackend, OwnerService,
+    PostgresOwnerBackend, WorkspaceAiHarness, WorkspaceAiService,
 };
+use crate::runtime::{HarnessProvider, HarnessProviderRegistry};
 use crate::storage::{ArtifactStore, Redactor};
 use crate::worker::{InMemoryWorkerBackend, PostgresWorkerBackend, WorkerBackend, WorkerService};
 use crate::writing::{AcpWritingHarness, WritingPipeline, WritingPipelineConfig};
@@ -50,6 +51,7 @@ pub struct AppState {
     pub owner: OwnerService,
     pub writing_pipeline: Option<Arc<WritingPipeline>>,
     pub ai_chat: WorkspaceAiService,
+    pub chat_runtime: ChatRuntimeEngine,
 }
 
 /// Builds an optional shared [`WritingPipeline`] from environment key/value pairs using fail-open
@@ -152,6 +154,7 @@ impl AppState {
         let owner = OwnerService::new(Arc::new(InMemoryOwnerBackend::new()), Arc::clone(&config));
         let ai_chat =
             WorkspaceAiService::from_env().with_extra_secrets(collect_ai_extra_secrets(&config));
+        let chat_runtime = ChatRuntimeEngine::from_env();
         Self {
             config,
             auth,
@@ -160,6 +163,7 @@ impl AppState {
             owner,
             writing_pipeline,
             ai_chat,
+            chat_runtime,
         }
     }
 
@@ -173,6 +177,7 @@ impl AppState {
         let owner = OwnerService::new(Arc::new(InMemoryOwnerBackend::new()), Arc::clone(&config));
         let ai_chat =
             WorkspaceAiService::from_env().with_extra_secrets(collect_ai_extra_secrets(&config));
+        let chat_runtime = ChatRuntimeEngine::from_env();
         Self {
             config,
             auth,
@@ -181,6 +186,7 @@ impl AppState {
             owner,
             writing_pipeline,
             ai_chat,
+            chat_runtime,
         }
     }
 
@@ -211,6 +217,7 @@ impl AppState {
         );
         let ai_chat =
             WorkspaceAiService::from_env().with_extra_secrets(collect_ai_extra_secrets(&config));
+        let chat_runtime = ChatRuntimeEngine::from_env();
         Self {
             config,
             auth,
@@ -219,6 +226,7 @@ impl AppState {
             owner,
             writing_pipeline,
             ai_chat,
+            chat_runtime,
         }
     }
 
@@ -288,6 +296,24 @@ impl AppState {
     /// Replaces the full [`WorkspaceAiService`] backing `POST /api/v1/ai/chat`.
     pub fn with_ai_service(mut self, service: WorkspaceAiService) -> Self {
         self.ai_chat = service.with_extra_secrets(collect_ai_extra_secrets(&self.config));
+        self
+    }
+
+    /// Registers or replaces a single [`HarnessProvider`] in the live chat runtime engine.
+    pub fn with_chat_provider(mut self, provider: Arc<dyn HarnessProvider>) -> Self {
+        self.chat_runtime = self.chat_runtime.with_provider(provider);
+        self
+    }
+
+    /// Replaces the full [`HarnessProviderRegistry`] in the live chat runtime engine.
+    pub fn with_chat_provider_registry(mut self, registry: HarnessProviderRegistry) -> Self {
+        self.chat_runtime = self.chat_runtime.with_provider_registry(registry);
+        self
+    }
+
+    /// Replaces the [`ChatWorktreeManager`] backing opt-in repo-bound chat checkpoints.
+    pub fn with_chat_worktree_manager(mut self, worktrees: Arc<dyn ChatWorktreeManager>) -> Self {
+        self.chat_runtime = self.chat_runtime.with_worktree_manager(worktrees);
         self
     }
 }
@@ -413,6 +439,7 @@ define_api_routes!(
         "/api/v1/agents",
         owner::handlers::list_agents_and_teams
     ),
+    (post, "/api/v1/agents", owner::handlers::create_agent),
     (
         patch,
         "/api/v1/agents/{agent_id}",
@@ -490,6 +517,66 @@ define_api_routes!(
         post,
         "/api/v1/chat/sessions/{session_id}/messages",
         owner::handlers::post_chat_message
+    ),
+    (
+        get,
+        "/api/v1/chat/providers",
+        owner::handlers::list_chat_providers
+    ),
+    (
+        get,
+        "/api/v1/chat/stream",
+        owner::handlers::stream_org_chat_events
+    ),
+    (
+        post,
+        "/api/v1/chat/sessions/{session_id}/turns",
+        owner::handlers::create_chat_turn
+    ),
+    (
+        get,
+        "/api/v1/chat/sessions/{session_id}/turns",
+        owner::handlers::list_chat_turns
+    ),
+    (
+        post,
+        "/api/v1/chat/sessions/{session_id}/turns/{turn_id}/interrupt",
+        owner::handlers::interrupt_chat_turn
+    ),
+    (
+        post,
+        "/api/v1/chat/sessions/{session_id}/turns/{turn_id}/steer",
+        owner::handlers::steer_chat_turn
+    ),
+    (
+        get,
+        "/api/v1/chat/sessions/{session_id}/turns/{turn_id}/diff",
+        owner::handlers::get_chat_turn_diff
+    ),
+    (
+        post,
+        "/api/v1/chat/sessions/{session_id}/checkpoints/{turn_id}/rollback",
+        owner::handlers::rollback_chat_checkpoint
+    ),
+    (
+        get,
+        "/api/v1/chat/sessions/{session_id}/events",
+        owner::handlers::list_chat_events
+    ),
+    (
+        get,
+        "/api/v1/chat/sessions/{session_id}/stream",
+        owner::handlers::stream_chat_session_events
+    ),
+    (
+        get,
+        "/api/v1/chat/sessions/{session_id}/ws",
+        owner::handlers::ws_chat_session_events
+    ),
+    (
+        post,
+        "/api/v1/chat/sessions/{session_id}/read",
+        owner::handlers::mark_chat_session_read
     ),
     (get, "/api/v1/worker/me", auth::handlers::worker_me),
     (

@@ -88,6 +88,10 @@ impl OwnerService {
         &self.backend
     }
 
+    pub fn public_url(&self) -> &str {
+        &self.config.public_url
+    }
+
     /// Resolves the target organization for an owner request.
     ///
     /// When `requested` is `Some`, validates its format and verifies the organization exists
@@ -275,6 +279,7 @@ impl OwnerService {
                 role: agent.role().to_string(),
                 runtime: agent.runtime(),
                 status: agent.status().into(),
+                chat_autonomy_mode: agent.chat_autonomy_mode(),
                 presence,
                 active_ticket_id: active_run.map(|r| r.record.ticket_id().clone()),
             });

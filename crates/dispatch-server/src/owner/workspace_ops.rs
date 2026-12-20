@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::Utc;
 use dispatch_core::{
-    ActionType, AgentId, AgentStatus, ChatMessageId, ChatMessageRole, ChatMessageStatus,
-    ChatScopeKind, ChatSessionId, DecisionCard, DecisionCardId, DecisionCardKind,
-    DecisionResolution, MAX_PRODUCT_DESCRIPTION_LEN, MAX_PRODUCT_NAME_LEN, OperatorId, OrgId,
-    PolicyScope, Product, ProductId, ProductPolicy, ProductStatus, ProjectId, ProjectScope,
-    ProjectUsage, RepoIdentifier, RuntimeKind, StopControl, StopScope, TeamId, TicketId,
-    TicketStage, default_chat_session_title, slugify_product_name, validate_chat_message_content,
+    ActionType, Agent, AgentId, AgentStatus, ChatAutonomyMode, ChatMessageId, ChatMessageRole,
+    ChatMessageStatus, ChatScopeKind, ChatSessionId, DecisionCard, DecisionCardId,
+    DecisionCardKind, DecisionResolution, MAX_PRODUCT_DESCRIPTION_LEN, MAX_PRODUCT_NAME_LEN,
+    OperatorId, OrgId, PolicyScope, Product, ProductId, ProductPolicy, ProductStatus, ProjectId,
+    ProjectScope, ProjectUsage, RepoIdentifier, RuntimeKind, StopControl, StopScope, TeamId,
+    TicketId, TicketStage, compute_effective_chat_autonomy, default_chat_session_title,
+    slugify_product_name, validate_chat_base_ref, validate_chat_message_content,
     validate_chat_scope_binding, validate_chat_session_title, validate_product_slug,
 };
 use serde_json::{Value, json};
@@ -40,10 +41,10 @@ use super::service::{
 use super::types::{
     ActiveExecutionSummary, AgentChatMessageItem, AgentChatSessionDetailResponse,
     AgentChatSessionSummary, AgentPresenceState, AgentWorkerTokenMetadata, AgentsTeamsResponse,
-    AiChatRole, ChatSessionListQuery, ChatSessionListResponse, CreateChatSessionRequest,
-    CreateProductRequest, CreateProjectRequest, CreateRosterRequest, CreateRosterRequestResponse,
-    CreateRoutineRequest, GuardrailDefaultsSummary, InboxCardItem, InboxCardStatus,
-    InboxEvidenceItem, InboxFollowUpQuestion, InboxListQuery, InboxListResponse,
+    AiChatRole, ChatSessionListQuery, ChatSessionListResponse, CreateAgentRequest,
+    CreateChatSessionRequest, CreateProductRequest, CreateProjectRequest, CreateRosterRequest,
+    CreateRosterRequestResponse, CreateRoutineRequest, GuardrailDefaultsSummary, InboxCardItem,
+    InboxCardStatus, InboxEvidenceItem, InboxFollowUpQuestion, InboxListQuery, InboxListResponse,
     InboxResolutionAction, InboxResolutionSummary, InboxStatusFilter, LinearStageMappingEntry,
     OidcSettingsSummary, OwnerAgentDetail, OwnerAgentStatus, OwnerDecisionCardKind,
     OwnerProductDetail, OwnerProjectDetail, OwnerRoutineItem, OwnerSettingsResponse, OwnerTeamItem,
@@ -420,6 +421,7 @@ impl OwnerService {
                     .cloned()
                     .unwrap_or_default(),
                 status: agent.status().into(),
+                chat_autonomy_mode: agent.chat_autonomy_mode(),
                 presence,
                 model: meta.and_then(|m| m.model.clone()),
                 profile: meta.and_then(|m| m.profile.clone()),
@@ -447,6 +449,116 @@ impl OwnerService {
             teams,
             agents,
         })
+    }
+
+    /// `POST /api/v1/agents`
+    pub async fn create_agent(
+        &self,
+        auth: &AuthService,
+        req: CreateAgentRequest,
+    ) -> Result<OwnerAgentDetail, OwnerError> {
+        let org_id = self.resolve_required_org(req.org_id.as_ref()).await?;
+
+        let name = validate_non_empty_bounded(
+            &req.name,
+            MAX_SHORT_LABEL_LEN,
+            "name must not be empty",
+            "name exceeds maximum length",
+        )?;
+        if name.bytes().any(|b| b.is_ascii_control()) {
+            return Err(OwnerError::BadRequest(
+                "name must not contain control characters",
+            ));
+        }
+
+        let role = validate_non_empty_bounded(
+            &req.role,
+            MAX_SHORT_LABEL_LEN,
+            "role must not be empty",
+            "role exceeds maximum length",
+        )?;
+        if role.bytes().any(|b| b.is_ascii_control()) {
+            return Err(OwnerError::BadRequest(
+                "role must not contain control characters",
+            ));
+        }
+
+        let model = match req.model {
+            Some(raw) => {
+                let trimmed = validate_non_empty_bounded(
+                    &raw,
+                    MAX_SHORT_LABEL_LEN,
+                    "model must not be empty",
+                    "model exceeds maximum length",
+                )?;
+                if trimmed.bytes().any(|b| b.is_ascii_control()) {
+                    return Err(OwnerError::BadRequest(
+                        "model must not contain control characters",
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let profile = match req.profile {
+            Some(raw) => {
+                let trimmed = validate_non_empty_bounded(
+                    &raw,
+                    MAX_SHORT_LABEL_LEN,
+                    "profile must not be empty",
+                    "profile exceeds maximum length",
+                )?;
+                if trimmed.bytes().any(|b| b.is_ascii_control()) {
+                    return Err(OwnerError::BadRequest(
+                        "profile must not contain control characters",
+                    ));
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
+
+        let agent_id =
+            AgentId::new(generate_random_hex_id("agent_")?).map_err(|_| OwnerError::Internal)?;
+        let mut agent = match req.host_id {
+            Some(host_id) => Agent::new_with_host(
+                agent_id.clone(),
+                org_id.clone(),
+                req.team_id,
+                name,
+                role,
+                req.runtime_kind,
+                host_id,
+            ),
+            None => Agent::new(
+                agent_id.clone(),
+                org_id.clone(),
+                req.team_id,
+                name,
+                role,
+                req.runtime_kind,
+            ),
+        }
+        .map_err(|_| OwnerError::BadRequest("invalid agent attributes"))?
+        .with_chat_autonomy_mode(req.chat_autonomy_mode);
+
+        if let Some(manager_id) = req.reports_to {
+            agent = agent
+                .with_manager(manager_id)
+                .map_err(|_| OwnerError::BadRequest("invalid reports_to manager"))?;
+        }
+
+        self.backend
+            .create_agent(&agent, model.as_deref(), profile.as_deref())
+            .await?;
+
+        let full = self
+            .list_agents_and_teams(auth, Some(org_id.as_str()))
+            .await?;
+        full.agents
+            .into_iter()
+            .find(|a| a.id == agent_id)
+            .ok_or(OwnerError::Internal)
     }
 
     /// `PATCH /api/v1/agents/{agent_id}`
@@ -563,6 +675,7 @@ impl OwnerService {
             status: req.availability.map(Into::into),
             model: model_update,
             profile: profile_update,
+            chat_autonomy_mode: req.chat_autonomy_mode,
         };
 
         let updated = self
@@ -880,6 +993,7 @@ impl OwnerService {
                 "proposed_role": proposed_role,
                 "target_team_id": target_team.as_ref().map(|t| t.id().as_str()),
                 "proposed_runtime": req.proposed_runtime,
+                "proposed_chat_autonomy_mode": req.proposed_chat_autonomy_mode,
             }
         });
 
@@ -2404,6 +2518,40 @@ impl OwnerService {
             ),
             None => None,
         };
+        let validated_repo = match req.repository.as_deref() {
+            Some(raw) => {
+                if req.product_id.is_none() {
+                    return Err(OwnerError::BadRequest(
+                        "repository binding requires a product-scoped, project-scoped, or ticket-scoped chat session",
+                    ));
+                }
+                Some(
+                    RepoIdentifier::parse(raw.trim())
+                        .map_err(|_| {
+                            OwnerError::BadRequest(
+                                "repository must use canonical `<owner>/<repo>` format",
+                            )
+                        })?
+                        .as_str()
+                        .to_string(),
+                )
+            }
+            None => None,
+        };
+        let validated_base_ref = match req.base_ref.as_deref() {
+            Some(raw) => {
+                if validated_repo.is_none() {
+                    return Err(OwnerError::BadRequest(
+                        "base_ref requires repository to be specified",
+                    ));
+                }
+                Some(
+                    validate_chat_base_ref(raw)
+                        .map_err(|_| OwnerError::BadRequest("invalid chat base_ref"))?,
+                )
+            }
+            None => None,
+        };
 
         let Some((org_id, _)) = self
             .resolve_org(req.org_id.as_ref().map(OrgId::as_str))
@@ -2467,6 +2615,9 @@ impl OwnerService {
             ticket_id: req.ticket_id,
             title,
             pinned: req.pinned.unwrap_or(false),
+            repository: validated_repo,
+            base_ref: validated_base_ref,
+            autonomy_override: req.autonomy_override,
         };
         let created = self.backend.create_chat_session(&input).await?;
         let enrichment = self.load_chat_enrichment(&org_id).await?;
@@ -2509,9 +2660,36 @@ impl OwnerService {
         session_id: &ChatSessionId,
         req: UpdateChatSessionRequest,
     ) -> Result<AgentChatSessionSummary, OwnerError> {
-        if req.title.is_none() && req.pinned.is_none() && req.status.is_none() {
+        if req.clear_snoozed_until && req.snoozed_until.is_some() {
             return Err(OwnerError::BadRequest(
-                "at least one field (title, pinned, or status) must be provided",
+                "cannot set both snoozed_until and clear_snoozed_until",
+            ));
+        }
+        if req.clear_autonomy_override && req.autonomy_override.is_some() {
+            return Err(OwnerError::BadRequest(
+                "cannot set both autonomy_override and clear_autonomy_override",
+            ));
+        }
+        let snoozed_update = if req.clear_snoozed_until {
+            Some(None)
+        } else {
+            req.snoozed_until.map(Some)
+        };
+        let autonomy_update = if req.clear_autonomy_override {
+            Some(None)
+        } else {
+            req.autonomy_override.map(Some)
+        };
+
+        if req.title.is_none()
+            && req.pinned.is_none()
+            && req.status.is_none()
+            && snoozed_update.is_none()
+            && req.needs_attention.is_none()
+            && autonomy_update.is_none()
+        {
+            return Err(OwnerError::BadRequest(
+                "at least one updatable session field must be provided",
             ));
         }
 
@@ -2531,6 +2709,9 @@ impl OwnerService {
             title: validated_title,
             pinned: req.pinned,
             status: req.status,
+            snoozed_until: snoozed_update,
+            needs_attention: req.needs_attention,
+            autonomy_override: autonomy_update,
         };
         let Some(updated) = self
             .backend
@@ -2548,6 +2729,7 @@ impl OwnerService {
     pub async fn post_chat_message(
         &self,
         ai_service: &WorkspaceAiService,
+        chat_runtime: &super::chat_engine::ChatRuntimeEngine,
         requested_org_id: Option<&str>,
         session_id: &ChatSessionId,
         req: PostChatMessageRequest,
@@ -2566,14 +2748,30 @@ impl OwnerService {
             return Err(OwnerError::NotFound("chat session not found"));
         };
 
-        // Serialize turns per `(org_id, session_id)` so overlapping concurrent `POST /messages`
-        // requests cannot interleave owner/agent messages in the transcript. The guard is moved
-        // into the spawned turn-completion task so it stays held until the paired agent reply is
-        // durably persisted (even if the HTTP caller disconnects mid-inference).
+        // Serialize turns per `(org_id, session_id)` across BOTH legacy `POST /messages` and
+        // `ChatRuntimeEngine` (`POST /turns`) so overlapping turns never interleave.
+        let runtime_slot_guard = chat_runtime
+            .try_acquire_legacy_session_slot(&org_id, session_id)
+            .ok_or(OwnerError::Conflict(
+                "a live chat turn is already in progress for this session",
+            ))?;
         let turn_guard =
             ChatTurnGuard::try_acquire(&self.in_flight_chat_turns, &org_id, session_id).ok_or(
                 OwnerError::Conflict("a chat turn is already in progress for this session"),
             )?;
+
+        // Also reject if any durable `queued` or `running` turn exists on this session.
+        if self
+            .backend
+            .list_chat_turns_for_session(&org_id, session_id)
+            .await?
+            .iter()
+            .any(|t| t.status.is_active())
+        {
+            return Err(OwnerError::Conflict(
+                "a durable chat turn is currently queued or running for this session",
+            ));
+        }
 
         // Redact secrets BEFORE durable persistence so raw credentials never enter
         // `agent_chat_messages.content`, `owner_message`, `GET` transcripts, or previews.
@@ -2597,7 +2795,9 @@ impl OwnerService {
         let task_org_id = org_id.clone();
         let task_org_name = org_name.clone();
         let task_session_id = session_id.clone();
+        let task_runtime = chat_runtime.clone();
         let completion_handle = tokio::spawn(async move {
+            let _runtime_slot_guard = runtime_slot_guard;
             let _turn_guard = turn_guard;
 
             let (session_after_owner, owner_msg_rec) = task_backend
@@ -2775,6 +2975,7 @@ impl OwnerService {
                     return Err(err);
                 }
             };
+            task_runtime.publish_session_lifecycle_event(&final_session, "message_completed");
             Ok::<_, OwnerError>((
                 owner_msg_rec,
                 final_session,
@@ -2796,6 +2997,15 @@ impl OwnerService {
         })
     }
 
+    pub(super) async fn format_chat_session(
+        &self,
+        org_id: &OrgId,
+        rec: &AgentChatSessionRecord,
+    ) -> Result<AgentChatSessionSummary, OwnerError> {
+        let enrichment = self.load_chat_enrichment(org_id).await?;
+        Ok(enrichment.format_session(rec))
+    }
+
     async fn load_chat_enrichment(
         &self,
         org_id: &OrgId,
@@ -2803,6 +3013,8 @@ impl OwnerService {
         let agents = self.backend.list_agents_for_org(org_id).await?;
         let agent_metadata = self.backend.list_agent_metadata_for_org(org_id).await?;
         let products = self.backend.list_products_for_org(org_id).await?;
+        let policies = self.backend.list_product_policies_for_org(org_id).await?;
+        let auto_merge = self.backend.list_product_auto_merge_repos(org_id).await?;
 
         let agent_by_id: HashMap<AgentId, dispatch_core::Agent> =
             agents.into_iter().map(|a| (a.id().clone(), a)).collect();
@@ -2810,15 +3022,21 @@ impl OwnerService {
             .into_iter()
             .map(|p| (p.product.id().clone(), p.product.name().to_string()))
             .collect();
+        let policy_by_product: HashMap<ProductId, ProductPolicy> = policies
+            .into_iter()
+            .map(|p| (p.product_id.clone(), p))
+            .collect();
 
         Ok(ChatEnrichmentContext {
             agent_by_id,
             agent_metadata,
             product_name_by_id,
+            policy_by_product,
+            auto_merge_by_product: auto_merge,
         })
     }
 
-    async fn build_agent_chat_grounding(
+    pub(super) async fn build_agent_chat_grounding(
         backend: &dyn OwnerBackend,
         ai_service: &WorkspaceAiService,
         org_id: &OrgId,
@@ -3255,6 +3473,8 @@ struct ChatEnrichmentContext {
     agent_by_id: HashMap<AgentId, dispatch_core::Agent>,
     agent_metadata: HashMap<AgentId, super::backend::AgentMetadata>,
     product_name_by_id: HashMap<ProductId, String>,
+    policy_by_product: HashMap<ProductId, ProductPolicy>,
+    auto_merge_by_product: HashMap<ProductId, Vec<String>>,
 }
 
 impl ChatEnrichmentContext {
@@ -3270,6 +3490,30 @@ impl ChatEnrichmentContext {
         let agent_status = agent
             .map(|a| OwnerAgentStatus::from(a.status()))
             .unwrap_or(OwnerAgentStatus::Disabled);
+        let agent_chat_autonomy_mode = agent
+            .map(|a| a.chat_autonomy_mode())
+            .unwrap_or(ChatAutonomyMode::PlanReadOnly);
+        let policy = rec
+            .product_id
+            .as_ref()
+            .and_then(|pid| self.policy_by_product.get(pid));
+        let auto_merge = rec
+            .product_id
+            .as_ref()
+            .and_then(|pid| self.auto_merge_by_product.get(pid))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let parsed_repo = rec
+            .repository
+            .as_deref()
+            .and_then(|r| RepoIdentifier::parse(r).ok());
+        let effective = compute_effective_chat_autonomy(
+            agent_chat_autonomy_mode,
+            rec.autonomy_override,
+            policy,
+            auto_merge,
+            parsed_repo.as_ref(),
+        );
         let agent_model = self
             .agent_metadata
             .get(&rec.agent_id)
@@ -3279,6 +3523,12 @@ impl ChatEnrichmentContext {
             .as_ref()
             .and_then(|pid| self.product_name_by_id.get(pid).cloned());
 
+        // Elide any stale override that now exceeds the agent's lowered hire-time ceiling.
+        let visible_override = rec
+            .autonomy_override
+            .filter(|ov| agent_chat_autonomy_mode.allows_step_down_to(*ov));
+        let unread_count = (rec.latest_event_seq - rec.last_read_seq).max(0) as u64;
+
         AgentChatSessionSummary {
             id: rec.id.clone(),
             org_id: rec.org_id.clone(),
@@ -3287,6 +3537,9 @@ impl ChatEnrichmentContext {
             agent_role,
             agent_runtime_kind,
             agent_status,
+            agent_chat_autonomy_mode,
+            autonomy_override: visible_override,
+            effective_autonomy_mode: effective.effective_mode,
             agent_model,
             scope_kind: rec.scope_kind,
             product_id: rec.product_id.clone(),
@@ -3296,6 +3549,14 @@ impl ChatEnrichmentContext {
             title: rec.title.clone(),
             pinned: rec.pinned,
             status: rec.status,
+            snoozed_until: rec.snoozed_until,
+            last_read_seq: rec.last_read_seq,
+            latest_event_seq: rec.latest_event_seq,
+            unread_count,
+            needs_attention: rec.needs_attention,
+            repository: rec.repository.clone(),
+            base_ref: rec.base_ref.clone(),
+            worktree_active: rec.worktree_path.is_some(),
             message_count: rec.message_count,
             last_message_preview: rec.last_message_preview.clone(),
             created_at: rec.created_at,
