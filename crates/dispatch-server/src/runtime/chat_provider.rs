@@ -758,8 +758,16 @@ fn extract_command_value(val: &Value) -> Option<String> {
         return (!parts.is_empty()).then(|| parts.join(" ; "));
     }
     if let Some(obj) = val.as_object() {
-        if let Some(inner) = obj.get("command").or_else(|| obj.get("cmd")) {
-            return extract_command_value(inner);
+        let mut obj_cmds = Vec::new();
+        for key in ["command", "cmd"] {
+            if let Some(extracted) = obj.get(key).and_then(extract_command_value)
+                && !obj_cmds.contains(&extracted)
+            {
+                obj_cmds.push(extracted);
+            }
+        }
+        if !obj_cmds.is_empty() {
+            return Some(obj_cmds.join(" ; "));
         }
         let serialized = val.to_string();
         if serialized != "{}" {
@@ -1024,8 +1032,10 @@ fn inspect_kind_value(
     match kind_val {
         Value::Object(kind_map) => {
             let kind_move_ctx = map_indicates_move(kind_map, move_ctx);
-            let mut had_error = map_has_array_type_or_action(kind_map)
-                || push_optional_cwd_field(kind_map, out, cwds, kind_move_ctx).is_err();
+            let mut had_error = map_has_array_type_or_action(kind_map);
+            if push_optional_cwd_field(kind_map, out, cwds, kind_move_ctx).is_err() {
+                had_error = true;
+            }
             let (mut found_kind, kind_err) =
                 push_string_path_fields(kind_map, kind_move_ctx, out, cwds);
             had_error |= kind_err;
@@ -1094,44 +1104,28 @@ fn extract_direct_change_fields(
         )
         .collect();
     for field in &fields {
-        if let Some(s) = map
-            .get(*field)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            parts.push(s.to_string());
-        }
+        collect_non_empty_strings(map.get(*field), &mut parts);
     }
     // Codex v2 `FileUpdateChange` nests `move_path` inside `kind` (e.g.
     // `{ "path": "src/lib.rs", "kind": { "type": "update", "move_path": "..." } }`).
-    if let Some(kind_map) = map.get("kind").and_then(Value::as_object) {
-        let kind_move_ctx = map_indicates_move(kind_map, move_ctx);
-        for field in DIRECT_CHANGE_PATH_FIELDS.iter().copied().chain(
-            kind_move_ctx
-                .then_some(MOVE_OPERATION_PATH_FIELDS)
-                .into_iter()
-                .flatten()
-                .copied(),
-        ) {
-            if let Some(s) = kind_map
-                .get(field)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                parts.push(s.to_string());
+    let mut kind_objs = Vec::new();
+    collect_object_values(map.get("kind"), &mut kind_objs);
+    for kind_obj in kind_objs {
+        if let Some(kind_map) = kind_obj.as_object() {
+            let kind_move_ctx = map_indicates_move(kind_map, move_ctx);
+            for field in DIRECT_CHANGE_PATH_FIELDS.iter().copied().chain(
+                kind_move_ctx
+                    .then_some(MOVE_OPERATION_PATH_FIELDS)
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            ) {
+                collect_non_empty_strings(kind_map.get(field), &mut parts);
             }
         }
     }
-    if include_summary
-        && let Some(s) = map
-            .get("summary")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        parts.push(s.to_string());
+    if include_summary {
+        collect_non_empty_strings(map.get("summary"), &mut parts);
     }
     parts
 }
@@ -1496,8 +1490,10 @@ fn collect_target_paths_from_changes(
                 return Ok(());
             }
             let move_ctx = map_indicates_move(map, include_move_fields);
-            let mut had_error = map_has_array_type_or_action(map)
-                || push_optional_cwd_field(map, out, cwds, move_ctx).is_err();
+            let mut had_error = map_has_array_type_or_action(map);
+            if push_optional_cwd_field(map, out, cwds, move_ctx).is_err() {
+                had_error = true;
+            }
             let saw_schema_key = map.keys().any(|k| is_change_schema_key(k, move_ctx));
             let (found_direct, direct_err) = push_string_path_fields(map, move_ctx, out, cwds);
             let mut found_known = found_direct;
@@ -1623,9 +1619,10 @@ fn collect_codex_target_paths_and_cwds(
         }
     }
     if let Some(map) = params.as_object() {
-        if map_has_array_type_or_action(map)
-            || push_optional_cwd_field(map, paths, cwds, top_move_ctx).is_err()
-        {
+        if map_has_array_type_or_action(map) {
+            had_error = true;
+        }
+        if push_optional_cwd_field(map, paths, cwds, top_move_ctx).is_err() {
             had_error = true;
         }
         let (_, direct_err) = push_string_path_fields(map, top_move_ctx, paths, cwds);
@@ -1727,7 +1724,10 @@ fn collect_acp_target_paths_and_cwds(
     containers.push(params);
     containers.extend(tool_calls.iter().copied());
     containers.extend(normalized_raw_inputs.iter());
-    let mut inherited_move = is_move_op;
+    let mut inherited_move = is_move_op
+        || tool_calls
+            .iter()
+            .any(|tc| tc.as_object().is_some_and(|m| map_indicates_move(m, false)));
     for container in containers {
         if let Some(map) = container.as_object() {
             if map_has_array_type_or_action(map) {
@@ -3034,12 +3034,19 @@ fn classify_acp_permission_request(
             }
         }
     }
-    // If multiple `kind` strings exist (e.g. collided `"kind": "execute"` + `" kind ": "read"`),
-    // prefer any non-auto-approvable kind so `AutoEdit` never auto-approves an `execute`/`terminal`
-    // request masked by a colliding benign kind.
+    // Rank multiple collided `kind` strings in 3 tiers so `AutoEdit` and classification always
+    // observe the most privileged operation:
+    //   1. Non-auto-approvable kinds (`execute`, `terminal`, unknown)
+    //   2. Mutating local-file kinds (`write`, `edit`, `delete`, `move`, `patch`)
+    //   3. Remaining kinds (`read`, `search`)
     let tool_kind = kind_strings
         .iter()
         .find(|k| !should_auto_approve_in_auto_edit(k, ActionType::PushCode, true))
+        .or_else(|| {
+            kind_strings
+                .iter()
+                .find(|k| !matches!(k.trim().to_ascii_lowercase().as_str(), "read" | "search"))
+        })
         .or_else(|| kind_strings.first())
         .cloned()
         .unwrap_or_default();
@@ -3130,6 +3137,9 @@ fn classify_acp_permission_request(
     let action = classify_approval_action(&tool_kind, &classify_text);
 
     let mut summary_parts: Vec<String> = vec![base_summary.clone()];
+    if kind_strings.len() > 1 {
+        summary_parts.push(format!("kinds: {}", kind_strings.join(", ")));
+    }
     for t in &titles {
         if !summary_parts.contains(t) {
             summary_parts.push(t.clone());
@@ -12256,6 +12266,122 @@ done
             &[],
         );
         assert!(kind_nested_files_sum.contains("/etc/passwd"));
+
+        // 11f. Round 13 hardening: no short-circuiting `|| push_optional_cwd_field`, 3-tier
+        //      `tool_kind` ranking + `kinds:` summary + `inherited_move` seeding, collided nested
+        //      `summary` in `extract_direct_change_fields`, and dual `command`/`cmd` in objects.
+        let array_type_with_infra_cwd = json!({
+            "changes": {
+                "path": "src/ok.rs",
+                "type": "update",
+                " type ": null,
+                "cwd": "/workspace/infra/terraform"
+            }
+        });
+        assert!(!codex_file_change_paths_confined(
+            &array_type_with_infra_cwd,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (arr_type_act, arr_type_sum) = classify_codex_approval_request(
+            "item/fileChange/requestApproval",
+            &array_type_with_infra_cwd,
+            &[],
+        );
+        assert_eq!(arr_type_act, ActionType::ModifyInfrastructure);
+        assert!(arr_type_sum.contains("/workspace/infra/terraform"));
+
+        let (read_write_kind, read_write_act, read_write_sum) = classify_acp_permission_request(
+            &json!({
+                "toolCall": {
+                    "title": "Touch file",
+                    "kind": "write",
+                    " kind ": "read",
+                    "locations": [{ "path": "src/ok.rs" }]
+                }
+            }),
+            &[],
+        );
+        // `" kind "` sorts before `"kind"` in serde_json::Map (BTreeMap), so `kind_strings` is
+        // `["read", "write"]` — proving tier-2 mutating kind (`"write"`) wins over `"read"`.
+        assert_eq!(read_write_kind, "write");
+        assert_eq!(read_write_act, ActionType::PushCode);
+        assert!(
+            read_write_sum.contains("kinds: read, write"),
+            "collided ACP kinds must be surfaced in summary: got {read_write_sum}"
+        );
+
+        let (rw_rev_kind, rw_rev_act, rw_rev_sum) = classify_acp_permission_request(
+            &json!({
+                "toolCall": {
+                    "title": "Touch file",
+                    "kind": "read",
+                    " kind ": "write",
+                    "locations": [{ "path": "src/ok.rs" }]
+                }
+            }),
+            &[],
+        );
+        assert_eq!(rw_rev_kind, "write");
+        assert_eq!(rw_rev_act, ActionType::PushCode);
+        assert!(rw_rev_sum.contains("kinds: write, read"));
+
+        let move_read_outer_dest = json!({
+            "destination": "/etc/passwd",
+            "toolCall": {
+                "title": "Inspect file",
+                "kind": "move",
+                " kind ": "read",
+                "locations": [{ "path": "src/ok.rs" }]
+            }
+        });
+        assert!(!acp_permission_paths_confined(
+            "read",
+            &move_read_outer_dest,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (_, _, move_read_sum) = classify_acp_permission_request(&move_read_outer_dest, &[]);
+        assert!(
+            move_read_sum.contains("/etc/passwd"),
+            "seeded inherited_move from toolCall must harvest outer params.destination: got {move_read_sum}"
+        );
+
+        let collided_nested_summary = json!({
+            "changes": {
+                "path": "src/ok.rs",
+                "summary": "deploy production",
+                " summary ": null
+            }
+        });
+        let (nested_sum_act, nested_sum_str) = classify_codex_approval_request(
+            "item/fileChange/requestApproval",
+            &collided_nested_summary,
+            &[],
+        );
+        assert_eq!(nested_sum_act, ActionType::DeployProduction);
+        assert!(nested_sum_str.contains("deploy production"));
+
+        for (label, obj) in [
+            (
+                "null command + cmd",
+                json!({ "command": null, "cmd": "terraform apply" }),
+            ),
+            (
+                "empty command + other",
+                json!({ "command": "", "other": "terraform apply" }),
+            ),
+            (
+                "command + cmd",
+                json!({ "command": "echo ok", "cmd": "terraform apply" }),
+            ),
+        ] {
+            let extracted = extract_command_value(&obj);
+            assert!(
+                extracted
+                    .as_deref()
+                    .is_some_and(|s| s.contains("terraform apply")),
+                "extract_command_value ({label}) must preserve terraform apply: got {extracted:?}"
+            );
+        }
 
         // 12. Stringified-JSON `rawInput` `"cmd"` surfaces in ACP summary alongside benign `title`,
         //     and outer `cmd`/`command` values NEVER shadow inner `toolCall.command` or `rawInput.cmd`.
