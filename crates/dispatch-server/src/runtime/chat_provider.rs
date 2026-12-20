@@ -992,7 +992,7 @@ fn collect_target_paths_from_changes(
             if map.is_empty() {
                 return Ok(());
             }
-            let mut found_direct = false;
+            let mut found_known = false;
             for field in DIRECT_CHANGE_PATH_FIELDS {
                 if let Some(v) = map.get(*field)
                     && !v.is_null()
@@ -1001,14 +1001,20 @@ fn collect_target_paths_from_changes(
                         return Err(());
                     };
                     out.push(s.to_string());
-                    found_direct = true;
+                    found_known = true;
                 }
             }
-            if found_direct {
-                return Ok(());
+            // Check BOTH `files` AND `paths` without short-circuiting on `found_known` or `.or_else()`.
+            for batch_field in ["files", "paths"] {
+                if let Some(batch_val) = map.get(batch_field)
+                    && !batch_val.is_null()
+                {
+                    collect_target_paths_from_changes(batch_val, out, false)?;
+                    found_known = true;
+                }
             }
-            if let Some(files) = map.get("files").or_else(|| map.get("paths")) {
-                return collect_target_paths_from_changes(files, out, false);
+            if found_known {
+                return Ok(());
             }
             if !allow_path_keyed_map {
                 return Err(());
@@ -1056,12 +1062,19 @@ fn codex_file_change_paths_confined(params: &Value, workspace_root: Option<&str>
     {
         return false;
     }
-    for field in DIRECT_CHANGE_PATH_FIELDS
-        .iter()
-        .copied()
-        .chain(std::iter::once("cwd"))
+    // Validate `cwd` strictly within `workspace_root` WITHOUT counting it as a target change path.
+    if let Some(cwd_val) = params.get("cwd")
+        && !cwd_val.is_null()
     {
-        if let Some(v) = params.get(field)
+        let Some(s) = cwd_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if !is_path_strictly_within_workspace(s, ws) {
+            return false;
+        }
+    }
+    for field in DIRECT_CHANGE_PATH_FIELDS {
+        if let Some(v) = params.get(*field)
             && !v.is_null()
         {
             let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -1089,9 +1102,24 @@ fn acp_permission_paths_confined(params: &Value, workspace_root: Option<&str>) -
     let mut paths = Vec::new();
     let tc = params.get("toolCall");
     let raw_input_val = tc.and_then(|t| t.get("rawInput"));
-    let parsed_raw_input = raw_input_val
-        .and_then(Value::as_str)
-        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let parsed_raw_input = match raw_input_val {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+                    return false;
+                };
+                if !parsed.is_object() {
+                    return false;
+                }
+                Some(parsed)
+            }
+        }
+        Some(Value::Null) | Some(Value::Object(_)) | None => None,
+        Some(_) => return false,
+    };
     let containers = [
         Some(params),
         tc,
@@ -1119,12 +1147,19 @@ fn acp_permission_paths_confined(params: &Value, workspace_root: Option<&str>) -
                 return false;
             }
         }
-        for field in DIRECT_CHANGE_PATH_FIELDS
-            .iter()
-            .copied()
-            .chain(std::iter::once("cwd"))
+        // Validate `cwd` strictly within `workspace_root` WITHOUT counting it as a target path.
+        if let Some(cwd_val) = container.get("cwd")
+            && !cwd_val.is_null()
         {
-            if let Some(v) = container.get(field)
+            let Some(s) = cwd_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            if !is_path_strictly_within_workspace(s, ws) {
+                return false;
+            }
+        }
+        for field in DIRECT_CHANGE_PATH_FIELDS {
+            if let Some(v) = container.get(*field)
                 && !v.is_null()
             {
                 let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -3179,6 +3214,19 @@ impl HarnessProvider for AntigravityChatProvider {
                                                 let removed_waiter = pending.take_waiter();
                                                 drop(pending);
                                                 if let Some(reason) = interrupted_during_drain {
+                                                    if removed_waiter {
+                                                        let _ = event_tx
+                                                            .send(ChatTurnEvent::ApprovalResolved {
+                                                                decision_card_id: Some(card_id),
+                                                                approved: false,
+                                                                resolution: "cancelled".to_string(),
+                                                                reason: Some(
+                                                                    "approval cancelled because turn was interrupted"
+                                                                        .to_string(),
+                                                                ),
+                                                            })
+                                                            .await;
+                                                    }
                                                     let reject_reply =
                                                         build_acp_chat_permission_response(
                                                             req_id, &params, false,
@@ -4322,6 +4370,20 @@ impl HarnessProvider for CodexChatProvider {
                                                     let removed_waiter = pending.take_waiter();
                                                     drop(pending);
                                                     if interrupt_cmd_during_approval.is_some() {
+                                                        if removed_waiter {
+                                                            let _ = event_tx
+                                                                .send(ChatTurnEvent::ApprovalResolved {
+                                                                    decision_card_id: Some(card_id),
+                                                                    approved: false,
+                                                                    resolution: "cancelled"
+                                                                        .to_string(),
+                                                                    reason: Some(
+                                                                        "approval cancelled because turn was interrupted"
+                                                                            .to_string(),
+                                                                    ),
+                                                                })
+                                                                .await;
+                                                        }
                                                         "decline"
                                                     } else if let Some(decision) = owner_decision
                                                         && tokio::time::Instant::now() < deadline
@@ -9366,7 +9428,7 @@ done
     #[tokio::test]
     async fn approval_timeout_honors_owner_decision_when_owner_wins_db_cas() {
         // Simulates the exact race where the approval timer expires right as the owner wins
-        // the DB CAS (`cancel_approval` returns `false`), and `on_decision_card_resolved`
+        // the DB CAS (`cancel_approval` returns `AlreadyResolved`), and `on_decision_card_resolved`
         // delivers `Approved` on the oneshot shortly thereafter.
         struct OwnerWinsCasBridge {
             decision_tx: StdMutex<Option<oneshot::Sender<ChatApprovalDecision>>>,
@@ -9659,6 +9721,50 @@ done
             "string-valued unknown map must fail closed rather than treating keys as filenames"
         );
 
+        // `cwd`-only payloads with empty `changes` / `locations` MUST fail closed (never satisfy `!paths.is_empty()`).
+        assert!(
+            !codex_file_change_paths_confined(
+                &json!({ "changes": [], "cwd": "/tmp/wt-alpha" }),
+                ws,
+            ),
+            "cwd alone must not satisfy Codex path confinement when changes is empty"
+        );
+        assert!(
+            !acp_permission_paths_confined(
+                &json!({
+                    "toolCall": {
+                        "kind": "edit",
+                        "locations": [],
+                        "rawInput": { "cwd": "/tmp/wt-alpha", "uri": "/etc/passwd" }
+                    }
+                }),
+                ws,
+            ),
+            "cwd alone must not satisfy ACP path confinement when locations is empty"
+        );
+
+        // Non-object or invalid-JSON string `rawInput` must fail closed.
+        assert!(!acp_permission_paths_confined(
+            &json!({ "toolCall": { "kind": "edit", "locations": [{ "path": "src/lib.rs" }], "rawInput": "[\"/etc/passwd\"]" } }),
+            ws,
+        ));
+        assert!(!acp_permission_paths_confined(
+            &json!({ "toolCall": { "kind": "edit", "locations": [{ "path": "src/lib.rs" }], "rawInput": "{invalid-json" } }),
+            ws,
+        ));
+
+        // Sibling `path` + `files` + `paths` must ALL be inspected without short-circuiting.
+        assert!(!codex_file_change_paths_confined(
+            &json!({
+                "changes": {
+                    "path": "src/lib.rs",
+                    "files": ["src/a.rs"],
+                    "paths": ["/etc/passwd"]
+                }
+            }),
+            ws,
+        ));
+
         // ACP `read` / `search` batch fields (`files`, `paths`, `source`) must also stay confined.
         assert!(acp_permission_paths_confined(
             &json!({ "toolCall": { "kind": "read", "rawInput": { "files": ["src/lib.rs"] } } }),
@@ -9939,6 +10045,55 @@ done
                     .unwrap()
                     .push(r2["result"]["outcome"]["optionId"].as_str().unwrap().to_string());
 
+                // 3. In-workspace search (`src`) -> auto-approved; out-of-workspace search (`/etc`) -> rejected!
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 303,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": {
+                            "title": "Search src",
+                            "kind": "search",
+                            "locations": [{ "path": "src" }]
+                        },
+                        "options": [
+                            { "optionId": "allow_search_in", "kind": "allow_once" },
+                            { "optionId": "reject_search_in", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let r3 = rx.recv().await.unwrap();
+                dec_c
+                    .lock()
+                    .unwrap()
+                    .push(r3["result"]["outcome"]["optionId"].as_str().unwrap().to_string());
+
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 304,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": {
+                            "title": "Search /etc",
+                            "kind": "search",
+                            "locations": [{ "path": "/etc" }]
+                        },
+                        "options": [
+                            { "optionId": "allow_search_out", "kind": "allow_once" },
+                            { "optionId": "reject_search_out", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let r4 = rx.recv().await.unwrap();
+                dec_c
+                    .lock()
+                    .unwrap()
+                    .push(r4["result"]["outcome"]["optionId"].as_str().unwrap().to_string());
+
                 tx.send(json!({
                     "jsonrpc": "2.0",
                     "id": prompt["id"],
@@ -9957,6 +10112,14 @@ done
         let (tx, _rx) = mpsc::channel(16);
         let out = provider.run_turn(req, tx).await.expect("turn completes");
         assert_eq!(out.final_text.as_deref(), Some("Read confinement verified"));
-        assert_eq!(*decisions.lock().unwrap(), vec!["allow_in", "reject_out"]);
+        assert_eq!(
+            *decisions.lock().unwrap(),
+            vec![
+                "allow_in",
+                "reject_out",
+                "allow_search_in",
+                "reject_search_out"
+            ]
+        );
     }
 }
