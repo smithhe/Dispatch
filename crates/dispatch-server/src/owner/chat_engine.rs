@@ -161,21 +161,10 @@ impl Drop for ClaimingSessionGuard {
         if !self.disarmed {
             let mut guard = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
             guard.claiming_sessions.remove(&self.key);
+            guard
+                .pending_interrupts
+                .retain(|(o, s, _)| o != &self.key.0 || s != &self.key.1);
         }
-    }
-}
-
-struct PendingInterruptPruneGuard {
-    active_turns: Arc<StdMutex<ActiveTurnState>>,
-    key: (OrgId, ChatSessionId),
-}
-
-impl Drop for PendingInterruptPruneGuard {
-    fn drop(&mut self) {
-        let mut guard = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .pending_interrupts
-            .retain(|(o, s, _)| o != &self.key.0 || s != &self.key.1);
     }
 }
 
@@ -927,23 +916,14 @@ impl ChatRuntimeEngine {
             let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ctrl) = st.turns.get(&key).filter(|a| &a.turn_id == turn_id) {
                 InterruptLookup::Active(ctrl.clone())
+            } else if st.claiming_sessions.contains(&key) {
+                // Atomically record a pending interrupt under `active_turns` so the claiming
+                // worker consumes it immediately when moving the claimed turn into `turns`.
+                st.pending_interrupts
+                    .insert((org_id.clone(), session_id.clone(), turn_id.clone()));
+                InterruptLookup::DrainingHandoff
             } else {
-                let session_draining = {
-                    let slots = self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
-                    slots.get(&key) == Some(&SessionSlotKind::Draining)
-                };
-                if session_draining {
-                    // Atomically record a pending interrupt under `active_turns` so the draining
-                    // worker consumes it immediately when moving the claimed turn into `turns`.
-                    st.pending_interrupts.insert((
-                        org_id.clone(),
-                        session_id.clone(),
-                        turn_id.clone(),
-                    ));
-                    InterruptLookup::DrainingHandoff
-                } else {
-                    InterruptLookup::Orphaned
-                }
+                InterruptLookup::Orphaned
             }
         };
         match lookup {
@@ -1433,10 +1413,6 @@ impl ChatRuntimeEngine {
             key: key.clone(),
             released: false,
         };
-        let _prune_pending_guard = PendingInterruptPruneGuard {
-            active_turns: Arc::clone(&self.active_turns),
-            key: key.clone(),
-        };
         loop {
             {
                 let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
@@ -1484,6 +1460,8 @@ impl ChatRuntimeEngine {
                     },
                 );
                 st.claiming_sessions.remove(&key);
+                st.pending_interrupts
+                    .retain(|(o, s, _)| o != &key.0 || s != &key.1);
                 claim_guard.disarmed = true;
                 Some((
                     turn,
