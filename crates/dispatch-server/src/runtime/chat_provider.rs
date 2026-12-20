@@ -1255,6 +1255,53 @@ fn collect_target_paths_from_changes(
                     }
                 }
             }
+            // Detect and harvest any whitespace-padded schema key (e.g. `" path "`, `" files "`,
+            // `" cwd "`, `" kind "`) up front so both non-path-keyed containers (`locations`/arrays)
+            // and padded-only maps ALWAYS fail confinement closed while still surfacing every
+            // nested path and `cwd` for classification and summaries.
+            for (k, v) in map {
+                let trimmed = k.trim();
+                if k == trimmed || !is_change_schema_key(trimmed, move_ctx) {
+                    continue;
+                }
+                had_error = true;
+                match trimmed {
+                    "cwd" => {
+                        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            cwds.push(s.to_string());
+                        }
+                    }
+                    "kind" => {
+                        if let Some(kind_map) = v.as_object() {
+                            let _ = push_optional_cwd_field(kind_map, cwds);
+                            let kind_move_ctx = map_indicates_move(kind_map, move_ctx);
+                            let _ = push_string_path_fields(kind_map, kind_move_ctx, out);
+                        }
+                    }
+                    "files" | "paths" => {
+                        if !v.is_null() {
+                            let _ =
+                                collect_target_paths_from_changes(v, out, cwds, false, move_ctx);
+                        }
+                    }
+                    _ => match v {
+                        Value::String(s) => {
+                            let s = s.trim();
+                            if !s.is_empty() {
+                                out.push(s.to_string());
+                            }
+                        }
+                        Value::Object(val_map) => {
+                            let _ = harvest_path_keyed_entry(trimmed, val_map, move_ctx, out, cwds);
+                        }
+                        Value::Array(_) => {
+                            let _ =
+                                collect_target_paths_from_changes(v, out, cwds, false, move_ctx);
+                        }
+                        _ => {}
+                    },
+                }
+            }
             if !allow_path_keyed_map {
                 return if had_error || !found_known {
                     Err(())
@@ -1269,13 +1316,13 @@ fn collect_target_paths_from_changes(
                 if !found_known {
                     had_error = true;
                 }
-                // Mixed-shape objects carrying path-keyed object siblings, whitespace-padded
-                // schema keys, or object-valued string-only schema keys (e.g. `"path": {...}`)
-                // always fail confinement closed while still harvesting every sibling path/cwd
-                // for classification and approval summaries.
+                // Mixed-shape objects carrying path-keyed object siblings or object-valued
+                // string-only schema keys (e.g. `"path": {...}`) always fail confinement closed
+                // while still harvesting every sibling path/cwd for classification and summaries.
                 for (k, v) in map {
-                    if k != k.trim() && is_change_schema_key(k.trim(), move_ctx) {
-                        had_error = true;
+                    let trimmed = k.trim();
+                    if k != trimmed && is_change_schema_key(trimmed, move_ctx) {
+                        continue;
                     }
                     if matches!(k.as_str(), "kind" | "files" | "paths") {
                         continue;
@@ -1291,6 +1338,10 @@ fn collect_target_paths_from_changes(
             // Require every map value to be an object so an unrecognized single-change object with
             // string fields cannot fall through to treating JSON field names as relative paths.
             for (k, v) in map {
+                let trimmed = k.trim();
+                if k != trimmed && is_change_schema_key(trimmed, move_ctx) {
+                    continue;
+                }
                 let Value::Object(val_map) = v else {
                     had_error = true;
                     continue;
@@ -11453,6 +11504,102 @@ done
         assert_eq!(acp_obj_path_act, ActionType::ModifyInfrastructure);
         assert!(acp_obj_path_sum.contains("infra/terraform/main.tf"));
         assert!(acp_obj_path_sum.contains("/etc"));
+
+        // 11c. Padded-only schema-key maps, non-path-keyed array/location padded keys, and mixed
+        //      scalar/array padded keys ALL fail confinement closed while harvesting paths & cwds.
+        for padded_only in [
+            json!({ " kind ": { "type": "update" } }),
+            json!({ " files ": {} }),
+            json!({ " path ": { "kind": "update" } }),
+        ] {
+            assert!(
+                !codex_file_change_paths_confined(
+                    &json!({ "changes": padded_only }),
+                    Some("/tmp/dispatch-r5-ws"),
+                ),
+                "Codex must fail closed on padded-only schema-key map: {padded_only}"
+            );
+            assert!(
+                !acp_permission_paths_confined(
+                    "edit",
+                    &json!({ "toolCall": { "kind": "edit", "changes": padded_only } }),
+                    Some("/tmp/dispatch-r5-ws"),
+                ),
+                "ACP must fail closed on padded-only schema-key map: {padded_only}"
+            );
+        }
+
+        let padded_array_item = json!({
+            "changes": [{ "path": "src/ok.rs", " path ": "/etc/passwd" }]
+        });
+        assert!(!codex_file_change_paths_confined(
+            &padded_array_item,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (_, padded_array_sum) = classify_codex_approval_request(
+            "item/fileChange/requestApproval",
+            &padded_array_item,
+            &[],
+        );
+        assert!(padded_array_sum.contains("/etc/passwd"));
+
+        let padded_acp_loc = json!({
+            "toolCall": {
+                "title": "Edit file",
+                "kind": "edit",
+                "locations": [{ "path": "src/ok.rs", " path ": "/etc/passwd" }]
+            }
+        });
+        assert!(!acp_permission_paths_confined(
+            "edit",
+            &padded_acp_loc,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (_, _, padded_acp_loc_sum) = classify_acp_permission_request(&padded_acp_loc, &[]);
+        assert!(padded_acp_loc_sum.contains("/etc/passwd"));
+
+        let padded_scalar_infra = json!({
+            "changes": { "path": "src/ok.rs", " path ": "infra/terraform/main.tf" }
+        });
+        assert!(!codex_file_change_paths_confined(
+            &padded_scalar_infra,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (padded_scalar_act, padded_scalar_sum) = classify_codex_approval_request(
+            "item/fileChange/requestApproval",
+            &padded_scalar_infra,
+            &[],
+        );
+        assert_eq!(padded_scalar_act, ActionType::ModifyInfrastructure);
+        assert!(padded_scalar_sum.contains("infra/terraform/main.tf"));
+
+        let padded_files_arr = json!({
+            "changes": { "path": "src/ok.rs", " files ": ["/etc/passwd"] }
+        });
+        assert!(!codex_file_change_paths_confined(
+            &padded_files_arr,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (_, padded_files_sum) = classify_codex_approval_request(
+            "item/fileChange/requestApproval",
+            &padded_files_arr,
+            &[],
+        );
+        assert!(padded_files_sum.contains("/etc/passwd"));
+
+        let padded_cwd_mix = json!({
+            "changes": { "path": "src/ok.rs", " cwd ": "/etc" }
+        });
+        assert!(!codex_file_change_paths_confined(
+            &padded_cwd_mix,
+            Some("/tmp/dispatch-r5-ws"),
+        ));
+        let (_, padded_cwd_sum) = classify_codex_approval_request(
+            "item/fileChange/requestApproval",
+            &padded_cwd_mix,
+            &[],
+        );
+        assert!(padded_cwd_sum.contains("/etc"));
 
         // 12. Stringified-JSON `rawInput` `"cmd"` surfaces in ACP summary alongside benign `title`,
         //     and outer `cmd`/`command` values NEVER shadow inner `toolCall.command` or `rawInput.cmd`.
