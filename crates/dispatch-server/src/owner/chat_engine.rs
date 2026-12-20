@@ -34,8 +34,8 @@ use super::ai::{WorkspaceAiHarnessError, WorkspaceAiService};
 use super::backend::{
     AgentChatEventRecord, AgentChatRuntimeHandleRecord, AgentChatSessionRecord,
     AgentChatTurnRecord, AppendChatEventInput, AppendChatMessageInput, ClaimNextChatTurnResult,
-    CompleteChatTurnInput, DecisionCardRecord, EnqueueChatTurnInput, OwnerBackend,
-    ResolveDecisionCardInput,
+    CompleteChatTurnInput, DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord,
+    EnqueueChatTurnInput, OwnerBackend, ResolveDecisionCardInput,
 };
 use super::service::OwnerService;
 use super::types::{
@@ -2783,17 +2783,22 @@ impl ChatApprovalBridge for EngineChatApprovalBridge {
             terminal_outcome: None,
             operator_id: "system:chat-runtime".to_string(),
         };
-        match self
-            .backend
-            .resolve_decision_card_atomic(&self.org_id, decision_card_id, &input)
-            .await
-        {
-            Ok(_) => CancelApprovalOutcome::Cancelled,
-            Err(OwnerError::Conflict("decision card is already resolved")) => {
-                CancelApprovalOutcome::AlreadyResolved
-            }
-            Err(_) => CancelApprovalOutcome::Failed,
+        map_cancel_decision_card_result(
+            self.backend
+                .resolve_decision_card_atomic(&self.org_id, decision_card_id, &input)
+                .await
+                .map(|_| ()),
+        )
+    }
+}
+
+fn map_cancel_decision_card_result(res: Result<(), OwnerError>) -> CancelApprovalOutcome {
+    match res {
+        Ok(()) => CancelApprovalOutcome::Cancelled,
+        Err(OwnerError::Conflict(DECISION_CARD_ALREADY_RESOLVED_ERR)) => {
+            CancelApprovalOutcome::AlreadyResolved
         }
+        Err(_) => CancelApprovalOutcome::Failed,
     }
 }
 
@@ -3365,6 +3370,30 @@ mod tests {
                 e.turn_id.as_ref() == Some(&orphan_turn_id) && e.event_type == "turn_interrupted"
             }),
             "finalized orphan interrupt must append a durable turn_interrupted event"
+        );
+    }
+
+    #[test]
+    fn cancel_decision_card_result_distinguishes_already_resolved_from_transient_conflict() {
+        assert_eq!(
+            map_cancel_decision_card_result(Ok(())),
+            CancelApprovalOutcome::Cancelled
+        );
+        assert_eq!(
+            map_cancel_decision_card_result(Err(OwnerError::Conflict(
+                DECISION_CARD_ALREADY_RESOLVED_ERR
+            ))),
+            CancelApprovalOutcome::AlreadyResolved
+        );
+        assert_eq!(
+            map_cancel_decision_card_result(Err(OwnerError::Conflict(
+                "transient database conflict, please retry"
+            ))),
+            CancelApprovalOutcome::Failed
+        );
+        assert_eq!(
+            map_cancel_decision_card_result(Err(OwnerError::Internal)),
+            CancelApprovalOutcome::Failed
         );
     }
 }

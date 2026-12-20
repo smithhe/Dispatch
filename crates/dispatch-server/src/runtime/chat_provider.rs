@@ -788,12 +788,79 @@ const DIRECT_CHANGE_PATH_FIELDS: &[&str] = &[
 /// payloads like `{ "from": "old text", "to": "new text" }` are never mistaken for file paths.
 const MOVE_OPERATION_PATH_FIELDS: &[&str] = &["from", "to", "source", "destination"];
 
+fn is_move_or_rename_kind(val: &Value) -> bool {
+    match val {
+        Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "move" | "rename"),
+        Value::Object(map) => {
+            map.get("type")
+                .or_else(|| map.get("action"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| {
+                    matches!(s.trim().to_ascii_lowercase().as_str(), "move" | "rename")
+                })
+                || map.get("move_path").is_some_and(|v| !v.is_null())
+                || map.get("movePath").is_some_and(|v| !v.is_null())
+        }
+        _ => false,
+    }
+}
+
+fn map_indicates_move(map: &serde_json::Map<String, Value>, inherited_move: bool) -> bool {
+    inherited_move
+        || map.get("kind").is_some_and(is_move_or_rename_kind)
+        || map
+            .get("type")
+            .or_else(|| map.get("action"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "move" | "rename"))
+}
+
+fn push_string_path_fields(
+    map: &serde_json::Map<String, Value>,
+    include_move_fields: bool,
+    out: &mut Vec<String>,
+) -> Result<bool, ()> {
+    let mut found = false;
+    let fields = DIRECT_CHANGE_PATH_FIELDS.iter().copied().chain(
+        include_move_fields
+            .then_some(MOVE_OPERATION_PATH_FIELDS)
+            .into_iter()
+            .flatten()
+            .copied(),
+    );
+    for field in fields {
+        if let Some(v) = map.get(field)
+            && !v.is_null()
+        {
+            let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(());
+            };
+            out.push(s.to_string());
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
 fn extract_direct_change_fields(
     map: &serde_json::Map<String, Value>,
     include_summary: bool,
+    include_move_fields: bool,
 ) -> Vec<String> {
+    let move_ctx = map_indicates_move(map, include_move_fields);
     let mut parts = Vec::new();
-    for field in DIRECT_CHANGE_PATH_FIELDS {
+    let fields: Vec<&str> = DIRECT_CHANGE_PATH_FIELDS
+        .iter()
+        .copied()
+        .chain(
+            move_ctx
+                .then_some(MOVE_OPERATION_PATH_FIELDS)
+                .into_iter()
+                .flatten()
+                .copied(),
+        )
+        .collect();
+    for field in &fields {
         if let Some(s) = map
             .get(*field)
             .and_then(Value::as_str)
@@ -806,9 +873,16 @@ fn extract_direct_change_fields(
     // Codex v2 `FileUpdateChange` nests `move_path` inside `kind` (e.g.
     // `{ "path": "src/lib.rs", "kind": { "type": "update", "move_path": "..." } }`).
     if let Some(kind_map) = map.get("kind").and_then(Value::as_object) {
-        for field in DIRECT_CHANGE_PATH_FIELDS {
+        let kind_move_ctx = map_indicates_move(kind_map, move_ctx);
+        for field in DIRECT_CHANGE_PATH_FIELDS.iter().copied().chain(
+            kind_move_ctx
+                .then_some(MOVE_OPERATION_PATH_FIELDS)
+                .into_iter()
+                .flatten()
+                .copied(),
+        ) {
             if let Some(s) = kind_map
-                .get(*field)
+                .get(field)
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -830,8 +904,8 @@ fn extract_direct_change_fields(
 }
 
 /// Extracts a compact summary of file-change paths/descriptions from Codex `params.changes`,
-/// handling strings, arrays, single-change objects (`{ "path": "...", "diff": "..." }`), and
-/// path-keyed maps (`{ "src/a.rs": { "kind": "update", "move_path": "..." } }`).
+/// handling strings, arrays, single-change objects (`{ "path": "...", "diff": "..." }`),
+/// sibling `files`/`paths` arrays, and path-keyed maps (`{ "src/a.rs": { "kind": "update", "move_path": "..." } }`).
 fn extract_changes_value(val: &Value) -> Option<String> {
     match val {
         Value::String(s) => {
@@ -843,7 +917,16 @@ fn extract_changes_value(val: &Value) -> Option<String> {
             (!parts.is_empty()).then(|| parts.join(", "))
         }
         Value::Object(map) => {
-            let direct_parts = extract_direct_change_fields(map, true);
+            let move_ctx = map_indicates_move(map, false);
+            let mut direct_parts = extract_direct_change_fields(map, true, move_ctx);
+            for batch_field in ["files", "paths"] {
+                if let Some(batch_val) = map.get(batch_field)
+                    && !batch_val.is_null()
+                    && let Some(nested) = extract_changes_value(batch_val)
+                {
+                    direct_parts.push(nested);
+                }
+            }
             if !direct_parts.is_empty() {
                 return Some(direct_parts.join(", "));
             }
@@ -857,7 +940,11 @@ fn extract_changes_value(val: &Value) -> Option<String> {
                 }
                 match v {
                     Value::Object(nested_map) => {
-                        for nested in extract_direct_change_fields(nested_map, true) {
+                        for nested in extract_direct_change_fields(
+                            nested_map,
+                            true,
+                            map_indicates_move(nested_map, move_ctx),
+                        ) {
                             if nested != key_trimmed {
                                 parts.push(nested);
                             }
@@ -972,6 +1059,53 @@ fn is_path_strictly_within_workspace(raw_path: &str, workspace_root: &Path) -> b
     true
 }
 
+/// Resolves a validated `cwd` value against `workspace_root`, returning `None` if it is not
+/// strictly confined within `workspace_root`.
+fn resolve_confined_cwd(raw_cwd: &str, workspace_root: &Path) -> Option<PathBuf> {
+    if !is_path_strictly_within_workspace(raw_cwd, workspace_root) {
+        return None;
+    }
+    let norm_root = normalize_absolute_lexical_path(workspace_root)?;
+    let p = Path::new(raw_cwd.trim());
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        norm_root.join(p)
+    };
+    normalize_absolute_lexical_path(&joined)
+}
+
+/// Verifies every path in `paths` stays strictly confined to `workspace_root`, ALSO resolving
+/// relative target paths against every validated `cwd` in `resolved_cwds` so subdirectory `cwd`
+/// + relative symlink escapes are caught.
+fn all_paths_confined_under_workspace_and_cwds(
+    paths: &[String],
+    ws: &Path,
+    resolved_cwds: &[PathBuf],
+) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    for raw in paths {
+        if !is_path_strictly_within_workspace(raw, ws) {
+            return false;
+        }
+        let trimmed = raw.trim();
+        if !Path::new(trimmed).is_absolute() {
+            for cwd in resolved_cwds {
+                let joined = cwd.join(trimmed);
+                let Some(joined_str) = joined.to_str() else {
+                    return false;
+                };
+                if !is_path_strictly_within_workspace(joined_str, ws) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Extracts all file paths referenced by a Codex `changes` JSON value (`String`, `Array`,
 /// single-change `Object`, or top-level path-keyed `Object` map). Returns `Err(())` when a
 /// non-empty structure is present whose paths cannot be verified.
@@ -979,6 +1113,7 @@ fn collect_target_paths_from_changes(
     val: &Value,
     out: &mut Vec<String>,
     allow_path_keyed_map: bool,
+    include_move_fields: bool,
 ) -> Result<(), ()> {
     match val {
         Value::Null => Ok(()),
@@ -996,7 +1131,7 @@ fn collect_target_paths_from_changes(
             }
             for item in arr {
                 let before = out.len();
-                collect_target_paths_from_changes(item, out, false)?;
+                collect_target_paths_from_changes(item, out, false, include_move_fields)?;
                 if out.len() == before {
                     return Err(());
                 }
@@ -1007,30 +1142,13 @@ fn collect_target_paths_from_changes(
             if map.is_empty() {
                 return Ok(());
             }
-            let mut found_known = false;
-            for field in DIRECT_CHANGE_PATH_FIELDS {
-                if let Some(v) = map.get(*field)
-                    && !v.is_null()
-                {
-                    let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                        return Err(());
-                    };
-                    out.push(s.to_string());
-                    found_known = true;
-                }
-            }
+            let move_ctx = map_indicates_move(map, include_move_fields);
+            let mut found_known = push_string_path_fields(map, move_ctx, out)?;
             // Inspect nested `kind` objects (Codex v2 `FileUpdateChange` embeds `move_path` under `kind`).
             if let Some(kind_map) = map.get("kind").and_then(Value::as_object) {
-                for field in DIRECT_CHANGE_PATH_FIELDS {
-                    if let Some(v) = kind_map.get(*field)
-                        && !v.is_null()
-                    {
-                        let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                            return Err(());
-                        };
-                        out.push(s.to_string());
-                        found_known = true;
-                    }
+                let kind_move_ctx = map_indicates_move(kind_map, move_ctx);
+                if push_string_path_fields(kind_map, kind_move_ctx, out)? {
+                    found_known = true;
                 }
             }
             // Check BOTH `files` AND `paths` without short-circuiting on `found_known` or `.or_else()`.
@@ -1038,7 +1156,7 @@ fn collect_target_paths_from_changes(
                 if let Some(batch_val) = map.get(batch_field)
                     && !batch_val.is_null()
                 {
-                    collect_target_paths_from_changes(batch_val, out, false)?;
+                    collect_target_paths_from_changes(batch_val, out, false, move_ctx)?;
                     found_known = true;
                 }
             }
@@ -1060,30 +1178,11 @@ fn collect_target_paths_from_changes(
                     return Err(());
                 }
                 out.push(trimmed.to_string());
-                for field in DIRECT_CHANGE_PATH_FIELDS {
-                    if let Some(target_v) = val_map.get(*field)
-                        && !target_v.is_null()
-                    {
-                        let Some(s) = target_v.as_str().map(str::trim).filter(|s| !s.is_empty())
-                        else {
-                            return Err(());
-                        };
-                        out.push(s.to_string());
-                    }
-                }
+                let entry_move_ctx = map_indicates_move(val_map, move_ctx);
+                let _ = push_string_path_fields(val_map, entry_move_ctx, out)?;
                 if let Some(kind_map) = val_map.get("kind").and_then(Value::as_object) {
-                    for field in DIRECT_CHANGE_PATH_FIELDS {
-                        if let Some(target_v) = kind_map.get(*field)
-                            && !target_v.is_null()
-                        {
-                            let Some(s) =
-                                target_v.as_str().map(str::trim).filter(|s| !s.is_empty())
-                            else {
-                                return Err(());
-                            };
-                            out.push(s.to_string());
-                        }
-                    }
+                    let kind_move_ctx = map_indicates_move(kind_map, entry_move_ctx);
+                    let _ = push_string_path_fields(kind_map, kind_move_ctx, out)?;
                 }
             }
             Ok(())
@@ -1099,39 +1198,50 @@ fn codex_file_change_paths_confined(params: &Value, workspace_root: Option<&str>
         return false;
     };
     let ws = Path::new(ws_str);
+    let top_move_ctx = params
+        .as_object()
+        .is_some_and(|m| map_indicates_move(m, false));
     let mut paths = Vec::new();
+    let mut resolved_cwds = Vec::new();
     if let Some(changes) = params.get("changes")
-        && collect_target_paths_from_changes(changes, &mut paths, true).is_err()
+        && collect_target_paths_from_changes(changes, &mut paths, true, top_move_ctx).is_err()
     {
         return false;
     }
-    // Validate `cwd` strictly within `workspace_root` WITHOUT counting it as a target change path.
+    for batch_field in ["files", "paths"] {
+        if let Some(batch_val) = params.get(batch_field)
+            && !batch_val.is_null()
+            && collect_target_paths_from_changes(batch_val, &mut paths, false, top_move_ctx)
+                .is_err()
+        {
+            return false;
+        }
+    }
+    // Validate `cwd` strictly within `workspace_root` WITHOUT counting it as a target change path,
+    // and collect it so relative target paths are also checked resolved against `cwd`.
     if let Some(cwd_val) = params.get("cwd")
         && !cwd_val.is_null()
     {
         let Some(s) = cwd_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             return false;
         };
-        if !is_path_strictly_within_workspace(s, ws) {
+        let Some(resolved) = resolve_confined_cwd(s, ws) else {
+            return false;
+        };
+        resolved_cwds.push(resolved);
+    }
+    if let Some(map) = params.as_object() {
+        if push_string_path_fields(map, top_move_ctx, &mut paths).is_err() {
             return false;
         }
-    }
-    for field in DIRECT_CHANGE_PATH_FIELDS {
-        if let Some(v) = params.get(*field)
-            && !v.is_null()
-        {
-            let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        if let Some(kind_map) = map.get("kind").and_then(Value::as_object) {
+            let kind_move_ctx = map_indicates_move(kind_map, top_move_ctx);
+            if push_string_path_fields(kind_map, kind_move_ctx, &mut paths).is_err() {
                 return false;
-            };
-            paths.push(s.to_string());
+            }
         }
     }
-    if paths.is_empty() {
-        return false;
-    }
-    paths
-        .iter()
-        .all(|p| is_path_strictly_within_workspace(p, ws))
+    all_paths_confined_under_workspace_and_cwds(&paths, ws, &resolved_cwds)
 }
 
 /// Verifies all file paths declared on an ACP `session/request_permission` payload (`locations`,
@@ -1139,7 +1249,8 @@ fn codex_file_change_paths_confined(params: &Value, workspace_root: Option<&str>
 /// confined to `workspace_root` (failing closed when no verifiable target paths are present).
 ///
 /// Generic `from`/`to`/`source`/`destination` keys are inspected ONLY when `tool_kind == "move"`
-/// so text-replace inputs (`{ "from": "old text", "to": "new text" }`) never satisfy path checks.
+/// or a change object's `kind` indicates a move/rename, so text-replace inputs
+/// (`{ "from": "old text", "to": "new text" }`) never satisfy path checks.
 fn acp_permission_paths_confined(
     tool_kind: &str,
     params: &Value,
@@ -1151,6 +1262,7 @@ fn acp_permission_paths_confined(
     let ws = Path::new(ws_str);
     let is_move_op = tool_kind.trim().eq_ignore_ascii_case("move");
     let mut paths = Vec::new();
+    let mut resolved_cwds = Vec::new();
     let tc = params.get("toolCall");
     let raw_input_val = tc.and_then(|t| t.get("rawInput"));
     let parsed_raw_input = match raw_input_val {
@@ -1178,72 +1290,69 @@ fn acp_permission_paths_confined(
         parsed_raw_input.as_ref().filter(|v| v.is_object()),
     ];
     for container in containers.into_iter().flatten() {
+        let container_move_ctx = container
+            .as_object()
+            .is_some_and(|m| map_indicates_move(m, is_move_op));
         if let Some(locs) = container.get("locations")
             && !locs.is_null()
-            && collect_target_paths_from_changes(locs, &mut paths, false).is_err()
+            && collect_target_paths_from_changes(locs, &mut paths, false, container_move_ctx)
+                .is_err()
         {
             return false;
         }
         if let Some(changes) = container.get("changes")
             && !changes.is_null()
-            && collect_target_paths_from_changes(changes, &mut paths, true).is_err()
+            && collect_target_paths_from_changes(changes, &mut paths, true, container_move_ctx)
+                .is_err()
         {
             return false;
         }
         for batch_field in ["files", "paths"] {
             if let Some(batch_val) = container.get(batch_field)
                 && !batch_val.is_null()
-                && collect_target_paths_from_changes(batch_val, &mut paths, false).is_err()
+                && collect_target_paths_from_changes(
+                    batch_val,
+                    &mut paths,
+                    false,
+                    container_move_ctx,
+                )
+                .is_err()
             {
                 return false;
             }
         }
-        // Validate `cwd` strictly within `workspace_root` WITHOUT counting it as a target path.
+        // Validate `cwd` strictly within `workspace_root` WITHOUT counting it as a target path,
+        // and collect it so relative target paths are also checked resolved against `cwd`.
         if let Some(cwd_val) = container.get("cwd")
             && !cwd_val.is_null()
         {
             let Some(s) = cwd_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                 return false;
             };
-            if !is_path_strictly_within_workspace(s, ws) {
+            let Some(resolved) = resolve_confined_cwd(s, ws) else {
+                return false;
+            };
+            resolved_cwds.push(resolved);
+        }
+        if let Some(map) = container.as_object() {
+            if push_string_path_fields(map, container_move_ctx, &mut paths).is_err() {
                 return false;
             }
-        }
-        for field in DIRECT_CHANGE_PATH_FIELDS {
-            if let Some(v) = container.get(*field)
-                && !v.is_null()
-            {
-                let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            if let Some(kind_map) = map.get("kind").and_then(Value::as_object) {
+                let kind_move_ctx = map_indicates_move(kind_map, container_move_ctx);
+                if push_string_path_fields(kind_map, kind_move_ctx, &mut paths).is_err() {
                     return false;
-                };
-                paths.push(s.to_string());
-            }
-        }
-        if is_move_op {
-            for field in MOVE_OPERATION_PATH_FIELDS {
-                if let Some(v) = container.get(*field)
-                    && !v.is_null()
-                {
-                    let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                        return false;
-                    };
-                    paths.push(s.to_string());
                 }
             }
         }
     }
-    if paths.is_empty() {
-        return false;
-    }
-    paths
-        .iter()
-        .all(|p| is_path_strictly_within_workspace(p, ws))
+    all_paths_confined_under_workspace_and_cwds(&paths, ws, &resolved_cwds)
 }
 
 /// Classifies a Codex server-to-client approval RPC by inspecting all relevant fields (`reason`,
-/// `command` as string or array, `parsedCmd`, `changes`, `summary`, `cwd`, and `grantRoot`) so
-/// `reason` can never shadow a privileged `command` or `changes` path and the Decision Inbox card
-/// surfaces the full action.
+/// `command` as string or array, `parsedCmd`, `changes`, top-level direct path/`files`/`paths`,
+/// `summary`, `cwd`, and `grantRoot`) so `reason` can never shadow a privileged `command` or path
+/// and the Decision Inbox card surfaces the full action.
 fn classify_codex_approval_request(
     method: &str,
     params: &Value,
@@ -1257,6 +1366,19 @@ fn classify_codex_approval_request(
     let command = params.get("command").and_then(extract_command_value);
     let parsed_cmd = params.get("parsedCmd").and_then(extract_command_value);
     let changes = params.get("changes").and_then(extract_changes_value);
+    let mut top_level_paths = params
+        .as_object()
+        .map(|m| extract_direct_change_fields(m, false, map_indicates_move(m, false)))
+        .unwrap_or_default();
+    for batch_field in ["files", "paths"] {
+        if let Some(batch_val) = params.get(batch_field)
+            && !batch_val.is_null()
+            && let Some(extracted) = extract_changes_value(batch_val)
+        {
+            top_level_paths.push(extracted);
+        }
+    }
+    let top_level_paths_str = (!top_level_paths.is_empty()).then(|| top_level_paths.join(", "));
     let summary_field = params
         .get("summary")
         .and_then(Value::as_str)
@@ -1286,6 +1408,9 @@ fn classify_codex_approval_request(
     if let Some(ref ch) = changes {
         classify_parts.push(ch.as_str());
     }
+    if let Some(ref tp) = top_level_paths_str {
+        classify_parts.push(tp.as_str());
+    }
     if let Some(s) = summary_field {
         classify_parts.push(s);
     }
@@ -1310,6 +1435,9 @@ fn classify_codex_approval_request(
     }
     if let Some(ref ch) = changes {
         summary_parts.push(format!("changes: {ch}"));
+    }
+    if let Some(ref tp) = top_level_paths_str {
+        summary_parts.push(format!("paths: {tp}"));
     }
     if let Some(s) = summary_field
         && reason != Some(s)
@@ -3235,9 +3363,9 @@ impl HarnessProvider for AntigravityChatProvider {
                                             }
                                             AcpApprovalWaitOutcome::TimedOut => {
                                                 // Use DB CAS (`cancel_approval`) as the single source
-                                                // of truth before removing the waiter: only enter the
-                                                // owner-decision drain path on `AlreadyResolved`,
-                                                // never on transient `Failed` DB errors.
+                                                // of truth: drain on `AlreadyResolved`, or on `Failed`
+                                                // when `!pending.take_waiter()` proves the owner
+                                                // resolution already claimed the waiter in-flight.
                                                 let cancel_outcome = bridge
                                                     .cancel_approval(
                                                         &card_id,
@@ -4395,9 +4523,10 @@ impl HarnessProvider for CodexChatProvider {
                                                 }
                                                 CodexApprovalWaitOutcome::TimedOut => {
                                                     // Use DB CAS (`cancel_approval`) as the single
-                                                    // source of truth before removing the waiter:
-                                                    // only enter the owner-decision drain path on
-                                                    // `AlreadyResolved`, never on `Failed` DB errors.
+                                                    // source of truth: drain on `AlreadyResolved`,
+                                                    // or on `Failed` when `!pending.take_waiter()`
+                                                    // proves the owner resolution already claimed
+                                                    // the waiter in-flight.
                                                     let cancel_outcome = bridge
                                                         .cancel_approval(
                                                             &card_id,
@@ -10378,5 +10507,364 @@ done
                 assert_ne!(resolution, "timed_out");
             }
         }
+
+        // Also verify Codex provider honors in-flight owner decision on `Failed` + `!removed_waiter`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let codex_choice = Arc::new(StdMutex::new(String::new()));
+        let cc_c = Arc::clone(&codex_choice);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/start") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "thread": { "id": "thr_fc" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "turn": { "id": "rt_fc" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 702,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": { "command": "cargo test" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        if let Some(Ok(Message::Text(reply))) = ws.next().await {
+                            let rv: Value = serde_json::from_str(&reply).unwrap();
+                            *cc_c.lock().unwrap() =
+                                rv["result"]["decision"].as_str().unwrap().to_string();
+                        }
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "status": "completed", "finalText": "Codex no split-brain" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let codex = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
+            .expect("valid codex");
+        let mut req_c = sample_turn_request("t_fc_codex", 1, ChatAutonomyMode::ApprovalRequired);
+        req_c.approval_timeout = Some(Duration::from_millis(25));
+        req_c.approval_bridge = Some(Arc::new(FailedCancelOwnerClaimedBridge {
+            decision_tx: StdMutex::new(None),
+        }));
+        let (tx_c, mut rx_c) = mpsc::channel(16);
+        let out_c = codex
+            .run_turn(req_c, tx_c)
+            .await
+            .expect("Codex turn succeeds");
+        assert_eq!(out_c.final_text.as_deref(), Some("Codex no split-brain"));
+        server.await.unwrap();
+        assert_eq!(*codex_choice.lock().unwrap(), "accept");
+        while let Ok(ev) = rx_c.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved { resolution, .. } = ev {
+                assert_ne!(resolution, "timed_out");
+            }
+        }
+    }
+
+    #[test]
+    fn round5_nested_move_fields_top_level_kind_files_classifier_and_cwd_symlink_confinement() {
+        let ws = Some("/tmp/wt-alpha");
+
+        // 1. Nested ACP `move` with `changes` array `destination` and path-keyed map `to` fail closed,
+        //    while `edit` text-replace `{ "from": "old", "to": "new" }` still fails closed.
+        assert!(
+            !acp_permission_paths_confined(
+                "move",
+                &json!({
+                    "toolCall": {
+                        "kind": "move",
+                        "changes": [{ "path": "src/a.rs", "destination": "/etc/hosts" }]
+                    }
+                }),
+                ws,
+            ),
+            "nested ACP move changes.destination outside workspace must fail closed"
+        );
+        assert!(
+            !acp_permission_paths_confined(
+                "move",
+                &json!({
+                    "toolCall": {
+                        "kind": "move",
+                        "changes": { "src/a.rs": { "to": "/etc/hosts" } }
+                    }
+                }),
+                ws,
+            ),
+            "nested ACP move path-keyed map `to` outside workspace must fail closed"
+        );
+        assert!(
+            !acp_permission_paths_confined(
+                "edit",
+                &json!({
+                    "toolCall": {
+                        "kind": "edit",
+                        "rawInput": { "from": "old", "to": "new" }
+                    }
+                }),
+                ws,
+            ),
+            "edit with text-replace from/to must still fail closed"
+        );
+
+        // 2. Top-level `params.kind` object and top-level `params.files` fail confinement in Codex & ACP.
+        assert!(
+            !codex_file_change_paths_confined(
+                &json!({
+                    "path": "src/lib.rs",
+                    "kind": { "type": "update", "move_path": "/etc/hosts" }
+                }),
+                ws,
+            ),
+            "Codex top-level params.kind.move_path outside workspace must fail closed"
+        );
+        assert!(
+            !codex_file_change_paths_confined(&json!({ "files": ["/etc/hosts"] }), ws,),
+            "Codex top-level params.files outside workspace must fail closed"
+        );
+        assert!(
+            !acp_permission_paths_confined(
+                "edit",
+                &json!({
+                    "toolCall": {
+                        "kind": { "type": "update", "move_path": "/etc/hosts" },
+                        "locations": [{ "path": "src/lib.rs" }]
+                    }
+                }),
+                ws,
+            ),
+            "ACP container object `kind.move_path` outside workspace must fail closed"
+        );
+
+        // 3. `extract_changes_value` and `classify_codex_approval_request` surface sibling `paths`
+        //    and top-level `path` so infra paths classify as `ModifyInfrastructure`.
+        let (act_sibling, sum_sibling) = classify_codex_approval_request(
+            "item/fileChange/requestApproval",
+            &json!({
+                "changes": {
+                    "path": "src/lib.rs",
+                    "paths": ["infra/terraform/main.tf"]
+                }
+            }),
+            &[],
+        );
+        assert_eq!(act_sibling, ActionType::ModifyInfrastructure);
+        assert!(sum_sibling.contains("infra/terraform/main.tf"));
+
+        let (act_top, sum_top) = classify_codex_approval_request(
+            "item/fileChange/requestApproval",
+            &json!({ "path": "infra/terraform/main.tf" }),
+            &[],
+        );
+        assert_eq!(act_top, ActionType::ModifyInfrastructure);
+        assert!(sum_top.contains("infra/terraform/main.tf"));
+
+        // 4. Real `tempdir`: subdirectory `cwd: "sub"` + relative symlink `sub/escape.txt -> outside_file`
+        //    MUST fail confinement in both Codex and ACP!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let root_tmp = tempfile::tempdir().expect("tempdir");
+            let ws_dir = root_tmp.path().join("workspace");
+            let sub_dir = ws_dir.join("sub");
+            let outside_dir = root_tmp.path().join("outside");
+            std::fs::create_dir_all(&sub_dir).unwrap();
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            let outside_file = outside_dir.join("passwd_like.txt");
+            std::fs::write(&outside_file, "secret").unwrap();
+            symlink(&outside_file, sub_dir.join("escape.txt")).unwrap();
+
+            let ws_str = ws_dir.to_str().unwrap();
+            assert!(
+                !codex_file_change_paths_confined(
+                    &json!({
+                        "cwd": "sub",
+                        "changes": [{ "path": "escape.txt" }]
+                    }),
+                    Some(ws_str),
+                ),
+                "Codex relative path resolved against subdirectory cwd symlink escape must fail closed"
+            );
+            assert!(
+                !acp_permission_paths_confined(
+                    "edit",
+                    &json!({
+                        "toolCall": {
+                            "kind": "edit",
+                            "rawInput": { "cwd": "sub", "path": "escape.txt" }
+                        }
+                    }),
+                    Some(ws_str),
+                ),
+                "ACP relative path resolved against subdirectory cwd symlink escape must fail closed"
+            );
+            // Normal relative file under `sub` without symlink escape passes cleanly.
+            assert!(codex_file_change_paths_confined(
+                &json!({
+                    "cwd": "sub",
+                    "changes": [{ "path": "safe_new.rs" }]
+                }),
+                Some(ws_str),
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupt_during_drain_wait_emits_approval_resolved_cancelled_when_waiter_removed() {
+        struct SlowAlreadyResolvedBridge {
+            entered_drain: Arc<tokio::sync::Notify>,
+            _hold_tx: StdMutex<Option<oneshot::Sender<ChatApprovalDecision>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for SlowAlreadyResolvedBridge {
+            async fn request_approval(
+                &self,
+                _req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                let (tx, rx) = oneshot::channel();
+                *self._hold_tx.lock().unwrap() = Some(tx);
+                Some(PendingChatApproval::new(
+                    DecisionCardId::new("card_drain_int").unwrap(),
+                    rx,
+                    || true,
+                ))
+            }
+
+            async fn cancel_approval(
+                &self,
+                _decision_card_id: &DecisionCardId,
+                _resolution: &str,
+                _reason: &str,
+            ) -> CancelApprovalOutcome {
+                self.entered_drain.notify_one();
+                CancelApprovalOutcome::AlreadyResolved
+            }
+        }
+
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                .await
+                .unwrap();
+            let snew = rx.recv().await.unwrap();
+            tx.send(
+                json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "s_di" } }),
+            )
+            .await
+            .unwrap();
+            let prompt = rx.recv().await.unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": 501,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": { "title": "Run cargo test", "kind": "execute" },
+                    "options": [
+                        { "optionId": "allow_di", "kind": "allow_once" },
+                        { "optionId": "reject_di", "kind": "reject_once" }
+                    ]
+                }
+            }))
+            .await
+            .unwrap();
+            let _perm_reply = rx.recv().await;
+            let _cancel = rx.recv().await;
+            let _ = tx
+                .send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "cancelled" }
+                }))
+                .await;
+        });
+
+        let entered_drain = Arc::new(tokio::sync::Notify::new());
+        let bridge = Arc::new(SlowAlreadyResolvedBridge {
+            entered_drain: Arc::clone(&entered_drain),
+            _hold_tx: StdMutex::new(None),
+        });
+        let provider = Arc::new(AntigravityChatProvider::with_transport(
+            AcpHarnessConfig {
+                cancel_grace: Duration::from_millis(200),
+                ..AcpHarnessConfig::default()
+            },
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        ));
+
+        let mut req = sample_turn_request("t_drain_int", 1, ChatAutonomyMode::ApprovalRequired);
+        req.approval_timeout = Some(Duration::from_millis(25));
+        req.approval_bridge = Some(bridge);
+        let sid = req.session_id.clone();
+        let tid = req.turn_id.clone();
+        let (tx, mut rx) = mpsc::channel(16);
+        let p_run = Arc::clone(&provider);
+        let run_task = tokio::spawn(async move { p_run.run_turn(req, tx).await });
+
+        entered_drain.notified().await;
+        tokio::task::yield_now().await;
+        provider
+            .interrupt_turn(&sid, &tid, "owner cancelled during drain")
+            .await
+            .expect("interrupt must succeed");
+
+        let err = run_task.await.unwrap().expect_err("must be interrupted");
+        assert!(matches!(err, ChatProviderError::Interrupted { .. }));
+        let mut saw_cancelled_approval = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved {
+                approved: false,
+                resolution,
+                ..
+            } = ev
+                && resolution == "cancelled"
+            {
+                saw_cancelled_approval = true;
+            }
+        }
+        assert!(
+            saw_cancelled_approval,
+            "interrupt during drain_wait with removed_waiter==true must emit ApprovalResolved(cancelled)"
+        );
     }
 }
