@@ -58,6 +58,29 @@ fn build_smoke_request(
     }
 }
 
+async fn run_turn_collecting_events(
+    provider: &dyn HarnessProvider,
+    req: ChatProviderTurnRequest,
+) -> Result<
+    (
+        dispatch_server::runtime::ChatProviderTurnOutput,
+        Vec<ChatTurnEvent>,
+    ),
+    dispatch_server::runtime::ChatProviderError,
+> {
+    let (tx, mut rx) = mpsc::channel(64);
+    let collector = tokio::spawn(async move {
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+        events
+    });
+    let out = provider.run_turn(req, tx).await;
+    let events = collector.await.expect("event collector task should join");
+    out.map(|o| (o, events))
+}
+
 /// Opt-in live Codex `app-server` smoke test.
 ///
 /// Enable with:
@@ -86,9 +109,7 @@ async fn live_codex_chat_smoke() {
         None,
         None,
     );
-    let (tx1, mut rx1) = mpsc::channel(64);
-    let out1 = provider
-        .run_turn(req1, tx1)
+    let (out1, events1) = run_turn_collecting_events(&provider, req1)
         .await
         .expect("live Codex turn 1 should succeed");
     assert!(
@@ -100,13 +121,12 @@ async fn live_codex_chat_smoke() {
     let handle1 = out1
         .new_handle
         .expect("live Codex turn 1 must persist thread handle");
-    let mut saw_started = false;
-    while let Ok(ev) = rx1.try_recv() {
-        if matches!(ev, ChatTurnEvent::TurnStarted { .. }) {
-            saw_started = true;
-        }
-    }
-    assert!(saw_started);
+    assert!(
+        events1
+            .iter()
+            .any(|ev| matches!(ev, ChatTurnEvent::TurnStarted { .. })),
+        "live Codex turn 1 must emit TurnStarted"
+    );
 
     let req2 = build_smoke_request(
         "chat_smoke_codex",
@@ -116,9 +136,7 @@ async fn live_codex_chat_smoke() {
         None,
         Some(handle1),
     );
-    let (tx2, _rx2) = mpsc::channel(64);
-    let out2 = provider
-        .run_turn(req2, tx2)
+    let (out2, _events2) = run_turn_collecting_events(&provider, req2)
         .await
         .expect("live Codex turn 2 resume should succeed");
     assert!(
@@ -159,7 +177,7 @@ async fn live_antigravity_chat_smoke() {
             cfg.args = parsed;
         }
     }
-    let provider = AntigravityChatProvider::new(cfg);
+    let provider = AntigravityChatProvider::new(cfg).expect("valid ACP config");
 
     let req1 = build_smoke_request(
         "chat_smoke_agy",
@@ -169,9 +187,7 @@ async fn live_antigravity_chat_smoke() {
         None,
         None,
     );
-    let (tx1, mut rx1) = mpsc::channel(64);
-    let out1 = provider
-        .run_turn(req1, tx1)
+    let (out1, events1) = run_turn_collecting_events(&provider, req1)
         .await
         .expect("live Antigravity ACP turn 1 should succeed");
     assert!(
@@ -183,14 +199,10 @@ async fn live_antigravity_chat_smoke() {
     let handle1 = out1
         .new_handle
         .expect("live Antigravity ACP turn 1 must persist session handle");
-    let mut saw_delta = false;
-    while let Ok(ev) = rx1.try_recv() {
-        if matches!(ev, ChatTurnEvent::DeltaText { .. }) {
-            saw_delta = true;
-        }
-    }
     assert!(
-        saw_delta,
+        events1
+            .iter()
+            .any(|ev| matches!(ev, ChatTurnEvent::DeltaText { .. })),
         "live Antigravity ACP must stream DeltaText events"
     );
 
@@ -202,9 +214,7 @@ async fn live_antigravity_chat_smoke() {
         None,
         Some(handle1),
     );
-    let (tx2, _rx2) = mpsc::channel(64);
-    let out2 = provider
-        .run_turn(req2, tx2)
+    let (out2, _events2) = run_turn_collecting_events(&provider, req2)
         .await
         .expect("live Antigravity ACP turn 2 resume should succeed");
     assert!(
@@ -247,17 +257,15 @@ async fn live_cursor_cloud_chat_smoke() {
         repo.clone(),
         None,
     );
-    let (tx1, _rx1) = mpsc::channel(32);
-    let out1 = provider
-        .run_turn(req1, tx1)
+    let (out1, _events1) = run_turn_collecting_events(&provider, req1)
         .await
         .expect("live Cursor Cloud turn 1 should succeed");
-    assert!(
-        out1.final_text
-            .as_deref()
-            .is_some_and(|t| !t.trim().is_empty()),
-        "live Cursor Cloud turn 1 must return non-empty reply"
-    );
+    let reply1 = out1
+        .final_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .expect("live Cursor Cloud turn 1 must return non-empty reply");
     let handle1 = out1
         .new_handle
         .expect("live Cursor Cloud turn 1 must persist agent_id handle");
@@ -270,15 +278,21 @@ async fn live_cursor_cloud_chat_smoke() {
         repo,
         Some(handle1),
     );
-    let (tx2, _rx2) = mpsc::channel(32);
-    let out2 = provider
-        .run_turn(req2, tx2)
+    let (out2, _events2) = run_turn_collecting_events(&provider, req2)
         .await
         .expect("live Cursor Cloud turn 2 followup should succeed");
+    let reply2 = out2
+        .final_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .expect("live Cursor Cloud turn 2 must return non-empty reply");
     assert!(
-        out2.final_text
-            .as_deref()
-            .is_some_and(|t| !t.trim().is_empty()),
-        "live Cursor Cloud turn 2 must return non-empty reply"
+        reply2.contains("FOLLOWUP_OK"),
+        "live Cursor Cloud turn 2 must contain FOLLOWUP_OK, got: {reply2}"
+    );
+    assert_ne!(
+        reply2, reply1,
+        "live Cursor Cloud turn 2 reply must be distinct from turn 1"
     );
 }

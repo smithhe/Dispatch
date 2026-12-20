@@ -7978,6 +7978,29 @@ async fn live_mid_turn_approval_pause_resume_codex_antigravity_and_cursor_follow
     let t2_done = wait_turn_terminal(&app, &h.org_a, &h.owner_bearer, &codex_sid, &ct2_id).await;
     assert_eq!(t2_done["status"], "completed");
     assert_eq!(state.chat_runtime.pending_approval_count(), 0);
+    // Verify rejection note was propagated onto `approval_resolved.reason`.
+    let (_, codex_t2_evs) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{codex_sid}/events?org_id={}&since_seq=0",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert!(
+        codex_t2_evs["events"].as_array().unwrap().iter().any(|e| {
+            e["turn_id"] == ct2_id
+                && e["event_type"] == "approval_resolved"
+                && e["payload"]["approved"] == false
+                && e["payload"]["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("not now"))
+        }),
+        "rejected approval card must propagate rejection note into ApprovalResolved.reason"
+    );
 
     // Codex Turn 3: Interrupt while paused on approval -> fail-closed decline + interrupted + waiter cleaned up.
     let (_, ct3) = send_json(
@@ -7989,7 +8012,7 @@ async fn live_mid_turn_approval_pause_resume_codex_antigravity_and_cursor_follow
     )
     .await;
     let ct3_id = ct3["turn"]["id"].as_str().unwrap().to_string();
-    let _card3 =
+    let card3 =
         wait_for_approval_card_id(&app, &h.org_a, &h.owner_bearer, &codex_sid, &ct3_id).await;
     assert_eq!(state.chat_runtime.pending_approval_count(), 1);
     let (int3_st, _) = send_json(
@@ -8007,6 +8030,20 @@ async fn live_mid_turn_approval_pause_resume_codex_antigravity_and_cursor_follow
     let t3_done = wait_turn_terminal(&app, &h.org_a, &h.owner_bearer, &codex_sid, &ct3_id).await;
     assert_eq!(t3_done["status"], "interrupted");
     assert_eq!(state.chat_runtime.pending_approval_count(), 0);
+    // Interrupted approval card must already be closed in storage so a late approve returns 409.
+    let (late_c3_st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card3}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "action": "accept" })),
+    )
+    .await;
+    assert_eq!(
+        late_c3_st,
+        StatusCode::CONFLICT,
+        "interrupted turn's DecisionCard must be closed in storage"
+    );
 
     // Codex Turn 4: Approval timeout -> fail-closed decline + `timed_out` event + waiter cleaned up.
     let (_, ct4) = send_json(
@@ -8018,11 +8055,26 @@ async fn live_mid_turn_approval_pause_resume_codex_antigravity_and_cursor_follow
     )
     .await;
     let ct4_id = ct4["turn"]["id"].as_str().unwrap().to_string();
-    let _card4 =
+    let card4 =
         wait_for_approval_card_id(&app, &h.org_a, &h.owner_bearer, &codex_sid, &ct4_id).await;
     let t4_done = wait_turn_terminal(&app, &h.org_a, &h.owner_bearer, &codex_sid, &ct4_id).await;
     assert_eq!(t4_done["status"], "completed");
     assert_eq!(state.chat_runtime.pending_approval_count(), 0);
+    // Timed-out approval card must be closed in storage so a late approve returns 409 and never
+    // emits a contradictory `approved: true` event onto the finished turn's stream.
+    let (late_c4_st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card4}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "action": "accept" })),
+    )
+    .await;
+    assert_eq!(
+        late_c4_st,
+        StatusCode::CONFLICT,
+        "timed-out turn's DecisionCard must be closed in storage"
+    );
     let (_, codex_evs) = send_json(
         &app,
         Method::GET,

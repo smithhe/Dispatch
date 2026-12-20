@@ -1522,6 +1522,12 @@ pub async fn update_chat_session(
         .get_chat_session(&response.org_id, &response.id)
         .await
     {
+        if rec.status.is_archived() {
+            state
+                .chat_runtime
+                .evict_session_runtime(&rec.org_id, &rec.id)
+                .await;
+        }
         state
             .chat_runtime
             .publish_session_lifecycle_event(&rec, "session_updated");
