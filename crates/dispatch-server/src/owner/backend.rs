@@ -1189,13 +1189,13 @@ pub fn extract_card_options(card: &DecisionCard, inbox_metadata: &Value) -> Vec<
     Vec::new()
 }
 
-/// Applies `input` to a locked pending [`DecisionCard`], validating options/notes and returning
-/// a [`DecisionCardResolutionPlan`] describing either a non-terminal follow-up (`ask_question`) or
-/// a terminal resolution with optional execution-hold reconciliation.
 /// Canonical `OwnerError::Conflict` message returned by every backend when a Decision Inbox card
 /// has already been resolved concurrently.
 pub(crate) const DECISION_CARD_ALREADY_RESOLVED_ERR: &str = "decision card is already resolved";
 
+/// Applies `input` to a locked pending [`DecisionCard`], validating options/notes and returning
+/// a [`DecisionCardResolutionPlan`] describing either a non-terminal follow-up (`ask_question`) or
+/// a terminal resolution with optional execution-hold reconciliation.
 pub fn resolve_locked_decision_card(
     card: &DecisionCard,
     inbox_metadata: &Value,

@@ -903,26 +903,34 @@ fn extract_direct_change_fields(
     parts
 }
 
+#[cfg(test)]
+fn extract_changes_value(val: &Value) -> Option<String> {
+    extract_changes_value_with_move(val, false)
+}
+
 /// Extracts a compact summary of file-change paths/descriptions from Codex `params.changes`,
 /// handling strings, arrays, single-change objects (`{ "path": "...", "diff": "..." }`),
 /// sibling `files`/`paths` arrays, and path-keyed maps (`{ "src/a.rs": { "kind": "update", "move_path": "..." } }`).
-fn extract_changes_value(val: &Value) -> Option<String> {
+fn extract_changes_value_with_move(val: &Value, include_move_fields: bool) -> Option<String> {
     match val {
         Value::String(s) => {
             let trimmed = s.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         }
         Value::Array(arr) => {
-            let parts: Vec<String> = arr.iter().filter_map(extract_changes_value).collect();
+            let parts: Vec<String> = arr
+                .iter()
+                .filter_map(|item| extract_changes_value_with_move(item, include_move_fields))
+                .collect();
             (!parts.is_empty()).then(|| parts.join(", "))
         }
         Value::Object(map) => {
-            let move_ctx = map_indicates_move(map, false);
+            let move_ctx = map_indicates_move(map, include_move_fields);
             let mut direct_parts = extract_direct_change_fields(map, true, move_ctx);
             for batch_field in ["files", "paths"] {
                 if let Some(batch_val) = map.get(batch_field)
                     && !batch_val.is_null()
-                    && let Some(nested) = extract_changes_value(batch_val)
+                    && let Some(nested) = extract_changes_value_with_move(batch_val, move_ctx)
                 {
                     direct_parts.push(nested);
                 }
@@ -952,7 +960,7 @@ fn extract_changes_value(val: &Value) -> Option<String> {
                     }
                     Value::Array(arr) => {
                         for item in arr {
-                            if let Some(nested) = extract_changes_value(item)
+                            if let Some(nested) = extract_changes_value_with_move(item, move_ctx)
                                 && nested != key_trimmed
                             {
                                 parts.push(nested);
@@ -1289,10 +1297,12 @@ fn acp_permission_paths_confined(
         raw_input_val.filter(|v| v.is_object()),
         parsed_raw_input.as_ref().filter(|v| v.is_object()),
     ];
+    let mut inherited_move = is_move_op;
     for container in containers.into_iter().flatten() {
-        let container_move_ctx = container
-            .as_object()
-            .is_some_and(|m| map_indicates_move(m, is_move_op));
+        if let Some(map) = container.as_object() {
+            inherited_move = map_indicates_move(map, inherited_move);
+        }
+        let container_move_ctx = inherited_move;
         if let Some(locs) = container.get("locations")
             && !locs.is_null()
             && collect_target_paths_from_changes(locs, &mut paths, false, container_move_ctx)
@@ -1365,15 +1375,20 @@ fn classify_codex_approval_request(
         .filter(|s| !s.is_empty());
     let command = params.get("command").and_then(extract_command_value);
     let parsed_cmd = params.get("parsedCmd").and_then(extract_command_value);
-    let changes = params.get("changes").and_then(extract_changes_value);
+    let top_move_ctx = params
+        .as_object()
+        .is_some_and(|m| map_indicates_move(m, false));
+    let changes = params
+        .get("changes")
+        .and_then(|v| extract_changes_value_with_move(v, top_move_ctx));
     let mut top_level_paths = params
         .as_object()
-        .map(|m| extract_direct_change_fields(m, false, map_indicates_move(m, false)))
+        .map(|m| extract_direct_change_fields(m, false, top_move_ctx))
         .unwrap_or_default();
     for batch_field in ["files", "paths"] {
         if let Some(batch_val) = params.get(batch_field)
             && !batch_val.is_null()
-            && let Some(extracted) = extract_changes_value(batch_val)
+            && let Some(extracted) = extract_changes_value_with_move(batch_val, top_move_ctx)
         {
             top_level_paths.push(extracted);
         }
@@ -10698,6 +10713,50 @@ done
         );
         assert_eq!(act_top, ActionType::ModifyInfrastructure);
         assert!(sum_top.contains("infra/terraform/main.tf"));
+
+        // 3b. Top-level `"kind": "move"` propagates `include_move_fields` into `changes` so
+        //     `to: "infra/terraform/main.tf"` is surfaced and classified as `ModifyInfrastructure`.
+        let (act_move_infra, sum_move_infra) = classify_codex_approval_request(
+            "item/fileChange/requestApproval",
+            &json!({
+                "kind": "move",
+                "changes": [{ "from": "src/a.rs", "to": "infra/terraform/main.tf" }]
+            }),
+            &[],
+        );
+        assert_eq!(act_move_infra, ActionType::ModifyInfrastructure);
+        assert!(sum_move_infra.contains("infra/terraform/main.tf"));
+
+        // 3c. Outer move indicator on `params`/`toolCall` cascades into `rawInput` in ACP
+        //     confinement so out-of-workspace `to` fails closed even when `tool_kind` is `"edit"`.
+        assert!(
+            !acp_permission_paths_confined(
+                "edit",
+                &json!({
+                    "action": "rename",
+                    "toolCall": {
+                        "kind": "edit",
+                        "rawInput": { "from": "src/a.rs", "to": "/etc/hosts" }
+                    }
+                }),
+                Some("/tmp/dispatch-r5-ws"),
+            ),
+            "outer move indicator on params must cascade into rawInput confinement"
+        );
+        assert!(
+            acp_permission_paths_confined(
+                "edit",
+                &json!({
+                    "action": "rename",
+                    "toolCall": {
+                        "kind": "edit",
+                        "rawInput": { "from": "src/a.rs", "to": "src/b.rs" }
+                    }
+                }),
+                Some("/tmp/dispatch-r5-ws"),
+            ),
+            "outer move indicator cascading into in-workspace rawInput from/to must pass confinement"
+        );
 
         // 4. Real `tempdir`: subdirectory `cwd: "sub"` + relative symlink `sub/escape.txt -> outside_file`
         //    MUST fail confinement in both Codex and ACP!
