@@ -4572,6 +4572,98 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
         within(fourthDrawer).queryByText("proxy timeout during detached turn"),
       ).not.toBeInTheDocument();
     });
+
+    // 6. A deterministic 4xx rejection (e.g., 409 Conflict from a stale tab) must NOT be
+    //    suppressed even when refetch loads another tab's agent reply at seq >= baselineSeq + 2.
+    client.getChatSession = vi.fn(async (sessionId, orgIdArg, signal) => {
+      if (sessionId === "chat_prod_core_1") {
+        return {
+          ...baseSessionDetail,
+          messages: [
+            ...baseSessionDetail.messages,
+            {
+              id: "cmsg_recovered_3",
+              session_id: "chat_prod_core_1",
+              seq: 3,
+              role: "owner" as const,
+              content: "Detached recovery turn",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:00Z",
+            },
+            {
+              id: "cmsg_recovered_4",
+              session_id: "chat_prod_core_1",
+              seq: 4,
+              role: "agent" as const,
+              content: "Recovered detached reply",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:01Z",
+            },
+            {
+              id: "cmsg_other_tab_5",
+              session_id: "chat_prod_core_1",
+              seq: 5,
+              role: "owner" as const,
+              content: "Subsequent turn from another tab",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:02Z",
+            },
+            {
+              id: "cmsg_other_tab_6",
+              session_id: "chat_prod_core_1",
+              seq: 6,
+              role: "agent" as const,
+              content: "Other tab agent reply",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:03Z",
+            },
+            {
+              id: "cmsg_other_tab_7",
+              session_id: "chat_prod_core_1",
+              seq: 7,
+              role: "owner" as const,
+              content: "Another tab turn in progress",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:04Z",
+            },
+            {
+              id: "cmsg_other_tab_8",
+              session_id: "chat_prod_core_1",
+              seq: 8,
+              role: "agent" as const,
+              content: "Other tab second reply",
+              status: "completed" as const,
+              created_at: "2020-01-01T00:00:05Z",
+            },
+          ],
+        };
+      }
+      return originalGetSession(sessionId, orgIdArg, signal);
+    });
+    const fourthComposer = within(fourthDrawer).getByLabelText(
+      "Message Codex Builder",
+    );
+    await user.type(fourthComposer, "Stale tab conflict{Enter}");
+    expect(
+      await within(fourthDrawer).findByText(
+        /Waiting for Codex Builder to reply/i,
+      ),
+    ).toBeInTheDocument();
+    pendingPost.reject?.(
+      new ApiError(
+        409,
+        "conflict",
+        "a chat turn is already in progress for this session",
+      ),
+    );
+    expect(
+      await within(fourthLog).findByText("Other tab second reply"),
+    ).toBeInTheDocument();
+    expect(
+      await within(fourthDrawer).findByText(
+        "a chat turn is already in progress for this session",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("deterministically unlocks composer and Archive when an unchanged unpaired owner message expires past 120s", async () => {

@@ -126,6 +126,15 @@ function sendFlightKey(requestOrgId: string | null, sessionId: string): string {
   return `${requestOrgId ?? ""}:${sessionId}`;
 }
 
+function isPotentiallyDetachedSendError(error: unknown): boolean {
+  return !(
+    error instanceof ApiError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408
+  );
+}
+
 function isRecentUnpairedOwnerMessage(
   msg: AgentChatMessageItem | undefined,
 ): boolean {
@@ -834,13 +843,14 @@ export function AgentChatPanel({
   }, [isServerTurnPending, serverTurnCreatedMs, serverTurnExpiryTick]);
 
   // Derive sendError purely from the latest send mutation for the active session and the
-  // loaded transcript. Every persisted turn allocates an owner message (>= baselineSeq + 1)
-  // before its paired agent reply (>= baselineSeq + 2), so scanning `messages` for any
-  // agent message with `seq >= baselineSeq + 2` handles reject-after-refetch races,
-  // subsequent turns from other tabs, and expired-unpaired-owner 409 conflicts cleanly.
+  // loaded transcript. Only transport/5xx/408 errors can correspond to a detached persisted
+  // turn (all other 4xx errors fail before the server commits an owner row); for those,
+  // scanning `messages` for any agent message with `seq >= baselineSeq + 2` handles
+  // reject-after-refetch races and subsequent turns from other tabs cleanly.
   const hasRecoveredLatestSend = Boolean(
     latestActiveSendMutation &&
       latestActiveSendMutation.status === "error" &&
+      isPotentiallyDetachedSendError(latestActiveSendMutation.error) &&
       detailSessionId === activeSession?.id &&
       messages.some(
         (m) =>
