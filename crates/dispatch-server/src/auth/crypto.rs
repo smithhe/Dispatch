@@ -40,6 +40,8 @@ pub enum CryptoError {
     DecryptionFailed,
     #[error("invalid secret encryption nonce length")]
     InvalidNonce,
+    #[error("secret master key could not be persisted or read")]
+    KeyPersistenceFailed,
 }
 
 const PROVIDER_SECRET_HKDF_SALT: &[u8] = b"dispatch:provider-secrets-master-key:v1";
@@ -76,9 +78,12 @@ impl SecretCipher {
         let prk = salt.extract(material);
         let info = [PROVIDER_SECRET_HKDF_INFO];
         let mut derived = Zeroizing::new([0u8; 32]);
-        if let Ok(okm) = prk.expand(&info, HkdfKeyLen32) {
-            let _ = okm.fill(derived.as_mut());
-        } else {
+        let expanded = prk
+            .expand(&info, HkdfKeyLen32)
+            .ok()
+            .and_then(|okm| okm.fill(derived.as_mut()).ok())
+            .is_some();
+        if !expanded {
             let mut hasher = Sha256::new();
             hasher.update(PROVIDER_SECRET_HKDF_SALT);
             hasher.update(material);
@@ -94,14 +99,15 @@ impl SecretCipher {
         if let Ok(decoded) = BASE64_STANDARD
             .decode(trimmed)
             .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
+            .map(Zeroizing::new)
             && decoded.len() == 32
         {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&decoded);
-            return Self::from_raw_key(key);
+            let mut key = Zeroizing::new([0u8; 32]);
+            key.copy_from_slice(decoded.as_slice());
+            return Self { key_bytes: key };
         }
         if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let mut key = [0u8; 32];
+            let mut key = Zeroizing::new([0u8; 32]);
             let mut ok = true;
             for (idx, chunk) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
                 if let Ok(s) = std::str::from_utf8(chunk)
@@ -114,7 +120,7 @@ impl SecretCipher {
                 }
             }
             if ok {
-                return Self::from_raw_key(key);
+                return Self { key_bytes: key };
             }
         }
         Self::from_master_material(trimmed.as_bytes())
@@ -130,8 +136,9 @@ impl SecretCipher {
     }
 
     /// Loads the cipher key from `DISPATCH_SECRETS_MASTER_KEY` when present, or loads/creates a
-    /// `0600` key file under `key_file_path` if supplied, falling back to an ephemeral OS CSPRNG
-    /// key for in-memory/test instances.
+    /// `0600` key file under `key_file_path` if supplied, failing closed if the key file cannot
+    /// be read or persisted. When neither `env_key` nor `key_file_path` is provided, generates an
+    /// ephemeral OS CSPRNG key for in-memory/test instances.
     pub fn load_or_generate(
         env_key: Option<&str>,
         key_file_path: Option<&std::path::Path>,
@@ -140,26 +147,44 @@ impl SecretCipher {
             return Ok(Self::from_env_value(raw));
         }
         if let Some(path) = key_file_path {
-            if let Ok(existing) = std::fs::read_to_string(path)
-                && !existing.trim().is_empty()
-            {
-                return Ok(Self::from_env_value(&existing));
+            match std::fs::read_to_string(path) {
+                Ok(existing) => {
+                    let existing = Zeroizing::new(existing);
+                    if existing.trim().is_empty() {
+                        return Err(CryptoError::KeyPersistenceFailed);
+                    }
+                    return Ok(Self::from_env_value(existing.as_str()));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(CryptoError::KeyPersistenceFailed),
             }
             let generated = Self::generate_ephemeral()?;
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|_| CryptoError::KeyPersistenceFailed)?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt as _;
-                    let _ =
-                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|_| CryptoError::KeyPersistenceFailed)?;
                 }
             }
             let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(generated.key_bytes.as_slice()));
-            if write_restricted_secret_file(path, encoded.as_bytes()).is_ok() {
-                return Ok(generated);
+            match write_restricted_secret_file(path, encoded.as_bytes()) {
+                Ok(()) => return Ok(generated),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let existing = Zeroizing::new(
+                        std::fs::read_to_string(path)
+                            .map_err(|_| CryptoError::KeyPersistenceFailed)?,
+                    );
+                    if existing.trim().is_empty() {
+                        return Err(CryptoError::KeyPersistenceFailed);
+                    }
+                    return Ok(Self::from_env_value(existing.as_str()));
+                }
+                Err(_) => return Err(CryptoError::KeyPersistenceFailed),
             }
-            return Ok(generated);
         }
         Self::generate_ephemeral()
     }
@@ -175,10 +200,10 @@ impl SecretCipher {
             .map_err(|_| CryptoError::EncryptionFailed)?;
         let key = LessSafeKey::new(unbound);
         let nonce = Nonce::assume_unique_for_key(nonce_bytes);
-        let mut in_out = plaintext.to_vec();
-        key.seal_in_place_append_tag(nonce, Aad::from(aad), &mut in_out)
+        let mut in_out = Zeroizing::new(plaintext.to_vec());
+        key.seal_in_place_append_tag(nonce, Aad::from(aad), &mut *in_out)
             .map_err(|_| CryptoError::EncryptionFailed)?;
-        Ok((in_out, nonce_bytes.to_vec()))
+        Ok((std::mem::take(&mut *in_out), nonce_bytes.to_vec()))
     }
 
     /// Decrypts and authenticates `ciphertext_with_tag` using `nonce_bytes` and `aad`.
@@ -211,8 +236,9 @@ impl SecretCipher {
         ciphertext_with_tag: &[u8],
         nonce_bytes: &[u8],
     ) -> Result<SecretToken, CryptoError> {
-        let plain = self.decrypt(aad, ciphertext_with_tag, nonce_bytes)?;
-        let text = String::from_utf8(plain.to_vec()).map_err(|_| CryptoError::DecryptionFailed)?;
+        let mut plain = self.decrypt(aad, ciphertext_with_tag, nonce_bytes)?;
+        let text = String::from_utf8(std::mem::take(&mut *plain))
+            .map_err(|_| CryptoError::DecryptionFailed)?;
         Ok(SecretToken::new(text))
     }
 }
@@ -416,5 +442,29 @@ mod tests {
         assert!(a.expose().starts_with(WORKER_TOKEN_PREFIX));
         assert!(a.expose().len() > WORKER_TOKEN_PREFIX.len() + 40);
         assert_ne!(a.expose(), b.expose());
+    }
+
+    #[test]
+    fn secret_cipher_load_or_generate_persists_reloads_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "dispatch-crypto-test-{}",
+            generate_public_id("", 8).expect("id")
+        ));
+        let key_path = dir.join("secrets.key");
+
+        let c1 = SecretCipher::load_or_generate(None, Some(&key_path)).expect("create key");
+        let c2 = SecretCipher::load_or_generate(None, Some(&key_path)).expect("reload key");
+        let (ct, nonce) = c1.encrypt(b"aad", b"hello").expect("encrypt");
+        let pt = c2
+            .decrypt(b"aad", &ct, &nonce)
+            .expect("decrypt with reloaded");
+        assert_eq!(pt.as_slice(), b"hello");
+
+        // Unwritable path (file used as parent directory) must fail closed.
+        let bad_path = key_path.join("nested.key");
+        let err = SecretCipher::load_or_generate(None, Some(&bad_path)).unwrap_err();
+        assert!(matches!(err, CryptoError::KeyPersistenceFailed));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

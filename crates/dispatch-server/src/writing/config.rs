@@ -131,6 +131,21 @@ impl AcpHarnessConfig {
                 ),
             });
         }
+        if let Some(ref isolated_dir) = self.isolated_home_dir {
+            let raw = isolated_dir.to_string_lossy();
+            if raw.trim().is_empty()
+                || raw.bytes().any(|b| b.is_ascii_control())
+                || isolated_dir
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(WritingError::InvalidConfig {
+                    field: "acp.isolated_home_dir",
+                    reason: "ACP isolated_home_dir must be non-empty without `..` or control chars"
+                        .to_string(),
+                });
+            }
+        }
         Ok(())
     }
 }

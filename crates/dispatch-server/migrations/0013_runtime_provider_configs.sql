@@ -27,6 +27,3 @@ CREATE TABLE runtime_provider_configs (
         )
     )
 );
-
-CREATE INDEX idx_runtime_provider_configs_org
-    ON runtime_provider_configs (org_id, runtime_kind);

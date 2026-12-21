@@ -50,7 +50,8 @@ pub use provider_auth::{
     ProviderAuthKiller, ProviderAuthManager, ProviderAuthProcess, ProviderAuthSessionSnapshot,
     ProviderAuthSessionState, ProviderCliTransport, StdProviderCliTransport,
     build_official_login_spec, build_official_logout_spec, build_official_status_spec,
-    extract_account_hint, extract_device_code, extract_official_auth_url, resolve_binary_exists,
+    extract_account_hint, extract_device_code, extract_official_auth_url, is_cli_authenticated,
+    resolve_binary_exists,
 };
 pub use store::{
     ExecutionRuntimeStore, InMemoryExecutionRuntimeStore, PersistedRuntimeSession,
@@ -65,6 +66,126 @@ pub use types::{
     RuntimeLaunchRequest, RuntimeSecret, RuntimeSessionHandle, RuntimeSessionStatus,
     RuntimeStopVerification, TokioClock,
 };
+
+/// Ensures a persistent directory exists as a real (non-symlink) directory with `0o700`
+/// permissions on Unix.
+///
+/// Unlike ephemeral nonce sandbox helpers that fail on `AlreadyExists`, this helper tolerates
+/// pre-existing real directories while failing closed on symlinks, regular files, or permission
+/// errors.
+pub(crate) fn ensure_persistent_restricted_dir(path: &std::path::Path) -> std::io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory path must not be empty",
+        ));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory path must not contain `..`",
+        ));
+    }
+
+    // Walk and create each prefix component iteratively so we detect any symlink along the path.
+    let mut current = std::path::PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        if matches!(
+            component,
+            std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+                | std::path::Component::CurDir
+        ) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to use symlinked directory `{}`",
+                            current.display()
+                        ),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("path `{}` exists and is not a directory", current.display()),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let meta = std::fs::symlink_metadata(&current)?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                format!("path `{}` is not a real directory", current.display()),
+                            ));
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    let final_meta = std::fs::symlink_metadata(path)?;
+    if final_meta.file_type().is_symlink() || !final_meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("path `{}` is not a real directory", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Sends a Unix signal (`"0"`, `"TERM"`, or `"KILL"`) to process group `-pgid` with `LC_ALL=C`
+/// so `classify_kill_output` receives deterministic English diagnostics.
+///
+/// Rejects `pgid == 0` fail-closed so we can never signal our own process group.
+#[cfg(unix)]
+pub(crate) fn signal_process_group(pgid: u32, signal: &'static str) -> Option<bool> {
+    if pgid == 0 {
+        return None;
+    }
+    let script = match signal {
+        "0" => "kill -0 \"-$1\"",
+        "TERM" => "kill -TERM \"-$1\"",
+        "KILL" => "kill -KILL \"-$1\"",
+        _ => return None,
+    };
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", script, "_", &pgid.to_string()])
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .ok()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    antigravity_transport::classify_kill_output(output.status.code(), &stderr)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn signal_process_group(_pgid: u32, _signal: &'static str) -> Option<bool> {
+    None
+}
 
 /// Default HTTP/WS user-agent header sent by Dispatch runtime adapters.
 pub const DEFAULT_RUNTIME_USER_AGENT: &str = concat!("dispatch-server/", env!("CARGO_PKG_VERSION"));

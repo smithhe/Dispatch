@@ -2,12 +2,14 @@
 //!
 //! When Codex is configured in `managed_local` mode and authenticated via official `codex login`,
 //! [`ManagedCodexSupervisor`] lazily spawns a loopback-only
-//! `codex app-server --listen ws://127.0.0.1:<ephemeral_port>` in its own process group, waits
-//! until the loopback port accepts TCP connections, connects [`CodexChatProvider`] to it, and
-//! tears it down cleanly on config switch, disconnect, or [`Drop`].
+//! `codex app-server --listen ws://127.0.0.1:<ephemeral_port> --ws-auth capability-token --ws-token-sha256 <hex>`
+//! in its own process group, waits until the loopback port accepts TCP connections, connects
+//! [`CodexChatProvider`] with the per-spawn CSPRNG capability token, and tears it down cleanly on
+//! config switch, disconnect, or [`Drop`].
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,17 +18,25 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use dispatch_core::{ChatSessionId, ChatTurnId, OrgId, RuntimeKind};
-use tokio::net::TcpStream;
+use http::header::{AUTHORIZATION, HeaderValue};
+use ring::rand::{SecureRandom as _, SystemRandom};
+use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio_tungstenite::connect_async_with_config;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use url::Url;
+use zeroize::Zeroizing;
 
 use crate::storage::Redactor;
 
-use super::antigravity_transport::classify_kill_output;
 use super::chat_provider::{
     ChatProviderError, ChatProviderTurnOutput, ChatProviderTurnRequest, ChatTurnEvent,
     CodexChatProvider, HarnessCapabilities, HarnessProvider, HarnessProviderDescriptor,
 };
 use super::codex::CodexAdapterConfig;
+use super::types::RuntimeSecret;
+use super::{ensure_persistent_restricted_dir, redact_secrets, signal_process_group};
 
 /// Default Codex CLI binary name.
 pub const DEFAULT_CODEX_BINARY: &str = "codex";
@@ -34,6 +44,10 @@ pub const DEFAULT_CODEX_BINARY: &str = "codex";
 pub const DEFAULT_CODEX_STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default graceful termination window (`SIGTERM` -> `SIGKILL`) for managed `codex app-server`.
 pub const DEFAULT_CODEX_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+/// Maximum attempts when retrying ephemeral port selection to mitigate bind-drop-spawn races.
+const MAX_PORT_ALLOC_RETRIES: usize = 3;
+/// Maximum retained stderr bytes from a managed `codex app-server` process for startup diagnostics.
+const MAX_MANAGED_STDERR_BYTES: usize = 8 * 1024;
 
 const SAFE_CODEX_INHERITED_ENV: &[&str] = &[
     "PATH",
@@ -99,6 +113,11 @@ pub trait ManagedCodexProcess: Send + Sync {
     /// Returns the loopback WebSocket URL (`ws://127.0.0.1:<port>`).
     fn ws_url(&self) -> &str;
 
+    /// Returns the optional per-spawn capability bearer token for WebSocket authentication.
+    fn auth_token(&self) -> Option<&RuntimeSecret> {
+        None
+    }
+
     /// Returns `true` while the supervised child process has not exited.
     fn is_alive(&self) -> bool;
 
@@ -116,43 +135,45 @@ pub trait ManagedCodexTransport: Send + Sync {
     ) -> Result<Box<dyn ManagedCodexProcess>, ChatProviderError>;
 }
 
-#[cfg(unix)]
-fn signal_process_group(pgid: u32, signal: &'static str) -> Option<bool> {
-    let script = match signal {
-        "0" => "kill -0 \"-$1\"",
-        "TERM" => "kill -TERM \"-$1\"",
-        "KILL" => "kill -KILL \"-$1\"",
-        _ => return None,
-    };
-    let output = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(script)
-        .arg("_")
-        .arg(pgid.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    classify_kill_output(output.status.code(), &stderr)
+fn generate_capability_token_and_sha256() -> Result<(RuntimeSecret, String), ChatProviderError> {
+    let rng = SystemRandom::new();
+    let mut raw = Zeroizing::new([0u8; 32]);
+    rng.fill(raw.as_mut())
+        .map_err(|_| ChatProviderError::Unavailable {
+            reason: "OS CSPRNG unavailable for managed codex capability token".to_string(),
+            retryable: true,
+        })?;
+    let mut token_hex = Zeroizing::new(String::with_capacity(64));
+    for byte in raw.as_slice() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut token_hex, "{byte:02x}");
+    }
+    let digest: [u8; 32] = Sha256::digest(token_hex.as_bytes()).into();
+    let mut sha_hex = String::with_capacity(64);
+    for byte in &digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut sha_hex, "{byte:02x}");
+    }
+    Ok((RuntimeSecret::new(token_hex.as_str()), sha_hex))
 }
 
-#[cfg(not(unix))]
-fn signal_process_group(_pgid: u32, _signal: &'static str) -> Option<bool> {
-    None
-}
-
-struct StdManagedCodexProcess {
-    ws_url: String,
+struct StdManagedCodexInner {
     pgid: u32,
     shutdown_grace: Duration,
     child: StdMutex<Child>,
     torn_down: AtomicBool,
 }
 
-impl StdManagedCodexProcess {
-    fn teardown(&self) {
+impl StdManagedCodexInner {
+    fn is_alive(&self) -> bool {
+        if self.torn_down.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(child.try_wait(), Ok(None))
+    }
+
+    fn teardown_blocking(&self) {
         if self.torn_down.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -177,9 +198,28 @@ impl StdManagedCodexProcess {
     }
 }
 
+struct StdManagedCodexProcess {
+    ws_url: String,
+    auth_token: RuntimeSecret,
+    inner: Arc<StdManagedCodexInner>,
+}
+
 impl Drop for StdManagedCodexProcess {
     fn drop(&mut self) {
-        self.teardown();
+        if self.inner.torn_down.load(Ordering::SeqCst) {
+            return;
+        }
+        // Offload blocking process-group reap onto a dedicated OS thread so Drop never stalls
+        // Tokio runtime worker threads.
+        let inner = Arc::clone(&self.inner);
+        let fallback = Arc::clone(&self.inner);
+        if std::thread::Builder::new()
+            .name("dispatch-codex-reap".to_string())
+            .spawn(move || inner.teardown_blocking())
+            .is_err()
+        {
+            fallback.teardown_blocking();
+        }
     }
 }
 
@@ -188,20 +228,21 @@ impl ManagedCodexProcess for StdManagedCodexProcess {
         &self.ws_url
     }
 
+    fn auth_token(&self) -> Option<&RuntimeSecret> {
+        Some(&self.auth_token)
+    }
+
     fn is_alive(&self) -> bool {
-        if self.torn_down.load(Ordering::SeqCst) {
-            return false;
-        }
-        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
-        matches!(child.try_wait(), Ok(None))
+        self.inner.is_alive()
     }
 
     fn terminate(&self) {
-        self.teardown();
+        self.inner.teardown_blocking();
     }
 }
 
-/// Production [`ManagedCodexTransport`] spawning `codex app-server --listen ws://127.0.0.1:<port>`
+/// Production [`ManagedCodexTransport`] spawning
+/// `codex app-server --listen ws://127.0.0.1:<port> --ws-auth capability-token --ws-token-sha256 <hex>`
 /// inside its own Unix process group and waiting until the loopback port accepts connections.
 #[derive(Debug, Default, Clone)]
 pub struct StdManagedCodexTransport;
@@ -220,148 +261,290 @@ impl ManagedCodexTransport for StdManagedCodexTransport {
             });
         }
 
-        // Bind an ephemeral loopback port and release it right before spawning `codex app-server`.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|err| {
-            ChatProviderError::Unavailable {
-                reason: format!(
-                    "failed to allocate loopback port for managed codex app-server: {err}"
-                ),
-                retryable: true,
-            }
-        })?;
-        let port = listener
-            .local_addr()
-            .map_err(|err| ChatProviderError::Unavailable {
-                reason: format!(
-                    "failed to inspect loopback port for managed codex app-server: {err}"
-                ),
-                retryable: true,
-            })?
-            .port();
-        drop(listener);
+        let mut last_err = ChatProviderError::Unavailable {
+            reason: "failed to spawn managed codex app-server".to_string(),
+            retryable: true,
+        };
 
-        let ws_url = format!("ws://127.0.0.1:{port}");
-        let binary_owned = binary.to_string();
-        let listen_arg = ws_url.clone();
-        let isolated_home = config.isolated_home_dir.clone();
-        let extra_env = config.extra_env.clone();
-        let shutdown_grace = config.shutdown_grace;
+        for attempt in 0..MAX_PORT_ALLOC_RETRIES {
+            let (auth_token, token_sha256) = generate_capability_token_and_sha256()?;
 
-        let proc_handle = tokio::task::spawn_blocking(
-            move || -> Result<StdManagedCodexProcess, ChatProviderError> {
-                let mut cmd = Command::new(&binary_owned);
-                cmd.args(["app-server", "--listen", &listen_arg])
+            // Bind an ephemeral loopback port and release it right before spawning `codex app-server`.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|err| {
+                ChatProviderError::Unavailable {
+                    reason: format!(
+                        "failed to allocate loopback port for managed codex app-server: {err}"
+                    ),
+                    retryable: true,
+                }
+            })?;
+            let port = listener
+                .local_addr()
+                .map_err(|err| ChatProviderError::Unavailable {
+                    reason: format!(
+                        "failed to inspect loopback port for managed codex app-server: {err}"
+                    ),
+                    retryable: true,
+                })?
+                .port();
+            drop(listener);
+
+            let ws_url = format!("ws://127.0.0.1:{port}");
+            let binary_owned = binary.to_string();
+            let listen_arg = ws_url.clone();
+            let sha_arg = token_sha256;
+            let isolated_home = match config.isolated_home_dir.clone() {
+                Some(path) if path.is_relative() => {
+                    let cwd =
+                        std::env::current_dir().map_err(|err| ChatProviderError::Unavailable {
+                            reason: format!(
+                                "failed to resolve working directory for managed codex home: {err}"
+                            ),
+                            retryable: false,
+                        })?;
+                    Some(cwd.join(path))
+                }
+                other => other,
+            };
+            let extra_env = config.extra_env.clone();
+            let shutdown_grace = config.shutdown_grace;
+            let stderr_buf: Arc<StdMutex<Vec<u8>>> = Arc::new(StdMutex::new(Vec::new()));
+            let stderr_buf_spawn = Arc::clone(&stderr_buf);
+
+            let inner = tokio::task::spawn_blocking(
+                move || -> Result<Arc<StdManagedCodexInner>, ChatProviderError> {
+                    let mut cmd = Command::new(&binary_owned);
+                    cmd.args([
+                        "app-server",
+                        "--listen",
+                        &listen_arg,
+                        "--ws-auth",
+                        "capability-token",
+                        "--ws-token-sha256",
+                        &sha_arg,
+                    ])
                     .env_clear()
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null());
+                    .stderr(Stdio::piped());
 
-                for key in SAFE_CODEX_INHERITED_ENV {
-                    if let Some(val) = std::env::var_os(key) {
-                        cmd.env(key, val);
-                    }
-                }
-                if let Some(ref home_dir) = isolated_home {
-                    let xdg_config = home_dir.join("config");
-                    let xdg_cache = home_dir.join("cache");
-                    let _ = std::fs::create_dir_all(home_dir);
-                    let _ = std::fs::create_dir_all(&xdg_config);
-                    let _ = std::fs::create_dir_all(&xdg_cache);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt as _;
-                        let mode = std::fs::Permissions::from_mode(0o700);
-                        let _ = std::fs::set_permissions(home_dir, mode.clone());
-                        let _ = std::fs::set_permissions(&xdg_config, mode.clone());
-                        let _ = std::fs::set_permissions(&xdg_cache, mode);
-                    }
-                    cmd.env("HOME", home_dir);
-                    cmd.env("XDG_CONFIG_HOME", &xdg_config);
-                    cmd.env("XDG_CACHE_HOME", &xdg_cache);
-                    cmd.env("CODEX_HOME", home_dir.join(".codex"));
-                } else {
-                    for key in USER_HOME_CODEX_ENV {
+                    for key in SAFE_CODEX_INHERITED_ENV {
                         if let Some(val) = std::env::var_os(key) {
                             cmd.env(key, val);
                         }
                     }
-                }
-                for (k, v) in &extra_env {
-                    cmd.env(k, v);
-                }
-
-                #[cfg(unix)]
-                {
-                    use std::os::unix::process::CommandExt as _;
-                    cmd.process_group(0);
-                }
-
-                let child = cmd.spawn().map_err(|err| {
-                    let retryable = !matches!(
-                        err.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                    );
-                    let redactor = Redactor::new();
-                    let raw =
-                        format!("failed to spawn managed codex app-server `{binary_owned}`: {err}");
-                    let safe = redactor
-                        .redact_str(&raw)
-                        .redacted_str()
-                        .unwrap_or("failed to spawn managed codex app-server")
-                        .to_string();
-                    ChatProviderError::Unavailable {
-                        reason: safe,
-                        retryable,
+                    if let Some(ref home_dir) = isolated_home {
+                        let xdg_config = home_dir.join("config");
+                        let xdg_cache = home_dir.join("cache");
+                        let codex_home = home_dir.join(".codex");
+                        let tmp_dir = home_dir.join("tmp");
+                        for dir in [home_dir, &xdg_config, &xdg_cache, &codex_home, &tmp_dir] {
+                            ensure_persistent_restricted_dir(dir).map_err(|err| {
+                                ChatProviderError::Unavailable {
+                                    reason: format!(
+                                        "failed preparing managed codex directory `{}`: {err}",
+                                        dir.display()
+                                    ),
+                                    retryable: false,
+                                }
+                            })?;
+                        }
+                        cmd.env("HOME", home_dir);
+                        cmd.env("XDG_CONFIG_HOME", &xdg_config);
+                        cmd.env("XDG_CACHE_HOME", &xdg_cache);
+                        cmd.env("CODEX_HOME", &codex_home);
+                        cmd.env("TMPDIR", &tmp_dir);
+                    } else {
+                        for key in USER_HOME_CODEX_ENV {
+                            if let Some(val) = std::env::var_os(key) {
+                                cmd.env(key, val);
+                            }
+                        }
                     }
-                })?;
+                    for (k, v) in &extra_env {
+                        cmd.env(k, v);
+                    }
 
-                let pgid = child.id();
-                Ok(StdManagedCodexProcess {
-                    ws_url,
-                    pgid,
-                    shutdown_grace,
-                    child: StdMutex::new(child),
-                    torn_down: AtomicBool::new(false),
-                })
-            },
-        )
-        .await
-        .map_err(|_| ChatProviderError::Unavailable {
-            reason: "managed codex app-server spawn task panicked".to_string(),
-            retryable: true,
-        })??;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::CommandExt as _;
+                        cmd.process_group(0);
+                    }
 
-        // Wait until loopback port accepts TCP connections (or child exits / times out).
-        let addr = format!("127.0.0.1:{port}");
-        let deadline = tokio::time::Instant::now() + config.startup_timeout;
-        loop {
-            if !proc_handle.is_alive() {
-                proc_handle.teardown();
-                return Err(ChatProviderError::Unavailable {
-                    reason: "managed codex app-server exited before accepting connections"
-                        .to_string(),
-                    retryable: true,
-                });
+                    let mut child = cmd.spawn().map_err(|err| {
+                        let retryable = !matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                        );
+                        let redactor = Redactor::new();
+                        let raw = format!(
+                            "failed to spawn managed codex app-server `{binary_owned}`: {err}"
+                        );
+                        let safe = redactor
+                            .redact_str(&raw)
+                            .redacted_str()
+                            .unwrap_or("failed to spawn managed codex app-server")
+                            .to_string();
+                        ChatProviderError::Unavailable {
+                            reason: safe,
+                            retryable,
+                        }
+                    })?;
+
+                    // Drain stderr continuously in a background thread so the pipe never fills or
+                    // deadlocks, retaining a bounded diagnostic snippet for startup error messages.
+                    if let Some(mut stderr_pipe) = child.stderr.take() {
+                        let buf_arc = Arc::clone(&stderr_buf_spawn);
+                        let _ = std::thread::Builder::new()
+                            .name("dispatch-codex-stderr".to_string())
+                            .spawn(move || {
+                                let mut chunk = [0u8; 1024];
+                                while let Ok(n) = stderr_pipe.read(&mut chunk) {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    let mut guard =
+                                        buf_arc.lock().unwrap_or_else(|e| e.into_inner());
+                                    let rem = MAX_MANAGED_STDERR_BYTES.saturating_sub(guard.len());
+                                    if rem > 0 {
+                                        guard.extend_from_slice(&chunk[..n.min(rem)]);
+                                    }
+                                }
+                            });
+                    }
+
+                    let pgid = child.id();
+                    Ok(Arc::new(StdManagedCodexInner {
+                        pgid,
+                        shutdown_grace,
+                        child: StdMutex::new(child),
+                        torn_down: AtomicBool::new(false),
+                    }))
+                },
+            )
+            .await
+            .map_err(|_| ChatProviderError::Unavailable {
+                reason: "managed codex app-server spawn task panicked".to_string(),
+                retryable: true,
+            })??;
+
+            // Wait until the loopback WebSocket listener accepts our capability token handshake
+            // AND the child remains alive (preventing false readiness against stale/foreign listeners).
+            let deadline = tokio::time::Instant::now() + config.startup_timeout;
+            loop {
+                if !inner.is_alive() {
+                    let tear = Arc::clone(&inner);
+                    let _ = tokio::task::spawn_blocking(move || tear.teardown_blocking()).await;
+                    let diag = read_redacted_stderr(&stderr_buf, &[auth_token.expose()]);
+                    let reason = match diag {
+                        Some(snippet) => format!(
+                            "managed codex app-server exited before accepting connections: {snippet}"
+                        ),
+                        None => "managed codex app-server exited before accepting connections"
+                            .to_string(),
+                    };
+                    last_err = ChatProviderError::Unavailable {
+                        reason,
+                        retryable: true,
+                    };
+                    break;
+                }
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !rem.is_zero()
+                    && probe_managed_ws_ready(&ws_url, &auth_token, rem.min(Duration::from_secs(2)))
+                        .await
+                    && inner.is_alive()
+                {
+                    return Ok(Box::new(StdManagedCodexProcess {
+                        ws_url,
+                        auth_token,
+                        inner,
+                    }));
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    let tear = Arc::clone(&inner);
+                    let _ = tokio::task::spawn_blocking(move || tear.teardown_blocking()).await;
+                    let diag = read_redacted_stderr(&stderr_buf, &[auth_token.expose()]);
+                    let reason = match diag {
+                        Some(snippet) => format!(
+                            "timed out waiting for managed codex app-server to listen on loopback: {snippet}"
+                        ),
+                        None => {
+                            "timed out waiting for managed codex app-server to listen on loopback"
+                                .to_string()
+                        }
+                    };
+                    return Err(ChatProviderError::Unavailable {
+                        reason,
+                        retryable: true,
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            if TcpStream::connect(&addr).await.is_ok() {
-                return Ok(Box::new(proc_handle));
+
+            if attempt + 1 < MAX_PORT_ALLOC_RETRIES {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
             }
-            if tokio::time::Instant::now() >= deadline {
-                proc_handle.teardown();
-                return Err(ChatProviderError::Unavailable {
-                    reason: "timed out waiting for managed codex app-server to listen on loopback"
-                        .to_string(),
-                    retryable: true,
-                });
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            return Err(last_err);
         }
+
+        Err(last_err)
+    }
+}
+
+fn read_redacted_stderr(buf: &Arc<StdMutex<Vec<u8>>>, extra_secrets: &[&str]) -> Option<String> {
+    let raw = {
+        let guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_empty() {
+            return None;
+        }
+        String::from_utf8_lossy(&guard).into_owned()
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let scrubbed = redact_secrets(trimmed, extra_secrets);
+    let redactor = Redactor::new();
+    let safe = redactor
+        .redact_str(&scrubbed)
+        .redacted_str()
+        .unwrap_or("")
+        .chars()
+        .take(400)
+        .collect::<String>();
+    if safe.is_empty() { None } else { Some(safe) }
+}
+
+async fn probe_managed_ws_ready(
+    ws_url: &str,
+    auth_token: &RuntimeSecret,
+    budget: Duration,
+) -> bool {
+    let Ok(mut req) = ws_url.into_client_request() else {
+        return false;
+    };
+    let Ok(mut hdr) = HeaderValue::from_str(&format!("Bearer {}", auth_token.expose())) else {
+        return false;
+    };
+    hdr.set_sensitive(true);
+    req.headers_mut().insert(AUTHORIZATION, hdr);
+
+    let ws_cfg = WebSocketConfig::default();
+    match tokio::time::timeout(budget, connect_async_with_config(req, Some(ws_cfg), false)).await {
+        Ok(Ok((mut ws, _))) => {
+            let _ = ws.close(None).await;
+            true
+        }
+        _ => false,
     }
 }
 
 struct ActiveManagedInstance {
     process: Box<dyn ManagedCodexProcess>,
     provider: Arc<CodexChatProvider>,
+    port: Option<u16>,
 }
 
 /// Supervises a single lazily spawned loopback `codex app-server` process and binds a
@@ -370,6 +553,7 @@ pub struct ManagedCodexSupervisor {
     config: ManagedCodexConfig,
     transport: Arc<dyn ManagedCodexTransport>,
     active: AsyncMutex<Option<ActiveManagedInstance>>,
+    active_port: StdMutex<Option<u16>>,
 }
 
 impl fmt::Debug for ManagedCodexSupervisor {
@@ -396,33 +580,69 @@ impl ManagedCodexSupervisor {
             config,
             transport,
             active: AsyncMutex::new(None),
+            active_port: StdMutex::new(None),
         }
+    }
+
+    /// Returns the configuration bound to this supervisor (for reuse comparison on hot-reload).
+    pub fn config(&self) -> &ManagedCodexConfig {
+        &self.config
+    }
+
+    /// Returns the currently bound loopback port if a managed server is active (non-blocking).
+    pub fn current_port(&self) -> Option<u16> {
+        *self.active_port.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Returns a live [`CodexChatProvider`] connected to the supervised loopback `codex app-server`,
     /// lazily spawning or restarting the managed process if needed.
     pub async fn ensure_provider(&self) -> Result<Arc<CodexChatProvider>, ChatProviderError> {
+        let mut stale_to_reap: Option<Box<dyn ManagedCodexProcess>> = None;
         let mut guard = self.active.lock().await;
         if let Some(ref inst) = *guard {
             if inst.process.is_alive() {
                 return Ok(Arc::clone(&inst.provider));
             }
-            inst.process.terminate();
-            *guard = None;
+            if let Some(dead) = guard.take() {
+                stale_to_reap = Some(dead.process);
+            }
+            *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        drop(guard);
+
+        if let Some(stale) = stale_to_reap {
+            let _ = tokio::task::spawn_blocking(move || stale.terminate()).await;
+        }
+
+        let mut guard = self.active.lock().await;
+        if let Some(ref inst) = *guard
+            && inst.process.is_alive()
+        {
+            return Ok(Arc::clone(&inst.provider));
         }
 
         let process = self.transport.spawn(&self.config).await?;
         let ws_url = process.ws_url().to_string();
-        let cfg = CodexAdapterConfig::new(ws_url).with_mcp_bin(&self.config.mcp_bin);
+        let port = Url::parse(&ws_url).ok().and_then(|u| u.port());
+        let mut cfg = CodexAdapterConfig::new(ws_url).with_mcp_bin(&self.config.mcp_bin);
+        if let Some(token) = process.auth_token() {
+            cfg = cfg.with_auth_token(token.clone());
+        }
         let provider = match CodexChatProvider::new(cfg) {
             Ok(p) => Arc::new(p),
             Err(err) => {
-                process.terminate();
+                drop(guard);
+                let _ = tokio::task::spawn_blocking(move || process.terminate()).await;
                 return Err(err);
             }
         };
         let cloned = Arc::clone(&provider);
-        *guard = Some(ActiveManagedInstance { process, provider });
+        *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = port;
+        *guard = Some(ActiveManagedInstance {
+            process,
+            provider,
+            port,
+        });
         Ok(cloned)
     }
 
@@ -444,13 +664,16 @@ impl ManagedCodexSupervisor {
             .map(|inst| Arc::clone(&inst.provider))
     }
 
-    /// Cleanly terminates any running managed `codex app-server` process group.
+    /// Cleanly terminates any running managed `codex app-server` process group without holding
+    /// the supervisor mutex during blocking teardown.
     pub async fn shutdown(&self) {
         let taken = {
             let mut guard = self.active.lock().await;
+            *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = None;
             guard.take()
         };
         if let Some(inst) = taken {
+            let _ = inst.port;
             let _ = tokio::task::spawn_blocking(move || {
                 inst.process.terminate();
             })
@@ -461,10 +684,18 @@ impl ManagedCodexSupervisor {
 
 impl Drop for ManagedCodexSupervisor {
     fn drop(&mut self) {
+        *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Ok(mut guard) = self.active.try_lock()
             && let Some(inst) = guard.take()
         {
-            inst.process.terminate();
+            let proc_handle = inst.process;
+            if std::thread::Builder::new()
+                .name("dispatch-codex-sup-drop".to_string())
+                .spawn(move || proc_handle.terminate())
+                .is_err()
+            {
+                // Best-effort fallback if OS refuses thread spawn.
+            }
         }
     }
 }

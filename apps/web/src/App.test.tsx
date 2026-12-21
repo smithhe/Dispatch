@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory } from "@tanstack/react-router";
 import {
@@ -5186,5 +5187,116 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(
       await screen.findByLabelText("Antigravity provider"),
     ).toBeInTheDocument();
+  });
+
+  it("covers Test Connection, Disconnect, Codex device-code modal Cancel, StrictMode single start, and non-HTTPS URL blocking", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const history = createMemoryHistory({
+      initialEntries: ["/settings?tab=providers"],
+    });
+    render(
+      <StrictMode>
+        <App apiClient={client} history={history} />
+      </StrictMode>,
+    );
+
+    const codexCard = await screen.findByLabelText("Codex provider");
+
+    // 1. Test Connection on Codex verifies and shows success banner.
+    await user.click(
+      within(codexCard).getByRole("button", { name: "Test Connection" }),
+    );
+    expect(client.testProvider).toHaveBeenCalledWith("codex");
+    expect(
+      await within(codexCard).findByText(/Codex connection verified/i),
+    ).toBeInTheDocument();
+
+    // 2. Codex device-code Browser OAuth under React StrictMode fires POST /auth/start ONCE and supports Cancel.
+    vi.mocked(client.startProviderAuth).mockResolvedValueOnce({
+      session_id: "pauth_codex_strict",
+      runtime_kind: "codex",
+      status: "awaiting_browser",
+      auth_url: "https://auth.openai.com/codex/device",
+      device_code: "ABCD-EFGH",
+      needs_code_input: false,
+      started_at: "2026-12-13T18:00:00Z",
+      updated_at: "2026-12-13T18:00:01Z",
+      expires_at: "2026-12-13T18:05:00Z",
+    });
+    await user.click(
+      within(codexCard).getByRole("button", { name: "Re-authenticate" }),
+    );
+    const codexModal = await screen.findByRole("dialog", {
+      name: "Sign in to Codex",
+    });
+    expect(client.startProviderAuth).toHaveBeenCalledTimes(1);
+    expect(within(codexModal).getByText("ABCD-EFGH")).toBeInTheDocument();
+    expect(
+      within(codexModal).queryByLabelText("Paste Authorization Code"),
+    ).not.toBeInTheDocument();
+    await user.click(within(codexModal).getByRole("button", { name: "Cancel" }));
+    expect(client.cancelProviderAuth).toHaveBeenCalledWith("codex");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Sign in to Codex" }),
+      ).not.toBeInTheDocument();
+    });
+
+    // 3. Disconnect calls DELETE /credentials.
+    await user.click(
+      within(codexCard).getByRole("button", { name: "Disconnect" }),
+    );
+    expect(client.deleteProviderCredentials).toHaveBeenCalledWith("codex");
+
+    // 4. Non-HTTPS auth_url (e.g. javascript:) is blocked and never rendered as an <a href>.
+    const agyCard = screen.getByLabelText("Antigravity provider");
+    vi.mocked(client.startProviderAuth).mockResolvedValueOnce({
+      session_id: "pauth_agy_unsafe",
+      runtime_kind: "antigravity",
+      status: "awaiting_code",
+      auth_url: "javascript:alert(1)",
+      needs_code_input: true,
+      started_at: "2026-12-13T18:00:00Z",
+      updated_at: "2026-12-13T18:00:01Z",
+      expires_at: "2026-12-13T18:05:00Z",
+    });
+    await user.click(
+      within(agyCard).getByRole("button", { name: "Sign In with Browser" }),
+    );
+    const agyModal = await screen.findByRole("dialog", {
+      name: "Sign in to Antigravity",
+    });
+    expect(
+      within(agyModal).getByText(/unsupported non-HTTPS sign-in URL/i),
+    ).toBeInTheDocument();
+    expect(
+      within(agyModal).queryByRole("link", { name: "Open in Browser" }),
+    ).not.toBeInTheDocument();
+    // Password-masked code input for Antigravity paste-code flow.
+    expect(
+      within(agyModal).getByLabelText("Paste Authorization Code"),
+    ).toHaveAttribute("type", "password");
+    await user.click(within(agyModal).getByRole("button", { name: "Cancel" }));
+
+    // 5. Antigravity Save Settings without editing default app_data_dir does not echo app_data_dir override.
+    await user.click(
+      within(agyCard).getByRole("button", { name: /Advanced/i }),
+    );
+    await user.click(
+      within(agyCard).getByRole("button", { name: "Save Settings" }),
+    );
+    expect(client.updateProvider).toHaveBeenLastCalledWith(
+      "antigravity",
+      expect.objectContaining({
+        app_data_dir: undefined,
+      }),
+    );
+
+    // 6. Settings tab clicks sync the URL `?tab=` query param.
+    await user.click(screen.getByRole("tab", { name: /General/i }));
+    await waitFor(() => {
+      expect(history.location.search).toContain("tab=general");
+    });
   });
 });

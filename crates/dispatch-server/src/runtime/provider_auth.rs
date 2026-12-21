@@ -10,8 +10,9 @@
 //! Enforces strict security & lifecycle hygiene:
 //! - At most 1 active auth session per `(org_id, runtime_kind)`
 //! - Bounded TTL (default 5 minutes) with automatic process-group teardown (`SIGTERM` -> `SIGKILL`)
-//! - Captures & exposes ONLY official `https://` sign-in URLs and optional device codes; redacts
-//!   all diagnostic output via [`Redactor`] and NEVER logs or echoes submitted authorization codes.
+//! - Captures & exposes ONLY official per-provider `https://` sign-in URLs and optional device
+//!   codes; redacts all diagnostic output via [`Redactor`] and NEVER logs or echoes submitted
+//!   authorization codes.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -27,6 +28,7 @@ use chrono::{DateTime, Utc};
 use dispatch_core::{OrgId, RuntimeKind};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
@@ -36,7 +38,7 @@ use crate::auth::SecretToken;
 use crate::auth::crypto::generate_public_id;
 use crate::storage::Redactor;
 
-use super::antigravity_transport::classify_kill_output;
+use super::{ensure_persistent_restricted_dir, signal_process_group};
 
 /// Default bounded TTL for an active browser-OAuth CLI login session (5 minutes).
 pub const DEFAULT_AUTH_SESSION_TTL: Duration = Duration::from_secs(300);
@@ -46,6 +48,8 @@ pub const DEFAULT_CLI_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_AUTH_CODE_BYTES: usize = 2048;
 /// Maximum captured diagnostic bytes per CLI probe output stream.
 const MAX_CLI_CAPTURE_BYTES: usize = 32 * 1024;
+/// Hard per-line capture cap (16 KiB) for streaming CLI login stdout/stderr lines.
+const MAX_AUTH_STREAM_LINE_BYTES: usize = 16 * 1024;
 /// Grace window between `SIGTERM` and `SIGKILL` when cancelling an auth session.
 const AUTH_KILL_GRACE: Duration = Duration::from_millis(300);
 
@@ -120,6 +124,7 @@ pub struct ProviderAuthSessionSnapshot {
 /// Non-interactive CLI command specification (for status probes and official logout).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliCommandSpec {
+    pub runtime_kind: RuntimeKind,
     pub binary: String,
     pub args: Vec<String>,
     pub isolated_home_dir: Option<PathBuf>,
@@ -210,47 +215,9 @@ pub trait ProviderCliTransport: Send + Sync {
     ) -> Result<Box<dyn ProviderAuthProcess>, ProviderAuthError>;
 }
 
-#[cfg(unix)]
-fn signal_auth_process_group(pgid: u32, signal: &'static str) -> Option<bool> {
-    let script = match signal {
-        "0" => "kill -0 \"-$1\"",
-        "TERM" => "kill -TERM \"-$1\"",
-        "KILL" => "kill -KILL \"-$1\"",
-        _ => return None,
-    };
-    let output = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(script)
-        .arg("_")
-        .arg(pgid.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    classify_kill_output(output.status.code(), &stderr)
-}
-
-#[cfg(not(unix))]
-fn signal_auth_process_group(_pgid: u32, _signal: &'static str) -> Option<bool> {
-    None
-}
-
-fn ensure_restricted_dir(path: &Path) -> Result<(), ProviderAuthError> {
-    std::fs::create_dir_all(path).map_err(|err| {
-        ProviderAuthError::CommandFailed(format!("failed to create provider directory: {err}"))
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
-    }
-    Ok(())
-}
-
 fn configure_cli_env(
     cmd: &mut Command,
+    runtime_kind: RuntimeKind,
     isolated_home_dir: Option<&Path>,
     extra_env: &BTreeMap<String, String>,
 ) -> Result<(), ProviderAuthError> {
@@ -261,17 +228,41 @@ fn configure_cli_env(
         }
     }
     if let Some(home_dir) = isolated_home_dir {
-        let xdg_config = home_dir.join("config");
-        let xdg_cache = home_dir.join("cache");
-        let tmp_dir = home_dir.join("tmp");
-        ensure_restricted_dir(home_dir)?;
-        ensure_restricted_dir(&xdg_config)?;
-        ensure_restricted_dir(&xdg_cache)?;
-        ensure_restricted_dir(&tmp_dir)?;
-        cmd.env("HOME", home_dir);
+        let resolved_home = if home_dir.is_relative() {
+            let cwd = std::env::current_dir().map_err(|err| {
+                ProviderAuthError::CommandFailed(format!(
+                    "failed resolving working directory for isolated provider home: {err}"
+                ))
+            })?;
+            cwd.join(home_dir)
+        } else {
+            home_dir.to_path_buf()
+        };
+        let xdg_config = resolved_home.join("config");
+        let xdg_cache = resolved_home.join("cache");
+        let tmp_dir = resolved_home.join("tmp");
+        for dir in [&resolved_home, &xdg_config, &xdg_cache, &tmp_dir] {
+            ensure_persistent_restricted_dir(dir).map_err(|err| {
+                ProviderAuthError::CommandFailed(format!(
+                    "failed preparing isolated provider directory `{}`: {err}",
+                    dir.display()
+                ))
+            })?;
+        }
+        cmd.env("HOME", &resolved_home);
         cmd.env("XDG_CONFIG_HOME", &xdg_config);
         cmd.env("XDG_CACHE_HOME", &xdg_cache);
         cmd.env("TMPDIR", &tmp_dir);
+        if runtime_kind == RuntimeKind::Codex {
+            let codex_home = resolved_home.join(".codex");
+            ensure_persistent_restricted_dir(&codex_home).map_err(|err| {
+                ProviderAuthError::CommandFailed(format!(
+                    "failed preparing isolated CODEX_HOME directory `{}`: {err}",
+                    codex_home.display()
+                ))
+            })?;
+            cmd.env("CODEX_HOME", &codex_home);
+        }
     } else {
         for key in USER_HOME_CLI_ENV {
             if let Some(val) = std::env::var_os(key) {
@@ -324,37 +315,84 @@ pub fn resolve_binary_exists(binary: &str) -> bool {
     false
 }
 
-struct StdAuthKiller {
+struct StdAuthKillerInner {
     pgid: u32,
     child: Arc<StdMutex<Option<Child>>>,
     terminated: AtomicBool,
 }
 
-impl StdAuthKiller {
-    fn terminate_inner(&self) {
+impl StdAuthKillerInner {
+    fn terminate_blocking(&self) {
         if self.terminated.swap(true, Ordering::SeqCst) {
             return;
         }
-        let _ = signal_auth_process_group(self.pgid, "TERM");
+        // Check under the child lock whether the wait thread already reaped the process; never
+        // signal an already-reaped PGID that the OS may have recycled.
+        {
+            let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ref mut ch) = *guard else {
+                return;
+            };
+            if matches!(ch.try_wait(), Ok(Some(_))) {
+                *guard = None;
+                return;
+            }
+        }
+
+        let _ = signal_process_group(self.pgid, "TERM");
         let deadline = Instant::now() + AUTH_KILL_GRACE;
         while Instant::now() < deadline {
-            if signal_auth_process_group(self.pgid, "0") == Some(false) {
-                break;
+            let reaped = {
+                let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref mut ch) = *guard
+                    && matches!(ch.try_wait(), Ok(Some(_)))
+                {
+                    *guard = None;
+                }
+                guard.is_none()
+            };
+            if reaped && signal_process_group(self.pgid, "0") == Some(false) {
+                return;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let _ = signal_auth_process_group(self.pgid, "KILL");
+
+        let still_present = {
+            let guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            guard.is_some()
+        };
+        if still_present || signal_process_group(self.pgid, "0") == Some(true) {
+            let _ = signal_process_group(self.pgid, "KILL");
+        }
         if let Ok(mut guard) = self.child.lock()
-            && let Some(ref mut child) = *guard
+            && let Some(mut child) = guard.take()
         {
             let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
 
+struct StdAuthKiller {
+    inner: Arc<StdAuthKillerInner>,
+}
+
 impl ProviderAuthKiller for StdAuthKiller {
     fn terminate(&self) {
-        self.terminate_inner();
+        self.inner.terminate_blocking();
+    }
+}
+
+impl Drop for StdAuthKiller {
+    fn drop(&mut self) {
+        if self.inner.terminated.load(Ordering::SeqCst) {
+            return;
+        }
+        // Non-blocking OS-thread safety net if the killer is dropped while the child is still live.
+        let inner = Arc::clone(&self.inner);
+        let _ = std::thread::Builder::new()
+            .name("dispatch-auth-killer-reap".to_string())
+            .spawn(move || inner.terminate_blocking());
     }
 }
 
@@ -419,7 +457,12 @@ impl ProviderCliTransport for StdProviderCliTransport {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            configure_cli_env(&mut cmd, spec.isolated_home_dir.as_deref(), &spec.extra_env)?;
+            configure_cli_env(
+                &mut cmd,
+                spec.runtime_kind,
+                spec.isolated_home_dir.as_deref(),
+                &spec.extra_env,
+            )?;
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt as _;
@@ -474,9 +517,9 @@ impl ProviderCliTransport for StdProviderCliTransport {
                     Ok(Some(st)) => break Some(st),
                     Ok(None) => {
                         if Instant::now() >= deadline {
-                            let _ = signal_auth_process_group(pgid, "TERM");
+                            let _ = signal_process_group(pgid, "TERM");
                             std::thread::sleep(Duration::from_millis(100));
-                            let _ = signal_auth_process_group(pgid, "KILL");
+                            let _ = signal_process_group(pgid, "KILL");
                             let _ = child.kill();
                             let _ = child.wait();
                             break None;
@@ -484,7 +527,7 @@ impl ProviderCliTransport for StdProviderCliTransport {
                         std::thread::sleep(Duration::from_millis(25));
                     }
                     Err(_) => {
-                        let _ = signal_auth_process_group(pgid, "KILL");
+                        let _ = signal_process_group(pgid, "KILL");
                         let _ = child.kill();
                         let _ = child.wait();
                         break None;
@@ -528,7 +571,12 @@ impl ProviderCliTransport for StdProviderCliTransport {
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
-                configure_cli_env(&mut cmd, spec.isolated_home_dir.as_deref(), &spec.extra_env)?;
+                configure_cli_env(
+                    &mut cmd,
+                    spec.runtime_kind,
+                    spec.isolated_home_dir.as_deref(),
+                    &spec.extra_env,
+                )?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::process::CommandExt as _;
@@ -546,13 +594,19 @@ impl ProviderCliTransport for StdProviderCliTransport {
                 })?;
 
                 let pgid = child.id();
+                let kill_and_reap = |child: &mut Child, pgid: u32| {
+                    let _ = signal_process_group(pgid, "KILL");
+                    let _ = child.kill();
+                    let _ = child.wait();
+                };
+
                 let stdin = child.stdin.take();
                 let stdout = child.stdout.take();
                 let stderr = child.stderr.take();
 
                 let (stdin_tx, stdin_rx) = std::sync::mpsc::sync_channel::<SecretToken>(4);
-                if let Some(mut stdin_pipe) = stdin {
-                    std::thread::Builder::new()
+                if let Some(mut stdin_pipe) = stdin
+                    && let Err(err) = std::thread::Builder::new()
                         .name("dispatch-provider-auth-stdin".to_string())
                         .spawn(move || {
                             while let Ok(secret) = stdin_rx.recv() {
@@ -563,36 +617,53 @@ impl ProviderCliTransport for StdProviderCliTransport {
                                 }
                             }
                         })
-                        .ok();
+                {
+                    kill_and_reap(&mut child, pgid);
+                    return Err(ProviderAuthError::CommandFailed(format!(
+                        "failed spawning auth stdin thread: {err}"
+                    )));
                 }
 
                 let (output_tx, output_rx) = mpsc::channel::<String>(64);
                 if let Some(out) = stdout {
                     let tx = output_tx.clone();
-                    std::thread::Builder::new()
+                    if let Err(err) = std::thread::Builder::new()
                         .name("dispatch-provider-auth-stdout".to_string())
-                        .spawn(move || pump_lines(out, tx))
-                        .ok();
+                        .spawn(move || pump_bounded_lines(out, tx))
+                    {
+                        kill_and_reap(&mut child, pgid);
+                        return Err(ProviderAuthError::CommandFailed(format!(
+                            "failed spawning auth stdout thread: {err}"
+                        )));
+                    }
                 }
-                if let Some(err) = stderr {
+                if let Some(err_pipe) = stderr {
                     let tx = output_tx;
-                    std::thread::Builder::new()
+                    if let Err(err) = std::thread::Builder::new()
                         .name("dispatch-provider-auth-stderr".to_string())
-                        .spawn(move || pump_lines(err, tx))
-                        .ok();
+                        .spawn(move || pump_bounded_lines(err_pipe, tx))
+                    {
+                        kill_and_reap(&mut child, pgid);
+                        return Err(ProviderAuthError::CommandFailed(format!(
+                            "failed spawning auth stderr thread: {err}"
+                        )));
+                    }
                 }
 
                 let child_arc = Arc::new(StdMutex::new(Some(child)));
-                let killer = Arc::new(StdAuthKiller {
+                let killer_inner = Arc::new(StdAuthKillerInner {
                     pgid,
                     child: Arc::clone(&child_arc),
                     terminated: AtomicBool::new(false),
                 });
+                let killer = Arc::new(StdAuthKiller {
+                    inner: Arc::clone(&killer_inner),
+                });
 
                 let (exit_tx, exit_rx) = oneshot::channel::<Option<i32>>();
                 let wait_child = Arc::clone(&child_arc);
-                let wait_killer = Arc::clone(&killer);
-                std::thread::Builder::new()
+                let wait_killer = Arc::clone(&killer_inner);
+                if let Err(err) = std::thread::Builder::new()
                     .name("dispatch-provider-auth-wait".to_string())
                     .spawn(move || {
                         loop {
@@ -600,36 +671,53 @@ impl ProviderCliTransport for StdProviderCliTransport {
                                 let mut guard =
                                     wait_child.lock().unwrap_or_else(|e| e.into_inner());
                                 match guard.as_mut() {
-                                    Some(ch) => ch.try_wait(),
-                                    None => break,
+                                    Some(ch) => match ch.try_wait() {
+                                        Ok(Some(st)) => {
+                                            // Clear child handle and mark terminated immediately
+                                            // under the lock so concurrent cancel/Drop never
+                                            // signals an already-reaped PGID.
+                                            *guard = None;
+                                            wait_killer.terminated.store(true, Ordering::SeqCst);
+                                            Some(Ok(Some(st)))
+                                        }
+                                        Ok(None) => Some(Ok(None)),
+                                        Err(e) => {
+                                            *guard = None;
+                                            wait_killer.terminated.store(true, Ordering::SeqCst);
+                                            Some(Err(e))
+                                        }
+                                    },
+                                    None => None,
                                 }
                             };
                             match status {
-                                Ok(Some(st)) => {
+                                None => {
+                                    let _ = exit_tx.send(None);
+                                    return;
+                                }
+                                Some(Ok(Some(st))) => {
                                     let _ = exit_tx.send(st.code());
                                     return;
                                 }
-                                Ok(None) => {
-                                    if wait_killer.terminated.load(Ordering::SeqCst) {
-                                        if let Ok(mut guard) = wait_child.lock()
-                                            && let Some(ref mut ch) = *guard
-                                        {
-                                            let _ = ch.kill();
-                                            let _ = ch.wait();
-                                        }
-                                        let _ = exit_tx.send(None);
-                                        return;
-                                    }
+                                Some(Ok(None)) => {
+                                    // Do NOT prematurely call `ch.kill()` while `terminate_blocking`
+                                    // is in its `SIGTERM` grace window; keep polling until the
+                                    // child exits or `terminate_blocking` reaps and clears `guard`.
                                     std::thread::sleep(Duration::from_millis(40));
                                 }
-                                Err(_) => {
+                                Some(Err(_)) => {
                                     let _ = exit_tx.send(None);
                                     return;
                                 }
                             }
                         }
                     })
-                    .ok();
+                {
+                    killer_inner.terminate_blocking();
+                    return Err(ProviderAuthError::CommandFailed(format!(
+                        "failed spawning auth wait thread: {err}"
+                    )));
+                }
 
                 Ok(Box::new(StdProviderAuthProcess {
                     stdin_tx: Some(stdin_tx),
@@ -644,37 +732,99 @@ impl ProviderCliTransport for StdProviderCliTransport {
     }
 }
 
-fn pump_lines<R: std::io::Read>(reader: R, tx: mpsc::Sender<String>) {
-    let mut buf_reader = BufReader::new(reader);
-    let mut line = String::new();
+/// Bounded line reader splitting on `\n` or `\r`, capping every line at [`MAX_AUTH_STREAM_LINE_BYTES`]
+/// and discarding oversized remainders until the next delimiter so a runaway CLI can never OOM.
+fn pump_bounded_lines<R: std::io::Read>(reader: R, tx: mpsc::Sender<String>) {
+    let mut buf_reader = BufReader::with_capacity(4096, reader);
+    let mut line_buf = Vec::with_capacity(512);
+    let mut discarding = false;
+
     loop {
-        line.clear();
-        match buf_reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let trimmed = line.trim().to_string();
+        let available = match buf_reader.fill_buf() {
+            Ok([]) | Err(_) => {
+                if !discarding && !line_buf.is_empty() {
+                    let trimmed = String::from_utf8_lossy(&line_buf).trim().to_string();
+                    if !trimmed.is_empty() {
+                        let _ = tx.blocking_send(trimmed);
+                    }
+                }
+                break;
+            }
+            Ok(chunk) => chunk,
+        };
+
+        let consumed = if let Some(delim_pos) =
+            available.iter().position(|&b| b == b'\n' || b == b'\r')
+        {
+            let segment = &available[..delim_pos];
+            if !discarding
+                && line_buf.len().saturating_add(segment.len()) <= MAX_AUTH_STREAM_LINE_BYTES
+            {
+                line_buf.extend_from_slice(segment);
+                let trimmed = String::from_utf8_lossy(&line_buf).trim().to_string();
                 if !trimmed.is_empty() && tx.blocking_send(trimmed).is_err() {
                     break;
                 }
             }
+            line_buf.clear();
+            discarding = false;
+            delim_pos + 1
+        } else {
+            if !discarding {
+                if line_buf.len().saturating_add(available.len()) <= MAX_AUTH_STREAM_LINE_BYTES {
+                    line_buf.extend_from_slice(available);
+                } else {
+                    line_buf.clear();
+                    discarding = true;
+                }
+            }
+            available.len()
+        };
+        buf_reader.consume(consumed);
+    }
+}
+
+/// Strips ANSI CSI (including private `?`/`=`/`>` prefixes) and OSC (`\x1b]...\x07` / `\x1b]...\x1b\\`)
+/// escape sequences from CLI output before URL/device-code extraction.
+fn strip_ansi_codes(input: &str) -> String {
+    static OSC_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").expect("osc regex")
+    });
+    static CSI_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"\x1b\[[?=>]?[0-9;]*[A-Za-z]").expect("csi regex"));
+    let no_osc = OSC_RE.replace_all(input, "");
+    CSI_RE.replace_all(&no_osc, "").into_owned()
+}
+
+fn is_allowed_oauth_host(runtime_kind: RuntimeKind, host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    match runtime_kind {
+        RuntimeKind::Codex => {
+            matches!(
+                lower.as_str(),
+                "auth.openai.com" | "chatgpt.com" | "openai.com"
+            ) || lower.ends_with(".openai.com")
+                || lower.ends_with(".chatgpt.com")
+        }
+        RuntimeKind::Antigravity => matches!(
+            lower.as_str(),
+            "accounts.google.com" | "oauth2.googleapis.com"
+        ),
+        RuntimeKind::CursorCloud => {
+            lower == "cursor.com" || lower.ends_with(".cursor.com") || lower.ends_with(".cursor.sh")
         }
     }
 }
 
-/// Strips ANSI escape sequences from CLI output before URL/device-code extraction.
-fn strip_ansi_codes(input: &str) -> String {
-    static ANSI_RE: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").expect("ansi regex"));
-    ANSI_RE.replace_all(input, "").into_owned()
-}
-
-/// Extracts the first official `https://` sign-in URL from a CLI output line.
+/// Extracts the first official `https://` sign-in URL matching `runtime_kind`'s OAuth host
+/// allowlist from a CLI output line.
 ///
-/// Strictly enforces `https://` with a valid host and rejects embedded userinfo, fragments, or
-/// control characters.
-pub fn extract_official_auth_url(line: &str) -> Option<String> {
-    static URL_RE: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"https://[^\s<>\x22'\x60]+").expect("url regex"));
+/// Strictly enforces `https://`, allowed provider host, no embedded userinfo, no fragment, and no
+/// ASCII control characters.
+pub fn extract_official_auth_url(runtime_kind: RuntimeKind, line: &str) -> Option<String> {
+    static URL_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"https://[^\s\x00-\x1f\x7f<>\x22'\x60]+").expect("url regex")
+    });
     let clean = strip_ansi_codes(line);
     for m in URL_RE.find_iter(&clean) {
         let candidate = m.as_str().trim_end_matches(['.', ',', ')', ']', ';', ':']);
@@ -685,9 +835,11 @@ pub fn extract_official_auth_url(line: &str) -> Option<String> {
             continue;
         };
         if parsed.scheme() == "https"
-            && parsed.host_str().is_some()
             && parsed.username().is_empty()
             && parsed.password().is_none()
+            && parsed.fragment().is_none()
+            && let Some(host) = parsed.host_str()
+            && is_allowed_oauth_host(runtime_kind, host)
         {
             return Some(parsed.as_str().to_string());
         }
@@ -695,13 +847,14 @@ pub fn extract_official_auth_url(line: &str) -> Option<String> {
     None
 }
 
-/// Extracts an optional one-time device code (e.g., `ABCD-1234` or `ABCD-EFGH9`) printed by
-/// `codex login --device-auth`.
+/// Extracts an optional one-time device code (e.g., `ABCD-1234` or standalone `ABCD-EFGH`) printed
+/// by `codex login --device-auth`.
 pub fn extract_device_code(line: &str) -> Option<String> {
     static DEVICE_CODE_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(r"\b([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b").expect("device code regex")
     });
     let clean = strip_ansi_codes(line);
+    let trimmed_clean = clean.trim();
     // Avoid matching URL path/query segments that happen to contain uppercase hex.
     let without_urls = if let Some(idx) = clean.find("https://") {
         &clean[..idx]
@@ -710,8 +863,8 @@ pub fn extract_device_code(line: &str) -> Option<String> {
     };
     for caps in DEVICE_CODE_RE.captures_iter(without_urls) {
         let candidate = &caps[1];
-        // Require at least one digit or uppercase letter on both sides to avoid common hyphenated words.
-        if candidate.chars().any(|c| c.is_ascii_digit())
+        if trimmed_clean == candidate
+            || candidate.chars().any(|c| c.is_ascii_digit())
             || clean.to_ascii_lowercase().contains("code")
         {
             return Some(candidate.to_string());
@@ -721,8 +874,16 @@ pub fn extract_device_code(line: &str) -> Option<String> {
 }
 
 /// Callback invoked asynchronously when a CLI login session finishes with exit code `0`.
+///
+/// Awaited **before** publishing [`ProviderAuthSessionState::Completed`] so the UI never observes
+/// `Completed` before persistence and live registry hot-reload have finished. Returning `Err(msg)`
+/// transitions the auth session to [`ProviderAuthSessionState::Failed`] with a redacted error.
 pub type OnAuthCompletedCallback = Arc<
-    dyn Fn(OrgId, RuntimeKind) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+    dyn Fn(
+            OrgId,
+            RuntimeKind,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
         + Send
         + Sync,
 >;
@@ -731,6 +892,7 @@ struct AuthSessionEntry {
     snapshot: ProviderAuthSessionSnapshot,
     killer: Option<Arc<dyn ProviderAuthKiller>>,
     process_stdin: Option<Box<dyn ProviderAuthProcess>>,
+    code_submitted: bool,
 }
 
 /// Org-scoped manager for official browser-OAuth CLI login sessions.
@@ -768,8 +930,14 @@ impl Drop for ProviderAuthManager {
                 })
                 .collect()
         };
-        for killer in killers {
-            killer.terminate();
+        if !killers.is_empty() {
+            let _ = std::thread::Builder::new()
+                .name("dispatch-auth-mgr-drop".to_string())
+                .spawn(move || {
+                    for killer in killers {
+                        killer.terminate();
+                    }
+                });
         }
     }
 }
@@ -805,6 +973,33 @@ impl ProviderAuthManager {
             .map(|entry| entry.snapshot.clone())
     }
 
+    /// Cleanly terminates all active browser-OAuth CLI subprocesses across all organizations.
+    pub async fn shutdown_all(&self) {
+        let killers: Vec<Arc<dyn ProviderAuthKiller>> = {
+            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for entry in map.values_mut() {
+                entry.process_stdin = None;
+                if entry.snapshot.status.is_active() {
+                    entry.snapshot.status = ProviderAuthSessionState::Cancelled;
+                    entry.snapshot.updated_at = Utc::now();
+                }
+                if let Some(k) = entry.killer.take() {
+                    out.push(k);
+                }
+            }
+            out
+        };
+        if !killers.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for killer in killers {
+                    killer.terminate();
+                }
+            })
+            .await;
+        }
+    }
+
     /// Starts an official browser-OAuth CLI login session for `(org_id, runtime_kind)`.
     ///
     /// Enforces a hard cap of 1 active session per `(org_id, runtime_kind)`.
@@ -837,7 +1032,7 @@ impl ProviderAuthManager {
             updated_at: now,
             expires_at,
         };
-        {
+        let replaced_killer: Option<Arc<dyn ProviderAuthKiller>> = {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&key)
                 && existing.snapshot.status.is_active()
@@ -850,8 +1045,13 @@ impl ProviderAuthManager {
                     snapshot: initial_snapshot.clone(),
                     killer: None,
                     process_stdin: None,
+                    code_submitted: false,
                 },
-            );
+            )
+            .and_then(|old| old.killer)
+        };
+        if let Some(old_killer) = replaced_killer {
+            let _ = tokio::task::spawn_blocking(move || old_killer.terminate()).await;
         }
 
         let mut proc_handle = match self.transport.spawn_login(spec).await {
@@ -872,18 +1072,24 @@ impl ProviderAuthManager {
         let output_rx = proc_handle.take_output_rx();
         let exit_rx = proc_handle.take_exit_rx();
 
-        {
+        // Check both session_id AND active status so a `cancel()` arriving mid-spawn immediately
+        // terminates the newly spawned subprocess outside the mutex lock (zero leak).
+        let cancelled_during_spawn = {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = map.get_mut(&key)
                 && entry.snapshot.session_id == session_id
+                && entry.snapshot.status.is_active()
             {
                 entry.killer = Some(Arc::clone(&killer));
                 entry.process_stdin = Some(proc_handle);
+                false
             } else {
-                // Cancelled before spawn finished.
-                killer.terminate();
-                return Err(ProviderAuthError::NoActiveSession);
+                true
             }
+        };
+        if cancelled_during_spawn {
+            let _ = tokio::task::spawn_blocking(move || killer.terminate()).await;
+            return Err(ProviderAuthError::NoActiveSession);
         }
 
         // Spawn background watcher to parse official HTTPS URLs & device codes, enforce TTL, and
@@ -901,7 +1107,8 @@ impl ProviderAuthManager {
             loop {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
-                    killer.terminate();
+                    let k = Arc::clone(&killer);
+                    let _ = tokio::task::spawn_blocking(move || k.terminate()).await;
                     let mut map = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(entry) = map.get_mut(&watch_key)
                         && entry.snapshot.session_id == watch_session_id
@@ -925,7 +1132,7 @@ impl ProviderAuthManager {
                     } => {
                         match line {
                             Some(raw_line) => {
-                                let extracted_url = extract_official_auth_url(&raw_line);
+                                let extracted_url = extract_official_auth_url(watch_key.1, &raw_line);
                                 let extracted_code = extract_device_code(&raw_line);
                                 let redactor = Redactor::new();
                                 let clean = strip_ansi_codes(&raw_line);
@@ -944,16 +1151,24 @@ impl ProviderAuthManager {
                                     && entry.snapshot.session_id == watch_session_id
                                     && entry.snapshot.status.is_active()
                                 {
-                                    if let Some(url) = extracted_url {
+                                    // First valid match wins so trailing docs/help links never clobber the OAuth URL,
+                                    // and once `submit_code` has been accepted never regress back to `AwaitingCode`.
+                                    if entry.snapshot.auth_url.is_none()
+                                        && let Some(url) = extracted_url
+                                    {
                                         entry.snapshot.auth_url = Some(url);
-                                        entry.snapshot.status = if entry.snapshot.needs_code_input {
-                                            ProviderAuthSessionState::AwaitingCode
-                                        } else {
-                                            ProviderAuthSessionState::AwaitingBrowser
-                                        };
+                                        if !entry.code_submitted {
+                                            entry.snapshot.status = if entry.snapshot.needs_code_input {
+                                                ProviderAuthSessionState::AwaitingCode
+                                            } else {
+                                                ProviderAuthSessionState::AwaitingBrowser
+                                            };
+                                        }
                                         entry.snapshot.updated_at = Utc::now();
                                     }
-                                    if let Some(code) = extracted_code {
+                                    if entry.snapshot.device_code.is_none()
+                                        && let Some(code) = extracted_code
+                                    {
                                         entry.snapshot.device_code = Some(code);
                                         entry.snapshot.updated_at = Utc::now();
                                     }
@@ -973,7 +1188,6 @@ impl ProviderAuthManager {
                             None => std::future::pending().await,
                         }
                     } => {
-                        // Drain any immediately buffered stdout/stderr lines before finalizing.
                         if let Some(ref mut rx) = output_rx {
                             while let Ok(raw_line) = rx.try_recv() {
                                 let redactor = Redactor::new();
@@ -992,7 +1206,7 @@ impl ProviderAuthManager {
                         }
                         let exit_code = exit_res.ok().flatten();
                         let succeeded = exit_code == Some(0);
-                        let should_notify = {
+                        let is_still_active = {
                             let mut map = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(entry) = map.get_mut(&watch_key)
                                 && entry.snapshot.session_id == watch_session_id
@@ -1000,12 +1214,8 @@ impl ProviderAuthManager {
                             {
                                 entry.killer = None;
                                 entry.process_stdin = None;
-                                entry.snapshot.updated_at = Utc::now();
-                                if succeeded {
-                                    entry.snapshot.status = ProviderAuthSessionState::Completed;
-                                    entry.snapshot.error = None;
-                                    true
-                                } else {
+                                if !succeeded {
+                                    entry.snapshot.updated_at = Utc::now();
                                     entry.snapshot.status = ProviderAuthSessionState::Failed;
                                     entry.snapshot.error = Some(match last_diagnostic {
                                         Some(diag) if !diag.is_empty() => diag,
@@ -1017,13 +1227,49 @@ impl ProviderAuthManager {
                                         ),
                                     });
                                     false
+                                } else {
+                                    true
                                 }
                             } else {
                                 false
                             }
                         };
-                        if should_notify && let Some(cb) = on_completed {
-                            cb(watch_key.0, watch_key.1).await;
+                        if is_still_active {
+                            // Await persistence + registry hot-reload BEFORE publishing `Completed`
+                            // so callers never observe `Completed` alongside stale `auth_required`.
+                            let callback_result = match on_completed {
+                                Some(cb) => cb(watch_key.0.clone(), watch_key.1).await,
+                                None => Ok(()),
+                            };
+                            let mut map = sessions_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(entry) = map.get_mut(&watch_key)
+                                && entry.snapshot.session_id == watch_session_id
+                                && entry.snapshot.status.is_active()
+                            {
+                                entry.snapshot.updated_at = Utc::now();
+                                match callback_result {
+                                    Ok(()) => {
+                                        entry.snapshot.status = ProviderAuthSessionState::Completed;
+                                        entry.snapshot.error = None;
+                                    }
+                                    Err(err_msg) => {
+                                        let redactor = Redactor::new();
+                                        let safe = redactor
+                                            .redact_str(err_msg.trim())
+                                            .redacted_str()
+                                            .unwrap_or("sign-in verification failed")
+                                            .chars()
+                                            .take(240)
+                                            .collect::<String>();
+                                        entry.snapshot.status = ProviderAuthSessionState::Failed;
+                                        entry.snapshot.error = Some(if safe.is_empty() {
+                                            "sign-in verification failed".to_string()
+                                        } else {
+                                            safe
+                                        });
+                                    }
+                                }
+                            }
                         }
                         return;
                     }
@@ -1069,9 +1315,9 @@ impl ProviderAuthManager {
                 "authorization code exceeds maximum length",
             ));
         }
-        if trimmed.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
+        if trimmed.bytes().any(|b| b.is_ascii_control()) {
             return Err(ProviderAuthError::InvalidCode(
-                "authorization code must be a single line without control characters",
+                "authorization code must not contain ASCII control characters",
             ));
         }
         let sanitized = SecretToken::new(trimmed.to_string());
@@ -1090,6 +1336,7 @@ impl ProviderAuthManager {
             return Err(ProviderAuthError::NoActiveSession);
         };
         proc_handle.write_stdin_secret(&sanitized)?;
+        entry.code_submitted = true;
         entry.snapshot.status = ProviderAuthSessionState::AwaitingBrowser;
         entry.snapshot.updated_at = Utc::now();
         Ok(entry.snapshot.clone())
@@ -1183,6 +1430,7 @@ pub fn build_official_status_spec(
         ],
     };
     CliCommandSpec {
+        runtime_kind,
         binary,
         args,
         isolated_home_dir,
@@ -1193,11 +1441,12 @@ pub fn build_official_status_spec(
 
 /// Builds the official CLI logout specification for `runtime_kind`.
 pub fn build_official_logout_spec(
-    _runtime_kind: RuntimeKind,
+    runtime_kind: RuntimeKind,
     binary: String,
     isolated_home_dir: Option<PathBuf>,
 ) -> CliCommandSpec {
     CliCommandSpec {
+        runtime_kind,
         binary,
         args: vec!["logout".to_string()],
         isolated_home_dir,
@@ -1206,20 +1455,64 @@ pub fn build_official_logout_spec(
     }
 }
 
+fn contains_negated_auth_phrase(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("not logged in")
+        || lower.contains("not signed in")
+        || lower.contains("unauthenticated")
+        || lower.contains("logged_out")
+}
+
+/// Determines whether the official CLI status probe output indicates an authenticated session.
+///
+/// Empirically handles `cursor-agent status --format json`, which exits `0` even when
+/// unauthenticated (`{"status":"unauthenticated","isAuthenticated":false,...}`).
+pub fn is_cli_authenticated(runtime_kind: RuntimeKind, output: &CliCommandOutput) -> bool {
+    if !output.success() {
+        return false;
+    }
+    if runtime_kind == RuntimeKind::CursorCloud
+        && let Ok(val) = serde_json::from_str::<Value>(output.stdout.trim())
+    {
+        if let Some(status) = val.get("status").and_then(Value::as_str)
+            && contains_negated_auth_phrase(status)
+        {
+            return false;
+        }
+        if let Some(flag) = val.get("isAuthenticated").and_then(Value::as_bool) {
+            return flag;
+        }
+        for key in ["loggedIn", "logged_in", "authenticated"] {
+            if let Some(flag) = val.get(key).and_then(Value::as_bool) {
+                return flag;
+            }
+        }
+        // Fail closed if JSON did not explicitly report an authenticated status.
+        if let Some(status) = val.get("status").and_then(Value::as_str) {
+            let lower = status.to_ascii_lowercase();
+            return lower == "authenticated" || lower == "logged_in";
+        }
+        return false;
+    }
+    let combined = format!("{}\n{}", output.stdout, output.stderr);
+    !contains_negated_auth_phrase(&combined)
+}
+
 /// Extracts a safe, non-secret account/auth hint from a successful status CLI output.
 pub fn extract_account_hint(
     runtime_kind: RuntimeKind,
     output: &CliCommandOutput,
 ) -> Option<String> {
+    if !is_cli_authenticated(runtime_kind, output) {
+        return None;
+    }
     let redactor = Redactor::new();
-    let combined = format!("{}\n{}", output.stdout, output.stderr);
-    let clean = strip_ansi_codes(&combined);
 
     if runtime_kind == RuntimeKind::CursorCloud
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(output.stdout.trim())
+        && let Ok(val) = serde_json::from_str::<Value>(output.stdout.trim())
     {
         for key in ["email", "username", "user", "account"] {
-            if let Some(s) = val.get(key).and_then(|v| v.as_str()).map(str::trim)
+            if let Some(s) = val.get(key).and_then(Value::as_str).map(str::trim)
                 && !s.is_empty()
             {
                 let safe = redactor
@@ -1234,11 +1527,15 @@ pub fn extract_account_hint(
                 }
             }
         }
+        // Valid Cursor JSON without an explicit email/account field — never fall through to raw JSON.
+        return None;
     }
 
+    let combined = format!("{}\n{}", output.stdout, output.stderr);
+    let clean = strip_ansi_codes(&combined);
     for line in clean.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || contains_negated_auth_phrase(trimmed) {
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();

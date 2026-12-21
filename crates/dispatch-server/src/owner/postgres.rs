@@ -4141,10 +4141,27 @@ impl OwnerBackend for PostgresOwnerBackend {
         .await
         .map_err(|e| map_db_err(e.into()))?;
 
-        rows.iter()
-            .map(map_runtime_provider_config_row)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(map_db_err)
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match map_runtime_provider_config_row(row) {
+                Ok(record) => out.push(record),
+                Err(err) => {
+                    let org_id = row
+                        .try_get::<String, _>("org_id")
+                        .unwrap_or_else(|_| "<unknown>".to_string());
+                    let runtime_kind = row
+                        .try_get::<String, _>("runtime_kind")
+                        .unwrap_or_else(|_| "<unknown>".to_string());
+                    tracing::warn!(
+                        org_id = %org_id,
+                        runtime_kind = %runtime_kind,
+                        error = %err,
+                        "skipping malformed runtime_provider_configs row during hydration"
+                    );
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn get_runtime_provider_config(
@@ -4260,10 +4277,27 @@ impl OwnerBackend for PostgresOwnerBackend {
         .await
         .map_err(|e| map_db_err(e.into()))?;
 
-        rows.iter()
-            .map(map_runtime_provider_config_row)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(map_db_err)
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match map_runtime_provider_config_row(row) {
+                Ok(record) => out.push(record),
+                Err(err) => {
+                    let org_id = row
+                        .try_get::<String, _>("org_id")
+                        .unwrap_or_else(|_| "<unknown>".to_string());
+                    let runtime_kind = row
+                        .try_get::<String, _>("runtime_kind")
+                        .unwrap_or_else(|_| "<unknown>".to_string());
+                    tracing::warn!(
+                        org_id = %org_id,
+                        runtime_kind = %runtime_kind,
+                        error = %err,
+                        "skipping malformed runtime_provider_configs row during hydration"
+                    );
+                }
+            }
+        }
+        Ok(out)
     }
 }
 

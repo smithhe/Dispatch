@@ -7568,6 +7568,16 @@
               }
             },
             "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Requested organization not found"
           }
         },
         "security": [

@@ -7592,16 +7592,110 @@ async fn postgres_runtime_provider_configs_persist_encrypted_secrets_and_enforce
             .any(|r| r.org_id == org_id && r.runtime_kind == RuntimeKind::CursorCloud)
     );
 
-    // Reject unpaired secret / invalid nonce length cleanly.
+    // ON CONFLICT ... DO UPDATE: secret rotation & config update preserves `created_at`.
+    let (ct2, nonce2) = cipher
+        .encrypt(aad, b"cursor_pg_rotated_secret_v2")
+        .expect("encrypt rotated");
+    let rotated = dispatch_server::owner::backend::RuntimeProviderConfigRecord {
+        encrypted_secret_blob: Some(ct2.clone()),
+        secret_nonce: Some(nonce2.clone()),
+        updated_at: now + chrono::Duration::seconds(5),
+        ..record.clone()
+    };
+    let saved_rotated = backend
+        .upsert_runtime_provider_config(&rotated)
+        .await
+        .expect("rotate encrypted secret");
+    assert_eq!(saved_rotated.created_at, saved.created_at);
+    assert_eq!(
+        cipher
+            .decrypt_token(
+                aad,
+                saved_rotated.encrypted_secret_blob.as_deref().unwrap(),
+                saved_rotated.secret_nonce.as_deref().unwrap(),
+            )
+            .expect("decrypt rotated")
+            .expose(),
+        "cursor_pg_rotated_secret_v2"
+    );
+
+    // ON CONFLICT ... DO UPDATE: mode switch (`cloud_api` -> `local_acp`) and clearing secret to NULL.
+    let cleared = dispatch_server::owner::backend::RuntimeProviderConfigRecord {
+        mode: "local_acp".to_string(),
+        config_json: json!({}),
+        encrypted_secret_blob: None,
+        secret_nonce: None,
+        last_status: Some("auth_required".to_string()),
+        updated_at: now + chrono::Duration::seconds(10),
+        ..record.clone()
+    };
+    let saved_cleared = backend
+        .upsert_runtime_provider_config(&cleared)
+        .await
+        .expect("switch mode and clear secret");
+    assert_eq!(saved_cleared.mode, "local_acp");
+    assert!(saved_cleared.encrypted_secret_blob.is_none());
+    assert!(saved_cleared.secret_nonce.is_none());
+    assert_eq!(saved_cleared.created_at, saved.created_at);
+
+    // Reject unpaired secrets (`(Some(blob), None)` & `(None, Some(nonce))`) and invalid nonce length
+    // both via backend and directly against Postgres CHECK constraints.
     let bad_nonce = dispatch_server::owner::backend::RuntimeProviderConfigRecord {
         secret_nonce: Some(vec![1, 2, 3]),
-        ..record
+        ..record.clone()
     };
     assert!(
         backend
             .upsert_runtime_provider_config(&bad_nonce)
             .await
             .is_err()
+    );
+    let blob_without_nonce = dispatch_server::owner::backend::RuntimeProviderConfigRecord {
+        encrypted_secret_blob: Some(ct.clone()),
+        secret_nonce: None,
+        ..record.clone()
+    };
+    assert!(
+        backend
+            .upsert_runtime_provider_config(&blob_without_nonce)
+            .await
+            .is_err()
+    );
+    let nonce_without_blob = dispatch_server::owner::backend::RuntimeProviderConfigRecord {
+        encrypted_secret_blob: None,
+        secret_nonce: Some(nonce.clone()),
+        ..record
+    };
+    assert!(
+        backend
+            .upsert_runtime_provider_config(&nonce_without_blob)
+            .await
+            .is_err()
+    );
+    // Verify the database-level CHECK constraint rejects raw SQL unpaired inserts directly.
+    assert!(
+        sqlx::query(
+            "INSERT INTO runtime_provider_configs (org_id, runtime_kind, mode, encrypted_secret_blob, secret_nonce) \
+             VALUES ($1, 'codex', 'external_ws', $2, NULL)"
+        )
+        .bind(org_id.as_str())
+        .bind(&ct)
+        .execute(db.repos().pool())
+        .await
+        .is_err(),
+        "DB CHECK must reject (Some(blob), None)"
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO runtime_provider_configs (org_id, runtime_kind, mode, encrypted_secret_blob, secret_nonce) \
+             VALUES ($1, 'codex', 'external_ws', NULL, $2)"
+        )
+        .bind(org_id.as_str())
+        .bind(&nonce)
+        .execute(db.repos().pool())
+        .await
+        .is_err(),
+        "DB CHECK must reject (None, Some(nonce))"
     );
 
     db.cleanup().await;

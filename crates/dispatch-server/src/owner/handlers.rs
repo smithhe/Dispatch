@@ -1620,7 +1620,8 @@ pub async fn post_chat_message(
     responses(
         (status = 200, description = "Registered chat harness providers and declared capabilities", body = ChatProvidersResponse),
         (status = 400, description = "Invalid org_id parameter", body = ErrorResponse),
-        (status = 401, description = "Owner authentication required", body = ErrorResponse)
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Requested organization not found", body = ErrorResponse)
     )
 )]
 pub async fn list_chat_providers(
@@ -1632,6 +1633,8 @@ pub async fn list_chat_providers(
     let response =
         if let Some((org_id, _)) = state.owner.resolve_org(query.org_id.as_deref()).await? {
             state.chat_runtime.list_providers_for_org(&org_id)
+        } else if query.org_id.is_some() {
+            return Err(OwnerError::NotFound("organization not found"));
         } else {
             state.chat_runtime.list_providers()
         };

@@ -48,8 +48,8 @@ use dispatch_server::runtime::{
     HarnessProvider, ManagedCodexChatProvider, ManagedCodexConfig, ManagedCodexProcess,
     ManagedCodexSupervisor, ManagedCodexTransport, McpBridgeConfig, PendingChatApproval,
     ProviderAuthError, ProviderAuthKiller, ProviderAuthManager, ProviderAuthProcess,
-    ProviderAuthSessionState, ProviderCliTransport, RuntimeSecret, extract_device_code,
-    extract_official_auth_url,
+    ProviderAuthSessionState, ProviderCliTransport, RuntimeSecret, extract_account_hint,
+    extract_device_code, extract_official_auth_url, is_cli_authenticated,
 };
 use dispatch_server::writing::config::AcpHarnessConfig;
 use dispatch_server::{AppState, build_router};
@@ -517,10 +517,11 @@ async fn managed_codex_supervisor_lazily_spawns_restarts_on_crash_and_cleans_up_
         assert_eq!(transport.spawn_count.load(Ordering::SeqCst), 3);
     }
 
-    assert!(
-        terminated_count.load(Ordering::SeqCst) >= 3,
-        "all supervised instances must be terminated on crash/shutdown/Drop"
-    );
+    // Drop offloads termination to a dedicated OS thread; poll briefly until complete.
+    wait_until(Duration::from_secs(2), || {
+        terminated_count.load(Ordering::SeqCst) >= 3
+    })
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -576,12 +577,32 @@ type SpawnBehaviorFn = Box<
     dyn Fn(&CliLoginSpec) -> Result<Box<dyn ProviderAuthProcess>, ProviderAuthError> + Send + Sync,
 >;
 
+async fn wait_until<F>(timeout_dur: Duration, mut pred: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout_dur;
+    while tokio::time::Instant::now() < deadline {
+        if pred() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        pred(),
+        "timed out after {timeout_dur:?} waiting for condition"
+    );
+}
+
 struct MockCliTransport {
     binaries: Mutex<HashMap<String, bool>>,
     status_outputs: Mutex<HashMap<String, CliCommandOutput>>,
+    logout_output: Mutex<Option<CliCommandOutput>>,
     logout_calls: Mutex<Vec<CliCommandSpec>>,
+    status_calls: Mutex<Vec<CliCommandSpec>>,
     spawn_calls: Mutex<Vec<CliLoginSpec>>,
     on_spawn: Mutex<Option<SpawnBehaviorFn>>,
+    status_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 impl MockCliTransport {
@@ -593,9 +614,12 @@ impl MockCliTransport {
         Self {
             binaries: Mutex::new(bins),
             status_outputs: Mutex::new(HashMap::new()),
+            logout_output: Mutex::new(None),
             logout_calls: Mutex::new(Vec::new()),
+            status_calls: Mutex::new(Vec::new()),
             spawn_calls: Mutex::new(Vec::new()),
             on_spawn: Mutex::new(None),
+            status_gate: Mutex::new(None),
         }
     }
 
@@ -606,8 +630,20 @@ impl MockCliTransport {
             .insert(binary.to_string(), out);
     }
 
+    fn set_logout_output(&self, out: CliCommandOutput) {
+        *self.logout_output.lock().unwrap() = Some(out);
+    }
+
     fn set_spawn_behavior(&self, f: SpawnBehaviorFn) {
         *self.on_spawn.lock().unwrap() = Some(f);
+    }
+
+    fn set_status_gate(
+        &self,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) {
+        *self.status_gate.lock().unwrap() = Some((entered, release));
     }
 }
 
@@ -628,11 +664,20 @@ impl ProviderCliTransport for MockCliTransport {
     ) -> Result<CliCommandOutput, ProviderAuthError> {
         if spec.args.first().map(String::as_str) == Some("logout") {
             self.logout_calls.lock().unwrap().push(spec);
+            if let Some(custom) = self.logout_output.lock().unwrap().clone() {
+                return Ok(custom);
+            }
             return Ok(CliCommandOutput {
                 exit_code: Some(0),
                 stdout: "Logged out".to_string(),
                 stderr: String::new(),
             });
+        }
+        self.status_calls.lock().unwrap().push(spec.clone());
+        let gate = self.status_gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
         }
         if let Some(out) = self
             .status_outputs
@@ -669,26 +714,64 @@ impl ProviderCliTransport for MockCliTransport {
 fn auth_url_and_device_code_extractors_enforce_strict_https_hygiene() {
     assert_eq!(
         extract_official_auth_url(
-            "\x1b[32mOpen https://auth.openai.com/codex/device to sign in.\x1b[0m"
+            RuntimeKind::Codex,
+            "\x1b]8;;https://evil.example.com\x07\x1b[?25l\x1b[32mOpen https://auth.openai.com/codex/device to sign in.\x1b[0m"
         ),
         Some("https://auth.openai.com/codex/device".to_string())
     );
+    // Per-runtime host allowlist blocks mismatched or third-party hosts, fragments, and HTTP.
     assert_eq!(
-        extract_official_auth_url("http://insecure.example.com/login"),
+        extract_official_auth_url(RuntimeKind::Codex, "https://accounts.google.com/o/oauth2"),
         None
     );
     assert_eq!(
-        extract_official_auth_url("https://user:pass@evil.example.com/login"),
+        extract_official_auth_url(
+            RuntimeKind::Antigravity,
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=1"
+        ),
+        Some("https://accounts.google.com/o/oauth2/v2/auth?client_id=1".to_string())
+    );
+    assert_eq!(
+        extract_official_auth_url(
+            RuntimeKind::CursorCloud,
+            "https://authenticator.cursor.sh/login"
+        ),
+        Some("https://authenticator.cursor.sh/login".to_string())
+    );
+    assert_eq!(
+        extract_official_auth_url(
+            RuntimeKind::Codex,
+            "https://auth.openai.com/codex/device#frag"
+        ),
         None
     );
-    assert_eq!(extract_official_auth_url("javascript:alert(1)"), None);
+    assert_eq!(
+        extract_official_auth_url(RuntimeKind::Codex, "http://auth.openai.com/login"),
+        None
+    );
+    assert_eq!(
+        extract_official_auth_url(
+            RuntimeKind::Codex,
+            "https://user:pass@auth.openai.com/login"
+        ),
+        None
+    );
+    assert_eq!(
+        extract_official_auth_url(RuntimeKind::Codex, "javascript:alert(1)"),
+        None
+    );
 
     assert_eq!(
         extract_device_code("Enter one-time code: ABCD-1234 in your browser"),
         Some("ABCD-1234".to_string())
     );
+    // Standalone all-letter code emitted by `codex login --device-auth`.
     assert_eq!(
-        extract_device_code("Visit https://auth.example.com/ABCD-1234"),
+        extract_device_code("   ABCD-EFGH  "),
+        Some("ABCD-EFGH".to_string())
+    );
+    assert_eq!(
+        extract_device_code("Visit https://auth.openai.com/ABCD-1234"),
         None
     );
 }
@@ -741,6 +824,7 @@ async fn provider_auth_manager_enforces_hard_cap_code_stdin_cancel_and_ttl_timeo
                 let c = Arc::clone(&done_counter);
                 Box::pin(async move {
                     c.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
                 })
             })),
         )
@@ -781,11 +865,11 @@ async fn provider_auth_manager_enforces_hard_cap_code_stdin_cancel_and_ttl_timeo
         &["4/0A-real-oauth-code"]
     );
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let final_snap = mgr
-        .get_status(&org_id, RuntimeKind::Antigravity)
-        .expect("final snapshot");
-    assert_eq!(final_snap.status, ProviderAuthSessionState::Completed);
+    wait_until(Duration::from_secs(2), || {
+        mgr.get_status(&org_id, RuntimeKind::Antigravity)
+            .is_some_and(|s| s.status == ProviderAuthSessionState::Completed)
+    })
+    .await;
     assert_eq!(completed_calls.load(Ordering::SeqCst), 1);
 
     // 2. Cancellation terminates child cleanly.
@@ -861,21 +945,19 @@ async fn provider_auth_manager_enforces_hard_cap_code_stdin_cancel_and_ttl_timeo
         .start_login(org_id.clone(), cursor_spec, None)
         .await
         .expect("start short ttl cursor auth");
-    tokio::time::sleep(Duration::from_millis(180)).await;
-    let timed_out = short_ttl_mgr
-        .get_status(&org_id, RuntimeKind::CursorCloud)
-        .expect("timed out snapshot");
-    assert_eq!(timed_out.status, ProviderAuthSessionState::Failed);
-    assert!(ttl_killed.load(Ordering::SeqCst));
+    wait_until(Duration::from_secs(2), || {
+        short_ttl_mgr
+            .get_status(&org_id, RuntimeKind::CursorCloud)
+            .is_some_and(|s| s.status == ProviderAuthSessionState::Failed)
+            && ttl_killed.load(Ordering::SeqCst)
+    })
+    .await;
 }
-
-// ---------------------------------------------------------------------------
-// 5. Full Owner HTTP API Integration Tests (`/api/v1/providers*` + Hot-Reload)
-// ---------------------------------------------------------------------------
 
 async fn build_test_app_with_owner_cookie(
     cli_transport: Arc<MockCliTransport>,
     codex_transport: Arc<dyn ManagedCodexTransport>,
+    allow_local_urls: bool,
 ) -> (Router, AppState, String, String) {
     let mut env = HashMap::new();
     env.insert(
@@ -932,9 +1014,14 @@ async fn build_test_app_with_owner_cookie(
         cli_transport as Arc<dyn ProviderCliTransport>,
         Duration::from_secs(60),
     ));
-    let provider_svc = ProviderSetupService::in_memory_default()
+    let mut provider_svc = ProviderSetupService::in_memory_default()
         .with_auth_manager(auth_mgr)
         .with_codex_transport(codex_transport);
+    if allow_local_urls {
+        provider_svc = provider_svc
+            .with_allow_insecure_local_urls(true)
+            .with_allow_local_external_ws(true);
+    }
 
     let state = AppState::with_auth(config, auth)
         .with_owner_backend(backend)
@@ -1006,6 +1093,7 @@ async fn owner_provider_api_enforces_csrf_encrypts_secrets_probes_transports_and
     let (app, state, cookie, csrf) = build_test_app_with_owner_cookie(
         Arc::clone(&cli_transport),
         Arc::clone(&codex_transport) as Arc<dyn ManagedCodexTransport>,
+        true,
     )
     .await;
 
@@ -1275,4 +1363,788 @@ async fn owner_provider_api_enforces_csrf_encrypts_secrets_probes_transports_and
             .configured_provider_for_org(&alpha_org, RuntimeKind::CursorCloud)
             .is_none()
     );
+}
+
+// ---------------------------------------------------------------------------
+// 6. Audit Security, Concurrency, CLI Compatibility & Council Lifecycle Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn owner_provider_api_enforces_auth_csrf_rce_ssrf_origin_change_and_cross_org_isolation() {
+    let cli_transport = Arc::new(MockCliTransport::new());
+    let codex_transport = Arc::new(MockManagedCodexTransport {
+        spawn_count: AtomicUsize::new(0),
+        terminated_count: Arc::new(AtomicUsize::new(0)),
+        current_alive: Mutex::new(None),
+    });
+
+    // Strict fail-closed policy (no local URLs, no custom binaries, no inherit_user_home).
+    let (app, state, cookie, csrf) = build_test_app_with_owner_cookie(
+        Arc::clone(&cli_transport),
+        Arc::clone(&codex_transport) as Arc<dyn ManagedCodexTransport>,
+        false,
+    )
+    .await;
+
+    // 1. Unauthenticated requests return 401 across mutating & read routes.
+    let unauth_req = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/v1/providers/codex?org_id=org_alpha")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "mode": MODE_MANAGED_LOCAL }).to_string(),
+        ))
+        .unwrap();
+    let unauth_resp = app.clone().oneshot(unauth_req).await.unwrap();
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Missing CSRF header returns 403 across all mutating endpoints.
+    for (method, path) in [
+        (
+            Method::POST,
+            "/api/v1/providers/codex/auth/start?org_id=org_alpha",
+        ),
+        (
+            Method::POST,
+            "/api/v1/providers/codex/auth/submit-code?org_id=org_alpha",
+        ),
+        (
+            Method::POST,
+            "/api/v1/providers/codex/auth/cancel?org_id=org_alpha",
+        ),
+        (
+            Method::POST,
+            "/api/v1/providers/codex/test?org_id=org_alpha",
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/providers/codex/credentials?org_id=org_alpha",
+        ),
+    ] {
+        let (st, _) = send_json_request(&app, method, path, &cookie, None, None).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "expected 403 without CSRF for {path}"
+        );
+    }
+
+    // 3. Unknown org on GET /api/v1/chat/providers returns 404.
+    let (missing_org_status, _) = send_json_request(
+        &app,
+        Method::GET,
+        "/api/v1/chat/providers?org_id=org_does_not_exist",
+        &cookie,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(missing_org_status, StatusCode::NOT_FOUND);
+
+    // 4. RCE binary_path, custom args, path traversal, symlink escape, and inherit_user_home rejected with 400.
+    for bad_body in [
+        json!({ "binary_path": "/bin/sh" }),
+        json!({ "binary_path": "../codex" }),
+        json!({ "args": ["--eval", "id"] }),
+        json!({ "app_data_dir": "/etc/passwd" }),
+        json!({ "app_data_dir": "/tmp/../escape" }),
+        json!({ "inherit_user_home": true }),
+        json!({ "secret": "x".repeat(4097) }),
+    ] {
+        let (st, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/api/v1/providers/antigravity?org_id=org_alpha",
+            &cookie,
+            Some(&csrf),
+            Some(bad_body.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "must reject {bad_body}");
+    }
+
+    // Symlink named `codex` pointing to `/bin/sh` MUST also be rejected by canonical basename check.
+    #[cfg(unix)]
+    {
+        let symlink_dir = state.providers.data_dir().join("symlink-test");
+        std::fs::create_dir_all(&symlink_dir).unwrap();
+        let fake_codex = symlink_dir.join("codex");
+        let _ = std::os::unix::fs::symlink("/bin/sh", &fake_codex);
+        let (st, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/api/v1/providers/codex?org_id=org_alpha",
+            &cookie,
+            Some(&csrf),
+            Some(json!({ "binary_path": fake_codex.display().to_string() })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "symlink to /bin/sh must be rejected"
+        );
+    }
+
+    // Valid confined subdirectory inside org's isolated dir succeeds.
+    let valid_sub = state
+        .providers
+        .data_dir()
+        .join("providers")
+        .join("org_alpha")
+        .join("antigravity")
+        .join("profile-a");
+    let (ok_sub, _) = send_json_request(
+        &app,
+        Method::PUT,
+        "/api/v1/providers/antigravity?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        Some(json!({ "app_data_dir": valid_sub.display().to_string() })),
+    )
+    .await;
+    assert_eq!(ok_sub, StatusCode::OK);
+
+    // 5. SSRF rejected by default on api_base_url and ws_url.
+    for bad_api in [
+        "http://127.0.0.1:8080",
+        "https://169.254.169.254",
+        "https://evil.example.com",
+    ] {
+        let (st, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/api/v1/providers/cursor_cloud?org_id=org_alpha",
+            &cookie,
+            Some(&csrf),
+            Some(json!({ "mode": MODE_CLOUD_API, "api_base_url": bad_api })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "SSRF must reject {bad_api}");
+    }
+    for bad_ws in ["ws://127.0.0.1:4500", "wss://169.254.169.254/ws"] {
+        let (st, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/api/v1/providers/codex?org_id=org_alpha",
+            &cookie,
+            Some(&csrf),
+            Some(json!({ "mode": MODE_EXTERNAL_WS, "ws_url": bad_ws })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "SSRF must reject {bad_ws}");
+    }
+
+    // 6. Origin-change secret exfiltration guard: saving a secret against api.cursor.com and then
+    //    changing origin without `clear_secret: true` or a new `secret` MUST fail with 400.
+    let (save_ok, _) = send_json_request(
+        &app,
+        Method::PUT,
+        "/api/v1/providers/cursor_cloud?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        Some(json!({
+            "mode": MODE_CLOUD_API,
+            "api_base_url": "https://api.cursor.com",
+            "secret": "cur_origin_guard_secret",
+        })),
+    )
+    .await;
+    assert_eq!(save_ok, StatusCode::OK);
+
+    let (exfil_status, _) = send_json_request(
+        &app,
+        Method::PUT,
+        "/api/v1/providers/cursor_cloud?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        Some(json!({
+            "mode": MODE_CLOUD_API,
+            "api_base_url": "https://staging.cursor.com",
+        })),
+    )
+    .await;
+    assert_eq!(
+        exfil_status,
+        StatusCode::BAD_REQUEST,
+        "must reject origin change while preserving stored secret"
+    );
+
+    // 7. All 4 HTTP /auth/* routes + cross-org HTTP GET /providers & /auth/status isolation.
+    cli_transport.set_spawn_behavior(Box::new(|spec| {
+        let (out_tx, out_rx) = mpsc::channel(8);
+        let (exit_tx, exit_rx) = oneshot::channel();
+        if spec.runtime_kind == RuntimeKind::Antigravity {
+            let _ = out_tx.try_send(
+                "Visit https://accounts.google.com/o/oauth2/v2/auth?client_id=http_test"
+                    .to_string(),
+            );
+        } else {
+            let _ = out_tx.try_send(
+                "Open https://auth.openai.com/codex/device and enter ABCD-EFGH".to_string(),
+            );
+        }
+        Ok(Box::new(MockAuthProcess {
+            received_codes: Arc::new(Mutex::new(Vec::new())),
+            output_rx: Some(out_rx),
+            exit_rx: Some(exit_rx),
+            killed: Arc::new(AtomicBool::new(false)),
+            complete_on_code: Some(exit_tx),
+        }))
+    }));
+
+    let (start_st, start_body) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/v1/providers/antigravity/auth/start?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(start_st, StatusCode::OK);
+    assert_eq!(start_body["status"], "awaiting_code");
+
+    // Cross-org isolation: org_beta sees NO active auth session for org_alpha's login!
+    let (beta_auth_st, beta_auth_body) = send_json_request(
+        &app,
+        Method::GET,
+        "/api/v1/providers/antigravity/auth/status?org_id=org_beta",
+        &cookie,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(beta_auth_st, StatusCode::OK);
+    assert!(beta_auth_body["session"].is_null());
+
+    // Submit code on org_alpha -> completes and marks org_alpha connected, while org_beta stays auth_required.
+    let (sub_st, _) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/v1/providers/antigravity/auth/submit-code?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        Some(json!({ "code": "4/0A-http-route-code" })),
+    )
+    .await;
+    assert_eq!(sub_st, StatusCode::OK);
+
+    wait_until(Duration::from_secs(2), || {
+        state
+            .providers
+            .auth_manager()
+            .get_status(&OrgId::new("org_alpha").unwrap(), RuntimeKind::Antigravity)
+            .is_some_and(|s| s.status == ProviderAuthSessionState::Completed)
+    })
+    .await;
+
+    let (beta_list_st, beta_list_body) = send_json_request(
+        &app,
+        Method::GET,
+        "/api/v1/providers?org_id=org_beta",
+        &cookie,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(beta_list_st, StatusCode::OK);
+    assert_eq!(beta_list_body["providers"][1]["status"], "auth_required");
+
+    // Start + cancel Codex auth via HTTP.
+    let (c_start, _) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/v1/providers/codex/auth/start?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(c_start, StatusCode::OK);
+    let (c_cancel, c_cancel_body) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/v1/providers/codex/auth/cancel?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(c_cancel, StatusCode::OK);
+    assert_eq!(c_cancel_body["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn council_fixes_cover_cursor_json_unauthed_supervisor_reuse_logout_safety_and_non_resurrection()
+ {
+    // 1. Unauthenticated `cursor-agent status --format json` exits 0 with `isAuthenticated: false`.
+    let unauth_cursor = CliCommandOutput {
+        exit_code: Some(0),
+        stdout: json!({
+            "status": "unauthenticated",
+            "isAuthenticated": false,
+            "email": "stale@example.test"
+        })
+        .to_string(),
+        stderr: String::new(),
+    };
+    assert!(!is_cli_authenticated(
+        RuntimeKind::CursorCloud,
+        &unauth_cursor
+    ));
+    assert_eq!(
+        extract_account_hint(RuntimeKind::CursorCloud, &unauth_cursor),
+        None
+    );
+
+    // 2. Relative DISPATCH_DATA_DIR resolves to an absolute path.
+    let mut env = HashMap::new();
+    env.insert(
+        "DISPATCH_DATA_DIR".to_string(),
+        "./.tmp-rel-data".to_string(),
+    );
+    env.insert(
+        "DISPATCH_SECRETS_MASTER_KEY".to_string(),
+        "test-master-key-material-for-relative-path".to_string(),
+    );
+    let rel_svc = ProviderSetupService::try_from_env_map(&env).expect("try_from_env_map");
+    assert!(
+        rel_svc.data_dir().is_absolute(),
+        "relative DISPATCH_DATA_DIR must be resolved to absolute path"
+    );
+
+    // 3. `on_completed` failure transitions auth session to `Failed` (never `Completed`) AND
+    //    subsequent lines after `submit_code` never regress `AwaitingBrowser` -> `AwaitingCode`.
+    let fail_cb_transport = Arc::new(MockCliTransport::new());
+    let late_line_tx_holder: Arc<Mutex<Option<mpsc::Sender<String>>>> = Arc::new(Mutex::new(None));
+    let late_tx_ref = Arc::clone(&late_line_tx_holder);
+    fail_cb_transport.set_spawn_behavior(Box::new(move |_| {
+        let (out_tx, out_rx) = mpsc::channel(8);
+        let (exit_tx, exit_rx) = oneshot::channel();
+        let _ = out_tx.try_send(
+            "Visit https://accounts.google.com/o/oauth2/v2/auth?client_id=first".to_string(),
+        );
+        *late_tx_ref.lock().unwrap() = Some(out_tx);
+        Ok(Box::new(MockAuthProcess {
+            received_codes: Arc::new(Mutex::new(Vec::new())),
+            output_rx: Some(out_rx),
+            exit_rx: Some(exit_rx),
+            killed: Arc::new(AtomicBool::new(false)),
+            complete_on_code: Some(exit_tx),
+        }))
+    }));
+    let mgr = ProviderAuthManager::with_transport(
+        Arc::clone(&fail_cb_transport) as Arc<dyn ProviderCliTransport>,
+        Duration::from_secs(30),
+    );
+    let org_id = OrgId::new("org_cb_fail").unwrap();
+    let spec = dispatch_server::runtime::build_official_login_spec(
+        RuntimeKind::Antigravity,
+        "agy".to_string(),
+        None,
+    );
+    let _ = mgr
+        .start_login(
+            org_id.clone(),
+            spec,
+            Some(Arc::new(|_, _| {
+                Box::pin(async { Err("simulated db persistence failure".to_string()) })
+            })),
+        )
+        .await
+        .expect("start auth");
+    // Emit a second URL line after submit_code -> must not regress or overwrite auth_url.
+    let submitted = mgr
+        .submit_code(
+            &org_id,
+            RuntimeKind::Antigravity,
+            SecretToken::new("code_123"),
+        )
+        .expect("submit");
+    assert_eq!(submitted.status, ProviderAuthSessionState::AwaitingBrowser);
+    if let Some(tx) = late_line_tx_holder.lock().unwrap().take() {
+        let _ = tx
+            .try_send("https://accounts.google.com/o/oauth2/v2/auth?client_id=second".to_string());
+    }
+    wait_until(Duration::from_secs(2), || {
+        mgr.get_status(&org_id, RuntimeKind::Antigravity)
+            .is_some_and(|s| s.status == ProviderAuthSessionState::Failed)
+    })
+    .await;
+    let failed_snap = mgr.get_status(&org_id, RuntimeKind::Antigravity).unwrap();
+    assert_eq!(
+        failed_snap.auth_url.as_deref(),
+        Some("https://accounts.google.com/o/oauth2/v2/auth?client_id=first")
+    );
+    assert!(
+        failed_snap
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("simulated db persistence failure")
+    );
+
+    // 4. ManagedCodexSupervisor reuse on unchanged POST /test + logout calls & error surfacing +
+    //    concurrent test_provider + DELETE /credentials non-resurrection + upstream 401 redaction.
+    let cli_transport = Arc::new(MockCliTransport::new());
+    cli_transport.set_status_output(
+        "codex",
+        CliCommandOutput {
+            exit_code: Some(0),
+            stdout: "Logged in as dev@example.test".to_string(),
+            stderr: String::new(),
+        },
+    );
+    cli_transport.set_status_output("cursor-agent", unauth_cursor);
+
+    let terminated_count = Arc::new(AtomicUsize::new(0));
+    let codex_transport = Arc::new(MockManagedCodexTransport {
+        spawn_count: AtomicUsize::new(0),
+        terminated_count: Arc::clone(&terminated_count),
+        current_alive: Mutex::new(None),
+    });
+
+    let (app, state, cookie, csrf) = build_test_app_with_owner_cookie(
+        Arc::clone(&cli_transport),
+        Arc::clone(&codex_transport) as Arc<dyn ManagedCodexTransport>,
+        true,
+    )
+    .await;
+    let alpha_org = OrgId::new("org_alpha").unwrap();
+
+    // Unauthenticated Cursor JSON returns `auth_required` via HTTP POST /test.
+    let (cur_st, cur_body) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/v1/providers/cursor_cloud/test?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(cur_st, StatusCode::OK);
+    assert_eq!(cur_body["status"], "auth_required");
+    assert!(cur_body["account_hint"].is_null());
+
+    // Connect Codex managed_local -> trigger lazy spawn -> re-test -> supervisor is REUSED (zero terminations!).
+    let (t1, _) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/v1/providers/codex/test?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(t1, StatusCode::OK);
+    let live_codex = state
+        .chat_runtime
+        .configured_provider_for_org(&alpha_org, RuntimeKind::Codex)
+        .expect("live managed codex provider");
+    let (dummy_tx, _dummy_rx) = mpsc::channel(4);
+    let _ = live_codex
+        .run_turn(
+            ChatProviderTurnRequest {
+                org_id: alpha_org.clone(),
+                session_id: ChatSessionId::new("chat_sup_reuse").unwrap(),
+                turn_id: ChatTurnId::new("turn_sup_reuse").unwrap(),
+                turn_seq: 1,
+                agent_id: AgentId::new("agt_sup_reuse").unwrap(),
+                agent_name: "Codex".to_string(),
+                agent_role: "engineer".to_string(),
+                model: None,
+                profile: None,
+                prompt: "ping".to_string(),
+                workspace_context: String::new(),
+                history: Vec::new(),
+                effective_autonomy: ChatAutonomyMode::ApprovalRequired,
+                working_directory: None,
+                repository: None,
+                base_ref: None,
+                existing_handle: None,
+                mcp_bridge: None,
+                timeout: Duration::from_millis(250),
+                approval_bridge: None,
+                approval_timeout: None,
+            },
+            dummy_tx,
+        )
+        .await;
+    assert_eq!(
+        codex_transport.spawn_count.load(Ordering::SeqCst),
+        1,
+        "lazy spawn must have created the managed codex process"
+    );
+
+    let (t2, _) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/v1/providers/codex/test?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(t2, StatusCode::OK);
+    assert_eq!(
+        terminated_count.load(Ordering::SeqCst),
+        0,
+        "re-testing unchanged Codex managed_local must reuse existing live supervisor without teardown"
+    );
+
+    // Verify DELETE /credentials calls CLI `logout` in isolated mode, tears down the live managed
+    // Codex supervisor, AND surfaces logout errors honestly!
+    cli_transport.set_logout_output(CliCommandOutput {
+        exit_code: Some(1),
+        stdout: String::new(),
+        stderr: "logout failed due to locked keyring".to_string(),
+    });
+    let (del_err_st, del_err_body) = send_json_request(
+        &app,
+        Method::DELETE,
+        "/api/v1/providers/codex/credentials?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(del_err_st, StatusCode::OK);
+    assert_eq!(cli_transport.logout_calls.lock().unwrap().len(), 1);
+    assert!(
+        terminated_count.load(Ordering::SeqCst) >= 1,
+        "DELETE /credentials must tear down active ManagedCodex supervisor"
+    );
+    assert_eq!(del_err_body["status"], "error");
+    assert!(
+        del_err_body["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("logout failed"),
+        "failed CLI logout must be surfaced honestly in last_error"
+    );
+    assert!(
+        state
+            .chat_runtime
+            .configured_provider_for_org(&alpha_org, RuntimeKind::Codex)
+            .is_none(),
+        "failed logout must still disconnect live provider in ChatRuntimeEngine"
+    );
+
+    // Inherited-home mode: DELETE /credentials MUST NOT invoke host CLI `logout`!
+    let inherit_cli = Arc::new(MockCliTransport::new());
+    let inherit_svc = ProviderSetupService::in_memory_default()
+        .with_auth_manager(Arc::new(ProviderAuthManager::with_transport(
+            Arc::clone(&inherit_cli) as Arc<dyn ProviderCliTransport>,
+            Duration::from_secs(30),
+        )))
+        .with_allow_inherit_user_home(true);
+    let _ = inherit_svc
+        .update_provider(
+            &state.owner,
+            &state.chat_runtime,
+            Some("org_beta"),
+            RuntimeKind::Antigravity,
+            dispatch_server::owner::UpdateRuntimeProviderRequest {
+                inherit_user_home: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("enable inherit_user_home on org_beta");
+    let _ = inherit_svc
+        .delete_credentials(
+            &state.owner,
+            &state.chat_runtime,
+            Some("org_beta"),
+            RuntimeKind::Antigravity,
+        )
+        .await
+        .expect("delete credentials in inherited-home mode");
+    assert!(
+        inherit_cli.logout_calls.lock().unwrap().is_empty(),
+        "delete_credentials must NOT log out operator's host $HOME CLI when inherit_user_home is true"
+    );
+
+    // Concurrent test_provider + DELETE /credentials non-resurrection test.
+    cli_transport.set_logout_output(CliCommandOutput {
+        exit_code: Some(0),
+        stdout: "Logged out".to_string(),
+        stderr: String::new(),
+    });
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    cli_transport.set_status_gate(Arc::clone(&entered), Arc::clone(&release));
+
+    let app_for_test = app.clone();
+    let cookie_for_test = cookie.clone();
+    let csrf_for_test = csrf.clone();
+    let slow_test = tokio::spawn(async move {
+        send_json_request(
+            &app_for_test,
+            Method::POST,
+            "/api/v1/providers/codex/test?org_id=org_alpha",
+            &cookie_for_test,
+            Some(&csrf_for_test),
+            None,
+        )
+        .await
+    });
+    entered.notified().await;
+
+    // Delete credentials while test probe is paused in flight.
+    let (del_ok, _) = send_json_request(
+        &app,
+        Method::DELETE,
+        "/api/v1/providers/codex/credentials?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(del_ok, StatusCode::OK);
+    release.notify_one();
+    let (slow_st, slow_body) = slow_test.await.unwrap();
+    assert_eq!(slow_st, StatusCode::OK);
+    assert_ne!(
+        slow_body["status"], "connected",
+        "in-flight test probe must NOT resurrect disconnected credentials"
+    );
+
+    // Upstream 401 secret redaction: mock Cursor HTTP echoes Bearer token in 401 body -> scrubbed!
+    let leaked_secret = "cur_super_sensitive_401_echo_token";
+    let echo_401_router = Router::new().route(
+        "/v0/agents",
+        get(|headers: axum::http::HeaderMap| async move {
+            let auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(json!({ "error": format!("unauthorized header {auth}") })),
+            )
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, echo_401_router).await;
+    });
+    let (p_st, _) = send_json_request(
+        &app,
+        Method::PUT,
+        "/api/v1/providers/cursor_cloud?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        Some(json!({
+            "mode": MODE_CLOUD_API,
+            "api_base_url": format!("http://{addr}"),
+            "secret": leaked_secret,
+        })),
+    )
+    .await;
+    assert_eq!(p_st, StatusCode::OK);
+    let (t401_st, t401_body) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/v1/providers/cursor_cloud/test?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        None,
+    )
+    .await;
+    srv.abort();
+    assert_eq!(t401_st, StatusCode::OK);
+    assert_eq!(t401_body["status"], "auth_required");
+    let err_str = t401_body["last_error"].as_str().unwrap_or("");
+    assert!(
+        !err_str.contains(leaked_secret),
+        "upstream 401 error must NEVER echo raw secret: {err_str}"
+    );
+    assert!(
+        err_str.contains("[REDACTED]"),
+        "upstream 401 error should scrub echoed secret to [REDACTED]: {err_str}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn persistent_isolated_home_dir_succeeds_across_multiple_acp_connects_with_0700_perms() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let base = std::env::temp_dir().join(format!(
+        "dispatch-acp-persist-test-{}",
+        dispatch_server::auth::crypto::generate_public_id("", 8).unwrap()
+    ));
+    let isolated_home = base.join("isolated-home");
+    let script_path = base.join("mock-acp.sh");
+    std::fs::create_dir_all(&base).unwrap();
+    // Minimal deterministic mock ACP script speaking NDJSON over stdio.
+    std::fs::write(
+        &script_path,
+        "#!/bin/sh\n\
+         while IFS= read -r line; do\n\
+           case \"$line\" in\n\
+             *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"agentCapabilities\":{\"loadSession\":true}}}\\n' ;;\n\
+             *'\"method\":\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess_persist_1\"}}\\n' ;;\n\
+             *'\"method\":\"session/prompt\"'*) printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"ok\"}}}}\\n{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\\n' ;;\n\
+           esac\n\
+         done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let cfg = AcpHarnessConfig {
+        binary: script_path.display().to_string(),
+        args: vec![],
+        inherit_user_home: false,
+        isolated_home_dir: Some(isolated_home.clone()),
+        ..AcpHarnessConfig::default()
+    };
+    let provider = AcpChatProvider::cursor_local(cfg).expect("build cursor local provider");
+
+    for turn_num in 1..=2 {
+        let req = ChatProviderTurnRequest {
+            org_id: OrgId::new("org_persist").unwrap(),
+            session_id: ChatSessionId::new(format!("chat_persist_{turn_num}")).unwrap(),
+            turn_id: ChatTurnId::new(format!("turn_persist_{turn_num}")).unwrap(),
+            turn_seq: turn_num,
+            agent_id: AgentId::new("agt_persist").unwrap(),
+            agent_name: "Persist Agent".to_string(),
+            agent_role: "engineer".to_string(),
+            model: None,
+            profile: None,
+            prompt: "ping".to_string(),
+            workspace_context: String::new(),
+            history: Vec::new(),
+            effective_autonomy: ChatAutonomyMode::ApprovalRequired,
+            working_directory: None,
+            repository: None,
+            base_ref: None,
+            existing_handle: None,
+            mcp_bridge: None,
+            timeout: Duration::from_secs(5),
+            approval_bridge: None,
+            approval_timeout: None,
+        };
+        let (tx, _rx) = mpsc::channel(16);
+        let out = provider
+            .run_turn(req, tx)
+            .await
+            .expect("multi-turn connect on persistent isolated_home_dir must succeed");
+        assert_eq!(out.final_text.as_deref(), Some("ok"));
+    }
+
+    let mode = std::fs::metadata(&isolated_home)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o700,
+        "isolated_home_dir must maintain 0700 permissions"
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }

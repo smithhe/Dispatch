@@ -1,4 +1,10 @@
-import { useEffect, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
@@ -40,6 +46,20 @@ export function providerStatusPillClass(
       return "pill pill-stopped";
     case "unconfigured":
       return "pill";
+  }
+}
+
+export function isSafeHttpsUrl(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.username === "" &&
+      parsed.password === ""
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -91,6 +111,7 @@ function ProviderCard({
   const [appDataDirDraft, setAppDataDirDraft] = useState(
     provider.app_data_dir ?? "",
   );
+  const [appDataDirTouched, setAppDataDirTouched] = useState(false);
   const [inheritHomeDraft, setInheritHomeDraft] = useState(
     provider.inherit_user_home,
   );
@@ -106,6 +127,7 @@ function ProviderCard({
     setWsUrlDraft(provider.ws_url ?? "");
     setApiBaseDraft(provider.api_base_url ?? "https://api.cursor.com");
     setAppDataDirDraft(provider.app_data_dir ?? "");
+    setAppDataDirTouched(false);
     setInheritHomeDraft(provider.inherit_user_home);
   }, [
     provider.mode,
@@ -124,6 +146,14 @@ function ProviderCard({
       const trimmedApiBase = apiBaseDraft.trim();
       const trimmedAppDataDir = appDataDirDraft.trim();
 
+      const supportsSecretMode =
+        (provider.runtime_kind === "codex" && modeDraft === "external_ws") ||
+        (provider.runtime_kind === "cursor_cloud" && modeDraft === "cloud_api");
+
+      const isAntigravity = provider.runtime_kind === "antigravity";
+      const sendAppDataDir =
+        isAntigravity && !inheritHomeDraft && appDataDirTouched;
+
       return api.updateProvider(provider.runtime_kind, {
         mode: modeDraft,
         binary_path: trimmedBinary || undefined,
@@ -140,21 +170,24 @@ function ProviderCard({
           provider.runtime_kind === "cursor_cloud" && modeDraft === "cloud_api"
             ? trimmedApiBase || undefined
             : undefined,
-        app_data_dir:
-          provider.runtime_kind === "antigravity"
-            ? trimmedAppDataDir || undefined
-            : undefined,
+        clear_api_base_url:
+          provider.runtime_kind === "cursor_cloud" &&
+          modeDraft === "cloud_api" &&
+          !trimmedApiBase,
+        app_data_dir: sendAppDataDir
+          ? trimmedAppDataDir || undefined
+          : undefined,
         clear_app_data_dir:
-          provider.runtime_kind === "antigravity" && !trimmedAppDataDir,
-        inherit_user_home:
-          provider.runtime_kind === "antigravity"
-            ? inheritHomeDraft
-            : undefined,
-        secret: trimmedSecret || undefined,
+          isAntigravity &&
+          (inheritHomeDraft || (appDataDirTouched && !trimmedAppDataDir)),
+        inherit_user_home: isAntigravity ? inheritHomeDraft : undefined,
+        secret:
+          supportsSecretMode && trimmedSecret ? trimmedSecret : undefined,
       });
     },
     onSuccess: () => {
       setSecretDraft("");
+      setAppDataDirTouched(false);
       setFeedback({
         kind: "success",
         text: `Saved ${provider.display_name} configuration.`,
@@ -180,13 +213,14 @@ function ProviderCard({
           kind: "success",
           text: `${provider.display_name} connection verified.`,
         });
-      } else {
+      } else if (!updated.last_error) {
         setFeedback({
           kind: "error",
-          text:
-            updated.last_error ??
-            `${provider.display_name} status: ${formatProviderStatusLabel(updated.status)}.`,
+          text: `${provider.display_name} status: ${formatProviderStatusLabel(updated.status)}.`,
         });
+      } else {
+        // `updated.last_error` will be rendered once via `provider.last_error` after refetch.
+        setFeedback(null);
       }
       onMutated();
     },
@@ -203,12 +237,16 @@ function ProviderCard({
 
   const disconnectMutation = useMutation({
     mutationFn: () => api.deleteProviderCredentials(provider.runtime_kind),
-    onSuccess: () => {
+    onSuccess: (updated) => {
       setSecretDraft("");
-      setFeedback({
-        kind: "success",
-        text: `Disconnected ${provider.display_name}.`,
-      });
+      if (updated.last_error) {
+        setFeedback(null);
+      } else {
+        setFeedback({
+          kind: "success",
+          text: `Disconnected ${provider.display_name}.`,
+        });
+      }
       onMutated();
     },
     onError: (err) => {
@@ -239,6 +277,10 @@ function ProviderCard({
     updateMutation.isPending ||
     testMutation.isPending ||
     disconnectMutation.isPending;
+
+  const showFeedback =
+    feedback !== null &&
+    !(feedback.kind === "error" && provider.last_error === feedback.text);
 
   return (
     <article
@@ -293,7 +335,7 @@ function ProviderCard({
         </div>
       ) : null}
 
-      {feedback ? (
+      {showFeedback && feedback ? (
         <div
           className={
             feedback.kind === "success" ? "success-banner" : "form-error"
@@ -368,7 +410,14 @@ function ProviderCard({
           type="button"
           className="provider-advanced-toggle"
           aria-expanded={advancedOpen}
-          onClick={() => setAdvancedOpen((prev) => !prev)}
+          onClick={() =>
+            setAdvancedOpen((prev) => {
+              if (prev) {
+                setSecretDraft("");
+              }
+              return !prev;
+            })
+          }
         >
           <span>Advanced</span>
           <span aria-hidden="true">{advancedOpen ? "▾" : "▸"}</span>
@@ -391,7 +440,10 @@ function ProviderCard({
                     id="provider-codex-mode"
                     className="field-select inbox-field-control"
                     value={modeDraft}
-                    onChange={(e) => setModeDraft(e.target.value)}
+                    onChange={(e) => {
+                      setModeDraft(e.target.value);
+                      setSecretDraft("");
+                    }}
                   >
                     <option value="managed_local">
                       Managed Local (default)
@@ -428,7 +480,9 @@ function ProviderCard({
                     <div className="form-field">
                       <label htmlFor="provider-codex-token">
                         Optional Auth Token{" "}
-                        {provider.has_saved_secret ? "(saved — leave blank to keep)" : ""}
+                        {provider.has_saved_secret
+                          ? "(saved — leave blank to keep)"
+                          : ""}
                       </label>
                       <input
                         id="provider-codex-token"
@@ -448,7 +502,9 @@ function ProviderCard({
             {provider.runtime_kind === "antigravity" ? (
               <>
                 <div className="form-field">
-                  <label htmlFor="provider-agy-bin">Antigravity CLI Binary</label>
+                  <label htmlFor="provider-agy-bin">
+                    Antigravity CLI Binary
+                  </label>
                   <input
                     id="provider-agy-bin"
                     className="field-input inbox-field-control mono-ref"
@@ -465,7 +521,11 @@ function ProviderCard({
                     id="provider-agy-dir"
                     className="field-input inbox-field-control mono-ref"
                     value={appDataDirDraft}
-                    onChange={(e) => setAppDataDirDraft(e.target.value)}
+                    disabled={inheritHomeDraft}
+                    onChange={(e) => {
+                      setAppDataDirDraft(e.target.value);
+                      setAppDataDirTouched(true);
+                    }}
                     placeholder="Default Dispatch-isolated data directory"
                   />
                 </div>
@@ -473,9 +533,16 @@ function ProviderCard({
                   <input
                     type="checkbox"
                     checked={inheritHomeDraft}
-                    onChange={(e) => setInheritHomeDraft(e.target.checked)}
+                    onChange={(e) => {
+                      setInheritHomeDraft(e.target.checked);
+                      if (e.target.checked) {
+                        setAppDataDirTouched(false);
+                      }
+                    }}
                   />
-                  <span>Reuse host user CLI login instead of isolated directory</span>
+                  <span>
+                    Reuse host user CLI login instead of isolated directory
+                  </span>
                 </label>
               </>
             ) : null}
@@ -488,7 +555,10 @@ function ProviderCard({
                     id="provider-cursor-mode"
                     className="field-select inbox-field-control"
                     value={modeDraft}
-                    onChange={(e) => setModeDraft(e.target.value)}
+                    onChange={(e) => {
+                      setModeDraft(e.target.value);
+                      setSecretDraft("");
+                    }}
                   >
                     <option value="local_acp">
                       Local CLI via Browser OAuth (cursor-agent acp, default)
@@ -529,7 +599,9 @@ function ProviderCard({
                     <div className="form-field">
                       <label htmlFor="provider-cursor-api-key">
                         Cursor Cloud API Key{" "}
-                        {provider.has_saved_secret ? "(saved — leave blank to keep)" : ""}
+                        {provider.has_saved_secret
+                          ? "(saved — leave blank to keep)"
+                          : ""}
                       </label>
                       <input
                         id="provider-cursor-api-key"
@@ -564,42 +636,50 @@ function ProviderCard({
 
 interface BrowserAuthModalProps {
   provider: RuntimeProviderItem;
-  onClose: () => void;
+  session: ProviderAuthSessionSnapshot | null;
+  isStarting: boolean;
+  startError: string | null;
+  onSessionUpdate: (snap: ProviderAuthSessionSnapshot) => void;
+  onCancelOrClose: () => void;
   onCompleted: () => void;
 }
 
 function BrowserAuthModal({
   provider,
-  onClose,
+  session,
+  isStarting,
+  startError,
+  onSessionUpdate,
+  onCancelOrClose,
   onCompleted,
 }: BrowserAuthModalProps) {
   const api = useWorkspaceApi();
-  const [session, setSession] = useState<ProviderAuthSessionSnapshot | null>(
-    provider.active_auth_session ?? null,
-  );
-  const [startError, setStartError] = useState<string | null>(null);
   const [codeInput, setCodeInput] = useState("");
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
 
-  const startMutation = useMutation({
-    mutationFn: () => api.startProviderAuth(provider.runtime_kind),
-    onSuccess: (snap) => {
-      setStartError(null);
-      setSession(snap);
-      if (snap.status === "completed") {
-        onCompleted();
+  const onCompletedRef = useRef(onCompleted);
+  onCompletedRef.current = onCompleted;
+  const onSessionUpdateRef = useRef(onSessionUpdate);
+  onSessionUpdateRef.current = onSessionUpdate;
+  const onCancelOrCloseRef = useRef(onCancelOrClose);
+  onCancelOrCloseRef.current = onCancelOrClose;
+
+  const urlCopyTimerRef = useRef<number | null>(null);
+  const codeCopyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (urlCopyTimerRef.current !== null) {
+        window.clearTimeout(urlCopyTimerRef.current);
       }
-    },
-    onError: (err) => {
-      setStartError(
-        err instanceof ApiError
-          ? err.message
-          : `Failed to start ${provider.display_name} browser sign-in.`,
-      );
-    },
-  });
+      if (codeCopyTimerRef.current !== null) {
+        window.clearTimeout(codeCopyTimerRef.current);
+      }
+    };
+  }, []);
 
   const submitCodeMutation = useMutation({
     mutationFn: (code: string) =>
@@ -607,7 +687,10 @@ function BrowserAuthModal({
     onSuccess: (snap) => {
       setCodeInput("");
       setSubmitError(null);
-      setSession(snap);
+      onSessionUpdateRef.current(snap);
+      if (snap.status === "completed") {
+        onCompletedRef.current();
+      }
     },
     onError: (err) => {
       setSubmitError(
@@ -621,54 +704,111 @@ function BrowserAuthModal({
   const cancelMutation = useMutation({
     mutationFn: () => api.cancelProviderAuth(provider.runtime_kind),
     onSettled: () => {
-      onClose();
+      onCancelOrCloseRef.current();
     },
   });
 
-  // Start sign-in automatically when modal opens if no active session exists.
-  useEffect(() => {
-    if (!provider.active_auth_session) {
-      startMutation.mutate();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [provider.runtime_kind]);
+  const active = isStarting || isAuthSessionActive(session);
 
-  // Poll live status every 1.5s while the sign-in session is active.
+  const handleCloseAction = useCallback(() => {
+    if (cancelMutation.isPending) return;
+    if (isStarting) {
+      // Parent tracks cancellation-during-start and cancels once start settles.
+      onCancelOrCloseRef.current();
+    } else if (isAuthSessionActive(session)) {
+      cancelMutation.mutate();
+    } else {
+      onCancelOrCloseRef.current();
+    }
+  }, [cancelMutation, isStarting, session]);
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        handleCloseAction();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleCloseAction]);
+
+  // Self-scheduling polling loop with AbortController & single-flight guard while session is active.
   useEffect(() => {
     if (!isAuthSessionActive(session)) return;
-    let cancelled = false;
-    const timer = window.setInterval(() => {
-      void api
-        .getProviderAuthStatus(provider.runtime_kind)
-        .then((res) => {
-          if (cancelled || !res.session) return;
-          setSession(res.session);
-          if (res.session.status === "completed") {
-            onCompleted();
-          }
-        })
-        .catch(() => {
-          // Transient poll errors will retry on next tick.
-        });
-    }, 1500);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
+    let disposed = false;
+    let timerId: number | null = null;
+    let activeController: AbortController | null = null;
+
+    const scheduleNext = () => {
+      if (disposed) return;
+      timerId = window.setTimeout(() => {
+        if (disposed) return;
+        const controller = new AbortController();
+        activeController = controller;
+        void api
+          .getProviderAuthStatus(
+            provider.runtime_kind,
+            undefined,
+            controller.signal,
+          )
+          .then((res) => {
+            if (disposed || controller.signal.aborted) return;
+            if (res.session) {
+              onSessionUpdateRef.current(res.session);
+              if (res.session.status === "completed") {
+                onCompletedRef.current();
+                return;
+              }
+              if (!isAuthSessionActive(res.session)) {
+                return;
+              }
+            }
+            scheduleNext();
+          })
+          .catch(() => {
+            if (!disposed && !controller.signal.aborted) {
+              scheduleNext();
+            }
+          });
+      }, 1500);
     };
-  }, [api, provider.runtime_kind, session?.status, onCompleted]);
+
+    scheduleNext();
+    return () => {
+      disposed = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+      activeController?.abort();
+    };
+  }, [api, provider.runtime_kind, session?.session_id, session?.status]);
 
   async function copyText(text: string, target: "url" | "code") {
+    setCopyError(null);
     try {
       await navigator.clipboard.writeText(text);
       if (target === "url") {
         setCopiedUrl(true);
-        window.setTimeout(() => setCopiedUrl(false), 1800);
+        if (urlCopyTimerRef.current !== null) {
+          window.clearTimeout(urlCopyTimerRef.current);
+        }
+        urlCopyTimerRef.current = window.setTimeout(
+          () => setCopiedUrl(false),
+          1800,
+        );
       } else {
         setCopiedCode(true);
-        window.setTimeout(() => setCopiedCode(false), 1800);
+        if (codeCopyTimerRef.current !== null) {
+          window.clearTimeout(codeCopyTimerRef.current);
+        }
+        codeCopyTimerRef.current = window.setTimeout(
+          () => setCopiedCode(false),
+          1800,
+        );
       }
     } catch {
-      // Clipboard may be restricted in non-HTTPS test environments.
+      setCopyError("Clipboard access is unavailable — copy the value manually.");
     }
   }
 
@@ -683,7 +823,11 @@ function BrowserAuthModal({
     submitCodeMutation.mutate(trimmed);
   }
 
-  const active = isAuthSessionActive(session);
+  const safeAuthUrl =
+    session?.auth_url && isSafeHttpsUrl(session.auth_url)
+      ? session.auth_url
+      : null;
+  const unsafeAuthUrlPresent = Boolean(session?.auth_url) && !safeAuthUrl;
 
   return (
     <div className="modal-backdrop" role="presentation">
@@ -700,13 +844,8 @@ function BrowserAuthModal({
           <button
             type="button"
             className="btn btn-sm btn-ghost"
-            onClick={() => {
-              if (active) {
-                cancelMutation.mutate();
-              } else {
-                onClose();
-              }
-            }}
+            disabled={cancelMutation.isPending}
+            onClick={handleCloseAction}
           >
             Close
           </button>
@@ -719,7 +858,7 @@ function BrowserAuthModal({
             </div>
           ) : null}
 
-          {!session && startMutation.isPending ? (
+          {!session && isStarting ? (
             <p className="view-subtitle">
               Starting official {provider.display_name} CLI sign-in flow...
             </p>
@@ -747,14 +886,14 @@ function BrowserAuthModal({
                     <strong>{provider.display_name}</strong>.
                   </p>
 
-                  {session.auth_url ? (
+                  {safeAuthUrl ? (
                     <div className="provider-auth-url-box">
                       <code className="provider-auth-url-text">
-                        {session.auth_url}
+                        {safeAuthUrl}
                       </code>
                       <div className="provider-auth-url-actions">
                         <a
-                          href={session.auth_url}
+                          href={safeAuthUrl}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="inbox-btn inbox-btn-primary roster-btn-sm"
@@ -764,11 +903,16 @@ function BrowserAuthModal({
                         <button
                           type="button"
                           className="inbox-btn roster-btn-sm"
-                          onClick={() => void copyText(session.auth_url!, "url")}
+                          onClick={() => void copyText(safeAuthUrl, "url")}
                         >
                           {copiedUrl ? "Copied!" : "Copy Link"}
                         </button>
                       </div>
+                    </div>
+                  ) : unsafeAuthUrlPresent ? (
+                    <div className="form-error" role="alert">
+                      Received an unsupported non-HTTPS sign-in URL and blocked
+                      it for security. Cancel and retry sign-in.
                     </div>
                   ) : (
                     <p className="view-subtitle">
@@ -798,6 +942,12 @@ function BrowserAuthModal({
                     </div>
                   ) : null}
 
+                  {copyError ? (
+                    <div className="form-error" role="alert">
+                      {copyError}
+                    </div>
+                  ) : null}
+
                   {session.needs_code_input ? (
                     <form
                       className="provider-code-form"
@@ -809,7 +959,7 @@ function BrowserAuthModal({
                         </label>
                         <input
                           id="provider-oauth-code-input"
-                          type="text"
+                          type="password"
                           autoComplete="off"
                           className="field-input inbox-field-control mono-ref"
                           value={codeInput}
@@ -850,12 +1000,16 @@ function BrowserAuthModal({
               type="button"
               className="inbox-btn"
               disabled={cancelMutation.isPending}
-              onClick={() => cancelMutation.mutate()}
+              onClick={handleCloseAction}
             >
-              Cancel
+              {cancelMutation.isPending ? "Cancelling..." : "Cancel"}
             </button>
           ) : (
-            <button type="button" className="inbox-btn inbox-btn-primary" onClick={onClose}>
+            <button
+              type="button"
+              className="inbox-btn inbox-btn-primary"
+              onClick={handleCloseAction}
+            >
               Done
             </button>
           )}
@@ -870,6 +1024,13 @@ export function ProviderSetupPanel() {
   const queryClient = useQueryClient();
   const [authModalProvider, setAuthModalProvider] =
     useState<RuntimeProviderItem | null>(null);
+  const [authSession, setAuthSession] =
+    useState<ProviderAuthSessionSnapshot | null>(null);
+  const [authStartPending, setAuthStartPending] = useState(false);
+  const [authStartError, setAuthStartError] = useState<string | null>(null);
+
+  const startRequestSeqRef = useRef(0);
+  const cancelledBeforeStartRef = useRef(false);
 
   const providersQuery = useQuery({
     queryKey: ["providers"],
@@ -878,10 +1039,79 @@ export function ProviderSetupPanel() {
     retry: false,
   });
 
-  function refreshAll() {
+  const refreshAll = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ["providers"] });
     void queryClient.invalidateQueries({ queryKey: ["chat-providers"] });
-  }
+  }, [queryClient]);
+
+  // Initiate `POST /auth/start` directly from the click handler rather than a mount `useEffect`
+  // so React 19 `<StrictMode>` double-mounts never fire duplicate 409 start requests.
+  const handleStartBrowserSignIn = useCallback(
+    (provider: RuntimeProviderItem) => {
+      startRequestSeqRef.current += 1;
+      const reqId = startRequestSeqRef.current;
+      cancelledBeforeStartRef.current = false;
+
+      setAuthModalProvider(provider);
+      setAuthStartError(null);
+
+      if (provider.active_auth_session) {
+        setAuthSession(provider.active_auth_session);
+        setAuthStartPending(false);
+        return;
+      }
+
+      setAuthSession(null);
+      setAuthStartPending(true);
+
+      void api
+        .startProviderAuth(provider.runtime_kind)
+        .then((snap) => {
+          if (
+            startRequestSeqRef.current !== reqId ||
+            cancelledBeforeStartRef.current
+          ) {
+            if (isAuthSessionActive(snap)) {
+              void api
+                .cancelProviderAuth(provider.runtime_kind)
+                .catch(() => {});
+            }
+            return;
+          }
+          setAuthStartPending(false);
+          setAuthSession(snap);
+          if (snap.status === "completed") {
+            refreshAll();
+          }
+        })
+        .catch((err) => {
+          if (
+            startRequestSeqRef.current !== reqId ||
+            cancelledBeforeStartRef.current
+          ) {
+            return;
+          }
+          setAuthStartPending(false);
+          setAuthStartError(
+            err instanceof ApiError
+              ? err.message
+              : `Failed to start ${provider.display_name} browser sign-in.`,
+          );
+        });
+    },
+    [api, refreshAll],
+  );
+
+  const handleCloseAuthModal = useCallback(() => {
+    if (authStartPending) {
+      cancelledBeforeStartRef.current = true;
+    }
+    setAuthModalProvider(null);
+    setAuthSession(null);
+    setAuthStartPending(false);
+    setAuthStartError(null);
+    refreshAll();
+  }, [authStartPending, refreshAll]);
 
   if (providersQuery.isLoading && !providersQuery.data) {
     return (
@@ -932,7 +1162,7 @@ export function ProviderSetupPanel() {
           <ProviderCard
             key={provider.runtime_kind}
             provider={provider}
-            onStartBrowserSignIn={(item) => setAuthModalProvider(item)}
+            onStartBrowserSignIn={handleStartBrowserSignIn}
             onMutated={refreshAll}
           />
         ))}
@@ -941,10 +1171,11 @@ export function ProviderSetupPanel() {
       {authModalProvider ? (
         <BrowserAuthModal
           provider={authModalProvider}
-          onClose={() => {
-            setAuthModalProvider(null);
-            refreshAll();
-          }}
+          session={authSession}
+          isStarting={authStartPending}
+          startError={authStartError}
+          onSessionUpdate={setAuthSession}
+          onCancelOrClose={handleCloseAuthModal}
           onCompleted={refreshAll}
         />
       ) : null}

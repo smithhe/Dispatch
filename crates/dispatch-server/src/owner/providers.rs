@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -13,14 +14,17 @@ use futures_util::{SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use url::{Host, Url};
 use utoipa::ToSchema;
 
-use crate::auth::{SecretCipher, SecretToken};
+use crate::auth::crypto::generate_public_id;
+use crate::auth::{CryptoError, SecretCipher, SecretToken};
 use crate::db::runtime_kind_to_str;
 use crate::runtime::cursor_cloud::DEFAULT_CURSOR_CLOUD_API_URL;
 use crate::runtime::{
@@ -31,7 +35,8 @@ use crate::runtime::{
     ProviderAuthError, ProviderAuthManager, ProviderAuthSessionSnapshot, ProviderCliTransport,
     RuntimeSecret, StdManagedCodexTransport, build_official_login_spec, build_official_logout_spec,
     build_official_status_spec, build_secure_http_client, extract_account_hint,
-    read_redacted_error_snippet, validate_http_endpoint_url, validate_ws_endpoint_url,
+    is_cli_authenticated, read_redacted_error_snippet, validate_http_endpoint_url,
+    validate_ws_endpoint_url,
 };
 use crate::storage::Redactor;
 use crate::writing::config::{AcpHarnessConfig, DEFAULT_ACP_ARGS, DEFAULT_ACP_BINARY};
@@ -52,6 +57,7 @@ pub const MODE_CLOUD_API: &str = "cloud_api";
 
 const PROBE_WS_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PROVIDER_SECRET_BYTES: usize = 4096;
 
 /// High-level readiness status for a runtime provider card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -222,6 +228,137 @@ struct StoredProviderConfigJson {
     account_hint: Option<String>,
 }
 
+/// Server-level security policy flags controlling which privileged runtime provider overrides are
+/// permitted via HTTP API calls. All dangerous capabilities default to `false` (fail closed).
+#[derive(Debug, Clone, Default)]
+struct ProviderSecurityPolicy {
+    allow_custom_binaries: bool,
+    allow_inherit_user_home: bool,
+    allow_insecure_local_urls: bool,
+    allow_local_external_ws: bool,
+    allowed_cursor_api_hosts: Vec<String>,
+    env_configured_binaries: HashMap<RuntimeKind, String>,
+    env_configured_args: HashMap<RuntimeKind, Vec<String>>,
+}
+
+impl ProviderSecurityPolicy {
+    fn from_env_map(env: &HashMap<String, String>) -> Self {
+        let mut env_configured_binaries = HashMap::new();
+        if let Some(bin) = non_empty_env(env, "DISPATCH_CODEX_BINARY") {
+            env_configured_binaries.insert(RuntimeKind::Codex, bin);
+        }
+        if let Some(bin) = non_empty_env(env, "DISPATCH_ANTIGRAVITY_BINARY")
+            .or_else(|| non_empty_env(env, "DISPATCH_ANTIGRAVITY_ACP_BIN"))
+            .or_else(|| non_empty_env(env, "DISPATCH_WRITING_ACP_BIN"))
+        {
+            env_configured_binaries.insert(RuntimeKind::Antigravity, bin);
+        }
+        if let Some(bin) = non_empty_env(env, "DISPATCH_CURSOR_LOCAL_ACP_BIN")
+            .or_else(|| non_empty_env(env, "DISPATCH_CURSOR_ACP_BIN"))
+        {
+            env_configured_binaries.insert(RuntimeKind::CursorCloud, bin);
+        }
+
+        let mut env_configured_args = HashMap::new();
+        if let Some(raw) = non_empty_env(env, "DISPATCH_ANTIGRAVITY_ACP_ARGS") {
+            let parsed = split_env_args(&raw);
+            if !parsed.is_empty() {
+                env_configured_args.insert(RuntimeKind::Antigravity, parsed);
+            }
+        }
+        if let Some(raw) = non_empty_env(env, "DISPATCH_CURSOR_LOCAL_ACP_ARGS") {
+            let parsed = split_env_args(&raw);
+            if !parsed.is_empty() {
+                env_configured_args.insert(RuntimeKind::CursorCloud, parsed);
+            }
+        }
+
+        let allowed_cursor_api_hosts = non_empty_env(env, "DISPATCH_ALLOWED_CURSOR_API_HOSTS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Self {
+            allow_custom_binaries: parse_env_bool(env, "DISPATCH_ALLOW_CUSTOM_PROVIDER_BINARIES"),
+            allow_inherit_user_home: parse_env_bool(env, "DISPATCH_ALLOW_INHERIT_USER_HOME"),
+            allow_insecure_local_urls: parse_env_bool(
+                env,
+                "DISPATCH_ALLOW_INSECURE_LOCAL_PROVIDER_URLS",
+            ),
+            allow_local_external_ws: parse_env_bool(env, "DISPATCH_ALLOW_LOCAL_EXTERNAL_WS"),
+            allowed_cursor_api_hosts,
+            env_configured_binaries,
+            env_configured_args,
+        }
+    }
+}
+
+fn non_empty_env(env: &HashMap<String, String>, key: &str) -> Option<String> {
+    env.get(key)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_env_bool(env: &HashMap<String, String>, key: &str) -> bool {
+    env.get(key)
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn split_env_args(raw: &str) -> Vec<String> {
+    raw.split_whitespace()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn resolve_abs_dir(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(path),
+        Err(_) => path,
+    }
+}
+
+/// Snapshot of concurrency-sensitive fields captured before unlocked probes or auth callbacks so
+/// writeback never resurrects credentials after a concurrent `DELETE /credentials` or `PUT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProviderRecordVersion {
+    updated_at: DateTime<Utc>,
+    mode: String,
+    enabled: bool,
+    encrypted_secret_blob: Option<Vec<u8>>,
+    secret_nonce: Option<Vec<u8>>,
+}
+
+impl ProviderRecordVersion {
+    fn from_record(rec: &RuntimeProviderConfigRecord) -> Self {
+        Self {
+            updated_at: rec.updated_at,
+            mode: rec.mode.clone(),
+            enabled: rec.enabled,
+            encrypted_secret_blob: rec.encrypted_secret_blob.clone(),
+            secret_nonce: rec.secret_nonce.clone(),
+        }
+    }
+}
+
+type ProviderOpLockMap = Arc<StdMutex<HashMap<(OrgId, RuntimeKind), Arc<AsyncMutex<()>>>>>;
+
 /// Coordinates runtime provider persistence, AES-256-GCM secret encryption, official CLI
 /// browser-OAuth login sessions, managed local `codex app-server` lifecycle, and hot-reloading of
 /// [`ChatRuntimeEngine`].
@@ -232,7 +369,9 @@ pub struct ProviderSetupService {
     codex_transport: Arc<dyn ManagedCodexTransport>,
     data_dir: PathBuf,
     mcp_bin: String,
+    policy: ProviderSecurityPolicy,
     managed_codex: Arc<StdMutex<HashMap<OrgId, Arc<ManagedCodexSupervisor>>>>,
+    op_locks: ProviderOpLockMap,
 }
 
 impl fmt::Debug for ProviderSetupService {
@@ -246,51 +385,46 @@ impl fmt::Debug for ProviderSetupService {
 }
 
 impl ProviderSetupService {
-    /// Initializes [`ProviderSetupService`] from process environment variables.
-    pub fn from_env() -> Self {
+    /// Initializes [`ProviderSetupService`] from process environment variables, failing closed if
+    /// the master key cannot be loaded or persisted.
+    pub fn try_from_env() -> Result<Self, CryptoError> {
         let env: HashMap<String, String> = std::env::vars().collect();
-        Self::from_env_map(&env)
+        Self::try_from_env_map(&env)
     }
 
-    /// Initializes [`ProviderSetupService`] deterministically from an environment key/value map.
-    pub fn from_env_map(env: &HashMap<String, String>) -> Self {
-        let data_dir = env
-            .get("DISPATCH_DATA_DIR")
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+    /// Initializes [`ProviderSetupService`] deterministically from an environment key/value map,
+    /// failing closed if the master key cannot be loaded or persisted.
+    pub fn try_from_env_map(env: &HashMap<String, String>) -> Result<Self, CryptoError> {
+        let raw_data_dir = non_empty_env(env, "DISPATCH_DATA_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("./.data"));
-        let mcp_bin = env
-            .get("DISPATCH_MCP_BIN")
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("dispatch-mcp")
-            .to_string();
-        let env_master_key = env
-            .get("DISPATCH_SECRETS_MASTER_KEY")
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let data_dir = resolve_abs_dir(raw_data_dir);
+        let mcp_bin =
+            non_empty_env(env, "DISPATCH_MCP_BIN").unwrap_or_else(|| "dispatch-mcp".to_string());
+        let env_master_key = non_empty_env(env, "DISPATCH_SECRETS_MASTER_KEY");
         let key_path = data_dir.join("provider-secrets.key");
-        let cipher = SecretCipher::load_or_generate(env_master_key, Some(&key_path))
-            .unwrap_or_else(|_| SecretCipher::from_master_material(b"dispatch-fallback-ephemeral"));
-        Self::new(
+        let cipher = SecretCipher::load_or_generate(env_master_key.as_deref(), Some(&key_path))?;
+        let policy = ProviderSecurityPolicy::from_env_map(env);
+        let mut svc = Self::new(
             cipher,
             Arc::new(ProviderAuthManager::new()),
             Arc::new(StdManagedCodexTransport),
             data_dir,
             mcp_bin,
-        )
+        );
+        svc.policy = policy;
+        Ok(svc)
     }
 
     /// Initializes an isolated in-memory [`ProviderSetupService`] suitable for tests (using an
-    /// ephemeral key and temp-friendly data directory).
+    /// ephemeral OS CSPRNG key and a unique per-instance temp data directory).
     pub fn in_memory_default() -> Self {
         let cipher = SecretCipher::generate_ephemeral()
-            .unwrap_or_else(|_| SecretCipher::from_raw_key([0x5a; 32]));
-        let data_dir = std::env::temp_dir().join("dispatch-providers-ephemeral");
+            .expect("OS CSPRNG unavailable for in-memory SecretCipher");
+        let suffix = generate_public_id("", 8).expect("OS CSPRNG unavailable for temp dir suffix");
+        let data_dir = resolve_abs_dir(
+            std::env::temp_dir().join(format!("dispatch-providers-ephemeral-{suffix}")),
+        );
         Self::new(
             cipher,
             Arc::new(ProviderAuthManager::new()),
@@ -312,9 +446,11 @@ impl ProviderSetupService {
             cipher,
             auth_manager,
             codex_transport,
-            data_dir,
+            data_dir: resolve_abs_dir(data_dir),
             mcp_bin,
+            policy: ProviderSecurityPolicy::default(),
             managed_codex: Arc::new(StdMutex::new(HashMap::new())),
+            op_locks: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -336,10 +472,50 @@ impl ProviderSetupService {
         self
     }
 
-    /// Overrides the Dispatch data directory used for isolated Antigravity state.
+    /// Overrides the Dispatch data directory used for isolated provider state (resolved to an
+    /// absolute path so login and ACP/ManagedCodex subprocesses share one directory across CWDs).
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
-        self.data_dir = data_dir;
+        self.data_dir = resolve_abs_dir(data_dir);
         self
+    }
+
+    /// Opts into allowing custom provider binaries and args via `PUT /api/v1/providers/{kind}`.
+    pub fn with_allow_custom_binaries(mut self, allow: bool) -> Self {
+        self.policy.allow_custom_binaries = allow;
+        self
+    }
+
+    /// Opts into allowing `inherit_user_home: true` via `PUT /api/v1/providers/{kind}`.
+    pub fn with_allow_inherit_user_home(mut self, allow: bool) -> Self {
+        self.policy.allow_inherit_user_home = allow;
+        self
+    }
+
+    /// Opts into allowing insecure/loopback `api_base_url` endpoints (for local mock HTTP tests).
+    pub fn with_allow_insecure_local_urls(mut self, allow: bool) -> Self {
+        self.policy.allow_insecure_local_urls = allow;
+        self
+    }
+
+    /// Opts into allowing loopback/private `ws_url` endpoints for Codex `external_ws` mode.
+    pub fn with_allow_local_external_ws(mut self, allow: bool) -> Self {
+        self.policy.allow_local_external_ws = allow;
+        self
+    }
+
+    /// Configures additional allowlisted hostnames for Cursor Cloud `api_base_url`.
+    pub fn with_allowed_cursor_api_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.policy.allowed_cursor_api_hosts = hosts
+            .into_iter()
+            .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        self
+    }
+
+    /// Returns the resolved absolute Dispatch data directory.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     /// Returns a reference to the underlying [`ProviderAuthManager`].
@@ -352,6 +528,32 @@ impl ProviderSetupService {
         self.auth_manager.transport()
     }
 
+    /// Cleanly terminates all active managed local `codex app-server` supervisors and any
+    /// in-flight browser-OAuth CLI login sessions during graceful server shutdown.
+    pub async fn shutdown_all(&self) {
+        let supervisors: Vec<Arc<ManagedCodexSupervisor>> = {
+            let mut map = self.managed_codex.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, sup)| sup).collect()
+        };
+        for sup in supervisors {
+            sup.shutdown().await;
+        }
+        self.auth_manager.shutdown_all().await;
+    }
+
+    fn lock_for(&self, org_id: &OrgId, runtime_kind: RuntimeKind) -> Arc<AsyncMutex<()>> {
+        let mut map = self.op_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry((org_id.clone(), runtime_kind))
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn active_managed_codex_ports(&self) -> Vec<u16> {
+        let map = self.managed_codex.lock().unwrap_or_else(|e| e.into_inner());
+        map.values().filter_map(|sup| sup.current_port()).collect()
+    }
+
     /// Hydrates `chat_runtime` from all persisted `runtime_provider_configs` rows on server startup.
     pub async fn hydrate_all(
         &self,
@@ -361,12 +563,16 @@ impl ProviderSetupService {
         let records = owner.backend().list_all_runtime_provider_configs().await?;
         let mut count = 0usize;
         for record in records {
-            if self
-                .hot_reload_from_record(&record, chat_runtime)
-                .await
-                .is_ok()
-            {
-                count += 1;
+            match self.hot_reload_from_record(&record, chat_runtime).await {
+                Ok(()) => count += 1,
+                Err(err_msg) => {
+                    tracing::warn!(
+                        org_id = %record.org_id,
+                        runtime_kind = ?record.runtime_kind,
+                        error = %err_msg,
+                        "failed to hydrate runtime provider configuration; installed unconfigured provider"
+                    );
+                }
             }
         }
         Ok(count)
@@ -422,43 +628,46 @@ impl ProviderSetupService {
         let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
             return Err(OwnerError::NotFound("organization not found"));
         };
-        let existing = owner
-            .backend()
-            .get_runtime_provider_config(&org_id, runtime_kind)
-            .await?;
+        validate_org_id_path_segment(&org_id)?;
 
-        let mode = match req.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(m) => {
-                validate_provider_mode(runtime_kind, m)?;
-                m.to_string()
+        // Validate stateless request inputs (including SSRF DNS checks) BEFORE acquiring the per-key lock.
+        if let Some(ref raw_mode) = req.mode {
+            let trimmed = raw_mode.trim();
+            if !trimmed.is_empty() {
+                validate_provider_mode(runtime_kind, trimmed)?;
             }
-            None => existing
-                .as_ref()
-                .map(|r| r.mode.clone())
-                .unwrap_or_else(|| default_mode_for(runtime_kind).to_string()),
-        };
-
-        let mut cfg = existing
-            .as_ref()
-            .and_then(|r| {
-                serde_json::from_value::<StoredProviderConfigJson>(r.config_json.clone()).ok()
-            })
-            .unwrap_or_default();
-
-        if req.clear_binary_path {
-            cfg.binary_path = None;
-        } else if let Some(bin) = req.binary_path {
-            let trimmed = bin.trim();
-            if trimmed.is_empty() {
-                cfg.binary_path = None;
-            } else if trimmed.len() > 512 || trimmed.bytes().any(|b| b.is_ascii_control()) {
-                return Err(OwnerError::BadRequest("invalid binary_path"));
-            } else {
-                cfg.binary_path = Some(trimmed.to_string());
+        }
+        if let Some(ref raw_secret) = req.secret {
+            let trimmed = raw_secret.trim();
+            if trimmed.len() > MAX_PROVIDER_SECRET_BYTES {
+                return Err(OwnerError::BadRequest(
+                    "provider secret exceeds maximum allowed length (4096 bytes)",
+                ));
+            }
+            if !trimmed.is_empty() {
+                RuntimeSecret::new(trimmed.to_string())
+                    .validate_header_safe("secret")
+                    .map_err(|_| {
+                        OwnerError::BadRequest("secret contains invalid control characters")
+                    })?;
             }
         }
 
-        if let Some(args) = req.args {
+        let validated_binary_path = if req.clear_binary_path {
+            Some(None)
+        } else if let Some(ref bin) = req.binary_path {
+            let trimmed = bin.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                self.validate_binary_path(runtime_kind, trimmed)?;
+                Some(Some(trimmed.to_string()))
+            }
+        } else {
+            None
+        };
+
+        let validated_args = if let Some(ref args) = req.args {
             if args.len() > 32
                 || args
                     .iter()
@@ -467,60 +676,113 @@ impl ProviderSetupService {
                 return Err(OwnerError::BadRequest("invalid provider args"));
             }
             let cleaned: Vec<String> = args
-                .into_iter()
+                .iter()
                 .map(|a| a.trim().to_string())
                 .filter(|a| !a.is_empty())
                 .collect();
-            cfg.args = if cleaned.is_empty() {
-                None
+            if !cleaned.is_empty() && !self.policy.allow_custom_binaries {
+                return Err(OwnerError::BadRequest(
+                    "custom provider arguments are disabled by server policy",
+                ));
+            }
+            if cleaned.is_empty() {
+                Some(None)
             } else {
-                Some(cleaned)
-            };
-        }
+                Some(Some(cleaned))
+            }
+        } else {
+            None
+        };
 
-        if req.clear_ws_url {
-            cfg.ws_url = None;
-        } else if let Some(ws_url) = req.ws_url {
+        let validated_ws_url = if req.clear_ws_url {
+            Some(None)
+        } else if let Some(ref ws_url) = req.ws_url {
             let trimmed = ws_url.trim();
             if trimmed.is_empty() {
-                cfg.ws_url = None;
+                Some(None)
             } else {
-                validate_ws_endpoint_url("ws_url", trimmed).map_err(|_| {
-                    OwnerError::BadRequest("invalid ws_url (must be wss:// or loopback ws://)")
-                })?;
-                cfg.ws_url = Some(trimmed.to_string());
+                self.validate_ws_url(trimmed, false).await?;
+                Some(Some(trimmed.to_string()))
             }
-        }
+        } else {
+            None
+        };
 
-        if req.clear_api_base_url {
-            cfg.api_base_url = None;
-        } else if let Some(api_url) = req.api_base_url {
+        let validated_api_base_url = if req.clear_api_base_url {
+            Some(None)
+        } else if let Some(ref api_url) = req.api_base_url {
             let trimmed = api_url.trim();
             if trimmed.is_empty() {
-                cfg.api_base_url = None;
+                Some(None)
             } else {
-                validate_http_endpoint_url("api_base_url", trimmed).map_err(|_| {
-                    OwnerError::BadRequest(
-                        "invalid api_base_url (must be https:// or loopback http://)",
-                    )
-                })?;
-                cfg.api_base_url = Some(trimmed.to_string());
+                self.validate_api_base_url(trimmed, false).await?;
+                Some(Some(trimmed.to_string()))
             }
-        }
+        } else {
+            None
+        };
 
-        if req.clear_app_data_dir {
-            cfg.app_data_dir = None;
-        } else if let Some(dir) = req.app_data_dir {
+        let validated_app_data_dir = if req.clear_app_data_dir {
+            Some(None)
+        } else if let Some(ref dir) = req.app_data_dir {
             let trimmed = dir.trim();
             if trimmed.is_empty() {
-                cfg.app_data_dir = None;
-            } else if trimmed.len() > 512 || trimmed.bytes().any(|b| b.is_ascii_control()) {
-                return Err(OwnerError::BadRequest("invalid app_data_dir"));
+                Some(None)
             } else {
-                cfg.app_data_dir = Some(trimmed.to_string());
+                let base_dir = self.default_isolated_dir(&org_id, runtime_kind)?;
+                let confined = validate_confined_app_data_dir(&base_dir, trimmed)?;
+                Some(Some(confined.display().to_string()))
             }
+        } else {
+            None
+        };
+
+        if req.inherit_user_home == Some(true) && !self.policy.allow_inherit_user_home {
+            return Err(OwnerError::BadRequest(
+                "inheriting the host user home directory is disabled by server policy",
+            ));
         }
 
+        // Acquire per-(org_id, runtime_kind) lock around DB read -> write -> hot-reload.
+        let lock = self.lock_for(&org_id, runtime_kind);
+        let _guard = lock.lock().await;
+
+        let existing = owner
+            .backend()
+            .get_runtime_provider_config(&org_id, runtime_kind)
+            .await?;
+
+        let mode = match req.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(m) => m.to_string(),
+            None => existing
+                .as_ref()
+                .map(|r| r.mode.clone())
+                .unwrap_or_else(|| default_mode_for(runtime_kind).to_string()),
+        };
+
+        let prev_cfg = existing
+            .as_ref()
+            .and_then(|r| {
+                serde_json::from_value::<StoredProviderConfigJson>(r.config_json.clone()).ok()
+            })
+            .unwrap_or_default();
+        let mut cfg = prev_cfg.clone();
+
+        if let Some(next_bin) = validated_binary_path {
+            cfg.binary_path = next_bin;
+        }
+        if let Some(next_args) = validated_args {
+            cfg.args = next_args;
+        }
+        if let Some(next_ws) = validated_ws_url {
+            cfg.ws_url = next_ws;
+        }
+        if let Some(next_api) = validated_api_base_url {
+            cfg.api_base_url = next_api;
+        }
+        if let Some(next_dir) = validated_app_data_dir {
+            cfg.app_data_dir = next_dir;
+        }
         if let Some(inherit) = req.inherit_user_home {
             cfg.inherit_user_home = Some(inherit);
         }
@@ -530,6 +792,37 @@ impl ProviderSetupService {
             .or_else(|| existing.as_ref().map(|r| r.enabled))
             .unwrap_or(true);
 
+        // Secret exfiltration guard: if ws_url or api_base_url changes its (scheme, host, port)
+        // origin while an existing encrypted secret is stored, require clearing or replacing the
+        // secret rather than silently forwarding the old secret to a new destination.
+        let existing_has_secret = existing
+            .as_ref()
+            .is_some_and(|r| r.encrypted_secret_blob.is_some());
+        let replacing_secret = req
+            .secret
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let ws_origin_changed =
+            endpoint_origin(prev_cfg.ws_url.as_deref()) != endpoint_origin(cfg.ws_url.as_deref());
+        let prev_api_effective = prev_cfg.api_base_url.as_deref().or_else(|| {
+            (runtime_kind == RuntimeKind::CursorCloud).then_some(DEFAULT_CURSOR_CLOUD_API_URL)
+        });
+        let next_api_effective = cfg.api_base_url.as_deref().or_else(|| {
+            (runtime_kind == RuntimeKind::CursorCloud).then_some(DEFAULT_CURSOR_CLOUD_API_URL)
+        });
+        let api_origin_changed =
+            endpoint_origin(prev_api_effective) != endpoint_origin(next_api_effective);
+        if existing_has_secret
+            && !req.clear_secret
+            && !replacing_secret
+            && (ws_origin_changed || api_origin_changed)
+        {
+            return Err(OwnerError::BadRequest(
+                "changing the provider endpoint origin requires clearing or replacing the stored secret",
+            ));
+        }
+
         // Encrypt any new secret with AES-256-GCM bound via AAD to (org_id, runtime_kind).
         let (encrypted_secret_blob, secret_nonce) = if req.clear_secret {
             (None, None)
@@ -538,11 +831,6 @@ impl ProviderSetupService {
             if trimmed.is_empty() {
                 (None, None)
             } else {
-                RuntimeSecret::new(trimmed.to_string())
-                    .validate_header_safe("secret")
-                    .map_err(|_| {
-                        OwnerError::BadRequest("secret contains invalid control characters")
-                    })?;
                 let aad = secret_aad(&org_id, runtime_kind);
                 let (ct, nonce) = self
                     .cipher
@@ -559,10 +847,27 @@ impl ProviderSetupService {
             )
         };
 
-        // Determine initial status after config update.
+        // Reset verification status whenever mode, binary, args, directory, home isolation,
+        // endpoint URLs, secret, or re-enabling (`false -> true`) changed.
         let mode_changed = existing.as_ref().is_some_and(|r| r.mode != mode);
+        let re_enabled = existing.as_ref().is_some_and(|r| !r.enabled && enabled);
+        let config_changed = mode_changed
+            || re_enabled
+            || prev_cfg.binary_path != cfg.binary_path
+            || prev_cfg.args != cfg.args
+            || prev_cfg.app_data_dir != cfg.app_data_dir
+            || prev_cfg.inherit_user_home != cfg.inherit_user_home
+            || prev_cfg.ws_url != cfg.ws_url
+            || prev_cfg.api_base_url != cfg.api_base_url
+            || req.clear_secret
+            || replacing_secret;
+
+        if config_changed {
+            cfg.account_hint = None;
+        }
+
         let now = Utc::now();
-        let last_status = if !enabled {
+        let mut last_status = if !enabled {
             Some(RuntimeProviderStatus::Unconfigured.as_str().to_string())
         } else if mode == MODE_EXTERNAL_WS {
             if cfg.ws_url.is_some() {
@@ -576,14 +881,20 @@ impl ProviderSetupService {
             } else {
                 Some(RuntimeProviderStatus::Unconfigured.as_str().to_string())
             }
-        } else if mode_changed {
+        } else if config_changed {
             None
         } else {
             existing.as_ref().and_then(|r| r.last_status.clone())
         };
 
+        let last_verified_at = if config_changed {
+            None
+        } else {
+            existing.as_ref().and_then(|r| r.last_verified_at)
+        };
+
         let config_json = serde_json::to_value(&cfg).map_err(|_| OwnerError::Internal)?;
-        let record = RuntimeProviderConfigRecord {
+        let mut record = RuntimeProviderConfigRecord {
             org_id: org_id.clone(),
             runtime_kind,
             mode,
@@ -591,22 +902,33 @@ impl ProviderSetupService {
             encrypted_secret_blob,
             secret_nonce,
             enabled,
-            last_verified_at: if mode_changed {
-                None
-            } else {
-                existing.as_ref().and_then(|r| r.last_verified_at)
-            },
-            last_status,
+            last_verified_at,
+            last_status: last_status.clone(),
             last_error: None,
             created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
             updated_at: now,
         };
 
-        let saved = owner
+        let mut saved = owner
             .backend()
             .upsert_runtime_provider_config(&record)
             .await?;
-        self.hot_reload_from_record(&saved, chat_runtime).await?;
+        if let Err(err_msg) = self.hot_reload_from_record(&saved, chat_runtime).await {
+            tracing::warn!(
+                org_id = %org_id,
+                runtime_kind = ?runtime_kind,
+                error = %err_msg,
+                "runtime provider hot-reload failed after update"
+            );
+            last_status = Some(RuntimeProviderStatus::Error.as_str().to_string());
+            record.last_status = last_status;
+            record.last_error = Some(err_msg);
+            record.updated_at = Utc::now();
+            saved = owner
+                .backend()
+                .upsert_runtime_provider_config(&record)
+                .await?;
+        }
 
         Ok(self.build_provider_item(&org_id, runtime_kind, Some(&saved), chat_runtime))
     }
@@ -622,6 +944,7 @@ impl ProviderSetupService {
         let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
             return Err(OwnerError::NotFound("organization not found"));
         };
+        validate_org_id_path_segment(&org_id)?;
         let existing = owner
             .backend()
             .get_runtime_provider_config(&org_id, runtime_kind)
@@ -649,21 +972,29 @@ impl ProviderSetupService {
                 "CLI binary is not installed on this host",
             ));
         }
-        let isolated_home = self.effective_isolated_home(runtime_kind, &cfg);
+        let isolated_home = self.effective_isolated_home(&org_id, runtime_kind, &cfg)?;
         let spec = build_official_login_spec(runtime_kind, binary, isolated_home);
 
-        // Register automatic completion callback that refreshes status & hot-reloads the registry.
+        // Register automatic completion callback awaited BEFORE `ProviderAuthManager` transitions
+        // the session to `Completed`.
         let svc = self.clone();
         let owner_clone = owner.clone();
         let runtime_clone = chat_runtime.clone();
+        let pre_version = existing.as_ref().map(ProviderRecordVersion::from_record);
         let on_completed: OnAuthCompletedCallback = Arc::new(move |done_org, done_kind| {
             let svc = svc.clone();
             let owner_clone = owner_clone.clone();
             let runtime_clone = runtime_clone.clone();
+            let expected_version = pre_version.clone();
             Box::pin(async move {
-                let _ = svc
-                    .on_browser_auth_completed(&owner_clone, &runtime_clone, &done_org, done_kind)
-                    .await;
+                svc.on_browser_auth_completed(
+                    &owner_clone,
+                    &runtime_clone,
+                    &done_org,
+                    done_kind,
+                    expected_version,
+                )
+                .await
             })
         });
 
@@ -724,7 +1055,8 @@ impl ProviderSetupService {
     }
 
     /// Runs a fast, non-destructive connectivity/auth probe for `(org_id, runtime_kind)`, persists
-    /// `last_verified_at` & `last_status`, hot-reloads `chat_runtime`, and returns updated status.
+    /// `last_verified_at` & `last_status` (skipping writeback if a concurrent mutation modified
+    /// the row while the probe was in flight), hot-reloads `chat_runtime`, and returns updated status.
     pub async fn test_provider(
         &self,
         owner: &OwnerService,
@@ -735,10 +1067,27 @@ impl ProviderSetupService {
         let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
             return Err(OwnerError::NotFound("organization not found"));
         };
+        validate_org_id_path_segment(&org_id)?;
         let existing = owner
             .backend()
             .get_runtime_provider_config(&org_id, runtime_kind)
             .await?;
+
+        // Preserve an active env-configured provider mode (e.g. env `CURSOR_API_KEY` -> `cloud_api`
+        // or env `DISPATCH_CODEX_WS_URL` -> `external_ws`) when no DB row exists yet, instead of
+        // clobbering it with the default local CLI mode and wiping its env credentials.
+        if existing.is_none()
+            && let Some(env_provider) =
+                chat_runtime.configured_provider_for_org(&org_id, runtime_kind)
+        {
+            let desc = env_provider.descriptor();
+            let env_mode = infer_mode_from_descriptor(runtime_kind, &desc.provider_id);
+            if matches!(env_mode, MODE_CLOUD_API | MODE_EXTERNAL_WS) {
+                return Ok(self.build_provider_item(&org_id, runtime_kind, None, chat_runtime));
+            }
+        }
+
+        let pre_version = existing.as_ref().map(ProviderRecordVersion::from_record);
         let mode = existing
             .as_ref()
             .map(|r| r.mode.clone())
@@ -750,76 +1099,136 @@ impl ProviderSetupService {
             })
             .unwrap_or_default();
         let enabled = existing.as_ref().map(|r| r.enabled).unwrap_or(true);
-        let decrypted_secret = self.decrypt_record_secret(&org_id, runtime_kind, existing.as_ref());
 
-        let (status, account_hint, last_error) = match (runtime_kind, mode.as_str()) {
-            (RuntimeKind::Codex, MODE_EXTERNAL_WS) => {
-                if let Some(ref ws_url) = cfg.ws_url {
-                    match probe_codex_ws(ws_url, decrypted_secret.as_ref()).await {
-                        Ok(()) => (RuntimeProviderStatus::Connected, None, None),
-                        Err(err_msg) => (RuntimeProviderStatus::Error, None, Some(err_msg)),
-                    }
-                } else {
-                    (
-                        RuntimeProviderStatus::Unconfigured,
-                        None,
-                        Some("External WebSocket URL is not configured.".to_string()),
-                    )
-                }
+        let secret_result = self.decrypt_record_secret(&org_id, runtime_kind, existing.as_ref());
+
+        // Execute probe WITHOUT holding the per-key DB/reload lock so concurrent deletes/updates
+        // never stall behind network/CLI I/O.
+        let (mut status, account_hint, mut last_error) = match secret_result {
+            Err(err) => {
+                tracing::warn!(
+                    org_id = %org_id,
+                    runtime_kind = ?runtime_kind,
+                    error = %err,
+                    "failed to decrypt persisted runtime provider secret during test probe"
+                );
+                (
+                    RuntimeProviderStatus::Error,
+                    None,
+                    Some(
+                        "Stored provider credentials could not be decrypted with the current master key. Re-save or clear credentials."
+                            .to_string(),
+                    ),
+                )
             }
-            (RuntimeKind::CursorCloud, MODE_CLOUD_API) => {
-                if let Some(ref api_key) = decrypted_secret {
-                    let base = cfg
-                        .api_base_url
-                        .as_deref()
-                        .unwrap_or(DEFAULT_CURSOR_CLOUD_API_URL);
-                    match probe_cursor_cloud_api(base, api_key).await {
-                        Ok(()) => (RuntimeProviderStatus::Connected, None, None),
-                        Err((st, msg)) => (st, None, Some(msg)),
-                    }
-                } else {
-                    (
-                        RuntimeProviderStatus::Unconfigured,
-                        None,
-                        Some("Cursor Cloud API key is not configured.".to_string()),
-                    )
-                }
-            }
-            _ => {
-                // Local CLI OAuth probe (`codex login status`, `agy login --status`, `cursor-agent status --format json`).
-                let binary = self.effective_binary(runtime_kind, &cfg);
-                if !self.cli_transport().binary_exists(&binary) {
-                    (
-                        RuntimeProviderStatus::BinaryMissing,
-                        None,
-                        Some(format!("CLI binary `{binary}` was not found on PATH.")),
-                    )
-                } else {
-                    let isolated_home = self.effective_isolated_home(runtime_kind, &cfg);
-                    let spec = build_official_status_spec(runtime_kind, binary, isolated_home);
-                    match self.cli_transport().run_command(spec).await {
-                        Ok(out) => {
-                            let is_authed = cli_status_indicates_authenticated(runtime_kind, &out);
-                            if is_authed {
-                                let hint = extract_account_hint(runtime_kind, &out);
-                                (RuntimeProviderStatus::Connected, hint, None)
-                            } else {
-                                (RuntimeProviderStatus::AuthRequired, None, None)
-                            }
+            Ok(decrypted_secret) => match (runtime_kind, mode.as_str()) {
+                (RuntimeKind::Codex, MODE_EXTERNAL_WS) => {
+                    if let Some(ref ws_url) = cfg.ws_url {
+                        match self.validate_ws_url(ws_url, true).await {
+                            Ok(()) => match probe_codex_ws(ws_url, decrypted_secret.as_ref()).await
+                            {
+                                Ok(()) => (RuntimeProviderStatus::Connected, None, None),
+                                Err(err_msg) => (RuntimeProviderStatus::Error, None, Some(err_msg)),
+                            },
+                            Err(err) => (
+                                RuntimeProviderStatus::Error,
+                                None,
+                                Some(sanitize_error(&err.to_string(), &[])),
+                            ),
                         }
-                        Err(ProviderAuthError::BinaryNotFound(bin)) => (
+                    } else {
+                        (
+                            RuntimeProviderStatus::Unconfigured,
+                            None,
+                            Some("External WebSocket URL is not configured.".to_string()),
+                        )
+                    }
+                }
+                (RuntimeKind::CursorCloud, MODE_CLOUD_API) => {
+                    if let Some(ref api_key) = decrypted_secret {
+                        let base = cfg
+                            .api_base_url
+                            .as_deref()
+                            .unwrap_or(DEFAULT_CURSOR_CLOUD_API_URL);
+                        match self.validate_api_base_url(base, true).await {
+                            Ok(()) => match probe_cursor_cloud_api(base, api_key).await {
+                                Ok(()) => (RuntimeProviderStatus::Connected, None, None),
+                                Err((st, msg)) => (st, None, Some(msg)),
+                            },
+                            Err(err) => (
+                                RuntimeProviderStatus::Error,
+                                None,
+                                Some(sanitize_error(&err.to_string(), &[api_key.expose()])),
+                            ),
+                        }
+                    } else {
+                        (
+                            RuntimeProviderStatus::Unconfigured,
+                            None,
+                            Some("Cursor Cloud API key is not configured.".to_string()),
+                        )
+                    }
+                }
+                _ => {
+                    // Local CLI OAuth probe (`codex login status`, `agy login --status`, `cursor-agent status --format json`).
+                    let binary = self.effective_binary(runtime_kind, &cfg);
+                    if !self.cli_transport().binary_exists(&binary) {
+                        (
                             RuntimeProviderStatus::BinaryMissing,
                             None,
-                            Some(format!("CLI binary `{bin}` was not found.")),
-                        ),
-                        Err(err) => {
-                            let safe = sanitize_error(&err.to_string(), &[]);
-                            (RuntimeProviderStatus::Error, None, Some(safe))
+                            Some(format!("CLI binary `{binary}` was not found on PATH.")),
+                        )
+                    } else {
+                        let isolated_home =
+                            self.effective_isolated_home(&org_id, runtime_kind, &cfg)?;
+                        let spec = build_official_status_spec(runtime_kind, binary, isolated_home);
+                        match self.cli_transport().run_command(spec).await {
+                            Ok(out) => {
+                                if is_cli_authenticated(runtime_kind, &out) {
+                                    let hint = extract_account_hint(runtime_kind, &out);
+                                    (RuntimeProviderStatus::Connected, hint, None)
+                                } else {
+                                    (RuntimeProviderStatus::AuthRequired, None, None)
+                                }
+                            }
+                            Err(ProviderAuthError::BinaryNotFound(bin)) => (
+                                RuntimeProviderStatus::BinaryMissing,
+                                None,
+                                Some(format!("CLI binary `{bin}` was not found.")),
+                            ),
+                            Err(err) => {
+                                let safe = sanitize_error(&err.to_string(), &[]);
+                                (RuntimeProviderStatus::Error, None, Some(safe))
+                            }
                         }
                     }
                 }
-            }
+            },
         };
+
+        // Re-read inside the per-key lock and abort writeback if a concurrent mutation (such as
+        // `DELETE /credentials` or `PUT`) modified the row while our probe was in flight.
+        let lock = self.lock_for(&org_id, runtime_kind);
+        let _guard = lock.lock().await;
+
+        let current = owner
+            .backend()
+            .get_runtime_provider_config(&org_id, runtime_kind)
+            .await?;
+        let current_version = current.as_ref().map(ProviderRecordVersion::from_record);
+        if current_version != pre_version {
+            tracing::debug!(
+                org_id = %org_id,
+                runtime_kind = ?runtime_kind,
+                "skipping stale provider test writeback because config changed concurrently"
+            );
+            return Ok(self.build_provider_item(
+                &org_id,
+                runtime_kind,
+                current.as_ref(),
+                chat_runtime,
+            ));
+        }
 
         if let Some(hint) = account_hint {
             cfg.account_hint = Some(hint);
@@ -829,33 +1238,50 @@ impl ProviderSetupService {
 
         let now = Utc::now();
         let config_json = serde_json::to_value(&cfg).map_err(|_| OwnerError::Internal)?;
-        let record = RuntimeProviderConfigRecord {
+        let mut record = RuntimeProviderConfigRecord {
             org_id: org_id.clone(),
             runtime_kind,
             mode,
             config_json,
-            encrypted_secret_blob: existing
+            encrypted_secret_blob: current
                 .as_ref()
                 .and_then(|r| r.encrypted_secret_blob.clone()),
-            secret_nonce: existing.as_ref().and_then(|r| r.secret_nonce.clone()),
+            secret_nonce: current.as_ref().and_then(|r| r.secret_nonce.clone()),
             enabled,
             last_verified_at: Some(now),
             last_status: Some(status.as_str().to_string()),
-            last_error,
-            created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
+            last_error: last_error.clone(),
+            created_at: current.as_ref().map(|r| r.created_at).unwrap_or(now),
             updated_at: now,
         };
-        let saved = owner
+        let mut saved = owner
             .backend()
             .upsert_runtime_provider_config(&record)
             .await?;
-        self.hot_reload_from_record(&saved, chat_runtime).await?;
+        if let Err(err_msg) = self.hot_reload_from_record(&saved, chat_runtime).await {
+            tracing::warn!(
+                org_id = %org_id,
+                runtime_kind = ?runtime_kind,
+                error = %err_msg,
+                "runtime provider hot-reload failed after test probe"
+            );
+            status = RuntimeProviderStatus::Error;
+            last_error = Some(err_msg);
+            record.last_status = Some(status.as_str().to_string());
+            record.last_error = last_error;
+            record.updated_at = Utc::now();
+            saved = owner
+                .backend()
+                .upsert_runtime_provider_config(&record)
+                .await?;
+        }
 
         Ok(self.build_provider_item(&org_id, runtime_kind, Some(&saved), chat_runtime))
     }
 
-    /// Clears stored encrypted credentials and/or invokes official CLI logout, shuts down any
-    /// managed local harness, hot-reloads `chat_runtime`, and returns updated status.
+    /// Clears stored encrypted credentials and/or invokes official CLI logout (strictly scoped to
+    /// Dispatch-owned isolated home directories so host `$HOME` CLI logins are never disturbed),
+    /// shuts down any managed local harness, hot-reloads `chat_runtime`, and returns updated status.
     pub async fn delete_credentials(
         &self,
         owner: &OwnerService,
@@ -866,9 +1292,72 @@ impl ProviderSetupService {
         let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
             return Err(OwnerError::NotFound("organization not found"));
         };
+        validate_org_id_path_segment(&org_id)?;
 
         // Cancel any in-progress browser auth session first.
         let _ = self.auth_manager.cancel(&org_id, runtime_kind).await;
+
+        let existing_snapshot = owner
+            .backend()
+            .get_runtime_provider_config(&org_id, runtime_kind)
+            .await?;
+        let mode_snapshot = existing_snapshot
+            .as_ref()
+            .map(|r| r.mode.clone())
+            .unwrap_or_else(|| default_mode_for(runtime_kind).to_string());
+        let cfg_snapshot = existing_snapshot
+            .as_ref()
+            .and_then(|r| {
+                serde_json::from_value::<StoredProviderConfigJson>(r.config_json.clone()).ok()
+            })
+            .unwrap_or_default();
+
+        // Only invoke CLI `logout` when using a Dispatch-owned isolated directory (`isolated_home`
+        // is `Some(...)`). When `inherit_user_home` is `true`, disconnect Dispatch's own state
+        // without mutating or logging out the operator's host `$HOME` CLI session.
+        let mut logout_error: Option<String> = None;
+        if mode_supports_browser_auth(runtime_kind, &mode_snapshot) {
+            let isolated_home =
+                self.effective_isolated_home(&org_id, runtime_kind, &cfg_snapshot)?;
+            if let Some(isolated_dir) = isolated_home {
+                let binary = self.effective_binary(runtime_kind, &cfg_snapshot);
+                if self.cli_transport().binary_exists(&binary) {
+                    let spec = build_official_logout_spec(runtime_kind, binary, Some(isolated_dir));
+                    match self.cli_transport().run_command(spec).await {
+                        Ok(out) if out.success() => {}
+                        Ok(out) => {
+                            let detail = if !out.stderr.trim().is_empty() {
+                                out.stderr.trim()
+                            } else if !out.stdout.trim().is_empty() {
+                                out.stdout.trim()
+                            } else {
+                                "logout command returned non-zero exit status"
+                            };
+                            logout_error = Some(sanitize_error(
+                                &format!(
+                                    "CLI logout failed (exit {}): {detail}",
+                                    out.exit_code
+                                        .map(|c| c.to_string())
+                                        .unwrap_or_else(|| "terminated".to_string())
+                                ),
+                                &[],
+                            ));
+                        }
+                        Err(err) => {
+                            logout_error =
+                                Some(sanitize_error(&format!("CLI logout failed: {err}"), &[]));
+                        }
+                    }
+                }
+            }
+        }
+
+        if runtime_kind == RuntimeKind::Codex {
+            self.shutdown_managed_codex(&org_id).await;
+        }
+
+        let lock = self.lock_for(&org_id, runtime_kind);
+        let _guard = lock.lock().await;
 
         let existing = owner
             .backend()
@@ -877,30 +1366,19 @@ impl ProviderSetupService {
         let mode = existing
             .as_ref()
             .map(|r| r.mode.clone())
-            .unwrap_or_else(|| default_mode_for(runtime_kind).to_string());
+            .unwrap_or(mode_snapshot);
         let mut cfg = existing
             .as_ref()
             .and_then(|r| {
                 serde_json::from_value::<StoredProviderConfigJson>(r.config_json.clone()).ok()
             })
-            .unwrap_or_default();
+            .unwrap_or(cfg_snapshot);
         let enabled = existing.as_ref().map(|r| r.enabled).unwrap_or(true);
 
-        if mode_supports_browser_auth(runtime_kind, &mode) {
-            let binary = self.effective_binary(runtime_kind, &cfg);
-            if self.cli_transport().binary_exists(&binary) {
-                let isolated_home = self.effective_isolated_home(runtime_kind, &cfg);
-                let spec = build_official_logout_spec(runtime_kind, binary, isolated_home);
-                let _ = self.cli_transport().run_command(spec).await;
-            }
-        }
-
-        if runtime_kind == RuntimeKind::Codex {
-            self.shutdown_managed_codex(&org_id).await;
-        }
-
         cfg.account_hint = None;
-        let next_status = if mode_supports_browser_auth(runtime_kind, &mode) {
+        let next_status = if logout_error.is_some() {
+            RuntimeProviderStatus::Error
+        } else if mode_supports_browser_auth(runtime_kind, &mode) {
             let binary = self.effective_binary(runtime_kind, &cfg);
             if self.cli_transport().binary_exists(&binary) {
                 RuntimeProviderStatus::AuthRequired
@@ -923,7 +1401,7 @@ impl ProviderSetupService {
             enabled,
             last_verified_at: Some(now),
             last_status: Some(next_status.as_str().to_string()),
-            last_error: None,
+            last_error: logout_error,
             created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
             updated_at: now,
         };
@@ -931,7 +1409,7 @@ impl ProviderSetupService {
             .backend()
             .upsert_runtime_provider_config(&record)
             .await?;
-        self.hot_reload_from_record(&saved, chat_runtime).await?;
+        let _ = self.hot_reload_from_record(&saved, chat_runtime).await;
 
         Ok(self.build_provider_item(&org_id, runtime_kind, Some(&saved), chat_runtime))
     }
@@ -942,69 +1420,130 @@ impl ProviderSetupService {
         chat_runtime: &ChatRuntimeEngine,
         org_id: &OrgId,
         runtime_kind: RuntimeKind,
-    ) -> Result<(), OwnerError> {
+        expected_version: Option<ProviderRecordVersion>,
+    ) -> Result<(), String> {
         let existing = owner
             .backend()
             .get_runtime_provider_config(org_id, runtime_kind)
-            .await?;
+            .await
+            .map_err(|e| format!("failed reading provider config: {e}"))?;
         let mode = existing
             .as_ref()
             .map(|r| r.mode.clone())
             .unwrap_or_else(|| default_mode_for(runtime_kind).to_string());
-        let mut cfg = existing
+        let cfg = existing
             .as_ref()
             .and_then(|r| {
                 serde_json::from_value::<StoredProviderConfigJson>(r.config_json.clone()).ok()
             })
             .unwrap_or_default();
 
-        // Try a quick non-destructive status probe to populate `account_hint` if available.
+        // Try a quick non-destructive status probe (unlocked) to populate `account_hint` if available.
         let binary = self.effective_binary(runtime_kind, &cfg);
-        let isolated_home = self.effective_isolated_home(runtime_kind, &cfg);
+        let isolated_home = self
+            .effective_isolated_home(org_id, runtime_kind, &cfg)
+            .map_err(|e| format!("invalid isolated provider home: {e}"))?;
         let status_spec = build_official_status_spec(runtime_kind, binary, isolated_home);
-        if let Ok(out) = self.cli_transport().run_command(status_spec).await
-            && let Some(hint) = extract_account_hint(runtime_kind, &out)
-        {
-            cfg.account_hint = Some(hint);
+        let probed_hint = match self.cli_transport().run_command(status_spec).await {
+            Ok(out) => extract_account_hint(runtime_kind, &out),
+            Err(_) => None,
+        };
+
+        let lock = self.lock_for(org_id, runtime_kind);
+        let _guard = lock.lock().await;
+
+        let current = owner
+            .backend()
+            .get_runtime_provider_config(org_id, runtime_kind)
+            .await
+            .map_err(|e| format!("failed re-reading provider config: {e}"))?;
+        let current_version = current.as_ref().map(ProviderRecordVersion::from_record);
+        if current_version != expected_version {
+            // Config was concurrently modified or disconnected while browser login was completing;
+            // skip stale writeback so we never resurrect disconnected credentials.
+            return Err(
+                "provider configuration changed concurrently during sign-in; please retry"
+                    .to_string(),
+            );
+        }
+
+        let mut next_cfg = current
+            .as_ref()
+            .and_then(|r| {
+                serde_json::from_value::<StoredProviderConfigJson>(r.config_json.clone()).ok()
+            })
+            .unwrap_or(cfg);
+        if let Some(hint) = probed_hint {
+            next_cfg.account_hint = Some(hint);
         }
 
         let now = Utc::now();
-        let config_json = serde_json::to_value(&cfg).map_err(|_| OwnerError::Internal)?;
+        let config_json = serde_json::to_value(&next_cfg)
+            .map_err(|_| "failed serializing provider config".to_string())?;
         let record = RuntimeProviderConfigRecord {
             org_id: org_id.clone(),
             runtime_kind,
-            mode,
+            mode: current.as_ref().map(|r| r.mode.clone()).unwrap_or(mode),
             config_json,
-            encrypted_secret_blob: existing
+            encrypted_secret_blob: current
                 .as_ref()
                 .and_then(|r| r.encrypted_secret_blob.clone()),
-            secret_nonce: existing.as_ref().and_then(|r| r.secret_nonce.clone()),
-            enabled: existing.as_ref().map(|r| r.enabled).unwrap_or(true),
+            secret_nonce: current.as_ref().and_then(|r| r.secret_nonce.clone()),
+            enabled: current.as_ref().map(|r| r.enabled).unwrap_or(true),
             last_verified_at: Some(now),
             last_status: Some(RuntimeProviderStatus::Connected.as_str().to_string()),
             last_error: None,
-            created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
+            created_at: current.as_ref().map(|r| r.created_at).unwrap_or(now),
             updated_at: now,
         };
         let saved = owner
             .backend()
             .upsert_runtime_provider_config(&record)
-            .await?;
-        self.hot_reload_from_record(&saved, chat_runtime).await?;
-        Ok(())
+            .await
+            .map_err(|e| format!("failed persisting connected provider state: {e}"))?;
+        self.hot_reload_from_record(&saved, chat_runtime).await
     }
 
     /// Rebuilds the live [`HarnessProvider`] for `(record.org_id, record.runtime_kind)` and
     /// hot-reloads it in [`ChatRuntimeEngine`].
+    ///
+    /// Reuses an existing [`ManagedCodexSupervisor`] when `(Codex, managed_local)` remains
+    /// connected with an identical [`ManagedCodexConfig`] so `POST /test` or no-op updates never
+    /// tear down active Codex chat turns.
     async fn hot_reload_from_record(
         &self,
         record: &RuntimeProviderConfigRecord,
         chat_runtime: &ChatRuntimeEngine,
-    ) -> Result<(), OwnerError> {
+    ) -> Result<(), String> {
         let cfg = serde_json::from_value::<StoredProviderConfigJson>(record.config_json.clone())
             .unwrap_or_default();
-        let decrypted =
-            self.decrypt_record_secret(&record.org_id, record.runtime_kind, Some(record));
+        let decrypted = match self.decrypt_record_secret(
+            &record.org_id,
+            record.runtime_kind,
+            Some(record),
+        ) {
+            Ok(secret) => secret,
+            Err(err) => {
+                tracing::warn!(
+                    org_id = %record.org_id,
+                    runtime_kind = ?record.runtime_kind,
+                    error = %err,
+                    "failed to decrypt persisted runtime provider secret during hot-reload"
+                );
+                if record.runtime_kind == RuntimeKind::Codex {
+                    self.shutdown_managed_codex(&record.org_id).await;
+                }
+                chat_runtime.set_org_provider(
+                    &record.org_id,
+                    unconfigured_provider_for(record.runtime_kind),
+                );
+                return Err(
+                    "Stored provider credentials could not be decrypted with the current master key."
+                        .to_string(),
+                );
+            }
+        };
+
         let is_connected = record.enabled
             && record.last_status.as_deref() == Some(RuntimeProviderStatus::Connected.as_str());
 
@@ -1015,24 +1554,48 @@ impl ProviderSetupService {
             self.shutdown_managed_codex(&record.org_id).await;
         }
 
+        let mut build_error: Option<String> = None;
         let provider: Arc<dyn HarnessProvider> = match (record.runtime_kind, record.mode.as_str()) {
             (RuntimeKind::Codex, MODE_MANAGED_LOCAL) => {
                 if is_connected {
                     let binary = self.effective_binary(RuntimeKind::Codex, &cfg);
-                    let isolated_home = self.effective_isolated_home(RuntimeKind::Codex, &cfg);
+                    let isolated_home = match self.effective_isolated_home(
+                        &record.org_id,
+                        RuntimeKind::Codex,
+                        &cfg,
+                    ) {
+                        Ok(dir) => dir,
+                        Err(err) => {
+                            chat_runtime.set_org_provider(
+                                &record.org_id,
+                                Arc::new(CodexChatProvider::unconfigured()),
+                            );
+                            return Err(sanitize_error(&err.to_string(), &[]));
+                        }
+                    };
                     let sup_cfg = ManagedCodexConfig {
                         binary,
                         isolated_home_dir: isolated_home,
                         mcp_bin: self.mcp_bin.clone(),
                         ..ManagedCodexConfig::default()
                     };
-                    let supervisor = Arc::new(ManagedCodexSupervisor::with_transport(
-                        sup_cfg,
-                        Arc::clone(&self.codex_transport),
-                    ));
-                    let prev_sup = {
+
+                    // Reuse unchanged supervisor so `POST /test` or no-op updates never interrupt
+                    // active Codex chat turns.
+                    let (supervisor, prev_sup) = {
                         let mut map = self.managed_codex.lock().unwrap_or_else(|e| e.into_inner());
-                        map.insert(record.org_id.clone(), Arc::clone(&supervisor))
+                        if let Some(existing_sup) = map.get(&record.org_id)
+                            && existing_sup.config() == &sup_cfg
+                        {
+                            (Arc::clone(existing_sup), None)
+                        } else {
+                            let fresh = Arc::new(ManagedCodexSupervisor::with_transport(
+                                sup_cfg,
+                                Arc::clone(&self.codex_transport),
+                            ));
+                            let old = map.insert(record.org_id.clone(), Arc::clone(&fresh));
+                            (fresh, old)
+                        }
                     };
                     if let Some(old) = prev_sup {
                         old.shutdown().await;
@@ -1054,7 +1617,16 @@ impl ProviderSetupService {
                     }
                     match CodexChatProvider::new(adapter_cfg) {
                         Ok(p) => Arc::new(p),
-                        Err(_) => Arc::new(CodexChatProvider::unconfigured()),
+                        Err(err) => {
+                            let safe = sanitize_error(&err.to_string(), &[]);
+                            tracing::warn!(
+                                org_id = %record.org_id,
+                                error = %safe,
+                                "failed to construct CodexChatProvider in external_ws mode"
+                            );
+                            build_error = Some(safe);
+                            Arc::new(CodexChatProvider::unconfigured())
+                        }
                     }
                 } else {
                     Arc::new(CodexChatProvider::unconfigured())
@@ -1062,10 +1634,24 @@ impl ProviderSetupService {
             }
             (RuntimeKind::Antigravity, MODE_LOCAL_ACP) => {
                 if is_connected {
-                    let acp_cfg = self.build_acp_config(RuntimeKind::Antigravity, &cfg);
-                    match AntigravityChatProvider::new(acp_cfg) {
-                        Ok(p) => Arc::new(p.with_mcp_bin(&self.mcp_bin)),
-                        Err(_) => Arc::new(AntigravityChatProvider::unconfigured()),
+                    match self.build_acp_config(&record.org_id, RuntimeKind::Antigravity, &cfg) {
+                        Ok(acp_cfg) => match AntigravityChatProvider::new(acp_cfg) {
+                            Ok(p) => Arc::new(p.with_mcp_bin(&self.mcp_bin)),
+                            Err(err) => {
+                                let safe = sanitize_error(&err.to_string(), &[]);
+                                tracing::warn!(
+                                    org_id = %record.org_id,
+                                    error = %safe,
+                                    "failed to construct AntigravityChatProvider"
+                                );
+                                build_error = Some(safe);
+                                Arc::new(AntigravityChatProvider::unconfigured())
+                            }
+                        },
+                        Err(err) => {
+                            build_error = Some(sanitize_error(&err.to_string(), &[]));
+                            Arc::new(AntigravityChatProvider::unconfigured())
+                        }
                     }
                 } else {
                     Arc::new(AntigravityChatProvider::unconfigured())
@@ -1073,10 +1659,24 @@ impl ProviderSetupService {
             }
             (RuntimeKind::CursorCloud, MODE_LOCAL_ACP) => {
                 if is_connected {
-                    let acp_cfg = self.build_acp_config(RuntimeKind::CursorCloud, &cfg);
-                    match AcpChatProvider::cursor_local(acp_cfg) {
-                        Ok(p) => Arc::new(p.with_mcp_bin(&self.mcp_bin)),
-                        Err(_) => Arc::new(AcpChatProvider::cursor_local_unconfigured()),
+                    match self.build_acp_config(&record.org_id, RuntimeKind::CursorCloud, &cfg) {
+                        Ok(acp_cfg) => match AcpChatProvider::cursor_local(acp_cfg) {
+                            Ok(p) => Arc::new(p.with_mcp_bin(&self.mcp_bin)),
+                            Err(err) => {
+                                let safe = sanitize_error(&err.to_string(), &[]);
+                                tracing::warn!(
+                                    org_id = %record.org_id,
+                                    error = %safe,
+                                    "failed to construct Cursor Local AcpChatProvider"
+                                );
+                                build_error = Some(safe);
+                                Arc::new(AcpChatProvider::cursor_local_unconfigured())
+                            }
+                        },
+                        Err(err) => {
+                            build_error = Some(sanitize_error(&err.to_string(), &[]));
+                            Arc::new(AcpChatProvider::cursor_local_unconfigured())
+                        }
                     }
                 } else {
                     Arc::new(AcpChatProvider::cursor_local_unconfigured())
@@ -1096,21 +1696,30 @@ impl ProviderSetupService {
                     );
                     match CursorCloudChatProvider::new(adapter_cfg) {
                         Ok(p) => Arc::new(p),
-                        Err(_) => Arc::new(CursorCloudChatProvider::unconfigured()),
+                        Err(err) => {
+                            let safe = sanitize_error(&err.to_string(), &[api_key.expose()]);
+                            tracing::warn!(
+                                org_id = %record.org_id,
+                                error = %safe,
+                                "failed to construct CursorCloudChatProvider"
+                            );
+                            build_error = Some(safe);
+                            Arc::new(CursorCloudChatProvider::unconfigured())
+                        }
                     }
                 } else {
                     Arc::new(CursorCloudChatProvider::unconfigured())
                 }
             }
-            _ => match record.runtime_kind {
-                RuntimeKind::Codex => Arc::new(CodexChatProvider::unconfigured()),
-                RuntimeKind::Antigravity => Arc::new(AntigravityChatProvider::unconfigured()),
-                RuntimeKind::CursorCloud => Arc::new(CursorCloudChatProvider::unconfigured()),
-            },
+            _ => unconfigured_provider_for(record.runtime_kind),
         };
 
         chat_runtime.set_org_provider(&record.org_id, provider);
-        Ok(())
+        if let Some(err) = build_error {
+            Err(err)
+        } else {
+            Ok(())
+        }
     }
 
     async fn shutdown_managed_codex(&self, org_id: &OrgId) {
@@ -1125,32 +1734,26 @@ impl ProviderSetupService {
 
     fn build_acp_config(
         &self,
+        org_id: &OrgId,
         runtime_kind: RuntimeKind,
         cfg: &StoredProviderConfigJson,
-    ) -> AcpHarnessConfig {
+    ) -> Result<AcpHarnessConfig, OwnerError> {
         let binary = self.effective_binary(runtime_kind, cfg);
-        let mut args = self.effective_args(runtime_kind, cfg);
-        let inherit_user_home = self.effective_inherit_user_home(runtime_kind, cfg);
-        let isolated_home_dir = self.effective_isolated_home(runtime_kind, cfg);
+        let args = self.effective_args(runtime_kind, cfg);
+        let inherit_user_home = self.effective_inherit_user_home(cfg);
+        let isolated_home_dir = self.effective_isolated_home(org_id, runtime_kind, cfg)?;
 
-        // Pass `--app-data-dir <dir>` to `agy acp` when explicitly configured and not already in args.
-        if runtime_kind == RuntimeKind::Antigravity
-            && let Some(ref app_dir) = cfg.app_data_dir
-            && !args
-                .iter()
-                .any(|a| a == "--app-data-dir" || a == "--app_data_dir")
-        {
-            args.push("--app-data-dir".to_string());
-            args.push(app_dir.clone());
-        }
-
-        AcpHarnessConfig {
+        // NOTE: Do NOT auto-append `--app-data-dir` for Antigravity when isolating via
+        // `isolated_home_dir` (`HOME`/`XDG_*`): `agy login --no-browser` / `agy login --status` /
+        // `agy logout` do not accept `--app-data-dir` and persist credentials under `$HOME`, so
+        // sharing the exact same absolute `isolated_home_dir` keeps login and `agy acp` aligned.
+        Ok(AcpHarnessConfig {
             binary,
             args,
             inherit_user_home,
             isolated_home_dir,
             ..AcpHarnessConfig::default()
-        }
+        })
     }
 
     fn build_provider_item(
@@ -1163,6 +1766,13 @@ impl ProviderSetupService {
         let env_configured_desc = chat_runtime
             .configured_provider_for_org(org_id, runtime_kind)
             .map(|p| p.descriptor());
+
+        let decryption_failed = record.is_some_and(|rec| {
+            rec.encrypted_secret_blob.is_some()
+                && self
+                    .decrypt_record_secret(org_id, runtime_kind, Some(rec))
+                    .is_err()
+        });
 
         let (mode, cfg, enabled, has_saved_secret, last_verified_at, last_status, last_error) =
             if let Some(rec) = record {
@@ -1181,13 +1791,7 @@ impl ProviderSetupService {
                     rec.last_error.clone(),
                 )
             } else if let Some(ref desc) = env_configured_desc {
-                let inferred_mode = match (runtime_kind, desc.provider_id.as_str()) {
-                    (RuntimeKind::Codex, "codex-app-server") => MODE_EXTERNAL_WS,
-                    (RuntimeKind::Codex, _) => MODE_MANAGED_LOCAL,
-                    (RuntimeKind::CursorCloud, "cursor-cloud-agents") => MODE_CLOUD_API,
-                    (RuntimeKind::CursorCloud, _) => MODE_LOCAL_ACP,
-                    (RuntimeKind::Antigravity, _) => MODE_LOCAL_ACP,
-                };
+                let inferred_mode = infer_mode_from_descriptor(runtime_kind, &desc.provider_id);
                 (
                     inferred_mode.to_string(),
                     StoredProviderConfigJson::default(),
@@ -1215,16 +1819,25 @@ impl ProviderSetupService {
         } else {
             true
         };
-        let status = if !enabled {
-            RuntimeProviderStatus::Unconfigured
+
+        let (status, effective_error) = if decryption_failed {
+            (
+                RuntimeProviderStatus::Error,
+                Some(
+                    "Stored provider credentials could not be decrypted with the current master key. Re-save or clear credentials."
+                        .to_string(),
+                ),
+            )
+        } else if !enabled {
+            (RuntimeProviderStatus::Unconfigured, last_error)
         } else if mode_uses_local_binary(runtime_kind, &mode) && !binary_found {
-            RuntimeProviderStatus::BinaryMissing
+            (RuntimeProviderStatus::BinaryMissing, last_error)
         } else if let Some(st) = last_status {
-            st
+            (st, last_error)
         } else if mode_supports_browser_auth(runtime_kind, &mode) {
-            RuntimeProviderStatus::AuthRequired
+            (RuntimeProviderStatus::AuthRequired, last_error)
         } else {
-            RuntimeProviderStatus::Unconfigured
+            (RuntimeProviderStatus::Unconfigured, last_error)
         };
 
         let active_auth_session = self
@@ -1232,14 +1845,12 @@ impl ProviderSetupService {
             .get_status(org_id, runtime_kind)
             .filter(|s| s.status.is_active());
 
-        let inherit_user_home = self.effective_inherit_user_home(runtime_kind, &cfg);
+        let inherit_user_home = self.effective_inherit_user_home(&cfg);
         let app_data_dir_display = cfg.app_data_dir.clone().or_else(|| {
-            if runtime_kind == RuntimeKind::Antigravity && !inherit_user_home {
-                Some(
-                    self.default_isolated_dir(runtime_kind)
-                        .display()
-                        .to_string(),
-                )
+            if !inherit_user_home && mode_uses_local_binary(runtime_kind, &mode) {
+                self.default_isolated_dir(org_id, runtime_kind)
+                    .ok()
+                    .map(|p| p.display().to_string())
             } else {
                 None
             }
@@ -1271,7 +1882,7 @@ impl ProviderSetupService {
             inherit_user_home,
             account_hint: cfg.account_hint,
             last_verified_at,
-            last_error,
+            last_error: effective_error,
             active_auth_session,
         }
     }
@@ -1281,12 +1892,18 @@ impl ProviderSetupService {
         runtime_kind: RuntimeKind,
         cfg: &StoredProviderConfigJson,
     ) -> String {
-        cfg.binary_path
+        if let Some(bin) = cfg
+            .binary_path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| default_binary_for(runtime_kind))
-            .to_string()
+        {
+            return bin.to_string();
+        }
+        if let Some(env_bin) = self.policy.env_configured_binaries.get(&runtime_kind) {
+            return env_bin.clone();
+        }
+        default_binary_for(runtime_kind).to_string()
     }
 
     fn effective_args(
@@ -1299,6 +1916,11 @@ impl ProviderSetupService {
         {
             return args.clone();
         }
+        if let Some(env_args) = self.policy.env_configured_args.get(&runtime_kind)
+            && !env_args.is_empty()
+        {
+            return env_args.clone();
+        }
         match runtime_kind {
             RuntimeKind::Antigravity => DEFAULT_ACP_ARGS.iter().map(|s| (*s).to_string()).collect(),
             RuntimeKind::CursorCloud => DEFAULT_CURSOR_ACP_ARGS
@@ -1309,38 +1931,39 @@ impl ProviderSetupService {
         }
     }
 
-    fn effective_inherit_user_home(
-        &self,
-        runtime_kind: RuntimeKind,
-        cfg: &StoredProviderConfigJson,
-    ) -> bool {
-        cfg.inherit_user_home.unwrap_or(match runtime_kind {
-            // Antigravity defaults to Dispatch-owned isolated directory so it never collides
-            // with host IDE/agent harnesses; Codex & Cursor default to host CLI home unless
-            // a custom isolated `app_data_dir` is set.
-            RuntimeKind::Antigravity => false,
-            RuntimeKind::Codex | RuntimeKind::CursorCloud => cfg.app_data_dir.is_none(),
-        })
+    fn effective_inherit_user_home(&self, cfg: &StoredProviderConfigJson) -> bool {
+        // Default to `false` across ALL runtimes so multi-org tenants never share host `$HOME`.
+        cfg.inherit_user_home.unwrap_or(false)
     }
 
-    fn default_isolated_dir(&self, runtime_kind: RuntimeKind) -> PathBuf {
-        self.data_dir
+    fn default_isolated_dir(
+        &self,
+        org_id: &OrgId,
+        runtime_kind: RuntimeKind,
+    ) -> Result<PathBuf, OwnerError> {
+        validate_org_id_path_segment(org_id)?;
+        Ok(self
+            .data_dir
             .join("providers")
-            .join(runtime_kind_to_str(runtime_kind))
+            .join(org_id.as_str())
+            .join(runtime_kind_to_str(runtime_kind)))
     }
 
     fn effective_isolated_home(
         &self,
+        org_id: &OrgId,
         runtime_kind: RuntimeKind,
         cfg: &StoredProviderConfigJson,
-    ) -> Option<PathBuf> {
-        if self.effective_inherit_user_home(runtime_kind, cfg) {
-            return None;
+    ) -> Result<Option<PathBuf>, OwnerError> {
+        if self.effective_inherit_user_home(cfg) {
+            return Ok(None);
         }
+        let base_dir = self.default_isolated_dir(org_id, runtime_kind)?;
         if let Some(ref custom) = cfg.app_data_dir {
-            return Some(PathBuf::from(custom));
+            let confined = validate_confined_app_data_dir(&base_dir, custom)?;
+            return Ok(Some(confined));
         }
-        Some(self.default_isolated_dir(runtime_kind))
+        Ok(Some(base_dir))
     }
 
     fn decrypt_record_secret(
@@ -1348,15 +1971,438 @@ impl ProviderSetupService {
         org_id: &OrgId,
         runtime_kind: RuntimeKind,
         record: Option<&RuntimeProviderConfigRecord>,
-    ) -> Option<SecretToken> {
-        let rec = record?;
-        let (ct, nonce) = (
-            rec.encrypted_secret_blob.as_deref()?,
-            rec.secret_nonce.as_deref()?,
-        );
+    ) -> Result<Option<SecretToken>, CryptoError> {
+        let Some(rec) = record else {
+            return Ok(None);
+        };
+        let (Some(ct), Some(nonce)) = (
+            rec.encrypted_secret_blob.as_deref(),
+            rec.secret_nonce.as_deref(),
+        ) else {
+            return Ok(None);
+        };
         let aad = secret_aad(org_id, runtime_kind);
-        self.cipher.decrypt_token(&aad, ct, nonce).ok()
+        self.cipher.decrypt_token(&aad, ct, nonce).map(Some)
     }
+
+    fn validate_binary_path(
+        &self,
+        runtime_kind: RuntimeKind,
+        trimmed: &str,
+    ) -> Result<(), OwnerError> {
+        if trimmed.len() > 512 || trimmed.bytes().any(|b| b.is_ascii_control()) {
+            return Err(OwnerError::BadRequest("invalid binary_path"));
+        }
+        let path = Path::new(trimmed);
+        if path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(OwnerError::BadRequest(
+                "binary_path must not contain parent directory traversal",
+            ));
+        }
+        if self.policy.allow_custom_binaries {
+            return Ok(());
+        }
+        if self
+            .policy
+            .env_configured_binaries
+            .get(&runtime_kind)
+            .is_some_and(|env_bin| env_bin == trimmed)
+        {
+            return Ok(());
+        }
+        let is_bare = path.components().count() == 1
+            && matches!(path.components().next(), Some(Component::Normal(_)));
+        if !is_bare && !path.is_absolute() {
+            return Err(OwnerError::BadRequest(
+                "binary_path must be an allowlisted executable name or absolute path",
+            ));
+        }
+        let allowed_names = allowed_binary_names_for(runtime_kind);
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            return Err(OwnerError::BadRequest("invalid binary_path"));
+        };
+        if !allowed_names.contains(&file_name) {
+            return Err(OwnerError::BadRequest(
+                "binary_path is not an allowlisted executable for this runtime provider",
+            ));
+        }
+        // If the target exists on disk, canonicalize it and ensure the resolved executable basename
+        // ALSO matches the allowlist (preventing symlink-to-shell bypasses).
+        if std::fs::symlink_metadata(path).is_ok() {
+            let Ok(canonical) = std::fs::canonicalize(path) else {
+                return Err(OwnerError::BadRequest(
+                    "binary_path could not be resolved safely",
+                ));
+            };
+            let Some(canon_name) = canonical.file_name().and_then(|n| n.to_str()) else {
+                return Err(OwnerError::BadRequest(
+                    "binary_path could not be resolved safely",
+                ));
+            };
+            if !allowed_names.contains(&canon_name) {
+                return Err(OwnerError::BadRequest(
+                    "binary_path resolves to a non-allowlisted executable",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn validate_api_base_url(
+        &self,
+        raw: &str,
+        require_dns_resolution: bool,
+    ) -> Result<(), OwnerError> {
+        let parsed = Url::parse(raw).map_err(|_| OwnerError::BadRequest("invalid api_base_url"))?;
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(OwnerError::BadRequest(
+                "api_base_url must not contain credentials or URL fragments",
+            ));
+        }
+        let Some(host_str) = parsed.host_str() else {
+            return Err(OwnerError::BadRequest("api_base_url must include a host"));
+        };
+        let host_lower = host_str.trim_end_matches('.').to_ascii_lowercase();
+
+        if self.policy.allow_insecure_local_urls {
+            validate_http_endpoint_url("api_base_url", raw).map_err(|_| {
+                OwnerError::BadRequest(
+                    "invalid api_base_url (must be https:// or loopback http://)",
+                )
+            })?;
+        } else {
+            if parsed.scheme() != "https" {
+                return Err(OwnerError::BadRequest("api_base_url must use https://"));
+            }
+            if is_local_domain_name(&host_lower) {
+                return Err(OwnerError::BadRequest(
+                    "api_base_url must not target local or internal hostnames",
+                ));
+            }
+            let host_allowed = host_lower == "api.cursor.com"
+                || host_lower.ends_with(".cursor.com")
+                || self
+                    .policy
+                    .allowed_cursor_api_hosts
+                    .iter()
+                    .any(|allowed| allowed == &host_lower);
+            if !host_allowed {
+                return Err(OwnerError::BadRequest(
+                    "api_base_url host is not in the Cursor Cloud API allowlist",
+                ));
+            }
+        }
+
+        let port = parsed
+            .port_or_known_default()
+            .ok_or(OwnerError::BadRequest(
+                "api_base_url has an unsupported scheme",
+            ))?;
+
+        match parsed.host() {
+            Some(Host::Ipv4(v4)) => {
+                check_api_ip(IpAddr::V4(v4), self.policy.allow_insecure_local_urls)?;
+            }
+            Some(Host::Ipv6(v6)) => {
+                check_api_ip(IpAddr::V6(v6), self.policy.allow_insecure_local_urls)?;
+            }
+            Some(Host::Domain(domain)) => match tokio::net::lookup_host((domain, port)).await {
+                Ok(addrs) => {
+                    let mut saw_any = false;
+                    for addr in addrs {
+                        saw_any = true;
+                        check_api_ip(addr.ip(), self.policy.allow_insecure_local_urls)?;
+                    }
+                    if require_dns_resolution && !saw_any {
+                        return Err(OwnerError::BadRequest(
+                            "api_base_url host did not resolve to any IP address",
+                        ));
+                    }
+                }
+                Err(_) if require_dns_resolution => {
+                    return Err(OwnerError::BadRequest(
+                        "api_base_url host failed DNS resolution",
+                    ));
+                }
+                Err(_) => {}
+            },
+            None => return Err(OwnerError::BadRequest("api_base_url must include a host")),
+        }
+
+        Ok(())
+    }
+
+    async fn validate_ws_url(
+        &self,
+        raw: &str,
+        require_dns_resolution: bool,
+    ) -> Result<(), OwnerError> {
+        let parsed = validate_ws_endpoint_url("ws_url", raw).map_err(|_| {
+            OwnerError::BadRequest("invalid ws_url (must be wss:// or loopback ws://)")
+        })?;
+        let Some(host_str) = parsed.host_str() else {
+            return Err(OwnerError::BadRequest("ws_url must include a host"));
+        };
+        let host_lower = host_str.trim_end_matches('.').to_ascii_lowercase();
+        let port = parsed
+            .port_or_known_default()
+            .ok_or(OwnerError::BadRequest("ws_url has an unsupported scheme"))?;
+        let managed_ports = self.active_managed_codex_ports();
+
+        if !self.policy.allow_local_external_ws && is_local_domain_name(&host_lower) {
+            return Err(OwnerError::BadRequest(
+                "local or loopback external_ws URLs are disabled by server policy",
+            ));
+        }
+
+        if host_lower == "localhost" && managed_ports.contains(&port) {
+            return Err(OwnerError::BadRequest(
+                "external_ws URL cannot target an active Dispatch-managed local Codex port",
+            ));
+        }
+
+        match parsed.host() {
+            Some(Host::Ipv4(v4)) => {
+                check_ws_ip(
+                    IpAddr::V4(v4),
+                    port,
+                    self.policy.allow_local_external_ws,
+                    &managed_ports,
+                )?;
+            }
+            Some(Host::Ipv6(v6)) => {
+                check_ws_ip(
+                    IpAddr::V6(v6),
+                    port,
+                    self.policy.allow_local_external_ws,
+                    &managed_ports,
+                )?;
+            }
+            Some(Host::Domain(domain)) => match tokio::net::lookup_host((domain, port)).await {
+                Ok(addrs) => {
+                    let mut saw_any = false;
+                    for addr in addrs {
+                        saw_any = true;
+                        check_ws_ip(
+                            addr.ip(),
+                            port,
+                            self.policy.allow_local_external_ws,
+                            &managed_ports,
+                        )?;
+                    }
+                    if require_dns_resolution && !saw_any {
+                        return Err(OwnerError::BadRequest(
+                            "ws_url host did not resolve to any IP address",
+                        ));
+                    }
+                }
+                Err(_) if require_dns_resolution => {
+                    return Err(OwnerError::BadRequest("ws_url host failed DNS resolution"));
+                }
+                Err(_) => {}
+            },
+            None => return Err(OwnerError::BadRequest("ws_url must include a host")),
+        }
+
+        Ok(())
+    }
+}
+
+fn unconfigured_provider_for(kind: RuntimeKind) -> Arc<dyn HarnessProvider> {
+    match kind {
+        RuntimeKind::Codex => Arc::new(CodexChatProvider::unconfigured()),
+        RuntimeKind::Antigravity => Arc::new(AntigravityChatProvider::unconfigured()),
+        RuntimeKind::CursorCloud => Arc::new(CursorCloudChatProvider::unconfigured()),
+    }
+}
+
+fn infer_mode_from_descriptor(runtime_kind: RuntimeKind, provider_id: &str) -> &'static str {
+    match (runtime_kind, provider_id) {
+        (RuntimeKind::Codex, "codex-app-server") => MODE_EXTERNAL_WS,
+        (RuntimeKind::Codex, _) => MODE_MANAGED_LOCAL,
+        (RuntimeKind::CursorCloud, "cursor-cloud-agents") => MODE_CLOUD_API,
+        (RuntimeKind::CursorCloud, _) => MODE_LOCAL_ACP,
+        (RuntimeKind::Antigravity, _) => MODE_LOCAL_ACP,
+    }
+}
+
+fn validate_org_id_path_segment(org_id: &OrgId) -> Result<(), OwnerError> {
+    let raw = org_id.as_str();
+    if raw.is_empty()
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains("..")
+        || raw.starts_with('-')
+        || raw.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(OwnerError::BadRequest(
+            "invalid organization identifier for isolated provider storage",
+        ));
+    }
+    Ok(())
+}
+
+/// Canonicalizes `path` by resolving the longest existing ancestor on disk and appending the
+/// remaining normal path segments (rejecting any `..` traversal).
+fn canonicalize_with_nonexistent_tail(path: &Path) -> Result<PathBuf, OwnerError> {
+    let mut existing = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err(OwnerError::BadRequest("app_data_dir could not be resolved"));
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return Err(OwnerError::BadRequest("app_data_dir could not be resolved"));
+        };
+        existing = parent.to_path_buf();
+    }
+    let mut resolved = std::fs::canonicalize(&existing)
+        .map_err(|_| OwnerError::BadRequest("app_data_dir could not be resolved"))?;
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    Ok(resolved)
+}
+
+fn validate_confined_app_data_dir(base_dir: &Path, raw: &str) -> Result<PathBuf, OwnerError> {
+    if raw.is_empty()
+        || raw.len() > 512
+        || raw.starts_with('-')
+        || raw.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(OwnerError::BadRequest("invalid app_data_dir"));
+    }
+    let candidate = PathBuf::from(raw);
+    if !candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(OwnerError::BadRequest(
+            "app_data_dir must be an absolute path inside the organization's isolated provider directory",
+        ));
+    }
+    let canon_base = canonicalize_with_nonexistent_tail(base_dir)?;
+    let canon_candidate = canonicalize_with_nonexistent_tail(&candidate)?;
+    if !canon_candidate.starts_with(&canon_base) {
+        return Err(OwnerError::BadRequest(
+            "app_data_dir must reside strictly inside the organization's isolated provider directory",
+        ));
+    }
+    Ok(canon_candidate)
+}
+
+fn allowed_binary_names_for(runtime_kind: RuntimeKind) -> &'static [&'static str] {
+    match runtime_kind {
+        RuntimeKind::Codex => &["codex"],
+        RuntimeKind::Antigravity => &["agy"],
+        RuntimeKind::CursorCloud => &["cursor-agent", "agent"],
+    }
+}
+
+fn endpoint_origin(raw: Option<&str>) -> Option<(String, String, u16)> {
+    let url = Url::parse(raw?.trim()).ok()?;
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let port = url.port_or_known_default()?;
+    Some((url.scheme().to_ascii_lowercase(), host, port))
+}
+
+fn is_local_domain_name(lower_host: &str) -> bool {
+    lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+        || lower_host.ends_with(".internal")
+}
+
+fn is_forbidden_always_v4(v4: Ipv4Addr) -> bool {
+    v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.octets()[0] == 0
+}
+
+fn is_local_or_private_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+    v4.is_loopback() || v4.is_private() || is_cgnat
+}
+
+fn is_forbidden_always_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_always_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_always_v4(v4);
+            }
+            v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local()
+        }
+    }
+}
+
+fn is_local_or_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_local_or_private_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_local_or_private_v4(v4);
+            }
+            v6.is_loopback() || v6.is_unique_local()
+        }
+    }
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(|v4| v4.is_loopback())
+            .unwrap_or_else(|| v6.is_loopback()),
+    }
+}
+
+fn check_api_ip(ip: IpAddr, allow_insecure_local_urls: bool) -> Result<(), OwnerError> {
+    if is_forbidden_always_ip(ip) {
+        return Err(OwnerError::BadRequest(
+            "api_base_url must not resolve to link-local, metadata, or unroutable IP addresses",
+        ));
+    }
+    if !allow_insecure_local_urls && is_local_or_private_ip(ip) {
+        return Err(OwnerError::BadRequest(
+            "api_base_url must not resolve to loopback or private network addresses",
+        ));
+    }
+    Ok(())
+}
+
+fn check_ws_ip(
+    ip: IpAddr,
+    port: u16,
+    allow_local_external_ws: bool,
+    managed_ports: &[u16],
+) -> Result<(), OwnerError> {
+    if is_forbidden_always_ip(ip) {
+        return Err(OwnerError::BadRequest(
+            "ws_url must not resolve to link-local, metadata, or unroutable IP addresses",
+        ));
+    }
+    if is_loopback_ip(ip) && managed_ports.contains(&port) {
+        return Err(OwnerError::BadRequest(
+            "external_ws URL cannot target an active Dispatch-managed local Codex port",
+        ));
+    }
+    if !allow_local_external_ws && is_local_or_private_ip(ip) {
+        return Err(OwnerError::BadRequest(
+            "local or private external_ws URLs are disabled by server policy",
+        ));
+    }
+    Ok(())
 }
 
 fn secret_aad(org_id: &OrgId, runtime_kind: RuntimeKind) -> Vec<u8> {
@@ -1466,37 +2512,6 @@ pub const fn capabilities_for_mode(
             supports_live_approvals: true,
         },
     }
-}
-
-fn cli_status_indicates_authenticated(
-    runtime_kind: RuntimeKind,
-    output: &crate::runtime::CliCommandOutput,
-) -> bool {
-    if !output.success() {
-        return false;
-    }
-    if runtime_kind == RuntimeKind::CursorCloud
-        && let Ok(val) = serde_json::from_str::<Value>(output.stdout.trim())
-    {
-        for key in ["loggedIn", "logged_in", "authenticated"] {
-            if let Some(flag) = val.get(key).and_then(Value::as_bool) {
-                return flag;
-            }
-        }
-        if let Some(status) = val.get("status").and_then(Value::as_str) {
-            let lower = status.to_ascii_lowercase();
-            if lower.contains("not")
-                || lower.contains("logged_out")
-                || lower.contains("unauthenticated")
-            {
-                return false;
-            }
-        }
-    }
-    let combined = format!("{}\n{}", output.stdout, output.stderr).to_ascii_lowercase();
-    !(combined.contains("not logged in")
-        || combined.contains("not signed in")
-        || combined.contains("unauthenticated"))
 }
 
 fn sanitize_error(raw: &str, extra_secrets: &[&str]) -> String {

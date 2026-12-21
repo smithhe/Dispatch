@@ -225,7 +225,8 @@ impl AppState {
         let ai_chat =
             WorkspaceAiService::from_env().with_extra_secrets(collect_ai_extra_secrets(&config));
         let chat_runtime = ChatRuntimeEngine::from_env();
-        let providers = ProviderSetupService::from_env();
+        let providers = ProviderSetupService::try_from_env()
+            .expect("failed to initialize provider secret master key from environment");
         Self {
             config,
             auth,

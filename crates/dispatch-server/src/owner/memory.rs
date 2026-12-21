@@ -2801,7 +2801,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .filter(|((oid, _), _)| oid == org_id)
             .map(|(_, rec)| rec.clone())
             .collect();
-        records.sort_by_key(|r| r.runtime_kind);
+        records.sort_by(|a, b| {
+            runtime_kind_sort_key(a.runtime_kind).cmp(runtime_kind_sort_key(b.runtime_kind))
+        });
         Ok(records)
     }
 
@@ -2827,6 +2829,16 @@ impl OwnerBackend for InMemoryOwnerBackend {
         if !record.config_json.is_object() {
             return Err(OwnerError::BadRequest(
                 "provider config_json must be a JSON object",
+            ));
+        }
+        if let Some(status) = record.last_status.as_deref()
+            && !matches!(
+                status,
+                "connected" | "auth_required" | "binary_missing" | "unconfigured" | "error"
+            )
+        {
+            return Err(OwnerError::BadRequest(
+                "provider last_status is not a recognized status value",
             ));
         }
         match (&record.encrypted_secret_blob, &record.secret_nonce) {
@@ -2863,11 +2875,18 @@ impl OwnerBackend for InMemoryOwnerBackend {
         let mut records: Vec<RuntimeProviderConfigRecord> =
             guard.runtime_provider_configs.values().cloned().collect();
         records.sort_by(|a, b| {
-            a.org_id
-                .as_str()
-                .cmp(b.org_id.as_str())
-                .then_with(|| a.runtime_kind.cmp(&b.runtime_kind))
+            a.org_id.as_str().cmp(b.org_id.as_str()).then_with(|| {
+                runtime_kind_sort_key(a.runtime_kind).cmp(runtime_kind_sort_key(b.runtime_kind))
+            })
         });
         Ok(records)
+    }
+}
+
+const fn runtime_kind_sort_key(kind: RuntimeKind) -> &'static str {
+    match kind {
+        RuntimeKind::Codex => "codex",
+        RuntimeKind::CursorCloud => "cursor_cloud",
+        RuntimeKind::Antigravity => "antigravity",
     }
 }

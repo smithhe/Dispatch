@@ -36,13 +36,13 @@ use utoipa::ToSchema;
 use crate::storage::Redactor;
 use crate::writing::config::{AcpHarnessConfig, DEFAULT_ACP_ARGS, DEFAULT_ACP_BINARY};
 
-use super::antigravity_transport::classify_kill_output;
 use super::codex::CodexAdapterConfig;
 use super::cursor_cloud::{CursorCloudAdapterConfig, normalize_cursor_repository};
 use super::types::{McpBridgeConfig, RuntimeSecret};
 use super::{
     DEFAULT_MAX_RESPONSE_BYTES, build_secure_http_client, build_session_url,
-    read_bounded_http_body, read_redacted_error_snippet, redact_secrets,
+    ensure_persistent_restricted_dir, read_bounded_http_body, read_redacted_error_snippet,
+    redact_secrets, signal_process_group,
 };
 
 /// Capability flags honestly declared by a [`HarnessProvider`] instance.
@@ -651,9 +651,13 @@ impl HarnessProviderRegistry {
     }
 
     /// Hot-reloads a base [`HarnessProvider`] in place without restarting the server.
+    /// Drops any replaced provider outside the registry write lock.
     pub fn register_live(&self, provider: Arc<dyn HarnessProvider>) {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        guard.providers.insert(provider.runtime_kind(), provider);
+        let replaced = {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            guard.providers.insert(provider.runtime_kind(), provider)
+        };
+        drop(replaced);
     }
 
     /// Hot-reloads an organization-scoped [`HarnessProvider`] override, returning the previously
@@ -2308,33 +2312,8 @@ fn resolve_acp_abs_path(path: &Path) -> Result<PathBuf, ChatProviderError> {
     }
 }
 
-#[cfg(unix)]
 fn signal_acp_process_group(pgid: u32, signal: &'static str) -> Option<bool> {
-    if pgid == 0 {
-        return None;
-    }
-    let script = match signal {
-        "0" => "kill -0 \"-$1\"",
-        "TERM" => "kill -TERM \"-$1\"",
-        "KILL" => "kill -KILL \"-$1\"",
-        _ => return None,
-    };
-    let output = Command::new("/bin/sh")
-        .args(["-c", script, "_", &pgid.to_string()])
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    classify_kill_output(output.status.code(), &stderr)
-}
-
-#[cfg(not(unix))]
-fn signal_acp_process_group(_pgid: u32, _signal: &'static str) -> Option<bool> {
-    None
+    signal_process_group(pgid, signal)
 }
 
 struct AcpChatSandboxDir {
@@ -2509,6 +2488,7 @@ impl Drop for StdAcpProcessGuard {
 }
 
 struct StdAcpChatConnection {
+    diagnostic_label: &'static str,
     guard: StdAcpProcessGuard,
     stdout_rx: mpsc::Receiver<Value>,
     stderr_tail: Arc<StdMutex<Vec<u8>>>,
@@ -2537,7 +2517,7 @@ impl AcpChatConnection for StdAcpChatConnection {
     async fn send_frame(&mut self, frame: Value) -> Result<(), ChatProviderError> {
         let Some(inner) = self.guard.inner.as_ref() else {
             return Err(ChatProviderError::Unavailable {
-                reason: "antigravity ACP process already terminated".to_string(),
+                reason: format!("{} ACP process already terminated", self.diagnostic_label),
                 retryable: true,
             });
         };
@@ -2545,19 +2525,19 @@ impl AcpChatConnection for StdAcpChatConnection {
         let guard = inner.stdin_tx.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ref tx) = *guard else {
             return Err(ChatProviderError::Unavailable {
-                reason: "antigravity ACP stdin is closed".to_string(),
+                reason: format!("{} ACP stdin is closed", self.diagnostic_label),
                 retryable: true,
             });
         };
         match tx.try_send(serialized) {
             Ok(()) => Ok(()),
             Err(std::sync::mpsc::TrySendError::Full(_)) => Err(ChatProviderError::Unavailable {
-                reason: "antigravity ACP stdin queue is full".to_string(),
+                reason: format!("{} ACP stdin queue is full", self.diagnostic_label),
                 retryable: true,
             }),
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
                 Err(ChatProviderError::Unavailable {
-                    reason: "antigravity ACP stdin writer disconnected".to_string(),
+                    reason: format!("{} ACP stdin writer disconnected", self.diagnostic_label),
                     retryable: true,
                 })
             }
@@ -2570,7 +2550,11 @@ impl AcpChatConnection for StdAcpChatConnection {
             None => {
                 let snippet = self.stderr_snippet();
                 if !snippet.is_empty() && !self.is_alive() {
-                    tracing::debug!(stderr = %snippet, "antigravity ACP stdout closed with stderr");
+                    tracing::debug!(
+                        provider = self.diagnostic_label,
+                        stderr = %snippet,
+                        "ACP stdout closed with stderr"
+                    );
                 }
                 Ok(None)
             }
@@ -2592,16 +2576,25 @@ impl AcpChatConnection for StdAcpChatConnection {
     }
 }
 
-/// Production [`AcpChatTransport`] spawning the user's official `agy acp --stdio` binary in an
-/// isolated process group with strict environment hygiene and RAII cleanup.
+/// Production [`AcpChatTransport`] spawning an official ACP binary (`agy acp --stdio` or
+/// `cursor-agent acp`) in an isolated process group with strict environment hygiene and RAII
+/// cleanup.
 #[derive(Debug, Clone)]
 pub struct StdAcpChatTransport {
     config: AcpHarnessConfig,
+    diagnostic_label: &'static str,
 }
 
 impl StdAcpChatTransport {
     pub fn new(config: AcpHarnessConfig) -> Self {
-        Self { config }
+        Self::with_diagnostic_label(config, "antigravity")
+    }
+
+    pub fn with_diagnostic_label(config: AcpHarnessConfig, diagnostic_label: &'static str) -> Self {
+        Self {
+            config,
+            diagnostic_label,
+        }
     }
 }
 
@@ -2612,6 +2605,7 @@ impl AcpChatTransport for StdAcpChatTransport {
         working_directory: Option<&Path>,
     ) -> Result<(Box<dyn AcpChatConnection>, PathBuf), ChatProviderError> {
         let config = self.config.clone();
+        let diagnostic_label = self.diagnostic_label;
         let explicit_wd = working_directory.map(Path::to_path_buf);
 
         tokio::task::spawn_blocking(
@@ -2646,12 +2640,21 @@ impl AcpChatTransport for StdAcpChatTransport {
                     }
                     cmd.env("TMPDIR", &sandbox.tmp);
                 } else if let Some(ref isolated_home) = config.isolated_home_dir {
-                    let iso_config = isolated_home.join("config");
-                    let iso_cache = isolated_home.join("cache");
-                    create_acp_restricted_dir(isolated_home)?;
-                    create_acp_restricted_dir(&iso_config)?;
-                    create_acp_restricted_dir(&iso_cache)?;
-                    cmd.env("HOME", isolated_home);
+                    let abs_home = resolve_acp_abs_path(isolated_home)?;
+                    let iso_config = abs_home.join("config");
+                    let iso_cache = abs_home.join("cache");
+                    for dir in [&abs_home, &iso_config, &iso_cache] {
+                        ensure_persistent_restricted_dir(dir).map_err(|err| {
+                            ChatProviderError::Unavailable {
+                                reason: format!(
+                                    "failed preparing {diagnostic_label} isolated directory `{}`: {err}",
+                                    dir.display()
+                                ),
+                                retryable: false,
+                            }
+                        })?;
+                    }
+                    cmd.env("HOME", &abs_home);
                     cmd.env("XDG_CONFIG_HOME", &iso_config);
                     cmd.env("XDG_CACHE_HOME", &iso_cache);
                     cmd.env("TMPDIR", &sandbox.tmp);
@@ -2824,6 +2827,7 @@ impl AcpChatTransport for StdAcpChatTransport {
                     })),
                 };
                 let conn = StdAcpChatConnection {
+                    diagnostic_label,
                     guard,
                     stdout_rx,
                     stderr_tail,
@@ -2833,7 +2837,7 @@ impl AcpChatTransport for StdAcpChatTransport {
         )
         .await
         .map_err(|_| ChatProviderError::Unavailable {
-            reason: "antigravity ACP connect task panicked".to_string(),
+            reason: format!("{diagnostic_label} ACP connect task panicked"),
             retryable: true,
         })?
     }
@@ -3076,8 +3080,10 @@ fn is_acp_session_expired_error(code: Option<i64>, message: &str) -> bool {
         || lower.contains("unsupported")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_acp_handshake_response(
     conn: &mut dyn AcpChatConnection,
+    diagnostic_label: &'static str,
     expected_id: u64,
     operation: &'static str,
     deadline: tokio::time::Instant,
@@ -3096,7 +3102,7 @@ async fn read_acp_handshake_response(
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err(ChatProviderError::Unavailable {
-                reason: format!("antigravity ACP `{operation}` timed out"),
+                reason: format!("{diagnostic_label} ACP `{operation}` timed out"),
                 retryable: true,
             });
         }
@@ -3114,7 +3120,7 @@ async fn read_acp_handshake_response(
             res = timeout(remaining, conn.recv_frame()) => match res {
                 Err(_) => {
                     return Err(ChatProviderError::Unavailable {
-                        reason: format!("antigravity ACP `{operation}` timed out"),
+                        reason: format!("{diagnostic_label} ACP `{operation}` timed out"),
                         retryable: true,
                     });
                 }
@@ -3124,7 +3130,9 @@ async fn read_acp_handshake_response(
 
         let Some(val) = next_frame else {
             return Err(ChatProviderError::Unavailable {
-                reason: format!("antigravity ACP stdout closed before `{operation}` completed"),
+                reason: format!(
+                    "{diagnostic_label} ACP stdout closed before `{operation}` completed"
+                ),
                 retryable: true,
             });
         };
@@ -3176,7 +3184,7 @@ async fn read_acp_handshake_response(
                 return Err(ChatProviderError::HandleExpired { reason: clean_msg });
             }
             return Err(ChatProviderError::Unavailable {
-                reason: format!("antigravity ACP `{operation}` error: {clean_msg}"),
+                reason: format!("{diagnostic_label} ACP `{operation}` error: {clean_msg}"),
                 retryable: true,
             });
         }
@@ -3471,8 +3479,10 @@ impl AcpChatProvider {
                 reason: err.to_string(),
                 retryable: false,
             })?;
-        let transport: Arc<dyn AcpChatTransport> =
-            Arc::new(StdAcpChatTransport::new(config.clone()));
+        let (_, _, _, diagnostic_label, _) = Self::metadata_for(runtime_kind);
+        let transport: Arc<dyn AcpChatTransport> = Arc::new(
+            StdAcpChatTransport::with_diagnostic_label(config.clone(), diagnostic_label),
+        );
         Ok(Self::with_transport(runtime_kind, config, transport))
     }
 
@@ -3783,6 +3793,7 @@ impl HarnessProvider for AcpChatProvider {
                 }
                 let init_res = match read_acp_handshake_response(
                     conn.as_mut(),
+                    self.diagnostic_label,
                     1,
                     "initialize",
                     handshake_deadline,
@@ -3824,6 +3835,7 @@ impl HarnessProvider for AcpChatProvider {
                         }
                         let load_res = match read_acp_handshake_response(
                             conn.as_mut(),
+                            self.diagnostic_label,
                             2,
                             "session/load",
                             handshake_deadline,
@@ -3863,6 +3875,7 @@ impl HarnessProvider for AcpChatProvider {
                         }
                         let new_res = match read_acp_handshake_response(
                             conn.as_mut(),
+                            self.diagnostic_label,
                             2,
                             "session/new",
                             handshake_deadline,
