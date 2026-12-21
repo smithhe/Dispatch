@@ -1189,6 +1189,10 @@ pub fn extract_card_options(card: &DecisionCard, inbox_metadata: &Value) -> Vec<
     Vec::new()
 }
 
+/// Canonical `OwnerError::Conflict` message returned by every backend when a Decision Inbox card
+/// has already been resolved concurrently.
+pub(crate) const DECISION_CARD_ALREADY_RESOLVED_ERR: &str = "decision card is already resolved";
+
 /// Applies `input` to a locked pending [`DecisionCard`], validating options/notes and returning
 /// a [`DecisionCardResolutionPlan`] describing either a non-terminal follow-up (`ask_question`) or
 /// a terminal resolution with optional execution-hold reconciliation.
@@ -1199,7 +1203,7 @@ pub fn resolve_locked_decision_card(
     now: DateTime<Utc>,
 ) -> Result<DecisionCardResolutionPlan, OwnerError> {
     if !card.is_pending() {
-        return Err(OwnerError::Conflict("decision card is already resolved"));
+        return Err(OwnerError::Conflict(DECISION_CARD_ALREADY_RESOLVED_ERR));
     }
 
     let available_options = extract_card_options(card, inbox_metadata);
@@ -1529,7 +1533,7 @@ fn option_is_rejection(inbox_metadata: &Value, option: &str) -> bool {
 fn map_decision_err(err: DecisionError) -> OwnerError {
     match err {
         DecisionError::AlreadyResolved(_) => {
-            OwnerError::Conflict("decision card is already resolved")
+            OwnerError::Conflict(DECISION_CARD_ALREADY_RESOLVED_ERR)
         }
         DecisionError::SelfResolutionForbidden { .. } => {
             OwnerError::Conflict("requester cannot self-resolve decision card")

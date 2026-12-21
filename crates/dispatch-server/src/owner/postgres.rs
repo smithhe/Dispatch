@@ -30,11 +30,11 @@ use super::backend::{
     AgentChatEventRecord, AgentChatMessageRecord, AgentChatRuntimeHandleRecord,
     AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentMetadata,
     AppendChatEventInput, AppendChatMessageInput, ChatSessionMutation, ClaimNextChatTurnResult,
-    CompleteChatTurnInput, DecisionCardRecord, DecisionCardResolutionPlan, EnqueueChatTurnInput,
-    NewChatSessionInput, OwnerBackend, ProductMutation, ProductPolicyMutation,
-    ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation, TicketMutation,
-    format_chat_message_preview, merge_locked_product_policy, resolve_locked_decision_card,
-    resolve_locked_workflow,
+    CompleteChatTurnInput, DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord,
+    DecisionCardResolutionPlan, EnqueueChatTurnInput, NewChatSessionInput, OwnerBackend,
+    ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
+    RoutineMutation, TicketMutation, format_chat_message_preview, merge_locked_product_policy,
+    resolve_locked_decision_card, resolve_locked_workflow,
 };
 
 /// PostgreSQL-backed [`OwnerBackend`] wired into `AppState::with_postgres`.
@@ -1249,7 +1249,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                     .map_err(|e| map_db_err(map_write_error(e)))?;
 
                     if update_res.rows_affected() == 0 {
-                        return Err(OwnerError::Conflict("decision card is already resolved"));
+                        return Err(OwnerError::Conflict(DECISION_CARD_ALREADY_RESOLVED_ERR));
                     }
 
                     tx.commit().await.map_err(|e| map_db_err(e.into()))?;
@@ -1411,7 +1411,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         .map_err(|e| map_db_err(map_write_error(e)))?;
 
         if update_res.rows_affected() == 0 {
-            return Err(OwnerError::Conflict("decision card is already resolved"));
+            return Err(OwnerError::Conflict(DECISION_CARD_ALREADY_RESOLVED_ERR));
         }
 
         // Atomically answer any linked pending clarification questions.

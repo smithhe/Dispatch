@@ -18,28 +18,33 @@ use dispatch_core::{
 use rand::TryRngCore as _;
 use rand::rngs::OsRng;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 
 use crate::auth::AuthService;
 use crate::runtime::{
+    CancelApprovalOutcome, ChatApprovalBridge, ChatApprovalDecision, ChatApprovalRequest,
     ChatProviderError, ChatProviderTurnRequest, ChatTurnEvent, HarnessProvider,
-    HarnessProviderDescriptor, HarnessProviderRegistry, McpBridgeConfig, RuntimeSecret,
+    HarnessProviderDescriptor, HarnessProviderRegistry, McpBridgeConfig, PendingChatApproval,
+    RuntimeSecret,
 };
+use crate::storage::Redactor;
 
 use super::OwnerError;
 use super::ai::{WorkspaceAiHarnessError, WorkspaceAiService};
 use super::backend::{
     AgentChatEventRecord, AgentChatRuntimeHandleRecord, AgentChatSessionRecord,
     AgentChatTurnRecord, AppendChatEventInput, AppendChatMessageInput, ClaimNextChatTurnResult,
-    CompleteChatTurnInput, DecisionCardRecord, EnqueueChatTurnInput, OwnerBackend,
+    CompleteChatTurnInput, DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord,
+    EnqueueChatTurnInput, OwnerBackend, ResolveDecisionCardInput,
 };
 use super::service::OwnerService;
 use super::types::{
     AgentChatEventItem, AgentChatMessageItem, AgentChatTurnItem, ChatEventsListResponse,
     ChatProvidersResponse, ChatTurnDiffResponse, ChatTurnListResponse, CreateChatTurnRequest,
-    CreateChatTurnResponse, InterruptChatTurnRequest, InterruptChatTurnResponse,
-    MarkChatSessionReadRequest, MarkChatSessionReadResponse, OrgChatStreamEvent,
-    RollbackChatCheckpointResponse, SteerChatTurnRequest, SteerChatTurnResponse,
+    CreateChatTurnResponse, InboxResolutionAction, InterruptChatTurnRequest,
+    InterruptChatTurnResponse, MarkChatSessionReadRequest, MarkChatSessionReadResponse,
+    OrgChatStreamEvent, RollbackChatCheckpointResponse, SteerChatTurnRequest,
+    SteerChatTurnResponse,
 };
 use super::worktree::{
     ChatWorktreeConfig, ChatWorktreeManager, GitChatWorktreeManager, NoopChatWorktreeManager,
@@ -50,6 +55,7 @@ const SESSION_BUS_CAPACITY: usize = 256;
 const ORG_BUS_CAPACITY: usize = 512;
 const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 256;
 const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(90);
 const EPHEMERAL_CHAT_MCP_TOKEN_TTL_SECS: i64 = 900;
 const MAX_CHAT_HISTORY_TURNS: usize = 20;
 const MAX_CHAT_HISTORY_TURN_BYTES: usize = 4096;
@@ -60,6 +66,7 @@ struct ActiveTurnControl {
     turn_id: ChatTurnId,
     runtime_kind: Option<RuntimeKind>,
     interrupt_requested: Arc<AtomicBool>,
+    interrupt_reason: Arc<StdMutex<Option<String>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,7 +141,7 @@ impl Drop for SessionWorkerGuard {
 #[derive(Default)]
 struct ActiveTurnState {
     turns: HashMap<(OrgId, ChatSessionId), ActiveTurnControl>,
-    pending_interrupts: HashSet<(OrgId, ChatSessionId, ChatTurnId)>,
+    pending_interrupts: HashMap<(OrgId, ChatSessionId, ChatTurnId), String>,
     claiming_sessions: HashSet<(OrgId, ChatSessionId)>,
 }
 
@@ -163,7 +170,7 @@ impl Drop for ClaimingSessionGuard {
             guard.claiming_sessions.remove(&self.key);
             guard
                 .pending_interrupts
-                .retain(|(o, s, _)| o != &self.key.0 || s != &self.key.1);
+                .retain(|(o, s, _), _| o != &self.key.0 || s != &self.key.1);
         }
     }
 }
@@ -201,6 +208,9 @@ impl Drop for McpTokenRevokeGuard {
     }
 }
 
+type PendingApprovalsMap =
+    Arc<StdMutex<HashMap<(OrgId, DecisionCardId), oneshot::Sender<ChatApprovalDecision>>>>;
+
 /// Server-owned async coordinator driving durable queued chat turns, live streaming events,
 /// scoped MCP bridge credentials, Decision Inbox approval cards, and opt-in Git checkpoints.
 #[derive(Clone)]
@@ -213,7 +223,9 @@ pub struct ChatRuntimeEngine {
     session_slots: SessionSlotMap,
     slot_released: Arc<Notify>,
     active_turns: Arc<StdMutex<ActiveTurnState>>,
+    pending_approvals: PendingApprovalsMap,
     turn_timeout: Duration,
+    approval_timeout: Duration,
 }
 
 impl fmt::Debug for ChatRuntimeEngine {
@@ -222,6 +234,7 @@ impl fmt::Debug for ChatRuntimeEngine {
             .field("providers", &self.providers.list_descriptors())
             .field("worktrees_configured", &self.worktrees.is_configured())
             .field("turn_timeout", &self.turn_timeout)
+            .field("approval_timeout", &self.approval_timeout)
             .finish()
     }
 }
@@ -260,7 +273,9 @@ impl ChatRuntimeEngine {
             session_slots: Arc::new(StdMutex::new(HashMap::new())),
             slot_released: Arc::new(Notify::new()),
             active_turns: Arc::new(StdMutex::new(ActiveTurnState::default())),
+            pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
+            approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
         }
     }
 
@@ -288,6 +303,21 @@ impl ChatRuntimeEngine {
     pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
         self.turn_timeout = timeout.max(Duration::from_millis(50));
         self
+    }
+
+    /// Overrides the bounded wait timeout for live mid-turn approval pauses.
+    pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
+        self.approval_timeout = timeout.max(Duration::from_millis(25));
+        self
+    }
+
+    /// Returns the number of currently active live mid-turn approval waiters (primarily for
+    /// diagnostics and testing RAII waiter cleanup).
+    pub fn pending_approval_count(&self) -> usize {
+        self.pending_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Returns descriptors for all registered chat harness providers.
@@ -918,9 +948,12 @@ impl ChatRuntimeEngine {
                 InterruptLookup::Active(ctrl.clone())
             } else if st.claiming_sessions.contains(&key) {
                 // Atomically record a pending interrupt under `active_turns` so the claiming
-                // worker consumes it immediately when moving the claimed turn into `turns`.
-                st.pending_interrupts
-                    .insert((org_id.clone(), session_id.clone(), turn_id.clone()));
+                // worker consumes it immediately when moving the claimed turn into `turns`, or
+                // finalizes any still-running orphaned turn if nothing was claimed.
+                st.pending_interrupts.insert(
+                    (org_id.clone(), session_id.clone(), turn_id.clone()),
+                    safe_reason.clone(),
+                );
                 InterruptLookup::DrainingHandoff
             } else {
                 InterruptLookup::Orphaned
@@ -928,6 +961,10 @@ impl ChatRuntimeEngine {
         };
         match lookup {
             InterruptLookup::Active(active) => {
+                *active
+                    .interrupt_reason
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(safe_reason.clone());
                 active.interrupt_requested.store(true, Ordering::SeqCst);
                 if let Some(runtime_kind) = active.runtime_kind
                     && let Some(provider) = self.providers.get(runtime_kind)
@@ -1212,6 +1249,10 @@ impl ChatRuntimeEngine {
             .await
             .map_err(map_worktree_err)?;
 
+        // Evict any pooled live runtime process (e.g., persistent ACP child) so the next turn
+        // does not resume against pre-rollback worktree state.
+        self.evict_session_runtime(&org_id, session_id).await;
+
         let sys_msg_id = ChatMessageId::new(generate_random_hex_id("cmsg_")?)
             .map_err(|_| OwnerError::Internal)?;
         let (updated_session, _) = owner
@@ -1266,6 +1307,12 @@ impl ChatRuntimeEngine {
         })
     }
 
+    /// Terminates and evicts any pooled live harness runtime process bound to `(org_id, session_id)`
+    /// (called on session archive, autonomy change, or worktree checkpoint rollback).
+    pub async fn evict_session_runtime(&self, org_id: &OrgId, session_id: &ChatSessionId) {
+        self.providers.evict_session(org_id, session_id).await;
+    }
+
     /// Hook invoked after an owner resolves a Decision Inbox card so any chat-linked approval
     /// card emits a durable `ApprovalResolved` event on its chat session stream.
     pub async fn on_decision_card_resolved(
@@ -1290,31 +1337,84 @@ impl ChatRuntimeEngine {
             .get("turn_id")
             .and_then(Value::as_str)
             .and_then(|s| ChatTurnId::new(s).ok());
+        let is_live_pause = chat_meta
+            .get("live_pause")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let org_id = record.card.org_id().clone();
 
-        let (approved, resolution_label) = match record.card.resolution().map(|r| &r.resolution) {
-            Some(DecisionResolution::Approved { .. }) => (true, "approved".to_string()),
-            Some(DecisionResolution::ExactPlanApproved { .. }) => {
-                (true, "exact_plan_approved".to_string())
-            }
-            Some(DecisionResolution::Answered { .. }) => (true, "answered".to_string()),
-            Some(DecisionResolution::EscalationResolved { .. }) => {
-                (true, "escalation_resolved".to_string())
-            }
-            Some(DecisionResolution::HoldReconciled { .. }) => {
-                (true, "hold_reconciled".to_string())
-            }
-            Some(DecisionResolution::Rejected { .. }) => (false, "rejected".to_string()),
-            Some(DecisionResolution::Superseded { .. }) => (false, "superseded".to_string()),
-            Some(DecisionResolution::Expired) => (false, "expired".to_string()),
-            None => return,
+        let (approved, resolution_label, rejection_reason) =
+            match record.card.resolution().map(|r| &r.resolution) {
+                Some(DecisionResolution::Approved { .. }) => (true, "approved".to_string(), None),
+                Some(DecisionResolution::ExactPlanApproved { .. }) => {
+                    (true, "exact_plan_approved".to_string(), None)
+                }
+                Some(DecisionResolution::Answered { .. }) => (true, "answered".to_string(), None),
+                Some(DecisionResolution::EscalationResolved { .. }) => {
+                    (true, "escalation_resolved".to_string(), None)
+                }
+                Some(DecisionResolution::HoldReconciled { .. }) => {
+                    (true, "hold_reconciled".to_string(), None)
+                }
+                Some(DecisionResolution::Rejected { reason }) => {
+                    (false, "rejected".to_string(), Some(reason.clone()))
+                }
+                Some(DecisionResolution::Superseded { reason }) => {
+                    (false, "superseded".to_string(), Some(reason.clone()))
+                }
+                Some(DecisionResolution::Expired) => (false, "expired".to_string(), None),
+                None => return,
+            };
+
+        // Atomically claim the live approval waiter BEFORE appending `ApprovalResolved`.
+        // For live mid-turn pause cards, if no waiter remains (turn already timed out, was
+        // interrupted, or completed), skip appending a contradictory `approved: true` event onto
+        // the dead turn's stream.
+        let waiter = {
+            let mut map = self
+                .pending_approvals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&(org_id.clone(), record.card.id().clone()))
         };
+        if is_live_pause && waiter.is_none() {
+            return;
+        }
+
+        let safe_rejection_reason = rejection_reason.as_deref().and_then(|r| {
+            let redacted =
+                String::from_utf8_lossy(&Redactor::new().redact_str(r).redacted_bytes).into_owned();
+            let clean = truncate_utf8_bytes(redacted.replace('\0', "").trim(), 512);
+            (!clean.is_empty()).then_some(clean)
+        });
+
+        // Wake the live provider turn BEFORE awaiting DB persistence so the provider receives
+        // the owner's decision with zero DB-latency race. If the provider already dropped its
+        // receiver (turn aborted/completed), bail out before appending a contradictory
+        // `ApprovalResolved` event onto a dead turn's stream.
+        if let Some(tx) = waiter {
+            let decision = if approved {
+                ChatApprovalDecision::Approved {
+                    decision_card_id: record.card.id().clone(),
+                    resolution: resolution_label.clone(),
+                }
+            } else {
+                ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(record.card.id().clone()),
+                    resolution: resolution_label.clone(),
+                    reason: safe_rejection_reason.clone(),
+                }
+            };
+            if tx.send(decision).is_err() {
+                return;
+            }
+        }
 
         let event = ChatTurnEvent::ApprovalResolved {
             decision_card_id: Some(record.card.id().clone()),
             approved,
             resolution: resolution_label,
-            reason: None,
+            reason: safe_rejection_reason,
         };
         if let Ok(persisted) = owner
             .backend()
@@ -1441,40 +1541,83 @@ impl ChatRuntimeEngine {
             };
 
             // Atomically hand off from `claiming_sessions` to `turns` (consuming any pending
-            // interrupt) before any further `.await`, or release `claiming_sessions` if nothing
-            // was claimed.
-            let claimed_with_interrupt = if let Some(turn) = claim_result.claimed {
-                let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
-                let was_pending = st.pending_interrupts.remove(&(
-                    org_id.clone(),
-                    session_id.clone(),
-                    turn.id.clone(),
-                ));
-                let interrupt_flag = Arc::new(AtomicBool::new(was_pending));
-                st.turns.insert(
-                    key.clone(),
-                    ActiveTurnControl {
-                        turn_id: turn.id.clone(),
-                        runtime_kind: None,
-                        interrupt_requested: Arc::clone(&interrupt_flag),
-                    },
-                );
-                st.claiming_sessions.remove(&key);
-                st.pending_interrupts
-                    .retain(|(o, s, _)| o != &key.0 || s != &key.1);
-                claim_guard.disarmed = true;
-                Some((
-                    turn,
-                    interrupt_flag,
-                    ActiveTurnGuard {
-                        active_turns: Arc::clone(&self.active_turns),
-                        key: key.clone(),
-                    },
-                ))
-            } else {
-                drop(claim_guard);
-                None
-            };
+            // interrupt) before any further `.await`, or drain any leftover `pending_interrupts`
+            // on the `claimed: None` branch so an orphan interrupt during an active claim is never
+            // silently dropped.
+            let (claimed_with_interrupt, leftover_pending_interrupts) =
+                if let Some(turn) = claim_result.claimed {
+                    let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                    let pending_reason = st.pending_interrupts.remove(&(
+                        org_id.clone(),
+                        session_id.clone(),
+                        turn.id.clone(),
+                    ));
+                    let was_pending = pending_reason.is_some();
+                    let interrupt_flag = Arc::new(AtomicBool::new(was_pending));
+                    let interrupt_reason = Arc::new(StdMutex::new(pending_reason));
+                    st.turns.insert(
+                        key.clone(),
+                        ActiveTurnControl {
+                            turn_id: turn.id.clone(),
+                            runtime_kind: None,
+                            interrupt_requested: Arc::clone(&interrupt_flag),
+                            interrupt_reason: Arc::clone(&interrupt_reason),
+                        },
+                    );
+                    st.claiming_sessions.remove(&key);
+                    st.pending_interrupts
+                        .retain(|(o, s, _), _| o != &key.0 || s != &key.1);
+                    claim_guard.disarmed = true;
+                    (
+                        Some((
+                            turn,
+                            interrupt_flag,
+                            interrupt_reason,
+                            ActiveTurnGuard {
+                                active_turns: Arc::clone(&self.active_turns),
+                                key: key.clone(),
+                            },
+                        )),
+                        Vec::new(),
+                    )
+                } else {
+                    let drained = {
+                        let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut matching = Vec::new();
+                        st.pending_interrupts.retain(|(o, s, tid), reason| {
+                            if o == &key.0 && s == &key.1 {
+                                matching.push((tid.clone(), reason.clone()));
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        st.claiming_sessions.remove(&key);
+                        matching
+                    };
+                    claim_guard.disarmed = true;
+                    drop(claim_guard);
+                    (None, drained)
+                };
+
+            for (orphaned_turn_id, reason) in leftover_pending_interrupts {
+                if let Ok(Some(turn_rec)) = owner
+                    .backend()
+                    .get_chat_turn(&org_id, &session_id, &orphaned_turn_id)
+                    .await
+                    && turn_rec.status == ChatTurnStatus::Running
+                {
+                    let _ = self
+                        .finalize_orphaned_running_turn(
+                            &owner,
+                            &org_id,
+                            &session_id,
+                            &orphaned_turn_id,
+                            &reason,
+                        )
+                        .await;
+                }
+            }
 
             if !claim_result.interrupted.is_empty() {
                 let fallback_reason = claim_result.interrupted_reason.as_deref().unwrap_or(
@@ -1517,7 +1660,9 @@ impl ChatRuntimeEngine {
                 }
             }
 
-            let Some((turn, interrupt_flag, _active_turn_guard)) = claimed_with_interrupt else {
+            let Some((turn, interrupt_flag, interrupt_reason, _active_turn_guard)) =
+                claimed_with_interrupt
+            else {
                 // Release worker slot and re-check once to prevent missed-wakeup races.
                 worker_guard.release();
                 let has_more = owner
@@ -1570,6 +1715,7 @@ impl ChatRuntimeEngine {
                 &session_id,
                 turn,
                 interrupt_flag,
+                interrupt_reason,
             )
             .await;
         }
@@ -1646,6 +1792,7 @@ impl ChatRuntimeEngine {
         session_id: &ChatSessionId,
         turn: AgentChatTurnRecord,
         interrupt_flag: Arc<AtomicBool>,
+        interrupt_reason: Arc<StdMutex<Option<String>>>,
     ) {
         let backend = owner.backend();
         let Some(mut session) = backend
@@ -1969,6 +2116,14 @@ impl ChatRuntimeEngine {
             .filter(|h| h.runtime_kind == runtime_kind)
             .map(|h| h.handle_json);
 
+        let current_interrupt_reason = || -> String {
+            interrupt_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "Interrupted by owner".to_string())
+        };
+
         // Execute either the configured live HarnessProvider or fall back cleanly to WorkspaceAiService.
         let (
             final_turn_status,
@@ -1983,7 +2138,7 @@ impl ChatRuntimeEngine {
                 ChatMessageStatus::Completed,
                 None,
                 None,
-                Some("Interrupted by owner".to_string()),
+                Some(current_interrupt_reason()),
                 false,
             )
         } else if let Some(provider) = live_provider {
@@ -1996,7 +2151,7 @@ impl ChatRuntimeEngine {
                         ChatMessageStatus::Completed,
                         None,
                         None,
-                        Some("Interrupted by owner".to_string()),
+                        Some(current_interrupt_reason()),
                         false,
                     );
                 }
@@ -2089,6 +2244,16 @@ impl ChatRuntimeEngine {
                     }
                 });
 
+                let approval_bridge: Arc<dyn ChatApprovalBridge> =
+                    Arc::new(EngineChatApprovalBridge {
+                        engine: self.clone(),
+                        backend: Arc::clone(backend),
+                        ai_service: ai_service.clone(),
+                        org_id: org_id.clone(),
+                        session: session.clone(),
+                        turn_id: turn.id.clone(),
+                    });
+
                 let provider_req = ChatProviderTurnRequest {
                     org_id: org_id.clone(),
                     session_id: session_id.clone(),
@@ -2109,6 +2274,8 @@ impl ChatRuntimeEngine {
                     existing_handle: current_handle.clone(),
                     mcp_bridge: mcp_bridge.clone(),
                     timeout: self.turn_timeout,
+                    approval_bridge: Some(approval_bridge),
+                    approval_timeout: Some(self.approval_timeout),
                 };
 
                 let run_res = provider.run_turn(provider_req, ev_tx).await;
@@ -2152,7 +2319,7 @@ impl ChatRuntimeEngine {
                                 ChatMessageStatus::Completed,
                                 (!clean_final.is_empty()).then_some(clean_final),
                                 output.model,
-                                Some("Interrupted by owner".to_string()),
+                                Some(current_interrupt_reason()),
                                 false,
                             );
                         }
@@ -2255,7 +2422,7 @@ impl ChatRuntimeEngine {
                     ChatMessageStatus::Completed,
                     None,
                     None,
-                    Some("Interrupted by owner".to_string()),
+                    Some(current_interrupt_reason()),
                     false,
                 )
             } else {
@@ -2282,7 +2449,7 @@ impl ChatRuntimeEngine {
                         ChatMessageStatus::Completed,
                         partial,
                         None,
-                        Some("Interrupted by owner".to_string()),
+                        Some(current_interrupt_reason()),
                         false,
                     )
                 } else {
@@ -2488,6 +2655,191 @@ impl ChatRuntimeEngine {
     }
 }
 
+struct EngineChatApprovalBridge {
+    engine: ChatRuntimeEngine,
+    backend: Arc<dyn OwnerBackend>,
+    ai_service: WorkspaceAiService,
+    org_id: OrgId,
+    session: AgentChatSessionRecord,
+    turn_id: ChatTurnId,
+}
+
+#[async_trait::async_trait]
+impl ChatApprovalBridge for EngineChatApprovalBridge {
+    async fn request_approval(&self, req: ChatApprovalRequest) -> Option<PendingChatApproval> {
+        let (redacted_summary, _) = self.ai_service.redact_text(&req.summary);
+        let safe_summary = truncate_utf8_bytes(&redacted_summary.replace('\0', ""), 512);
+        let safe_repo = req.repository.map(|r| {
+            let (redacted, _) = self.ai_service.redact_text(&r);
+            truncate_utf8_bytes(&redacted.replace('\0', ""), 140)
+        });
+
+        let prepared = prepare_chat_approval_card(
+            self.backend.as_ref(),
+            &self.org_id,
+            &self.session,
+            &self.turn_id,
+            req.action,
+            &safe_summary,
+            safe_repo.as_deref(),
+            true,
+        )
+        .await;
+
+        let Some((card_id, card, inbox_metadata)) = prepared else {
+            self.emit_blocked_approval(
+                "approval request blocked: missing required product or policy target context",
+            )
+            .await;
+            return None;
+        };
+
+        // Register the pending approval waiter and construct the RAII `PendingChatApproval`
+        // BEFORE committing the Decision Inbox card to storage so an owner polling `/api/v1/inbox`
+        // can never resolve the card before the waiter is registered. On DB error, dropping
+        // `pending` removes the waiter via its `Drop` guard.
+        let (tx, rx) = oneshot::channel::<ChatApprovalDecision>();
+        let key = (self.org_id.clone(), card_id.clone());
+        {
+            let mut map = self
+                .engine
+                .pending_approvals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.insert(key.clone(), tx);
+        }
+        let map_ref = Arc::clone(&self.engine.pending_approvals);
+        let pending = PendingChatApproval::new(card_id.clone(), rx, move || {
+            let mut map = map_ref.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&key).is_some()
+        });
+
+        if self
+            .backend
+            .create_decision_card_with_metadata(&card, &inbox_metadata)
+            .await
+            .is_err()
+        {
+            drop(pending);
+            self.emit_blocked_approval("approval request blocked: failed to persist decision card")
+                .await;
+            return None;
+        }
+
+        let ev = ChatTurnEvent::ApprovalRequested {
+            decision_card_id: Some(card_id),
+            action: req.action,
+            summary: safe_summary,
+            repository: safe_repo,
+        };
+        if let Ok(persisted) = self
+            .backend
+            .append_chat_event(&AppendChatEventInput {
+                org_id: self.org_id.clone(),
+                session_id: self.session.id.clone(),
+                turn_id: Some(self.turn_id.clone()),
+                event_type: ev.kind().as_str().to_string(),
+                payload_json: ev.to_payload_json(),
+                mark_needs_attention: true,
+            })
+            .await
+        {
+            let item = format_chat_event(persisted);
+            self.engine.publish_session_event(&item);
+            if let Ok(Some(s)) = self
+                .backend
+                .get_chat_session(&self.org_id, &self.session.id)
+                .await
+            {
+                self.engine.publish_org_event(org_event_from_session(
+                    &s,
+                    ev.kind().as_str(),
+                    Some(self.turn_id.clone()),
+                    Some(ChatTurnStatus::Running),
+                ));
+            }
+        }
+
+        Some(pending)
+    }
+
+    async fn cancel_approval(
+        &self,
+        decision_card_id: &DecisionCardId,
+        _resolution: &str,
+        reason: &str,
+    ) -> CancelApprovalOutcome {
+        let (redacted_reason, _) = self.ai_service.redact_text(reason);
+        let clean_reason = truncate_utf8_bytes(redacted_reason.replace('\0', "").trim(), 256);
+        let note = if clean_reason.is_empty() {
+            "Approval request closed before owner resolution".to_string()
+        } else {
+            clean_reason
+        };
+        let input = ResolveDecisionCardInput {
+            action: InboxResolutionAction::RequestChanges,
+            selected_option: None,
+            note: Some(note),
+            terminal_outcome: None,
+            operator_id: "system:chat-runtime".to_string(),
+        };
+        map_cancel_decision_card_result(
+            self.backend
+                .resolve_decision_card_atomic(&self.org_id, decision_card_id, &input)
+                .await
+                .map(|_| ()),
+        )
+    }
+}
+
+fn map_cancel_decision_card_result(res: Result<(), OwnerError>) -> CancelApprovalOutcome {
+    match res {
+        Ok(()) => CancelApprovalOutcome::Cancelled,
+        Err(OwnerError::Conflict(DECISION_CARD_ALREADY_RESOLVED_ERR)) => {
+            CancelApprovalOutcome::AlreadyResolved
+        }
+        Err(_) => CancelApprovalOutcome::Failed,
+    }
+}
+
+impl EngineChatApprovalBridge {
+    async fn emit_blocked_approval(&self, reason: &str) {
+        let declined = ChatTurnEvent::ApprovalResolved {
+            decision_card_id: None,
+            approved: false,
+            resolution: "declined".to_string(),
+            reason: Some(reason.to_string()),
+        };
+        if let Ok(persisted) = self
+            .backend
+            .append_chat_event(&AppendChatEventInput {
+                org_id: self.org_id.clone(),
+                session_id: self.session.id.clone(),
+                turn_id: Some(self.turn_id.clone()),
+                event_type: declined.kind().as_str().to_string(),
+                payload_json: declined.to_payload_json(),
+                mark_needs_attention: true,
+            })
+            .await
+        {
+            let item = format_chat_event(persisted);
+            self.engine.publish_session_event(&item);
+            if let Ok(Some(s)) = self
+                .backend
+                .get_chat_session(&self.org_id, &self.session.id)
+                .await
+            {
+                self.engine.publish_org_event(org_event_from_session(
+                    &s,
+                    declined.kind().as_str(),
+                    Some(self.turn_id.clone()),
+                    Some(ChatTurnStatus::Running),
+                ));
+            }
+        }
+    }
+}
+
 fn sanitize_chat_event(
     ai_service: &WorkspaceAiService,
     event: ChatTurnEvent,
@@ -2609,7 +2961,8 @@ fn sanitize_chat_event(
     }
 }
 
-async fn persist_chat_approval_card(
+#[allow(clippy::too_many_arguments)]
+async fn prepare_chat_approval_card(
     backend: &dyn OwnerBackend,
     org_id: &OrgId,
     session: &AgentChatSessionRecord,
@@ -2617,7 +2970,8 @@ async fn persist_chat_approval_card(
     action: ActionType,
     summary: &str,
     repository: Option<&str>,
-) -> Option<DecisionCardId> {
+    live_pause: bool,
+) -> Option<(DecisionCardId, DecisionCard, Value)> {
     // Require an explicit product scope; never attach workspace chats to an arbitrary product.
     let product_id = session.product_id.clone()?;
 
@@ -2700,9 +3054,26 @@ async fn persist_chat_approval_card(
             "turn_id": turn_id.as_str(),
             "agent_id": session.agent_id.as_str(),
             "action": action,
+            "live_pause": live_pause,
         }
     });
 
+    Some((card_id, card, inbox_metadata))
+}
+
+async fn persist_chat_approval_card(
+    backend: &dyn OwnerBackend,
+    org_id: &OrgId,
+    session: &AgentChatSessionRecord,
+    turn_id: &ChatTurnId,
+    action: ActionType,
+    summary: &str,
+    repository: Option<&str>,
+) -> Option<DecisionCardId> {
+    let (card_id, card, inbox_metadata) = prepare_chat_approval_card(
+        backend, org_id, session, turn_id, action, summary, repository, false,
+    )
+    .await?;
     backend
         .create_decision_card_with_metadata(&card, &inbox_metadata)
         .await
@@ -2829,4 +3200,200 @@ fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     input[..end].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::InMemoryOwnerBackend;
+    use crate::owner::backend::NewChatSessionInput;
+    use dispatch_core::{
+        Agent, AgentId, ChatAutonomyMode, ChatScopeKind, Organization, RuntimeKind, ServerConfig,
+        Team, TeamId,
+    };
+
+    #[tokio::test]
+    async fn drain_loop_claimed_none_finalizes_leftover_orphaned_pending_interrupts() {
+        let backend = Arc::new(InMemoryOwnerBackend::new());
+        let org_id = OrgId::new("org_orphan_int").unwrap();
+        backend
+            .seed_organization(
+                Organization::new(org_id.clone(), "Orphan Test Org", "orphan-test-org").unwrap(),
+            )
+            .await
+            .unwrap();
+        let team_id = TeamId::new("team_orphan").unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Eng", "ENG").unwrap())
+            .await
+            .unwrap();
+        let agent_id = AgentId::new("agent_orphan").unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_id.clone(),
+                    org_id.clone(),
+                    team_id,
+                    "Builder",
+                    "Engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let session_id = ChatSessionId::new("chat_orphan_int").unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: session_id.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_id.clone(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: "Orphan interrupt test".into(),
+                pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: Some(ChatAutonomyMode::PlanReadOnly),
+            })
+            .await
+            .unwrap();
+
+        // Seed an orphaned DB-`running` turn so `claim_next_queued_chat_turn` returns `claimed: None`.
+        let orphan_turn_id = ChatTurnId::new("turn_orphan_running").unwrap();
+        backend
+            .enqueue_chat_turn(&EnqueueChatTurnInput {
+                turn_id: orphan_turn_id.clone(),
+                owner_message_id: ChatMessageId::new("cmsg_orphan_1").unwrap(),
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                mode: ChatTurnMode::Send,
+                initial_status: ChatTurnStatus::Running,
+                content: "Orphaned running turn".into(),
+            })
+            .await
+            .unwrap();
+
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend.clone(), Arc::clone(&cfg));
+        let auth = AuthService::in_memory(cfg);
+        let ai_service = WorkspaceAiService::unconfigured();
+
+        let engine = ChatRuntimeEngine::new(
+            HarnessProviderRegistry::default_unconfigured(),
+            Arc::new(NoopChatWorktreeManager),
+        );
+
+        // Simulate the exact race where `interrupt_turn` arrived while `claiming_sessions` held
+        // `(org_id, session_id)`, recording a pending interrupt for the orphaned running turn, and
+        // then `run_session_drain_loop` runs and receives `claimed: None`.
+        let key = (org_id.clone(), session_id.clone());
+        {
+            let mut st = engine
+                .active_turns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.claiming_sessions.insert(key.clone());
+        }
+
+        let interrupt_resp = engine
+            .interrupt_turn(
+                &owner,
+                &ai_service,
+                Some(org_id.as_str()),
+                &session_id,
+                &orphan_turn_id,
+                InterruptChatTurnRequest {
+                    reason: Some("owner cleared orphan during claim".into()),
+                },
+            )
+            .await
+            .expect("interrupt during claiming handoff must succeed");
+        assert!(interrupt_resp.interrupt_requested);
+        // Turn is still `running` in DB immediately after `DrainingHandoff`, and pending_interrupts holds it.
+        assert_eq!(
+            backend
+                .get_chat_turn(&org_id, &session_id, &orphan_turn_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            ChatTurnStatus::Running
+        );
+
+        // Now run `run_session_drain_loop`: `claim_next_queued_chat_turn` sees the running turn and
+        // returns `claimed: None`; the drain loop MUST drain `pending_interrupts` and finalize the
+        // orphaned running turn as `Interrupted` with a durable `turn_interrupted` event.
+        {
+            let mut slots = engine
+                .session_slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slots.insert(key, SessionSlotKind::Draining);
+        }
+        engine
+            .clone()
+            .run_session_drain_loop(
+                owner,
+                auth,
+                ai_service,
+                org_id.clone(),
+                "Orphan Test Org".into(),
+                session_id.clone(),
+            )
+            .await;
+
+        let finalized = backend
+            .get_chat_turn(&org_id, &session_id, &orphan_turn_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            finalized.status,
+            ChatTurnStatus::Interrupted,
+            "claimed: None branch must finalize orphaned pending_interrupt turn as Interrupted"
+        );
+        assert_eq!(
+            finalized.error_summary.as_deref(),
+            Some("owner cleared orphan during claim")
+        );
+
+        let events = backend
+            .list_chat_events_since(&org_id, &session_id, 0)
+            .await
+            .unwrap();
+        assert!(
+            events.iter().any(|e| {
+                e.turn_id.as_ref() == Some(&orphan_turn_id) && e.event_type == "turn_interrupted"
+            }),
+            "finalized orphan interrupt must append a durable turn_interrupted event"
+        );
+    }
+
+    #[test]
+    fn cancel_decision_card_result_distinguishes_already_resolved_from_transient_conflict() {
+        assert_eq!(
+            map_cancel_decision_card_result(Ok(())),
+            CancelApprovalOutcome::Cancelled
+        );
+        assert_eq!(
+            map_cancel_decision_card_result(Err(OwnerError::Conflict(
+                DECISION_CARD_ALREADY_RESOLVED_ERR
+            ))),
+            CancelApprovalOutcome::AlreadyResolved
+        );
+        assert_eq!(
+            map_cancel_decision_card_result(Err(OwnerError::Conflict(
+                "transient database conflict, please retry"
+            ))),
+            CancelApprovalOutcome::Failed
+        );
+        assert_eq!(
+            map_cancel_decision_card_result(Err(OwnerError::Internal)),
+            CancelApprovalOutcome::Failed
+        );
+    }
 }
