@@ -26,6 +26,18 @@ pub struct OrgScopeQuery {
     pub org_id: Option<String>,
 }
 
+/// Query parameters for `POST /api/v1/providers/{runtime_kind}/auth/cancel`.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct CancelProviderAuthQuery {
+    /// Optional organization identifier. Defaults to the primary organization when omitted.
+    #[param(value_type = Option<String>)]
+    pub org_id: Option<String>,
+    /// Optional auth session ID guard; when supplied and mismatched, cancellation is a safe no-op.
+    #[param(value_type = Option<String>)]
+    pub session_id: Option<String>,
+}
+
 /// Query filters for `GET /api/v1/tickets`.
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]

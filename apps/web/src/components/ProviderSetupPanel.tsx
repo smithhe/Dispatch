@@ -104,6 +104,7 @@ function ProviderCard({
 
   const [modeDraft, setModeDraft] = useState(provider.mode);
   const [binaryDraft, setBinaryDraft] = useState(provider.binary_path ?? "");
+  const [binaryTouched, setBinaryTouched] = useState(false);
   const [wsUrlDraft, setWsUrlDraft] = useState(provider.ws_url ?? "");
   const [apiBaseDraft, setApiBaseDraft] = useState(
     provider.api_base_url ?? "https://api.cursor.com",
@@ -124,6 +125,7 @@ function ProviderCard({
   useEffect(() => {
     setModeDraft(provider.mode);
     setBinaryDraft(provider.binary_path ?? "");
+    setBinaryTouched(false);
     setWsUrlDraft(provider.ws_url ?? "");
     setApiBaseDraft(provider.api_base_url ?? "https://api.cursor.com");
     setAppDataDirDraft(provider.app_data_dir ?? "");
@@ -149,6 +151,10 @@ function ProviderCard({
       const supportsSecretMode =
         (provider.runtime_kind === "codex" && modeDraft === "external_ws") ||
         (provider.runtime_kind === "cursor_cloud" && modeDraft === "cloud_api");
+      const usesLocalBinary =
+        (provider.runtime_kind === "codex" && modeDraft === "managed_local") ||
+        provider.runtime_kind === "antigravity" ||
+        (provider.runtime_kind === "cursor_cloud" && modeDraft === "local_acp");
 
       const isAntigravity = provider.runtime_kind === "antigravity";
       const sendAppDataDir =
@@ -156,8 +162,12 @@ function ProviderCard({
 
       return api.updateProvider(provider.runtime_kind, {
         mode: modeDraft,
-        binary_path: trimmedBinary || undefined,
-        clear_binary_path: !trimmedBinary,
+        binary_path:
+          usesLocalBinary && binaryTouched
+            ? trimmedBinary || undefined
+            : undefined,
+        clear_binary_path:
+          usesLocalBinary && binaryTouched && !trimmedBinary,
         ws_url:
           provider.runtime_kind === "codex" && modeDraft === "external_ws"
             ? trimmedWs || undefined
@@ -187,6 +197,7 @@ function ProviderCard({
     },
     onSuccess: () => {
       setSecretDraft("");
+      setBinaryTouched(false);
       setAppDataDirTouched(false);
       setFeedback({
         kind: "success",
@@ -443,6 +454,7 @@ function ProviderCard({
                     onChange={(e) => {
                       setModeDraft(e.target.value);
                       setSecretDraft("");
+                      setBinaryTouched(false);
                     }}
                   >
                     <option value="managed_local">
@@ -459,7 +471,10 @@ function ProviderCard({
                       id="provider-codex-bin"
                       className="field-input inbox-field-control mono-ref"
                       value={binaryDraft}
-                      onChange={(e) => setBinaryDraft(e.target.value)}
+                      onChange={(e) => {
+                        setBinaryDraft(e.target.value);
+                        setBinaryTouched(true);
+                      }}
                       placeholder="codex"
                     />
                   </div>
@@ -509,7 +524,10 @@ function ProviderCard({
                     id="provider-agy-bin"
                     className="field-input inbox-field-control mono-ref"
                     value={binaryDraft}
-                    onChange={(e) => setBinaryDraft(e.target.value)}
+                    onChange={(e) => {
+                      setBinaryDraft(e.target.value);
+                      setBinaryTouched(true);
+                    }}
                     placeholder="agy"
                   />
                 </div>
@@ -558,6 +576,7 @@ function ProviderCard({
                     onChange={(e) => {
                       setModeDraft(e.target.value);
                       setSecretDraft("");
+                      setBinaryTouched(false);
                     }}
                   >
                     <option value="local_acp">
@@ -578,7 +597,10 @@ function ProviderCard({
                       id="provider-cursor-bin"
                       className="field-input inbox-field-control mono-ref"
                       value={binaryDraft}
-                      onChange={(e) => setBinaryDraft(e.target.value)}
+                      onChange={(e) => {
+                        setBinaryDraft(e.target.value);
+                        setBinaryTouched(true);
+                      }}
                       placeholder="cursor-agent"
                     />
                   </div>
@@ -660,6 +682,8 @@ function BrowserAuthModal({
   const [copiedCode, setCopiedCode] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
 
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
   const onCompletedRef = useRef(onCompleted);
   onCompletedRef.current = onCompleted;
   const onSessionUpdateRef = useRef(onSessionUpdate);
@@ -702,25 +726,30 @@ function BrowserAuthModal({
   });
 
   const cancelMutation = useMutation({
-    mutationFn: () => api.cancelProviderAuth(provider.runtime_kind),
+    mutationFn: () =>
+      api.cancelProviderAuth(provider.runtime_kind, {
+        sessionId: sessionRef.current?.session_id,
+      }),
     onSettled: () => {
       onCancelOrCloseRef.current();
     },
   });
 
   const active = isStarting || isAuthSessionActive(session);
+  const cancelPending = cancelMutation.isPending;
+  const triggerCancel = cancelMutation.mutate;
 
   const handleCloseAction = useCallback(() => {
-    if (cancelMutation.isPending) return;
+    if (cancelPending) return;
     if (isStarting) {
       // Parent tracks cancellation-during-start and cancels once start settles.
       onCancelOrCloseRef.current();
     } else if (isAuthSessionActive(session)) {
-      cancelMutation.mutate();
+      triggerCancel();
     } else {
       onCancelOrCloseRef.current();
     }
-  }, [cancelMutation, isStarting, session]);
+  }, [cancelPending, triggerCancel, isStarting, session]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -754,15 +783,26 @@ function BrowserAuthModal({
           )
           .then((res) => {
             if (disposed || controller.signal.aborted) return;
-            if (res.session) {
-              onSessionUpdateRef.current(res.session);
-              if (res.session.status === "completed") {
-                onCompletedRef.current();
-                return;
+            if (!res.session) {
+              const prev = sessionRef.current;
+              if (prev) {
+                onSessionUpdateRef.current({
+                  ...prev,
+                  status: "failed",
+                  error:
+                    "Sign-in session expired or the server restarted. Please retry sign-in.",
+                  updated_at: new Date().toISOString(),
+                });
               }
-              if (!isAuthSessionActive(res.session)) {
-                return;
-              }
+              return;
+            }
+            onSessionUpdateRef.current(res.session);
+            if (res.session.status === "completed") {
+              onCompletedRef.current();
+              return;
+            }
+            if (!isAuthSessionActive(res.session)) {
+              return;
             }
             scheduleNext();
           })
@@ -1031,6 +1071,16 @@ export function ProviderSetupPanel() {
 
   const startRequestSeqRef = useRef(0);
   const cancelledBeforeStartRef = useRef(false);
+  const authStartPendingRef = useRef(false);
+  authStartPendingRef.current = authStartPending;
+
+  useEffect(() => {
+    return () => {
+      if (authStartPendingRef.current) {
+        cancelledBeforeStartRef.current = true;
+      }
+    };
+  }, []);
 
   const providersQuery = useQuery({
     queryKey: ["providers"],
@@ -1073,7 +1123,9 @@ export function ProviderSetupPanel() {
           ) {
             if (isAuthSessionActive(snap)) {
               void api
-                .cancelProviderAuth(provider.runtime_kind)
+                .cancelProviderAuth(provider.runtime_kind, {
+                  sessionId: snap.session_id,
+                })
                 .catch(() => {});
             }
             return;

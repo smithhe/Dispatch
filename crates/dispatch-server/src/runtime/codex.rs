@@ -66,6 +66,10 @@ pub struct CodexAdapterConfig {
     /// Trusted `dispatch-mcp` binary name or path injected into `thread/start`
     /// `config.mcp_servers.dispatch.command` when `mcp_bridge` is supplied.
     pub mcp_bin: String,
+    /// When `true`, reject loopback and RFC1918/ULA private IP targets at WebSocket dial time
+    /// (enforced for operator-configured `external_ws` providers unless local external WS is
+    /// explicitly enabled by server policy).
+    pub enforce_public_ws_ip: bool,
 }
 
 impl CodexAdapterConfig {
@@ -80,6 +84,7 @@ impl CodexAdapterConfig {
             cancel_poll_interval: Duration::from_millis(100),
             max_frame_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             mcp_bin: "dispatch-mcp".to_string(),
+            enforce_public_ws_ip: false,
         }
     }
 
@@ -92,6 +97,12 @@ impl CodexAdapterConfig {
     /// Overrides the `dispatch-mcp` binary name or path configured for stdio MCP bridging.
     pub fn with_mcp_bin(mut self, bin: impl Into<String>) -> Self {
         self.mcp_bin = bin.into();
+        self
+    }
+
+    /// Configures whether loopback/private IPs are blocked when dialing `ws_url`.
+    pub fn with_enforce_public_ws_ip(mut self, enforce: bool) -> Self {
+        self.enforce_public_ws_ip = enforce;
         self
     }
 

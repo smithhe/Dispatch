@@ -37,17 +37,17 @@ use super::providers::{
 };
 use super::types::{
     AgentChatSessionDetailResponse, AgentChatSessionSummary, AgentsTeamsResponse,
-    ChatEventsListResponse, ChatEventsQuery, ChatProvidersResponse, ChatSessionListQuery,
-    ChatSessionListResponse, ChatTurnDiffResponse, ChatTurnListResponse, CreateAgentRequest,
-    CreateChatSessionRequest, CreateChatTurnRequest, CreateChatTurnResponse, CreateProductRequest,
-    CreateProjectRequest, CreateRosterRequest, CreateRosterRequestResponse, CreateRoutineRequest,
-    CreateSavedViewRequest, CreateTicketRequest, DashboardResponse, DeleteSavedViewResponse,
-    InboxListQuery, InboxListResponse, InterruptChatTurnRequest, InterruptChatTurnResponse,
-    MarkChatSessionReadRequest, MarkChatSessionReadResponse, OrgScopeQuery, OwnerAgentDetail,
-    OwnerProductDetail, OwnerProjectDetail, OwnerRoutineItem, OwnerSettingsResponse,
-    OwnerTicketDetailResponse, OwnerTicketSummary, PostChatMessageRequest, PostChatMessageResponse,
-    ProductListResponse, ProjectListQuery, ProjectListResponse, ResolveInboxCardRequest,
-    ResolveInboxCardResponse, ResumeProjectResponse, ResumeTicketResponse,
+    CancelProviderAuthQuery, ChatEventsListResponse, ChatEventsQuery, ChatProvidersResponse,
+    ChatSessionListQuery, ChatSessionListResponse, ChatTurnDiffResponse, ChatTurnListResponse,
+    CreateAgentRequest, CreateChatSessionRequest, CreateChatTurnRequest, CreateChatTurnResponse,
+    CreateProductRequest, CreateProjectRequest, CreateRosterRequest, CreateRosterRequestResponse,
+    CreateRoutineRequest, CreateSavedViewRequest, CreateTicketRequest, DashboardResponse,
+    DeleteSavedViewResponse, InboxListQuery, InboxListResponse, InterruptChatTurnRequest,
+    InterruptChatTurnResponse, MarkChatSessionReadRequest, MarkChatSessionReadResponse,
+    OrgScopeQuery, OwnerAgentDetail, OwnerProductDetail, OwnerProjectDetail, OwnerRoutineItem,
+    OwnerSettingsResponse, OwnerTicketDetailResponse, OwnerTicketSummary, PostChatMessageRequest,
+    PostChatMessageResponse, ProductListResponse, ProjectListQuery, ProjectListResponse,
+    ResolveInboxCardRequest, ResolveInboxCardResponse, ResumeProjectResponse, ResumeTicketResponse,
     RollbackChatCheckpointResponse, RotateAgentTokenRequest, RotateAgentTokenResponse,
     RoutineListResponse, SavedViewItem, SavedViewListResponse, SteerChatTurnRequest,
     SteerChatTurnResponse, StopProjectRequest, StopProjectResponse, StopTicketRequest,
@@ -2660,7 +2660,7 @@ pub async fn submit_provider_auth_code(
     ),
     params(
         ("runtime_kind" = RuntimeKind, Path, description = "Runtime provider kind"),
-        OrgScopeQuery
+        CancelProviderAuthQuery
     ),
     responses(
         (status = 200, description = "Cancelled sign-in session snapshot", body = ProviderAuthSessionSnapshot),
@@ -2674,13 +2674,18 @@ pub async fn cancel_provider_auth(
     State(state): State<AppState>,
     _owner: OwnerPrincipal,
     path: Result<Path<String>, PathRejection>,
-    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    query: Result<Query<CancelProviderAuthQuery>, QueryRejection>,
 ) -> Result<Response, OwnerError> {
     let runtime_kind = parse_runtime_kind(path)?;
     let query = parse_query(query)?;
     let response = state
         .providers
-        .cancel_auth(&state.owner, query.org_id.as_deref(), runtime_kind)
+        .cancel_auth(
+            &state.owner,
+            query.org_id.as_deref(),
+            runtime_kind,
+            query.session_id.as_deref(),
+        )
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }

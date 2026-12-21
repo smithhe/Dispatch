@@ -5236,7 +5236,9 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       within(codexModal).queryByLabelText("Paste Authorization Code"),
     ).not.toBeInTheDocument();
     await user.click(within(codexModal).getByRole("button", { name: "Cancel" }));
-    expect(client.cancelProviderAuth).toHaveBeenCalledWith("codex");
+    expect(client.cancelProviderAuth).toHaveBeenCalledWith("codex", {
+      sessionId: "pauth_codex_strict",
+    });
     await waitFor(() => {
       expect(
         screen.queryByRole("dialog", { name: "Sign in to Codex" }),
@@ -5279,7 +5281,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     ).toHaveAttribute("type", "password");
     await user.click(within(agyModal).getByRole("button", { name: "Cancel" }));
 
-    // 5. Antigravity Save Settings without editing default app_data_dir does not echo app_data_dir override.
+    // 5. Antigravity Save Settings without editing default binary_path or app_data_dir omits both.
     await user.click(
       within(agyCard).getByRole("button", { name: /Advanced/i }),
     );
@@ -5289,11 +5291,43 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(client.updateProvider).toHaveBeenLastCalledWith(
       "antigravity",
       expect.objectContaining({
+        binary_path: undefined,
+        clear_binary_path: false,
         app_data_dir: undefined,
       }),
     );
 
-    // 6. Settings tab clicks sync the URL `?tab=` query param.
+    // 6. Polling returning `{ session: null }` (e.g. server restart) transitions modal to terminal error.
+    vi.mocked(client.startProviderAuth).mockResolvedValueOnce({
+      session_id: "pauth_codex_expire",
+      runtime_kind: "codex",
+      status: "awaiting_browser",
+      auth_url: "https://auth.openai.com/codex/device",
+      needs_code_input: false,
+      started_at: "2026-12-13T18:00:00Z",
+      updated_at: "2026-12-13T18:00:01Z",
+      expires_at: "2026-12-13T18:05:00Z",
+    });
+    vi.mocked(client.getProviderAuthStatus).mockResolvedValueOnce({
+      runtime_kind: "codex",
+      session: undefined,
+    });
+    await user.click(
+      within(codexCard).getByRole("button", { name: /Sign In with Browser/i }),
+    );
+    const expireModal = await screen.findByRole("dialog", {
+      name: "Sign in to Codex",
+    });
+    expect(
+      await within(expireModal).findByText(
+        /Sign-in session expired or the server restarted/i,
+        {},
+        { timeout: 4000 },
+      ),
+    ).toBeInTheDocument();
+    await user.click(within(expireModal).getByRole("button", { name: "Done" }));
+
+    // 7. Settings tab clicks sync `?tab=` and navigating back to `/settings` resets to General.
     await user.click(screen.getByRole("tab", { name: /General/i }));
     await waitFor(() => {
       expect(history.location.search).toContain("tab=general");

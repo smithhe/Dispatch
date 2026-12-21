@@ -276,9 +276,7 @@ export function SettingsView({ initialTab }: { initialTab?: SettingsTab }) {
   const [roleError, setRoleError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (initialTab) {
-      setActiveTab(initialTab);
-    }
+    setActiveTab(initialTab ?? "general");
   }, [initialTab]);
 
   function selectTab(tab: SettingsTab) {

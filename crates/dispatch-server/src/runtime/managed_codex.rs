@@ -160,7 +160,7 @@ fn generate_capability_token_and_sha256() -> Result<(RuntimeSecret, String), Cha
 struct StdManagedCodexInner {
     pgid: u32,
     shutdown_grace: Duration,
-    child: StdMutex<Child>,
+    child: StdMutex<Option<Child>>,
     torn_down: AtomicBool,
 }
 
@@ -169,31 +169,97 @@ impl StdManagedCodexInner {
         if self.torn_down.load(Ordering::SeqCst) {
             return false;
         }
-        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
-        matches!(child.try_wait(), Ok(None))
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref mut child) = *guard else {
+            self.torn_down.store(true, Ordering::SeqCst);
+            return false;
+        };
+        match child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) | Err(_) => {
+                *guard = None;
+                self.torn_down.store(true, Ordering::SeqCst);
+                false
+            }
+        }
     }
 
     fn teardown_blocking(&self) {
         if self.torn_down.swap(true, Ordering::SeqCst) {
             return;
         }
-        let _ = signal_process_group(self.pgid, "TERM");
+        // Hold the child lock across `try_wait()` and `SIGTERM` so the child cannot be reaped
+        // concurrently before we signal its PGID.
+        {
+            let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ref mut child) = *guard else {
+                return;
+            };
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                *guard = None;
+                return;
+            }
+            let _ = signal_process_group(self.pgid, "TERM");
+        }
+
         let deadline = Instant::now() + self.shutdown_grace;
         while Instant::now() < deadline {
-            let exited = {
-                let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
-                matches!(child.try_wait(), Ok(Some(_)))
+            let done = {
+                let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref mut child) = *guard
+                    && matches!(child.try_wait(), Ok(Some(_)))
+                {
+                    *guard = None;
+                }
+                guard.is_none() && signal_process_group(self.pgid, "0") == Some(false)
             };
-            if exited && signal_process_group(self.pgid, "0") == Some(false) {
+            if done {
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let _ = signal_process_group(self.pgid, "KILL");
-        {
-            let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut child) = *guard {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                *guard = None;
+                return;
+            }
+            let _ = signal_process_group(self.pgid, "KILL");
             let _ = child.kill();
             let _ = child.wait();
+            *guard = None;
+        }
+    }
+}
+
+/// RAII guard ensuring a newly spawned managed `codex app-server` is torn down cleanly if the
+/// async readiness wait is cancelled or dropped mid-startup.
+struct StartupTeardownGuard(Option<Arc<StdManagedCodexInner>>);
+
+impl StartupTeardownGuard {
+    fn inner(&self) -> &Arc<StdManagedCodexInner> {
+        self.0.as_ref().expect("startup teardown guard still armed")
+    }
+
+    fn disarm(&mut self) -> Arc<StdManagedCodexInner> {
+        self.0.take().expect("startup teardown guard still armed")
+    }
+}
+
+impl Drop for StartupTeardownGuard {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0.take()
+            && !inner.torn_down.load(Ordering::SeqCst)
+        {
+            let fallback = Arc::clone(&inner);
+            if std::thread::Builder::new()
+                .name("dispatch-codex-startup-cancel".to_string())
+                .spawn(move || inner.teardown_blocking())
+                .is_err()
+            {
+                fallback.teardown_blocking();
+            }
         }
     }
 }
@@ -417,7 +483,7 @@ impl ManagedCodexTransport for StdManagedCodexTransport {
                     Ok(Arc::new(StdManagedCodexInner {
                         pgid,
                         shutdown_grace,
-                        child: StdMutex::new(child),
+                        child: StdMutex::new(Some(child)),
                         torn_down: AtomicBool::new(false),
                     }))
                 },
@@ -428,12 +494,16 @@ impl ManagedCodexTransport for StdManagedCodexTransport {
                 retryable: true,
             })??;
 
+            // Arm RAII teardown guard immediately so dropping/cancelling `spawn()` mid-readiness
+            // never leaks an orphaned `codex app-server` process group.
+            let mut startup_guard = StartupTeardownGuard(Some(inner));
+
             // Wait until the loopback WebSocket listener accepts our capability token handshake
             // AND the child remains alive (preventing false readiness against stale/foreign listeners).
             let deadline = tokio::time::Instant::now() + config.startup_timeout;
             loop {
-                if !inner.is_alive() {
-                    let tear = Arc::clone(&inner);
+                if !startup_guard.inner().is_alive() {
+                    let tear = startup_guard.disarm();
                     let _ = tokio::task::spawn_blocking(move || tear.teardown_blocking()).await;
                     let diag = read_redacted_stderr(&stderr_buf, &[auth_token.expose()]);
                     let reason = match diag {
@@ -453,16 +523,17 @@ impl ManagedCodexTransport for StdManagedCodexTransport {
                 if !rem.is_zero()
                     && probe_managed_ws_ready(&ws_url, &auth_token, rem.min(Duration::from_secs(2)))
                         .await
-                    && inner.is_alive()
+                    && startup_guard.inner().is_alive()
                 {
+                    let live_inner = startup_guard.disarm();
                     return Ok(Box::new(StdManagedCodexProcess {
                         ws_url,
                         auth_token,
-                        inner,
+                        inner: live_inner,
                     }));
                 }
                 if tokio::time::Instant::now() >= deadline {
-                    let tear = Arc::clone(&inner);
+                    let tear = startup_guard.disarm();
                     let _ = tokio::task::spawn_blocking(move || tear.teardown_blocking()).await;
                     let diag = read_redacted_stderr(&stderr_buf, &[auth_token.expose()]);
                     let reason = match diag {
@@ -534,7 +605,7 @@ async fn probe_managed_ws_ready(
     let ws_cfg = WebSocketConfig::default();
     match tokio::time::timeout(budget, connect_async_with_config(req, Some(ws_cfg), false)).await {
         Ok(Ok((mut ws, _))) => {
-            let _ = ws.close(None).await;
+            let _ = tokio::time::timeout(Duration::from_millis(250), ws.close(None)).await;
             true
         }
         _ => false,

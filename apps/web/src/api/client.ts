@@ -425,7 +425,7 @@ export interface DispatchApiClient {
   >;
   cancelProviderAuth(
     runtimeKind: components["schemas"]["RuntimeKind"],
-    options?: MutationRequestOptions & { orgId?: string },
+    options?: MutationRequestOptions & { orgId?: string; sessionId?: string },
   ): Promise<
     JsonResponse<"/api/v1/providers/{runtime_kind}/auth/cancel", "post">
   >;
@@ -1204,7 +1204,10 @@ export function createApiClient(
     },
     async cancelProviderAuth(runtimeKind, opts) {
       assertValidRuntimeKind(runtimeKind);
-      const qs = buildQueryString({ org_id: opts?.orgId });
+      const qs = buildQueryString({
+        org_id: opts?.orgId,
+        session_id: opts?.sessionId,
+      });
       return requestJson(
         `/api/v1/providers/${encodeURIComponent(runtimeKind)}/auth/cancel${qs}`,
         {

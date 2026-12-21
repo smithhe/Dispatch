@@ -27,7 +27,6 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
-use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -4969,7 +4968,22 @@ impl HarnessProvider for CodexChatProvider {
             secret_refs.push(bridge.worker_token.expose());
         }
 
-        let mut ws_req = cfg.ws_url.as_str().into_client_request().map_err(|err| {
+        let parsed_ws =
+            super::validate_ws_endpoint_url("codex.ws_url", &cfg.ws_url).map_err(|err| {
+                ChatProviderError::Unavailable {
+                    reason: redact_secrets(&err.to_string(), &secret_refs),
+                    retryable: false,
+                }
+            })?;
+        let validated_addrs =
+            super::resolve_and_validate_ws_addrs(&parsed_ws, !cfg.enforce_public_ws_ip, &[])
+                .await
+                .map_err(|reason| ChatProviderError::Unavailable {
+                    reason: redact_secrets(&reason, &secret_refs),
+                    retryable: false,
+                })?;
+
+        let mut ws_req = parsed_ws.as_str().into_client_request().map_err(|err| {
             ChatProviderError::Unavailable {
                 reason: redact_secrets(&err.to_string(), &secret_refs),
                 retryable: false,
@@ -4990,19 +5004,13 @@ impl HarnessProvider for CodexChatProvider {
         ws_cfg.max_message_size = Some(cfg.max_frame_bytes);
         ws_cfg.max_frame_size = Some(cfg.max_frame_bytes);
 
-        let (mut ws, _) = timeout(
-            cfg.connect_timeout,
-            connect_async_with_config(ws_req, Some(ws_cfg), false),
-        )
-        .await
-        .map_err(|_| ChatProviderError::Unavailable {
-            reason: "timed out connecting to codex app-server".to_string(),
-            retryable: true,
-        })?
-        .map_err(|err| ChatProviderError::Unavailable {
-            reason: redact_secrets(&err.to_string(), &secret_refs),
-            retryable: true,
-        })?;
+        let mut ws =
+            super::connect_pinned_ws(ws_req, &validated_addrs, ws_cfg, cfg.connect_timeout)
+                .await
+                .map_err(|reason| ChatProviderError::Unavailable {
+                    reason: redact_secrets(&reason, &secret_refs),
+                    retryable: true,
+                })?;
 
         // 1. JSON-RPC initialize + initialized handshake.
         let init_msg = json!({

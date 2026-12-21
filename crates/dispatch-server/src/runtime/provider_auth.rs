@@ -326,8 +326,8 @@ impl StdAuthKillerInner {
         if self.terminated.swap(true, Ordering::SeqCst) {
             return;
         }
-        // Check under the child lock whether the wait thread already reaped the process; never
-        // signal an already-reaped PGID that the OS may have recycled.
+        // Hold the child lock across `try_wait()` and `SIGTERM` so the wait thread cannot reap the
+        // child between checking liveness and signaling its PGID.
         {
             let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
             let Some(ref mut ch) = *guard else {
@@ -337,38 +337,36 @@ impl StdAuthKillerInner {
                 *guard = None;
                 return;
             }
+            let _ = signal_process_group(self.pgid, "TERM");
         }
 
-        let _ = signal_process_group(self.pgid, "TERM");
         let deadline = Instant::now() + AUTH_KILL_GRACE;
         while Instant::now() < deadline {
-            let reaped = {
+            let done = {
                 let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(ref mut ch) = *guard
                     && matches!(ch.try_wait(), Ok(Some(_)))
                 {
                     *guard = None;
                 }
-                guard.is_none()
+                guard.is_none() && signal_process_group(self.pgid, "0") == Some(false)
             };
-            if reaped && signal_process_group(self.pgid, "0") == Some(false) {
+            if done {
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
 
-        let still_present = {
-            let guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-            guard.is_some()
-        };
-        if still_present || signal_process_group(self.pgid, "0") == Some(true) {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut child) = *guard {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                *guard = None;
+                return;
+            }
             let _ = signal_process_group(self.pgid, "KILL");
-        }
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(mut child) = guard.take()
-        {
             let _ = child.kill();
             let _ = child.wait();
+            *guard = None;
         }
     }
 }
@@ -1344,16 +1342,26 @@ impl ProviderAuthManager {
 
     /// Cancels any active login session for `(org_id, runtime_kind)` and terminates its process
     /// group cleanly.
+    ///
+    /// When `expected_session_id` is `Some(id)` and the currently tracked session has a different
+    /// `session_id`, this call is a safe no-op that returns the current snapshot without killing
+    /// the newer session.
     pub async fn cancel(
         &self,
         org_id: &OrgId,
         runtime_kind: RuntimeKind,
+        expected_session_id: Option<&str>,
     ) -> Result<ProviderAuthSessionSnapshot, ProviderAuthError> {
         let (killer, snapshot) = {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = map.get_mut(&(org_id.clone(), runtime_kind)) else {
                 return Err(ProviderAuthError::NoActiveSession);
             };
+            if let Some(expected) = expected_session_id.map(str::trim).filter(|s| !s.is_empty())
+                && entry.snapshot.session_id != expected
+            {
+                return Ok(entry.snapshot.clone());
+            }
             let killer = entry.killer.take();
             entry.process_stdin = None;
             if entry.snapshot.status.is_active() {

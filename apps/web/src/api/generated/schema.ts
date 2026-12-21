@@ -6019,6 +6019,8 @@ export interface operations {
             query?: {
                 /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
                 org_id?: string;
+                /** @description Optional auth session ID guard; when supplied and mismatched, cancellation is a safe no-op. */
+                session_id?: string;
             };
             header?: never;
             path: {

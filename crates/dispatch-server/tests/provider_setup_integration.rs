@@ -905,7 +905,7 @@ async fn provider_auth_manager_enforces_hard_cap_code_stdin_cancel_and_ttl_timeo
         Err(ProviderAuthError::CodeInputNotSupported)
     ));
     let cancelled = mgr
-        .cancel(&org_id, RuntimeKind::Codex)
+        .cancel(&org_id, RuntimeKind::Codex, None)
         .await
         .expect("cancel codex");
     assert_eq!(cancelled.status, ProviderAuthSessionState::Cancelled);
@@ -2147,4 +2147,426 @@ async fn persistent_isolated_home_dir_succeeds_across_multiple_acp_connects_with
         "isolated_home_dir must maintain 0700 permissions"
     );
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn round2_delta_and_council_regressions_cover_symlinks_ssrf_binary_policy_cancel_guard_and_env_probes()
+ {
+    let cli_transport = Arc::new(MockCliTransport::new());
+    cli_transport.set_status_output(
+        "codex",
+        CliCommandOutput {
+            exit_code: Some(0),
+            stdout: "Logged in as dev@example.test".to_string(),
+            stderr: String::new(),
+        },
+    );
+    let codex_transport = Arc::new(MockManagedCodexTransport {
+        spawn_count: AtomicUsize::new(0),
+        terminated_count: Arc::new(AtomicUsize::new(0)),
+        current_alive: Mutex::new(None),
+    });
+
+    // Strict default policy (allow_local_urls = false).
+    let (app, state, cookie, csrf) = build_test_app_with_owner_cookie(
+        Arc::clone(&cli_transport),
+        Arc::clone(&codex_transport) as Arc<dyn ManagedCodexTransport>,
+        false,
+    )
+    .await;
+
+    // 1. Strict `api_base_url` rejects ?query, :0, and backslashes with 400 Bad Request.
+    for bad_api in [
+        "https://api.cursor.com?foo=bar",
+        "https://api.cursor.com:0",
+        "https://api.cursor.com\\evil",
+    ] {
+        let (st, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/api/v1/providers/cursor_cloud?org_id=org_alpha",
+            &cookie,
+            Some(&csrf),
+            Some(json!({ "mode": MODE_CLOUD_API, "api_base_url": bad_api })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "strict api_base_url must reject {bad_api}"
+        );
+    }
+
+    // 2. Unresolvable (NXDOMAIN) external_ws URL fails closed on PUT with 400 Bad Request.
+    let (nx_st, _) = send_json_request(
+        &app,
+        Method::PUT,
+        "/api/v1/providers/codex?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        Some(json!({
+            "mode": MODE_EXTERNAL_WS,
+            "ws_url": "wss://nonexistent-dispatch-test-host.invalid/ws",
+        })),
+    )
+    .await;
+    assert_eq!(
+        nx_st,
+        StatusCode::BAD_REQUEST,
+        "NXDOMAIN external_ws URL must fail closed on PUT"
+    );
+
+    // 3. Binary path policy: `/tmp/codex` (outside server PATH) is rejected with 400, whereas a
+    //    PATH-resident directory path (e.g. `<first_path_dir>/codex`) is accepted if not a bad symlink.
+    let (tmp_codex_st, _) = send_json_request(
+        &app,
+        Method::PUT,
+        "/api/v1/providers/codex?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        Some(json!({ "binary_path": "/tmp/codex" })),
+    )
+    .await;
+    assert_eq!(
+        tmp_codex_st,
+        StatusCode::BAD_REQUEST,
+        "/tmp/codex outside PATH must be rejected"
+    );
+    if let Some(first_path_dir) = std::env::var_os("PATH")
+        .and_then(|p| std::env::split_paths(&p).find(|d| d.is_absolute() && d.is_dir()))
+    {
+        let candidate = first_path_dir.join("codex");
+        // Only assert 200 when candidate doesn't exist as a symlink to a non-allowlisted binary.
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            let (ok_path_st, _) = send_json_request(
+                &app,
+                Method::PUT,
+                "/api/v1/providers/codex?org_id=org_alpha",
+                &cookie,
+                Some(&csrf),
+                Some(json!({ "binary_path": candidate.display().to_string() })),
+            )
+            .await;
+            assert_eq!(
+                ok_path_st,
+                StatusCode::OK,
+                "PATH-resident codex path should be accepted"
+            );
+            // Reset back to bare default `codex`.
+            let _ = send_json_request(
+                &app,
+                Method::PUT,
+                "/api/v1/providers/codex?org_id=org_alpha",
+                &cookie,
+                Some(&csrf),
+                Some(json!({ "clear_binary_path": true })),
+            )
+            .await;
+        }
+    }
+
+    // 4. Dangling symlink inside org's isolated dir is rejected on PUT with 400 Bad Request.
+    #[cfg(unix)]
+    {
+        let agy_base = state
+            .providers
+            .data_dir()
+            .join("providers")
+            .join("org_alpha")
+            .join("antigravity");
+        std::fs::create_dir_all(&agy_base).unwrap();
+        let dangling = agy_base.join("dangling_profile");
+        let _ = std::os::unix::fs::symlink("/nonexistent_dispatch_escape_target_xyz", &dangling);
+        let (dang_st, _) = send_json_request(
+            &app,
+            Method::PUT,
+            "/api/v1/providers/antigravity?org_id=org_alpha",
+            &cookie,
+            Some(&csrf),
+            Some(json!({ "app_data_dir": dangling.display().to_string() })),
+        )
+        .await;
+        assert_eq!(
+            dang_st,
+            StatusCode::BAD_REQUEST,
+            "dangling symlink app_data_dir must be rejected on PUT"
+        );
+    }
+
+    // 5. Symlinked ancestor parent directory (simulating macOS `/tmp -> /private/tmp` or symlinked
+    //    Linux mount) resolves cleanly via `resolve_abs_dir` and `ensure_persistent_restricted_dir`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = std::env::temp_dir().join(format!(
+            "dispatch-symlink-ancestor-{}",
+            dispatch_server::auth::crypto::generate_public_id("", 8).unwrap()
+        ));
+        let real_root = base.join("real_root");
+        let link_root = base.join("link_root");
+        std::fs::create_dir_all(&real_root).unwrap();
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+
+        let svc = ProviderSetupService::in_memory_default().with_data_dir(link_root.join("data"));
+        let canonical_real = std::fs::canonicalize(&real_root).unwrap();
+        assert_eq!(
+            svc.data_dir(),
+            canonical_real.join("data"),
+            "resolve_abs_dir must canonicalize symlinked ancestor prefix"
+        );
+
+        // Also test ACP connect directly with an un-canonicalized path through `link_root`!
+        let script_path = real_root.join("mock-acp-link.sh");
+        std::fs::write(
+            &script_path,
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"agentCapabilities\":{\"loadSession\":true}}}\\n' ;;\n\
+                 *'\"method\":\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess_link_1\"}}\\n' ;;\n\
+                 *'\"method\":\"session/prompt\"'*) printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"symlink-ok\"}}}}\\n{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\\n' ;;\n\
+               esac\n\
+             done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let provider = AcpChatProvider::cursor_local(AcpHarnessConfig {
+            binary: script_path.display().to_string(),
+            args: vec![],
+            inherit_user_home: false,
+            isolated_home_dir: Some(link_root.join("nested").join("home")),
+            ..AcpHarnessConfig::default()
+        })
+        .expect("build provider");
+        let (tx, _rx) = mpsc::channel(8);
+        let out = provider
+            .run_turn(
+                ChatProviderTurnRequest {
+                    org_id: OrgId::new("org_sym").unwrap(),
+                    session_id: ChatSessionId::new("chat_sym_1").unwrap(),
+                    turn_id: ChatTurnId::new("turn_sym_1").unwrap(),
+                    turn_seq: 1,
+                    agent_id: AgentId::new("agt_sym").unwrap(),
+                    agent_name: "Sym".to_string(),
+                    agent_role: "engineer".to_string(),
+                    model: None,
+                    profile: None,
+                    prompt: "hi".to_string(),
+                    workspace_context: String::new(),
+                    history: Vec::new(),
+                    effective_autonomy: ChatAutonomyMode::ApprovalRequired,
+                    working_directory: None,
+                    repository: None,
+                    base_ref: None,
+                    existing_handle: None,
+                    mcp_bridge: None,
+                    timeout: Duration::from_secs(5),
+                    approval_bridge: None,
+                    approval_timeout: None,
+                },
+                tx,
+            )
+            .await
+            .expect("ACP connect through symlinked OS ancestor mount must succeed");
+        assert_eq!(out.final_text.as_deref(), Some("symlink-ok"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // 6. Effective-value `config_changed`: saving unchanged default `binary_path: "codex"` on a
+    //    connected Codex provider preserves `connected`, `account_hint`, and `last_verified_at`.
+    let (ct_st, ct_body) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/v1/providers/codex/test?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(ct_st, StatusCode::OK);
+    assert_eq!(ct_body["status"], "connected");
+    let orig_verified = ct_body["last_verified_at"].clone();
+    let (noop_st, noop_body) = send_json_request(
+        &app,
+        Method::PUT,
+        "/api/v1/providers/codex?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        Some(json!({ "mode": MODE_MANAGED_LOCAL, "binary_path": "codex" })),
+    )
+    .await;
+    assert_eq!(noop_st, StatusCode::OK);
+    assert_eq!(noop_body["status"], "connected");
+    assert_eq!(noop_body["last_verified_at"], orig_verified);
+    assert_eq!(noop_body["account_hint"], "Logged in as dev@example.test");
+
+    // 7. `POST /auth/cancel?session_id=<mismatch>` does NOT cancel a newer active session.
+    let killed_guard = Arc::new(AtomicBool::new(false));
+    let killed_ref = Arc::clone(&killed_guard);
+    cli_transport.set_spawn_behavior(Box::new(move |_| {
+        let (out_tx, out_rx) = mpsc::channel(8);
+        let (_exit_tx, exit_rx) = oneshot::channel();
+        let _ = out_tx.try_send("Open https://auth.openai.com/codex/device ABCD-EFGH".to_string());
+        Ok(Box::new(MockAuthProcess {
+            received_codes: Arc::new(Mutex::new(Vec::new())),
+            output_rx: Some(out_rx),
+            exit_rx: Some(exit_rx),
+            killed: Arc::clone(&killed_ref),
+            complete_on_code: Some(_exit_tx),
+        }))
+    }));
+    let (s_st, s_body) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/v1/providers/codex/auth/start?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s_st, StatusCode::OK);
+    let active_sid = s_body["session_id"].as_str().unwrap().to_string();
+
+    // Cancel with mismatched session_id -> active session remains alive!
+    let (mis_st, mis_body) = send_json_request(
+        &app,
+        Method::POST,
+        "/api/v1/providers/codex/auth/cancel?org_id=org_alpha&session_id=pauth_stale_other",
+        &cookie,
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(mis_st, StatusCode::OK);
+    assert_eq!(mis_body["session_id"], active_sid);
+    assert_eq!(mis_body["status"], "awaiting_browser");
+    assert!(!killed_guard.load(Ordering::SeqCst));
+
+    // Cancel with matching session_id -> cancels cleanly!
+    let (match_st, match_body) = send_json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/providers/codex/auth/cancel?org_id=org_alpha&session_id={active_sid}"),
+        &cookie,
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(match_st, StatusCode::OK);
+    assert_eq!(match_body["status"], "cancelled");
+    assert!(killed_guard.load(Ordering::SeqCst));
+
+    // 8. `DELETE /credentials` uninstalls `external_ws` from `chat_runtime` AND env-only
+    //    `MODE_CLOUD_API` `test_provider` runs a real live HTTP probe without writing a DB row.
+    let (local_app, local_state, local_cookie, local_csrf) = build_test_app_with_owner_cookie(
+        Arc::clone(&cli_transport),
+        Arc::clone(&codex_transport) as Arc<dyn ManagedCodexTransport>,
+        true,
+    )
+    .await;
+    let alpha_org = OrgId::new("org_alpha").unwrap();
+    let (ws_put_st, _) = send_json_request(
+        &local_app,
+        Method::PUT,
+        "/api/v1/providers/codex?org_id=org_alpha",
+        &local_cookie,
+        Some(&local_csrf),
+        Some(json!({
+            "mode": MODE_EXTERNAL_WS,
+            "ws_url": "ws://127.0.0.1:45123",
+            "secret": "ext_ws_secret_1",
+        })),
+    )
+    .await;
+    assert_eq!(ws_put_st, StatusCode::OK);
+    assert_eq!(
+        local_state
+            .chat_runtime
+            .configured_provider_for_org(&alpha_org, RuntimeKind::Codex)
+            .map(|p| p.descriptor().provider_id),
+        Some("codex-app-server".to_string())
+    );
+    let (ws_del_st, _) = send_json_request(
+        &local_app,
+        Method::DELETE,
+        "/api/v1/providers/codex/credentials?org_id=org_alpha",
+        &local_cookie,
+        Some(&local_csrf),
+        None,
+    )
+    .await;
+    assert_eq!(ws_del_st, StatusCode::OK);
+    assert!(
+        local_state
+            .chat_runtime
+            .configured_provider_for_org(&alpha_org, RuntimeKind::Codex)
+            .is_none(),
+        "DELETE /credentials must uninstall external_ws provider from chat_runtime"
+    );
+
+    // Env-only Cursor Cloud probe (no DB row): verify live HTTP request runs and DB stays empty.
+    let probe_hits = Arc::new(AtomicUsize::new(0));
+    let hits_ref = Arc::clone(&probe_hits);
+    let env_http = Router::new().route(
+        "/v0/agents",
+        get(move || {
+            let h = Arc::clone(&hits_ref);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::OK, axum::Json(json!({ "agents": [] })))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, env_http).await;
+    });
+    let env_url = format!("http://{addr}");
+    let env_cursor_provider = dispatch_server::runtime::CursorCloudChatProvider::new(
+        dispatch_server::runtime::CursorCloudAdapterConfig::new(
+            env_url.clone(),
+            RuntimeSecret::new("env_cursor_api_key_1"),
+        ),
+    )
+    .unwrap();
+    let beta_org = OrgId::new("org_beta").unwrap();
+    local_state
+        .chat_runtime
+        .set_org_provider(&beta_org, Arc::new(env_cursor_provider));
+    let env_svc = local_state
+        .providers
+        .clone()
+        .with_env_cursor_cloud(Some(env_url), SecretToken::new("env_cursor_api_key_1"));
+    let env_tested = env_svc
+        .test_provider(
+            &local_state.owner,
+            &local_state.chat_runtime,
+            Some("org_beta"),
+            RuntimeKind::CursorCloud,
+        )
+        .await
+        .expect("env-only cursor test");
+    srv.abort();
+    assert_eq!(
+        env_tested.status,
+        dispatch_server::owner::RuntimeProviderStatus::Connected
+    );
+    assert_eq!(
+        probe_hits.load(Ordering::SeqCst),
+        1,
+        "env-only Cursor Cloud test_provider must execute live HTTP probe"
+    );
+    assert!(
+        local_state
+            .owner
+            .backend()
+            .get_runtime_provider_config(&beta_org, RuntimeKind::CursorCloud)
+            .await
+            .unwrap()
+            .is_none(),
+        "env-only probe must not write an empty-secret DB row"
+    );
 }

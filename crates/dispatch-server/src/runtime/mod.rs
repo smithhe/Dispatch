@@ -71,8 +71,9 @@ pub use types::{
 /// permissions on Unix.
 ///
 /// Unlike ephemeral nonce sandbox helpers that fail on `AlreadyExists`, this helper tolerates
-/// pre-existing real directories while failing closed on symlinks, regular files, or permission
-/// errors.
+/// pre-existing real directories and canonicalizes OS/mount symlink ancestors (such as macOS
+/// `/tmp -> /private/tmp` or `/var -> /private/var`), while failing closed on symlinks at the
+/// target path or anywhere within newly created components, regular files, or permission errors.
 pub(crate) fn ensure_persistent_restricted_dir(path: &std::path::Path) -> std::io::Result<()> {
     if path.as_os_str().is_empty() {
         return Err(std::io::Error::new(
@@ -90,66 +91,122 @@ pub(crate) fn ensure_persistent_restricted_dir(path: &std::path::Path) -> std::i
         ));
     }
 
-    // Walk and create each prefix component iteratively so we detect any symlink along the path.
-    let mut current = std::path::PathBuf::new();
-    for component in path.components() {
-        current.push(component.as_os_str());
-        if matches!(
-            component,
-            std::path::Component::RootDir
-                | std::path::Component::Prefix(_)
-                | std::path::Component::CurDir
-        ) {
-            continue;
+    // Fast path: if the target already exists, verify the target itself is a real directory
+    // (not a symlink or file) and enforce 0o700.
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing to use symlinked directory `{}`", path.display()),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("path `{}` exists and is not a directory", path.display()),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+            }
+            return Ok(());
         }
-        match std::fs::symlink_metadata(&current) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    // Locate the longest existing ancestor and canonicalize it so OS symlink mounts
+    // (e.g. `/tmp -> /private/tmp`) resolve cleanly, then create every missing segment
+    // iteratively while rejecting any symlink or non-directory encountered along the tail.
+    let mut ancestor = path.to_path_buf();
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&ancestor) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "refusing to use symlinked directory `{}`",
-                            current.display()
-                        ),
-                    ));
+                    if missing_tail.is_empty() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing to use symlinked directory `{}`",
+                                ancestor.display()
+                            ),
+                        ));
+                    }
+                    let canonical = std::fs::canonicalize(&ancestor)?;
+                    if !canonical.is_dir() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "symlinked ancestor `{}` does not resolve to a directory",
+                                ancestor.display()
+                            ),
+                        ));
+                    }
+                    ancestor = canonical;
+                    break;
                 }
                 if !meta.is_dir() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::AlreadyExists,
-                        format!("path `{}` exists and is not a directory", current.display()),
+                        format!(
+                            "path `{}` exists and is not a directory",
+                            ancestor.display()
+                        ),
                     ));
                 }
+                ancestor = std::fs::canonicalize(&ancestor)?;
+                break;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::create_dir(&current) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        let meta = std::fs::symlink_metadata(&current)?;
-                        if meta.file_type().is_symlink() || !meta.is_dir() {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::PermissionDenied,
-                                format!("path `{}` is not a real directory", current.display()),
-                            ));
-                        }
-                    }
-                    Err(e) => return Err(e),
+                let Some(name) = ancestor.file_name() else {
+                    return Err(err);
+                };
+                missing_tail.push(name.to_os_string());
+                let Some(parent) = ancestor.parent() else {
+                    return Err(err);
+                };
+                if parent.as_os_str().is_empty() {
+                    ancestor = std::env::current_dir()?;
+                    break;
                 }
+                ancestor = parent.to_path_buf();
             }
             Err(err) => return Err(err),
         }
     }
 
-    let final_meta = std::fs::symlink_metadata(path)?;
+    for seg in missing_tail.into_iter().rev() {
+        ancestor.push(seg);
+        match std::fs::create_dir(&ancestor) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(&ancestor)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("path `{}` is not a real directory", ancestor.display()),
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let final_meta = std::fs::symlink_metadata(&ancestor)?;
     if final_meta.file_type().is_symlink() || !final_meta.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("path `{}` is not a real directory", path.display()),
+            format!("path `{}` is not a real directory", ancestor.display()),
         ));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&ancestor, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
@@ -410,6 +467,157 @@ pub(crate) fn is_loopback_host(host: &Host<&str>) -> bool {
         Host::Ipv4(ip) => ip.is_loopback(),
         Host::Ipv6(ip) => ip.is_loopback(),
     }
+}
+
+pub(crate) fn is_forbidden_always_v4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.octets()[0] == 0
+}
+
+pub(crate) fn is_local_or_private_v4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+    v4.is_loopback() || v4.is_private() || is_cgnat
+}
+
+pub(crate) fn is_forbidden_always_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_forbidden_always_v4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_always_v4(v4);
+            }
+            v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local()
+        }
+    }
+}
+
+pub(crate) fn is_local_or_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_local_or_private_v4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_local_or_private_v4(v4);
+            }
+            v6.is_loopback() || v6.is_unique_local()
+        }
+    }
+}
+
+pub(crate) fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(|v4| v4.is_loopback())
+            .unwrap_or_else(|| v6.is_loopback()),
+    }
+}
+
+/// Resolves and validates the target WebSocket endpoint's IP addresses before connecting so
+/// subsequent TCP/TLS dials can be pinned to the validated [`std::net::SocketAddr`] list without
+/// DNS-rebinding TOCTOU.
+pub(crate) async fn resolve_and_validate_ws_addrs(
+    parsed: &Url,
+    allow_local_or_private: bool,
+    forbidden_loopback_ports: &[u16],
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| "WebSocket URL has an unsupported scheme".to_string())?;
+    let addrs: Vec<std::net::SocketAddr> = match parsed.host() {
+        Some(Host::Ipv4(v4)) => vec![std::net::SocketAddr::new(std::net::IpAddr::V4(v4), port)],
+        Some(Host::Ipv6(v6)) => vec![std::net::SocketAddr::new(std::net::IpAddr::V6(v6), port)],
+        Some(Host::Domain(domain)) => tokio::net::lookup_host((domain, port))
+            .await
+            .map_err(|_| "WebSocket host failed DNS resolution".to_string())?
+            .collect(),
+        None => return Err("WebSocket URL must include a host".to_string()),
+    };
+    if addrs.is_empty() {
+        return Err("WebSocket host did not resolve to any IP address".to_string());
+    }
+    for addr in &addrs {
+        let ip = addr.ip();
+        if is_forbidden_always_ip(ip) {
+            return Err(
+                "WebSocket URL must not resolve to link-local, metadata, or unroutable IP addresses"
+                    .to_string(),
+            );
+        }
+        if is_loopback_ip(ip) && forbidden_loopback_ports.contains(&port) {
+            return Err(
+                "WebSocket URL cannot target an active Dispatch-managed local Codex port"
+                    .to_string(),
+            );
+        }
+        if !allow_local_or_private && is_local_or_private_ip(ip) {
+            return Err(
+                "local or private external_ws URLs are disabled by server policy".to_string(),
+            );
+        }
+    }
+    Ok(addrs)
+}
+
+/// Dials a WebSocket connection strictly to one of the pre-validated [`std::net::SocketAddr`]
+/// endpoints while preserving the original hostname in `req` for HTTP `Host` and TLS SNI
+/// certificate verification (eliminating DNS-rebinding TOCTOU).
+pub(crate) async fn connect_pinned_ws(
+    req: http::Request<()>,
+    addrs: &[std::net::SocketAddr],
+    ws_cfg: tokio_tungstenite::tungstenite::protocol::WebSocketConfig,
+    budget: Duration,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    String,
+> {
+    if addrs.is_empty() {
+        return Err("no validated WebSocket target addresses available".to_string());
+    }
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut last_tcp_err = None;
+    let mut connected_stream = None;
+    for addr in addrs {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err("WebSocket connect timed out".to_string());
+        }
+        match tokio::time::timeout(rem, tokio::net::TcpStream::connect(*addr)).await {
+            Ok(Ok(stream)) => {
+                connected_stream = Some(stream);
+                break;
+            }
+            Ok(Err(err)) => {
+                last_tcp_err = Some(err.to_string());
+            }
+            Err(_) => {
+                return Err("WebSocket connect timed out".to_string());
+            }
+        }
+    }
+    let stream = connected_stream.ok_or_else(|| {
+        last_tcp_err
+            .map(|e| format!("WebSocket TCP connect failed: {e}"))
+            .unwrap_or_else(|| "WebSocket TCP connect failed".to_string())
+    })?;
+
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem.is_zero() {
+        return Err("WebSocket TLS/upgrade timed out".to_string());
+    }
+    let (ws, _) = tokio::time::timeout(
+        rem,
+        tokio_tungstenite::client_async_tls_with_config(req, stream, Some(ws_cfg), None),
+    )
+    .await
+    .map_err(|_| "WebSocket TLS/upgrade timed out".to_string())?
+    .map_err(|err| format!("WebSocket upgrade failed: {err}"))?;
+    Ok(ws)
 }
 
 /// Validates standard bounded-response configuration fields.

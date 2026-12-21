@@ -10458,6 +10458,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Optional auth session ID guard; when supplied and mismatched, cancellation is a safe no-op.",
+            "in": "query",
+            "name": "session_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
