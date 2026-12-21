@@ -7514,3 +7514,95 @@ async fn migration_0012_upgrades_populated_0011_database_cleanly() {
         .await;
     admin_pool.close().await;
 }
+
+#[tokio::test]
+async fn postgres_runtime_provider_configs_persist_encrypted_secrets_and_enforce_constraints() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+
+    use dispatch_server::owner::{OwnerBackend as _, PostgresOwnerBackend};
+
+    let backend = PostgresOwnerBackend::new(db.repos());
+    let org_id = OrgId::new("org_pg_prov").unwrap();
+    let now = Utc::now();
+    sqlx::query(
+        "INSERT INTO organizations (id, name, slug) VALUES ($1, 'Provider Org', 'prov-org')",
+    )
+    .bind(org_id.as_str())
+    .execute(db.repos().pool())
+    .await
+    .expect("seed org");
+
+    let cipher = dispatch_server::auth::SecretCipher::generate_ephemeral().expect("cipher");
+    let aad = b"dispatch:provider-secret:v1:org_pg_prov:cursor_cloud";
+    let (ct, nonce) = cipher
+        .encrypt(aad, b"cursor_pg_encrypted_secret_value")
+        .expect("encrypt");
+
+    let record = dispatch_server::owner::backend::RuntimeProviderConfigRecord {
+        org_id: org_id.clone(),
+        runtime_kind: RuntimeKind::CursorCloud,
+        mode: "cloud_api".to_string(),
+        config_json: json!({ "api_base_url": "https://api.cursor.com" }),
+        encrypted_secret_blob: Some(ct.clone()),
+        secret_nonce: Some(nonce.clone()),
+        enabled: true,
+        last_verified_at: Some(now),
+        last_status: Some("connected".to_string()),
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let saved = backend
+        .upsert_runtime_provider_config(&record)
+        .await
+        .expect("upsert provider config");
+    assert_eq!(saved.mode, "cloud_api");
+    assert_eq!(saved.encrypted_secret_blob.as_deref(), Some(ct.as_slice()));
+    assert_eq!(saved.secret_nonce.as_deref(), Some(nonce.as_slice()));
+
+    let fetched = backend
+        .get_runtime_provider_config(&org_id, RuntimeKind::CursorCloud)
+        .await
+        .expect("get provider config")
+        .expect("record exists");
+    let decrypted = cipher
+        .decrypt_token(
+            aad,
+            fetched.encrypted_secret_blob.as_deref().unwrap(),
+            fetched.secret_nonce.as_deref().unwrap(),
+        )
+        .expect("decrypt persisted secret");
+    assert_eq!(decrypted.expose(), "cursor_pg_encrypted_secret_value");
+
+    let listed = backend
+        .list_runtime_provider_configs(&org_id)
+        .await
+        .expect("list org configs");
+    assert_eq!(listed.len(), 1);
+
+    let all = backend
+        .list_all_runtime_provider_configs()
+        .await
+        .expect("list all configs");
+    assert!(
+        all.iter()
+            .any(|r| r.org_id == org_id && r.runtime_kind == RuntimeKind::CursorCloud)
+    );
+
+    // Reject unpaired secret / invalid nonce length cleanly.
+    let bad_nonce = dispatch_server::owner::backend::RuntimeProviderConfigRecord {
+        secret_nonce: Some(vec![1, 2, 3]),
+        ..record
+    };
+    assert!(
+        backend
+            .upsert_runtime_provider_config(&bad_nonce)
+            .await
+            .is_err()
+    );
+
+    db.cleanup().await;
+}

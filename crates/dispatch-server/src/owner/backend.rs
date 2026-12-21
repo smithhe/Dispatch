@@ -734,6 +734,63 @@ pub trait OwnerBackend: Send + Sync {
         session_id: &ChatSessionId,
         worktree_path: &str,
     ) -> Result<(), OwnerError>;
+
+    async fn list_runtime_provider_configs(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<RuntimeProviderConfigRecord>, OwnerError>;
+
+    async fn get_runtime_provider_config(
+        &self,
+        org_id: &OrgId,
+        runtime_kind: RuntimeKind,
+    ) -> Result<Option<RuntimeProviderConfigRecord>, OwnerError>;
+
+    async fn upsert_runtime_provider_config(
+        &self,
+        record: &RuntimeProviderConfigRecord,
+    ) -> Result<RuntimeProviderConfigRecord, OwnerError>;
+
+    async fn list_all_runtime_provider_configs(
+        &self,
+    ) -> Result<Vec<RuntimeProviderConfigRecord>, OwnerError>;
+}
+
+/// Persisted org-scoped runtime provider configuration and optional encrypted secret material.
+///
+/// [`std::fmt::Debug`] intentionally redacts encrypted secret ciphertext and nonce bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RuntimeProviderConfigRecord {
+    pub org_id: OrgId,
+    pub runtime_kind: RuntimeKind,
+    pub mode: String,
+    pub config_json: Value,
+    pub encrypted_secret_blob: Option<Vec<u8>>,
+    pub secret_nonce: Option<Vec<u8>>,
+    pub enabled: bool,
+    pub last_verified_at: Option<DateTime<Utc>>,
+    pub last_status: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for RuntimeProviderConfigRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeProviderConfigRecord")
+            .field("org_id", &self.org_id)
+            .field("runtime_kind", &self.runtime_kind)
+            .field("mode", &self.mode)
+            .field("config_json", &self.config_json)
+            .field("has_secret", &self.encrypted_secret_blob.is_some())
+            .field("enabled", &self.enabled)
+            .field("last_verified_at", &self.last_verified_at)
+            .field("last_status", &self.last_status)
+            .field("last_error", &self.last_error)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 /// Optional runtime metadata persisted alongside an agent row.

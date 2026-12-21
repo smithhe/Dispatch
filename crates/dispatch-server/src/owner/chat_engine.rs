@@ -65,6 +65,7 @@ const MAX_CHAT_MODEL_NAME_BYTES: usize = 128;
 struct ActiveTurnControl {
     turn_id: ChatTurnId,
     runtime_kind: Option<RuntimeKind>,
+    provider: Option<Arc<dyn HarnessProvider>>,
     interrupt_requested: Arc<AtomicBool>,
     interrupt_reason: Arc<StdMutex<Option<String>>>,
 }
@@ -215,7 +216,7 @@ type PendingApprovalsMap =
 /// scoped MCP bridge credentials, Decision Inbox approval cards, and opt-in Git checkpoints.
 #[derive(Clone)]
 pub struct ChatRuntimeEngine {
-    providers: Arc<HarnessProviderRegistry>,
+    providers: HarnessProviderRegistry,
     worktrees: Arc<dyn ChatWorktreeManager>,
     session_buses: Arc<StdMutex<SessionBusMap>>,
     org_bus: broadcast::Sender<OrgChatStreamEvent>,
@@ -265,7 +266,7 @@ impl ChatRuntimeEngine {
     ) -> Self {
         let (org_bus, _) = broadcast::channel(ORG_BUS_CAPACITY);
         Self {
-            providers: Arc::new(providers),
+            providers,
             worktrees,
             session_buses: Arc::new(StdMutex::new(HashMap::new())),
             org_bus,
@@ -281,16 +282,41 @@ impl ChatRuntimeEngine {
 
     /// Replaces the entire [`HarnessProviderRegistry`].
     pub fn with_provider_registry(mut self, registry: HarnessProviderRegistry) -> Self {
-        self.providers = Arc::new(registry);
+        self.providers = registry;
         self
     }
 
-    /// Registers or replaces a single [`HarnessProvider`] in the registry.
+    /// Registers or replaces a single [`HarnessProvider`] in the registry (cloning the inner
+    /// registry map so builder-style test overrides remain isolated).
     pub fn with_provider(mut self, provider: Arc<dyn HarnessProvider>) -> Self {
-        let mut next = (*self.providers).clone();
+        let mut next = self.providers.deep_clone();
         next.register(provider);
-        self.providers = Arc::new(next);
+        self.providers = next;
         self
+    }
+
+    /// Returns a handle to the shared live [`HarnessProviderRegistry`] for hot-reloading.
+    pub fn provider_registry(&self) -> HarnessProviderRegistry {
+        self.providers.clone()
+    }
+
+    /// Hot-reloads an organization-scoped [`HarnessProvider`] in place without restarting the
+    /// server.
+    pub fn set_org_provider(
+        &self,
+        org_id: &OrgId,
+        provider: Arc<dyn HarnessProvider>,
+    ) -> Option<Arc<dyn HarnessProvider>> {
+        self.providers.set_org_provider(org_id, provider)
+    }
+
+    /// Clears an organization-scoped [`HarnessProvider`] override, reverting to base/env defaults.
+    pub fn clear_org_provider(
+        &self,
+        org_id: &OrgId,
+        kind: RuntimeKind,
+    ) -> Option<Arc<dyn HarnessProvider>> {
+        self.providers.clear_org_provider(org_id, kind)
     }
 
     /// Replaces the [`ChatWorktreeManager`].
@@ -327,6 +353,13 @@ impl ChatRuntimeEngine {
         }
     }
 
+    /// Returns descriptors for all effective chat harness providers for `org_id`.
+    pub fn list_providers_for_org(&self, org_id: &OrgId) -> ChatProvidersResponse {
+        ChatProvidersResponse {
+            providers: self.providers.list_descriptors_for_org(org_id),
+        }
+    }
+
     /// Returns the registered provider descriptor list.
     pub fn provider_descriptors(&self) -> Vec<HarnessProviderDescriptor> {
         self.providers.list_descriptors()
@@ -339,6 +372,18 @@ impl ChatRuntimeEngine {
     ) -> Option<Arc<dyn HarnessProvider>> {
         self.providers
             .get(runtime_kind)
+            .filter(|p| p.descriptor().configured)
+    }
+
+    /// Looks up the configured live provider for `(org_id, runtime_kind)`, checking org-scoped
+    /// hot-reloaded overrides before base/env providers.
+    pub fn configured_provider_for_org(
+        &self,
+        org_id: &OrgId,
+        runtime_kind: RuntimeKind,
+    ) -> Option<Arc<dyn HarnessProvider>> {
+        self.providers
+            .get_for_org(org_id, runtime_kind)
             .filter(|p| p.descriptor().configured)
     }
 
@@ -631,7 +676,11 @@ impl ChatRuntimeEngine {
                     "target chat turn is still initializing and cannot be steered yet",
                 ));
             };
-            let Some(provider) = self.providers.get(runtime_kind) else {
+            let Some(provider) = active
+                .provider
+                .clone()
+                .or_else(|| self.providers.get_for_org(&org_id, runtime_kind))
+            else {
                 return Err(OwnerError::Conflict(
                     "runtime provider is not registered for mid-turn steer",
                 ));
@@ -800,7 +849,11 @@ impl ChatRuntimeEngine {
                 "target chat turn is still initializing and cannot be steered yet",
             ));
         };
-        let Some(provider) = self.providers.get(runtime_kind) else {
+        let Some(provider) = active
+            .provider
+            .clone()
+            .or_else(|| self.providers.get_for_org(&org_id, runtime_kind))
+        else {
             return Err(OwnerError::Conflict(
                 "runtime provider is not registered for mid-turn steer",
             ));
@@ -967,7 +1020,10 @@ impl ChatRuntimeEngine {
                     .unwrap_or_else(|e| e.into_inner()) = Some(safe_reason.clone());
                 active.interrupt_requested.store(true, Ordering::SeqCst);
                 if let Some(runtime_kind) = active.runtime_kind
-                    && let Some(provider) = self.providers.get(runtime_kind)
+                    && let Some(provider) = active
+                        .provider
+                        .clone()
+                        .or_else(|| self.providers.get_for_org(&org_id, runtime_kind))
                     && provider.capabilities().supports_interrupt
                 {
                     let _ = provider
@@ -1560,6 +1616,7 @@ impl ChatRuntimeEngine {
                         ActiveTurnControl {
                             turn_id: turn.id.clone(),
                             runtime_kind: None,
+                            provider: None,
                             interrupt_requested: Arc::clone(&interrupt_flag),
                             interrupt_reason: Arc::clone(&interrupt_reason),
                         },
@@ -2027,7 +2084,15 @@ impl ChatRuntimeEngine {
         // Provision scoped short-lived MCP worker token ONLY when the live provider supports MCP
         // AND effective autonomy is not `plan_read_only` (never mint write-capable worker tokens
         // for read-only planning sessions).
-        let live_provider = self.configured_provider(runtime_kind);
+        let live_provider = self.configured_provider_for_org(org_id, runtime_kind);
+        {
+            let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ctrl) = st.turns.get_mut(&key)
+                && ctrl.turn_id == turn.id
+            {
+                ctrl.provider = live_provider.clone();
+            }
+        }
         let mut mcp_token_guard: Option<McpTokenRevokeGuard> = None;
         let mcp_bridge = if !interrupt_flag.load(Ordering::SeqCst)
             && effective.effective_mode != ChatAutonomyMode::PlanReadOnly

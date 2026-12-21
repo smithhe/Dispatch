@@ -758,6 +758,167 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/providers` — returns status, capabilities, and secret-free configuration for all
+         *     first-class runtimes (`codex`, `antigravity`, `cursor_cloud` / display name `Cursor`).
+         */
+        get: operations["list_providers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/providers/{runtime_kind}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * `PUT /api/v1/providers/{runtime_kind}` — updates runtime provider mode, non-secret settings,
+         *     and optional encrypted secret material, hot-reloading the live chat provider registry.
+         */
+        put: operations["update_provider"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/providers/{runtime_kind}/auth/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/providers/{runtime_kind}/auth/cancel` — cleanly terminates an active
+         *     browser-OAuth CLI sign-in session.
+         */
+        post: operations["cancel_provider_auth"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/providers/{runtime_kind}/auth/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/providers/{runtime_kind}/auth/start` — initiates an official CLI browser-OAuth
+         *     sign-in session and returns the official HTTPS sign-in URL and optional device code.
+         */
+        post: operations["start_provider_auth"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/providers/{runtime_kind}/auth/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/providers/{runtime_kind}/auth/status` — polls live browser-OAuth sign-in session
+         *     state (`starting`, `awaiting_browser`, `awaiting_code`, `completed`, `failed`, `cancelled`).
+         */
+        get: operations["get_provider_auth_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/providers/{runtime_kind}/auth/submit-code": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/providers/{runtime_kind}/auth/submit-code` — pipes a user-pasted OAuth
+         *     authorization code to the active login session's stdin (bounded, never logged or stored).
+         */
+        post: operations["submit_provider_auth_code"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/providers/{runtime_kind}/credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * `DELETE /api/v1/providers/{runtime_kind}/credentials` — clears stored encrypted credentials,
+         *     invokes official CLI logout when applicable, shuts down managed harnesses, and hot-reloads the
+         *     live provider registry.
+         */
+        delete: operations["delete_provider_credentials"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/providers/{runtime_kind}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/providers/{runtime_kind}/test` — runs a fast, non-destructive connectivity/auth
+         *     probe, persists `last_verified_at` and `last_status`, and hot-reloads the live provider registry.
+         */
+        post: operations["test_provider"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/routines": {
         parameters: {
             query?: never;
@@ -2257,6 +2418,32 @@ export interface components {
             /** Format: int32 */
             review_rounds: number;
         };
+        /** @description Public secret-free snapshot of a provider browser-OAuth login session. */
+        ProviderAuthSessionSnapshot: {
+            auth_url?: string | null;
+            device_code?: string | null;
+            error?: string | null;
+            /** Format: date-time */
+            expires_at: string;
+            needs_code_input: boolean;
+            runtime_kind: components["schemas"]["RuntimeKind"];
+            session_id: string;
+            /** Format: date-time */
+            started_at: string;
+            status: components["schemas"]["ProviderAuthSessionState"];
+            /** Format: date-time */
+            updated_at: string;
+        };
+        /**
+         * @description Lifecycle state of an active or recently finished browser-OAuth CLI login session.
+         * @enum {string}
+         */
+        ProviderAuthSessionState: "starting" | "awaiting_browser" | "awaiting_code" | "completed" | "failed" | "cancelled";
+        /** @description Response payload for `GET /api/v1/providers/{runtime_kind}/auth/status`. */
+        ProviderAuthStatusResponse: {
+            runtime_kind: components["schemas"]["RuntimeKind"];
+            session?: components["schemas"]["ProviderAuthSessionSnapshot"] | null;
+        };
         /** @description Canonical lowercase `<owner>/<repo>` repository identifier. */
         RepoIdentifier: string;
         /** @description Request body for `POST /api/v1/inbox/{card_id}/resolve`. */
@@ -2348,6 +2535,50 @@ export interface components {
          * @enum {string}
          */
         RuntimeKind: "codex" | "cursor_cloud" | "antigravity";
+        /** @description Honest per-mode capabilities exposed by `GET /api/v1/providers`. */
+        RuntimeProviderCapabilities: {
+            supports_interrupt: boolean;
+            supports_live_approvals: boolean;
+            supports_mcp: boolean;
+            supports_session_resume: boolean;
+            supports_steer: boolean;
+            supports_streaming: boolean;
+            supports_worktree_edits: boolean;
+        };
+        /** @description Secret-free runtime provider status & configuration summary returned by `/api/v1/providers*`. */
+        RuntimeProviderItem: {
+            account_hint?: string | null;
+            active_auth_session?: components["schemas"]["ProviderAuthSessionSnapshot"] | null;
+            api_base_url?: string | null;
+            app_data_dir?: string | null;
+            args: string[];
+            available_modes: string[];
+            binary_found: boolean;
+            binary_path?: string | null;
+            capabilities: components["schemas"]["RuntimeProviderCapabilities"];
+            display_name: string;
+            enabled: boolean;
+            has_saved_secret: boolean;
+            inherit_user_home: boolean;
+            last_error?: string | null;
+            /** Format: date-time */
+            last_verified_at?: string | null;
+            mode: string;
+            runtime_kind: components["schemas"]["RuntimeKind"];
+            status: components["schemas"]["RuntimeProviderStatus"];
+            supports_browser_auth: boolean;
+            ws_url?: string | null;
+        };
+        /**
+         * @description High-level readiness status for a runtime provider card.
+         * @enum {string}
+         */
+        RuntimeProviderStatus: "connected" | "auth_required" | "binary_missing" | "unconfigured" | "error";
+        /** @description Response payload for `GET /api/v1/providers`. */
+        RuntimeProvidersListResponse: {
+            org_id: components["schemas"]["OrgId"];
+            providers: components["schemas"]["RuntimeProviderItem"][];
+        };
         /** @description Per-runtime distribution across Dispatch's three first-class execution runtimes. */
         RuntimePulseSummary: {
             /** Format: int64 */
@@ -2482,6 +2713,10 @@ export interface components {
             /** Format: date-time */
             stopped_at: string;
             ticket_id: components["schemas"]["TicketId"];
+        };
+        /** @description Request payload for `POST /api/v1/providers/{runtime_kind}/auth/submit-code`. */
+        SubmitProviderAuthCodeRequest: {
+            code: string;
         };
         /**
          * @description Policy scope derived for a ticket/subtask under a [`ProjectScope`] or parent [`SubtaskScope`].
@@ -2671,6 +2906,27 @@ export interface components {
             project_id?: components["schemas"]["ProjectId"] | null;
             prompt_template?: string | null;
             schedule_cron?: string | null;
+        };
+        /** @description Request payload for `PUT /api/v1/providers/{runtime_kind}`. */
+        UpdateRuntimeProviderRequest: {
+            api_base_url?: string | null;
+            app_data_dir?: string | null;
+            args?: string[] | null;
+            binary_path?: string | null;
+            clear_api_base_url?: boolean;
+            clear_app_data_dir?: boolean;
+            clear_binary_path?: boolean;
+            clear_secret?: boolean;
+            clear_ws_url?: boolean;
+            enabled?: boolean | null;
+            inherit_user_home?: boolean | null;
+            mode?: string | null;
+            /**
+             * @description Optional secret material (e.g. Cursor Cloud API key or Codex external WS auth token).
+             *     Encrypted at rest with AES-256-GCM and NEVER returned or logged.
+             */
+            secret?: string | null;
+            ws_url?: string | null;
         };
         /** @description Request body for `PATCH /api/v1/tickets/{ticket_id}`. */
         UpdateTicketRequest: {
@@ -3798,7 +4054,10 @@ export interface operations {
     };
     list_chat_providers: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -3812,6 +4071,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ChatProvidersResponse"];
+                };
+            };
+            /** @description Invalid org_id parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             /** @description Owner authentication required */
@@ -5612,6 +5880,498 @@ export interface operations {
             };
             /** @description Parent product is archived */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_providers: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Secret-free runtime provider statuses and capabilities */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeProvidersListResponse"];
+                };
+            };
+            /** @description Invalid org_id parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    update_provider: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Runtime provider kind (codex, antigravity, or cursor_cloud) */
+                runtime_kind: components["schemas"]["RuntimeKind"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateRuntimeProviderRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated secret-free runtime provider configuration and status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeProviderItem"];
+                };
+            };
+            /** @description Invalid provider configuration payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    cancel_provider_auth: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Runtime provider kind */
+                runtime_kind: components["schemas"]["RuntimeKind"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancelled sign-in session snapshot */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderAuthSessionSnapshot"];
+                };
+            };
+            /** @description Invalid runtime_kind or org_id parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Organization or active sign-in session not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    start_provider_auth: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Runtime provider kind */
+                runtime_kind: components["schemas"]["RuntimeKind"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Active browser-OAuth sign-in session details */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderAuthSessionSnapshot"];
+                };
+            };
+            /** @description Browser OAuth not supported in active mode */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CLI binary missing or sign-in session already active */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_provider_auth_status: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Runtime provider kind */
+                runtime_kind: components["schemas"]["RuntimeKind"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current or most recent browser-OAuth sign-in session state */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderAuthStatusResponse"];
+                };
+            };
+            /** @description Invalid runtime_kind or org_id parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    submit_provider_auth_code: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Runtime provider kind */
+                runtime_kind: components["schemas"]["RuntimeKind"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubmitProviderAuthCodeRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated sign-in session state after submitting authorization code */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderAuthSessionSnapshot"];
+                };
+            };
+            /** @description Invalid authorization code or provider does not accept pasted codes */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Organization or active sign-in session not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_provider_credentials: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Runtime provider kind */
+                runtime_kind: components["schemas"]["RuntimeKind"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Updated disconnected runtime provider status item */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeProviderItem"];
+                };
+            };
+            /** @description Invalid runtime_kind or org_id parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    test_provider: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Runtime provider kind */
+                runtime_kind: components["schemas"]["RuntimeKind"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Verified runtime provider status item */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuntimeProviderItem"];
+                };
+            };
+            /** @description Invalid runtime_kind or org_id parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Organization not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

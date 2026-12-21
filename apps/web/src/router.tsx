@@ -14,7 +14,7 @@ import { InboxView } from "./views/InboxView";
 import { ProductsView } from "./views/ProductsView";
 import { ProjectsView } from "./views/ProjectsView";
 import { SchedulesView } from "./views/SchedulesView";
-import { SettingsView } from "./views/SettingsView";
+import { SettingsView, type SettingsTab } from "./views/SettingsView";
 
 const VALID_STAGES: readonly TicketStage[] = [
   "backlog",
@@ -153,10 +153,30 @@ const productsRoute = createRoute({
   component: ProductsView,
 });
 
+const VALID_SETTINGS_TABS: readonly SettingsTab[] = [
+  "providers",
+  "general",
+  "linear",
+  "system",
+];
+
+function parseOptionalSettingsTab(value: unknown): SettingsTab | undefined {
+  if (typeof value !== "string") return undefined;
+  return VALID_SETTINGS_TABS.includes(value as SettingsTab)
+    ? (value as SettingsTab)
+    : undefined;
+}
+
 const settingsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/settings",
-  component: SettingsView,
+  validateSearch: (search: Record<string, unknown>): { tab?: SettingsTab } => ({
+    tab: parseOptionalSettingsTab(search.tab),
+  }),
+  component: function SettingsRouteComponent() {
+    const search = settingsRoute.useSearch();
+    return <SettingsView initialTab={search.tab} />;
+  },
 });
 
 const routeTree = rootRoute.addChildren([

@@ -15,8 +15,8 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use dispatch_core::config::canonicalize_strict_origin;
 use dispatch_core::{
-    AgentId, ChatSessionId, ChatTurnId, DecisionCardId, OrgId, ProductId, ProjectId, TeamId,
-    TicketId,
+    AgentId, ChatSessionId, ChatTurnId, DecisionCardId, OrgId, ProductId, ProjectId, RuntimeKind,
+    TeamId, TicketId,
 };
 use futures_util::stream;
 use serde::Serialize;
@@ -25,10 +25,16 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
 use crate::AppState;
-use crate::auth::{ErrorResponse, OwnerPrincipal, SessionKind};
+use crate::auth::{ErrorResponse, OwnerPrincipal, SecretToken, SessionKind};
+use crate::db::runtime_kind_from_str;
+use crate::runtime::ProviderAuthSessionSnapshot;
 
 use super::OwnerError;
 use super::chat_engine::{SessionBusSubscription, format_chat_event, org_event_from_session};
+use super::providers::{
+    ProviderAuthStatusResponse, RuntimeProviderItem, RuntimeProvidersListResponse,
+    SubmitProviderAuthCodeRequest, UpdateRuntimeProviderRequest,
+};
 use super::types::{
     AgentChatSessionDetailResponse, AgentChatSessionSummary, AgentsTeamsResponse,
     ChatEventsListResponse, ChatEventsQuery, ChatProvidersResponse, ChatSessionListQuery,
@@ -101,6 +107,18 @@ fn parse_chat_session_id(
     let Path(raw) =
         path.map_err(|_| OwnerError::BadRequest("invalid session_id path parameter"))?;
     ChatSessionId::new(raw).map_err(|_| OwnerError::BadRequest("invalid session_id format"))
+}
+
+fn parse_runtime_kind(
+    path: Result<Path<String>, PathRejection>,
+) -> Result<RuntimeKind, OwnerError> {
+    let Path(raw) =
+        path.map_err(|_| OwnerError::BadRequest("invalid runtime_kind path parameter"))?;
+    runtime_kind_from_str(raw.trim()).map_err(|_| {
+        OwnerError::BadRequest(
+            "invalid runtime_kind (expected codex, antigravity, or cursor_cloud)",
+        )
+    })
 }
 
 fn parse_chat_session_and_turn_id(
@@ -1598,16 +1616,25 @@ pub async fn post_chat_message(
         ("owner_cookie" = []),
         ("owner_bearer" = [])
     ),
+    params(OrgScopeQuery),
     responses(
         (status = 200, description = "Registered chat harness providers and declared capabilities", body = ChatProvidersResponse),
+        (status = 400, description = "Invalid org_id parameter", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse)
     )
 )]
 pub async fn list_chat_providers(
     State(state): State<AppState>,
     _owner: OwnerPrincipal,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
 ) -> Result<Response, OwnerError> {
-    let response = state.chat_runtime.list_providers();
+    let query = parse_query(query)?;
+    let response =
+        if let Some((org_id, _)) = state.owner.resolve_org(query.org_id.as_deref()).await? {
+            state.chat_runtime.list_providers_for_org(&org_id)
+        } else {
+            state.chat_runtime.list_providers()
+        };
     Ok(no_store_json(StatusCode::OK, response))
 }
 
@@ -2409,6 +2436,333 @@ pub async fn rollback_chat_checkpoint(
     let response = state
         .chat_runtime
         .rollback_checkpoint(&state.owner, query.org_id.as_deref(), &session_id, &turn_id)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+// ---------------------------------------------------------------------------
+// Runtime Provider Setup & Official Browser-OAuth Handlers (`/api/v1/providers*`)
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/providers` — returns status, capabilities, and secret-free configuration for all
+/// first-class runtimes (`codex`, `antigravity`, `cursor_cloud` / display name `Cursor`).
+#[utoipa::path(
+    get,
+    path = "/api/v1/providers",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(OrgScopeQuery),
+    responses(
+        (status = 200, description = "Secret-free runtime provider statuses and capabilities", body = RuntimeProvidersListResponse),
+        (status = 400, description = "Invalid org_id parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn list_providers(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let query = parse_query(query)?;
+    let response = state
+        .providers
+        .list_providers(&state.owner, &state.chat_runtime, query.org_id.as_deref())
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `PUT /api/v1/providers/{runtime_kind}` — updates runtime provider mode, non-secret settings,
+/// and optional encrypted secret material, hot-reloading the live chat provider registry.
+#[utoipa::path(
+    put,
+    path = "/api/v1/providers/{runtime_kind}",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("runtime_kind" = RuntimeKind, Path, description = "Runtime provider kind (codex, antigravity, or cursor_cloud)"),
+        OrgScopeQuery
+    ),
+    request_body = UpdateRuntimeProviderRequest,
+    responses(
+        (status = 200, description = "Updated secret-free runtime provider configuration and status", body = RuntimeProviderItem),
+        (status = 400, description = "Invalid provider configuration payload", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn update_provider(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    payload: Result<Json<UpdateRuntimeProviderRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let runtime_kind = parse_runtime_kind(path)?;
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let response = state
+        .providers
+        .update_provider(
+            &state.owner,
+            &state.chat_runtime,
+            query.org_id.as_deref(),
+            runtime_kind,
+            body,
+        )
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/providers/{runtime_kind}/auth/start` — initiates an official CLI browser-OAuth
+/// sign-in session and returns the official HTTPS sign-in URL and optional device code.
+#[utoipa::path(
+    post,
+    path = "/api/v1/providers/{runtime_kind}/auth/start",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("runtime_kind" = RuntimeKind, Path, description = "Runtime provider kind"),
+        OrgScopeQuery
+    ),
+    responses(
+        (status = 200, description = "Active browser-OAuth sign-in session details", body = ProviderAuthSessionSnapshot),
+        (status = 400, description = "Browser OAuth not supported in active mode", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Organization not found", body = ErrorResponse),
+        (status = 409, description = "CLI binary missing or sign-in session already active", body = ErrorResponse)
+    )
+)]
+pub async fn start_provider_auth(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let runtime_kind = parse_runtime_kind(path)?;
+    let query = parse_query(query)?;
+    let response = state
+        .providers
+        .start_auth(
+            &state.owner,
+            &state.chat_runtime,
+            query.org_id.as_deref(),
+            runtime_kind,
+        )
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `GET /api/v1/providers/{runtime_kind}/auth/status` — polls live browser-OAuth sign-in session
+/// state (`starting`, `awaiting_browser`, `awaiting_code`, `completed`, `failed`, `cancelled`).
+#[utoipa::path(
+    get,
+    path = "/api/v1/providers/{runtime_kind}/auth/status",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("runtime_kind" = RuntimeKind, Path, description = "Runtime provider kind"),
+        OrgScopeQuery
+    ),
+    responses(
+        (status = 200, description = "Current or most recent browser-OAuth sign-in session state", body = ProviderAuthStatusResponse),
+        (status = 400, description = "Invalid runtime_kind or org_id parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn get_provider_auth_status(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let runtime_kind = parse_runtime_kind(path)?;
+    let query = parse_query(query)?;
+    let response = state
+        .providers
+        .get_auth_status(&state.owner, query.org_id.as_deref(), runtime_kind)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/providers/{runtime_kind}/auth/submit-code` — pipes a user-pasted OAuth
+/// authorization code to the active login session's stdin (bounded, never logged or stored).
+#[utoipa::path(
+    post,
+    path = "/api/v1/providers/{runtime_kind}/auth/submit-code",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("runtime_kind" = RuntimeKind, Path, description = "Runtime provider kind"),
+        OrgScopeQuery
+    ),
+    request_body = SubmitProviderAuthCodeRequest,
+    responses(
+        (status = 200, description = "Updated sign-in session state after submitting authorization code", body = ProviderAuthSessionSnapshot),
+        (status = 400, description = "Invalid authorization code or provider does not accept pasted codes", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Organization or active sign-in session not found", body = ErrorResponse)
+    )
+)]
+pub async fn submit_provider_auth_code(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    payload: Result<Json<SubmitProviderAuthCodeRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let runtime_kind = parse_runtime_kind(path)?;
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let response = state
+        .providers
+        .submit_auth_code(
+            &state.owner,
+            query.org_id.as_deref(),
+            runtime_kind,
+            SecretToken::new(body.code),
+        )
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/providers/{runtime_kind}/auth/cancel` — cleanly terminates an active
+/// browser-OAuth CLI sign-in session.
+#[utoipa::path(
+    post,
+    path = "/api/v1/providers/{runtime_kind}/auth/cancel",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("runtime_kind" = RuntimeKind, Path, description = "Runtime provider kind"),
+        OrgScopeQuery
+    ),
+    responses(
+        (status = 200, description = "Cancelled sign-in session snapshot", body = ProviderAuthSessionSnapshot),
+        (status = 400, description = "Invalid runtime_kind or org_id parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Organization or active sign-in session not found", body = ErrorResponse)
+    )
+)]
+pub async fn cancel_provider_auth(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let runtime_kind = parse_runtime_kind(path)?;
+    let query = parse_query(query)?;
+    let response = state
+        .providers
+        .cancel_auth(&state.owner, query.org_id.as_deref(), runtime_kind)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/providers/{runtime_kind}/test` — runs a fast, non-destructive connectivity/auth
+/// probe, persists `last_verified_at` and `last_status`, and hot-reloads the live provider registry.
+#[utoipa::path(
+    post,
+    path = "/api/v1/providers/{runtime_kind}/test",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("runtime_kind" = RuntimeKind, Path, description = "Runtime provider kind"),
+        OrgScopeQuery
+    ),
+    responses(
+        (status = 200, description = "Verified runtime provider status item", body = RuntimeProviderItem),
+        (status = 400, description = "Invalid runtime_kind or org_id parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn test_provider(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let runtime_kind = parse_runtime_kind(path)?;
+    let query = parse_query(query)?;
+    let response = state
+        .providers
+        .test_provider(
+            &state.owner,
+            &state.chat_runtime,
+            query.org_id.as_deref(),
+            runtime_kind,
+        )
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `DELETE /api/v1/providers/{runtime_kind}/credentials` — clears stored encrypted credentials,
+/// invokes official CLI logout when applicable, shuts down managed harnesses, and hot-reloads the
+/// live provider registry.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/providers/{runtime_kind}/credentials",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("runtime_kind" = RuntimeKind, Path, description = "Runtime provider kind"),
+        OrgScopeQuery
+    ),
+    responses(
+        (status = 200, description = "Updated disconnected runtime provider status item", body = RuntimeProviderItem),
+        (status = 400, description = "Invalid runtime_kind or org_id parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn delete_provider_credentials(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let runtime_kind = parse_runtime_kind(path)?;
+    let query = parse_query(query)?;
+    let response = state
+        .providers
+        .delete_credentials(
+            &state.owner,
+            &state.chat_runtime,
+            query.org_id.as_deref(),
+            runtime_kind,
+        )
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }

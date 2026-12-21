@@ -55,6 +55,25 @@ async fn main() -> anyhow::Result<()> {
 
         let state = AppState::with_postgres(Arc::new(config), pool);
         match state
+            .providers
+            .hydrate_all(&state.owner, &state.chat_runtime)
+            .await
+        {
+            Ok(0) => {}
+            Ok(hydrated) => {
+                tracing::info!(
+                    hydrated,
+                    "hydrated persisted runtime provider configurations"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = ?err,
+                    "failed to hydrate persisted runtime provider configurations during startup"
+                );
+            }
+        }
+        match state
             .chat_runtime
             .recover_stale_turns(&state.owner, &state.auth, &state.ai_chat)
             .await

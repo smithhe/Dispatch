@@ -6,6 +6,8 @@ pub mod antigravity_transport;
 pub mod chat_provider;
 pub mod codex;
 pub mod cursor_cloud;
+pub mod managed_codex;
+pub mod provider_auth;
 pub mod store;
 pub mod supervisor;
 mod supervisor_ops;
@@ -26,16 +28,30 @@ pub use antigravity::{
     ProcessLaunchSpec, ProcessProbeState, ProcessSpawnReceipt, StdAcpProcessTransport,
 };
 pub use chat_provider::{
-    AcpChatConnection, AcpChatTransport, AntigravityChatProvider, CancelApprovalOutcome,
-    ChatApprovalBridge, ChatApprovalDecision, ChatApprovalRequest, ChatProviderError,
-    ChatProviderTurnOutput, ChatProviderTurnRequest, ChatTurnEvent, CodexChatProvider,
-    CursorCloudChatProvider, HarnessCapabilities, HarnessProvider, HarnessProviderDescriptor,
+    AcpChatConnection, AcpChatProvider, AcpChatTransport, AntigravityChatProvider,
+    CancelApprovalOutcome, ChatApprovalBridge, ChatApprovalDecision, ChatApprovalRequest,
+    ChatProviderError, ChatProviderRegistry, ChatProviderTurnOutput, ChatProviderTurnRequest,
+    ChatTurnEvent, CodexChatProvider, CursorCloudChatProvider, DEFAULT_CURSOR_ACP_ARGS,
+    DEFAULT_CURSOR_ACP_BINARY, HarnessCapabilities, HarnessProvider, HarnessProviderDescriptor,
     HarnessProviderRegistry, MockHarnessProvider, MockTurnBehavior, PendingChatApproval,
     RecordedMockTurnCall, StdAcpChatTransport, normalize_acp_notification,
     normalize_codex_notification,
 };
 pub use codex::{CodexAdapter, CodexAdapterConfig};
 pub use cursor_cloud::{CursorCloudAdapter, CursorCloudAdapterConfig, normalize_cursor_repository};
+pub use managed_codex::{
+    DEFAULT_CODEX_BINARY, DEFAULT_CODEX_SHUTDOWN_GRACE, DEFAULT_CODEX_STARTUP_TIMEOUT,
+    ManagedCodexChatProvider, ManagedCodexConfig, ManagedCodexProcess, ManagedCodexSupervisor,
+    ManagedCodexTransport, StdManagedCodexTransport,
+};
+pub use provider_auth::{
+    CliCommandOutput, CliCommandSpec, CliLoginSpec, DEFAULT_AUTH_SESSION_TTL,
+    DEFAULT_CLI_PROBE_TIMEOUT, MAX_AUTH_CODE_BYTES, OnAuthCompletedCallback, ProviderAuthError,
+    ProviderAuthKiller, ProviderAuthManager, ProviderAuthProcess, ProviderAuthSessionSnapshot,
+    ProviderAuthSessionState, ProviderCliTransport, StdProviderCliTransport,
+    build_official_login_spec, build_official_logout_spec, build_official_status_spec,
+    extract_account_hint, extract_device_code, extract_official_auth_url, resolve_binary_exists,
+};
 pub use store::{
     ExecutionRuntimeStore, InMemoryExecutionRuntimeStore, PersistedRuntimeSession,
     PostgresExecutionRuntimeStore, RuntimeStoreError,

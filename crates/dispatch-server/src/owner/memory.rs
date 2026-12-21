@@ -10,8 +10,8 @@ use dispatch_core::{
     ChatSessionStatus, ChatTurnId, ChatTurnStatus, DecisionCard, DecisionCardId, ExecutionId,
     ExecutionOutcome, ExecutionRecord, OrgId, OrgRoster, Organization, Product, ProductId,
     ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope, RepoIdentifier,
-    ReviewGate, RosterError, StopControl, StopScope, Team, TeamId, TicketId, TicketStage,
-    default_product_name_from_id, slugify_product_name, validate_chat_base_ref,
+    ReviewGate, RosterError, RuntimeKind, StopControl, StopScope, Team, TeamId, TicketId,
+    TicketStage, default_product_name_from_id, slugify_product_name, validate_chat_base_ref,
     validate_chat_message_content, validate_chat_scope_binding, validate_chat_session_title,
     validate_session_autonomy_override,
 };
@@ -31,9 +31,9 @@ use super::backend::{
     AppendChatEventInput, AppendChatMessageInput, ChatSessionMutation, ClaimNextChatTurnResult,
     CompleteChatTurnInput, DecisionCardRecord, DecisionCardResolutionPlan, EnqueueChatTurnInput,
     NewChatSessionInput, OwnerBackend, ProductMutation, ProductPolicyMutation,
-    ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation, TicketMutation,
-    format_chat_message_preview, merge_locked_product_policy, resolve_locked_decision_card,
-    resolve_locked_workflow,
+    ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
+    RuntimeProviderConfigRecord, TicketMutation, format_chat_message_preview,
+    merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
 };
 
 #[derive(Default)]
@@ -66,6 +66,7 @@ struct MemoryOwnerState {
     chat_turns: HashMap<(OrgId, ChatSessionId), Vec<AgentChatTurnRecord>>,
     chat_events: HashMap<(OrgId, ChatSessionId), Vec<AgentChatEventRecord>>,
     chat_runtime_handles: HashMap<(OrgId, ChatSessionId), AgentChatRuntimeHandleRecord>,
+    runtime_provider_configs: HashMap<(OrgId, RuntimeKind), RuntimeProviderConfigRecord>,
 }
 
 /// Reference in-memory [`OwnerBackend`] used by `AppState::new` and offline test harnesses.
@@ -2787,5 +2788,86 @@ impl OwnerBackend for InMemoryOwnerBackend {
         session.worktree_path = Some(trimmed.to_string());
         session.updated_at = Utc::now();
         Ok(())
+    }
+
+    async fn list_runtime_provider_configs(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<RuntimeProviderConfigRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut records: Vec<RuntimeProviderConfigRecord> = guard
+            .runtime_provider_configs
+            .iter()
+            .filter(|((oid, _), _)| oid == org_id)
+            .map(|(_, rec)| rec.clone())
+            .collect();
+        records.sort_by_key(|r| r.runtime_kind);
+        Ok(records)
+    }
+
+    async fn get_runtime_provider_config(
+        &self,
+        org_id: &OrgId,
+        runtime_kind: RuntimeKind,
+    ) -> Result<Option<RuntimeProviderConfigRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .runtime_provider_configs
+            .get(&(org_id.clone(), runtime_kind))
+            .cloned())
+    }
+
+    async fn upsert_runtime_provider_config(
+        &self,
+        record: &RuntimeProviderConfigRecord,
+    ) -> Result<RuntimeProviderConfigRecord, OwnerError> {
+        if record.mode.trim().is_empty() {
+            return Err(OwnerError::BadRequest("provider mode must not be empty"));
+        }
+        if !record.config_json.is_object() {
+            return Err(OwnerError::BadRequest(
+                "provider config_json must be a JSON object",
+            ));
+        }
+        match (&record.encrypted_secret_blob, &record.secret_nonce) {
+            (None, None) => {}
+            (Some(_), Some(nonce)) if nonce.len() == 12 => {}
+            _ => {
+                return Err(OwnerError::BadRequest(
+                    "provider secret ciphertext and 12-byte nonce must be paired",
+                ));
+            }
+        }
+        let mut guard = self.inner.write().await;
+        if !guard.organizations.contains_key(&record.org_id) {
+            return Err(OwnerError::NotFound("organization not found"));
+        }
+        let key = (record.org_id.clone(), record.runtime_kind);
+        let created_at = guard
+            .runtime_provider_configs
+            .get(&key)
+            .map(|existing| existing.created_at)
+            .unwrap_or(record.created_at);
+        let stored = RuntimeProviderConfigRecord {
+            created_at,
+            ..record.clone()
+        };
+        guard.runtime_provider_configs.insert(key, stored.clone());
+        Ok(stored)
+    }
+
+    async fn list_all_runtime_provider_configs(
+        &self,
+    ) -> Result<Vec<RuntimeProviderConfigRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut records: Vec<RuntimeProviderConfigRecord> =
+            guard.runtime_provider_configs.values().cloned().collect();
+        records.sort_by(|a, b| {
+            a.org_id
+                .as_str()
+                .cmp(b.org_id.as_str())
+                .then_with(|| a.runtime_kind.cmp(&b.runtime_kind))
+        });
+        Ok(records)
     }
 }

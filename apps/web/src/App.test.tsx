@@ -26,13 +26,92 @@ import type {
   OwnerSettingsResponse,
   OwnerTicketDetailResponse,
   OwnerTicketSummary,
+  ProviderAuthSessionSnapshot,
   RotateAgentTokenResponse,
+  RuntimeKind,
+  RuntimeProviderItem,
   SavedViewItem,
   WorkspaceAiChatResponse,
 } from "./types";
 
 function createMockClient() {
   const now = "2026-12-13T18:00:00Z";
+
+  let providersState: RuntimeProviderItem[] = [
+    {
+      runtime_kind: "codex",
+      display_name: "Codex",
+      status: "connected",
+      mode: "managed_local",
+      available_modes: ["managed_local", "external_ws"],
+      enabled: true,
+      binary_found: true,
+      has_saved_secret: false,
+      supports_browser_auth: true,
+      capabilities: {
+        supports_streaming: true,
+        supports_session_resume: true,
+        supports_mcp: true,
+        supports_steer: true,
+        supports_interrupt: true,
+        supports_worktree_edits: true,
+        supports_live_approvals: true,
+      },
+      binary_path: "codex",
+      args: ["app-server"],
+      inherit_user_home: true,
+      account_hint: "Logged in using ChatGPT",
+      last_verified_at: now,
+    },
+    {
+      runtime_kind: "antigravity",
+      display_name: "Antigravity",
+      status: "auth_required",
+      mode: "local_acp",
+      available_modes: ["local_acp"],
+      enabled: true,
+      binary_found: true,
+      has_saved_secret: false,
+      supports_browser_auth: true,
+      capabilities: {
+        supports_streaming: true,
+        supports_session_resume: true,
+        supports_mcp: true,
+        supports_steer: false,
+        supports_interrupt: true,
+        supports_worktree_edits: true,
+        supports_live_approvals: true,
+      },
+      binary_path: "agy",
+      args: ["acp", "--stdio"],
+      app_data_dir: "./.data/providers/antigravity",
+      inherit_user_home: false,
+    },
+    {
+      runtime_kind: "cursor_cloud",
+      display_name: "Cursor",
+      status: "auth_required",
+      mode: "local_acp",
+      available_modes: ["local_acp", "cloud_api"],
+      enabled: true,
+      binary_found: true,
+      has_saved_secret: false,
+      supports_browser_auth: true,
+      capabilities: {
+        supports_streaming: true,
+        supports_session_resume: true,
+        supports_mcp: true,
+        supports_steer: false,
+        supports_interrupt: true,
+        supports_worktree_edits: true,
+        supports_live_approvals: true,
+      },
+      binary_path: "cursor-agent",
+      args: ["acp"],
+      inherit_user_home: true,
+    },
+  ];
+  const authSessionsState = new Map<RuntimeKind, ProviderAuthSessionSnapshot>();
 
   let tickets: OwnerTicketSummary[] = [
     {
@@ -1245,6 +1324,163 @@ function createMockClient() {
     listChatProviders: vi.fn<DispatchApiClient["listChatProviders"]>(
       async () => ({ providers: [] }),
     ),
+    listProviders: vi.fn<DispatchApiClient["listProviders"]>(async () => ({
+      org_id: "org_demo",
+      providers: providersState.map((p) => ({ ...p })),
+    })),
+    updateProvider: vi.fn<DispatchApiClient["updateProvider"]>(
+      async (runtimeKind, body) => {
+        providersState = providersState.map((item) => {
+          if (item.runtime_kind !== runtimeKind) return item;
+          const nextMode = body.mode ?? item.mode;
+          const isCloud = runtimeKind === "cursor_cloud" && nextMode === "cloud_api";
+          return {
+            ...item,
+            mode: nextMode,
+            binary_path: body.clear_binary_path
+              ? undefined
+              : (body.binary_path ?? item.binary_path),
+            ws_url: body.clear_ws_url ? undefined : (body.ws_url ?? item.ws_url),
+            api_base_url: body.api_base_url ?? item.api_base_url,
+            app_data_dir: body.clear_app_data_dir
+              ? undefined
+              : (body.app_data_dir ?? item.app_data_dir),
+            inherit_user_home:
+              body.inherit_user_home ?? item.inherit_user_home,
+            has_saved_secret: body.clear_secret
+              ? false
+              : body.secret
+                ? true
+                : item.has_saved_secret,
+            supports_browser_auth: !isCloud && nextMode !== "external_ws",
+            capabilities: isCloud
+              ? {
+                  supports_streaming: false,
+                  supports_session_resume: true,
+                  supports_mcp: false,
+                  supports_steer: false,
+                  supports_interrupt: true,
+                  supports_worktree_edits: false,
+                  supports_live_approvals: false,
+                }
+              : item.capabilities,
+            status:
+              isCloud && (body.secret || item.has_saved_secret)
+                ? "connected"
+                : item.status,
+          };
+        });
+        return {
+          ...providersState.find((p) => p.runtime_kind === runtimeKind)!,
+        };
+      },
+    ),
+    startProviderAuth: vi.fn<DispatchApiClient["startProviderAuth"]>(
+      async (runtimeKind) => {
+        const snap: ProviderAuthSessionSnapshot = {
+          session_id: `pauth_${runtimeKind}_1`,
+          runtime_kind: runtimeKind,
+          status:
+            runtimeKind === "antigravity"
+              ? "awaiting_code"
+              : "awaiting_browser",
+          auth_url:
+            runtimeKind === "antigravity"
+              ? "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo"
+              : runtimeKind === "codex"
+                ? "https://auth.openai.com/codex/device"
+                : "https://cursor.com/login/device",
+          device_code: runtimeKind === "codex" ? "ABCD-1234" : undefined,
+          needs_code_input: runtimeKind === "antigravity",
+          started_at: now,
+          updated_at: now,
+          expires_at: now,
+        };
+        authSessionsState.set(runtimeKind, snap);
+        return { ...snap };
+      },
+    ),
+    getProviderAuthStatus: vi.fn<DispatchApiClient["getProviderAuthStatus"]>(
+      async (runtimeKind) => ({
+        runtime_kind: runtimeKind,
+        session: authSessionsState.get(runtimeKind) ?? undefined,
+      }),
+    ),
+    submitProviderAuthCode: vi.fn<DispatchApiClient["submitProviderAuthCode"]>(
+      async (runtimeKind) => {
+        const existing = authSessionsState.get(runtimeKind);
+        const completed: ProviderAuthSessionSnapshot = {
+          ...(existing ?? {
+            session_id: `pauth_${runtimeKind}_1`,
+            runtime_kind: runtimeKind,
+            needs_code_input: true,
+            started_at: now,
+            expires_at: now,
+          }),
+          status: "completed",
+          updated_at: now,
+        };
+        authSessionsState.set(runtimeKind, completed);
+        providersState = providersState.map((p) =>
+          p.runtime_kind === runtimeKind
+            ? { ...p, status: "connected", last_verified_at: now }
+            : p,
+        );
+        return { ...completed };
+      },
+    ),
+    cancelProviderAuth: vi.fn<DispatchApiClient["cancelProviderAuth"]>(
+      async (runtimeKind) => {
+        const existing = authSessionsState.get(runtimeKind);
+        const cancelled: ProviderAuthSessionSnapshot = {
+          ...(existing ?? {
+            session_id: `pauth_${runtimeKind}_1`,
+            runtime_kind: runtimeKind,
+            needs_code_input: false,
+            started_at: now,
+            expires_at: now,
+          }),
+          status: "cancelled",
+          updated_at: now,
+        };
+        authSessionsState.set(runtimeKind, cancelled);
+        return { ...cancelled };
+      },
+    ),
+    testProvider: vi.fn<DispatchApiClient["testProvider"]>(
+      async (runtimeKind) => {
+        providersState = providersState.map((p) =>
+          p.runtime_kind === runtimeKind
+            ? {
+                ...p,
+                status: "connected",
+                last_verified_at: now,
+                last_error: undefined,
+              }
+            : p,
+        );
+        return {
+          ...providersState.find((p) => p.runtime_kind === runtimeKind)!,
+        };
+      },
+    ),
+    deleteProviderCredentials: vi.fn<
+      DispatchApiClient["deleteProviderCredentials"]
+    >(async (runtimeKind) => {
+      providersState = providersState.map((p) =>
+        p.runtime_kind === runtimeKind
+          ? {
+              ...p,
+              status: p.supports_browser_auth ? "auth_required" : "unconfigured",
+              has_saved_secret: false,
+              account_hint: undefined,
+            }
+          : p,
+      );
+      return {
+        ...providersState.find((p) => p.runtime_kind === runtimeKind)!,
+      };
+    }),
     createChatTurn: vi.fn<DispatchApiClient["createChatTurn"]>(
       async (sessionId, body) => ({
         session: chatSessionsState[0]!,
@@ -4851,5 +5087,104 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     );
     expect(screen.getByLabelText("Message Codex Builder")).not.toBeDisabled();
     expect(screen.getByRole("button", { name: "Archive" })).not.toBeDisabled();
+  });
+
+  it("renders Settings -> Providers cards, runs Browser OAuth paste-code sign-in, and switches Cursor modes", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const history = createMemoryHistory({
+      initialEntries: ["/settings?tab=providers"],
+    });
+    render(<App apiClient={client} history={history} />);
+
+    const agyCard = await screen.findByLabelText("Antigravity provider");
+    expect(screen.getByLabelText("Codex provider")).toBeInTheDocument();
+    expect(screen.getByLabelText("Cursor provider")).toBeInTheDocument();
+
+    // Antigravity starts as Sign in required -> open Browser OAuth modal & submit pasted code.
+    await user.click(
+      within(agyCard).getByRole("button", { name: "Sign In with Browser" }),
+    );
+    const modal = await screen.findByRole("dialog", {
+      name: "Sign in to Antigravity",
+    });
+    expect(
+      within(modal).getByText(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo",
+      ),
+    ).toBeInTheDocument();
+    await user.type(
+      within(modal).getByLabelText("Paste Authorization Code"),
+      "4/0A-browser-code",
+    );
+    await user.click(
+      within(modal).getByRole("button", { name: "Submit Code" }),
+    );
+    expect(await within(modal).findByText(/Connected!/i)).toBeInTheDocument();
+    await user.click(within(modal).getByRole("button", { name: "Done" }));
+    expect(client.submitProviderAuthCode).toHaveBeenCalledWith("antigravity", {
+      code: "4/0A-browser-code",
+    });
+
+    // Cursor card -> open Advanced -> switch to Cloud REST API Key mode and save.
+    const cursorCard = screen.getByLabelText("Cursor provider");
+    await user.click(
+      within(cursorCard).getByRole("button", { name: /Advanced/i }),
+    );
+    await user.selectOptions(
+      within(cursorCard).getByLabelText("Connection Mode"),
+      "cloud_api",
+    );
+    await user.type(
+      within(cursorCard).getByLabelText(/Cursor Cloud API Key/i),
+      "cur_secret_test_key",
+    );
+    await user.click(
+      within(cursorCard).getByRole("button", { name: "Save Settings" }),
+    );
+    expect(client.updateProvider).toHaveBeenCalledWith(
+      "cursor_cloud",
+      expect.objectContaining({
+        mode: "cloud_api",
+        secret: "cur_secret_test_key",
+      }),
+    );
+  });
+
+  it("surfaces live provider readiness badges in /agents Hire modal and links to Settings -> Providers", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const history = createMemoryHistory({ initialEntries: ["/agents"] });
+    render(<App apiClient={client} history={history} />);
+
+    const requestBtn = await screen.findByRole("button", {
+      name: /Request Roster Change/i,
+    });
+    await user.click(requestBtn);
+    const modal = await screen.findByRole("dialog", {
+      name: "Request Roster Change",
+    });
+
+    // Live provider readiness bar shows statuses for Codex, Antigravity, and Cursor.
+    const readiness = await within(modal).findByLabelText(
+      "Runtime provider readiness",
+    );
+    expect(within(readiness).getByText("Codex")).toBeInTheDocument();
+    expect(within(readiness).getByText("Connected")).toBeInTheDocument();
+
+    // Selecting an unauthenticated runtime (Antigravity) surfaces the Settings -> Providers link.
+    await user.selectOptions(
+      within(modal).getByLabelText("Runtime"),
+      "antigravity",
+    );
+    const configBtn = await within(modal).findByRole("button", {
+      name: /Configure in Settings → Providers/i,
+    });
+    await user.click(configBtn);
+
+    // Navigates straight to Settings -> Providers tab.
+    expect(
+      await screen.findByLabelText("Antigravity provider"),
+    ).toBeInTheDocument();
   });
 });

@@ -5,6 +5,10 @@ import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { AgentChatPanel } from "../components/AgentChatPanel";
 import {
+  formatProviderStatusLabel,
+  providerStatusPillClass,
+} from "../components/ProviderSetupPanel";
+import {
   formatAgentInitials,
   formatOutcomeLabel,
   formatRelativeTime,
@@ -92,6 +96,17 @@ export function AgentsTeamsView() {
     staleTime: 15_000,
     retry: false,
   });
+
+  const providersQuery = useQuery({
+    queryKey: ["providers"],
+    queryFn: ({ signal }) => api.listProviders(undefined, signal),
+    staleTime: 10_000,
+    retry: false,
+  });
+
+  const providersByRuntime = new Map(
+    (providersQuery.data?.providers ?? []).map((p) => [p.runtime_kind, p]),
+  );
 
   // Inline runtime config editor state
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
@@ -902,11 +917,20 @@ export function AgentsTeamsView() {
                                       )
                                     }
                                   >
-                                    {ALL_RUNTIMES.map((rt) => (
-                                      <option key={rt} value={rt}>
-                                        {formatRuntimeLabel(rt)}
-                                      </option>
-                                    ))}
+                                    {ALL_RUNTIMES.map((rt) => {
+                                      const providerInfo =
+                                        providersByRuntime.get(rt);
+                                      const statusSuffix = providerInfo
+                                        ? ` (${formatProviderStatusLabel(providerInfo.status)})`
+                                        : "";
+                                      return (
+                                        <option key={rt} value={rt}>
+                                          {providerInfo?.display_name ??
+                                            formatRuntimeLabel(rt)}
+                                          {statusSuffix}
+                                        </option>
+                                      );
+                                    })}
                                   </select>
                                 </div>
                                 <div className="form-field">
@@ -1302,15 +1326,84 @@ export function AgentsTeamsView() {
                         setRosterRuntime(e.target.value as RuntimeKind)
                       }
                     >
-                      {ALL_RUNTIMES.map((rt) => (
-                        <option key={rt} value={rt}>
-                          {formatRuntimeLabel(rt)}
-                        </option>
-                      ))}
+                      {ALL_RUNTIMES.map((rt) => {
+                        const providerInfo = providersByRuntime.get(rt);
+                        const statusSuffix = providerInfo
+                          ? ` — ${formatProviderStatusLabel(providerInfo.status)}`
+                          : "";
+                        return (
+                          <option key={rt} value={rt}>
+                            {providerInfo?.display_name ??
+                              formatRuntimeLabel(rt)}
+                            {statusSuffix}
+                          </option>
+                        );
+                      })}
                     </select>
                   </div>
                 )}
               </div>
+
+              {rosterAction === "hire" &&
+              providersQuery.data &&
+              providersQuery.data.providers.length > 0 ? (
+                <div
+                  className="provider-readiness-box"
+                  aria-label="Runtime provider readiness"
+                >
+                  <div className="provider-readiness-chips">
+                    {providersQuery.data.providers.map((item) => (
+                      <button
+                        key={item.runtime_kind}
+                        type="button"
+                        className={`provider-readiness-chip${
+                          rosterRuntime === item.runtime_kind ? " is-selected" : ""
+                        }`}
+                        onClick={() => setRosterRuntime(item.runtime_kind)}
+                      >
+                        <span>{item.display_name}</span>
+                        <span className={providerStatusPillClass(item.status)}>
+                          {formatProviderStatusLabel(item.status)}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                  {(() => {
+                    const selectedProvider =
+                      providersByRuntime.get(rosterRuntime);
+                    if (
+                      !selectedProvider ||
+                      selectedProvider.status === "connected"
+                    ) {
+                      return null;
+                    }
+                    return (
+                      <div className="provider-readiness-callout" role="status">
+                        <span>
+                          <strong>{selectedProvider.display_name}</strong> is{" "}
+                          {formatProviderStatusLabel(
+                            selectedProvider.status,
+                          ).toLowerCase()}
+                          . Connect it before starting live chat sessions.
+                        </span>
+                        <button
+                          type="button"
+                          className="roster-inline-link"
+                          onClick={() => {
+                            closeRosterModal();
+                            void navigate({
+                              to: "/settings",
+                              search: { tab: "providers" },
+                            });
+                          }}
+                        >
+                          Configure in Settings → Providers
+                        </button>
+                      </div>
+                    );
+                  })()}
+                </div>
+              ) : null}
 
               {rosterAction === "hire" ? (
                 <div className="form-row-2">

@@ -9,6 +9,7 @@ pub mod chat_engine;
 pub mod handlers;
 pub mod memory;
 pub mod postgres;
+pub mod providers;
 pub mod service;
 pub mod types;
 pub mod workspace_ops;
@@ -31,6 +32,13 @@ pub use backend::OwnerBackend;
 pub use chat_engine::ChatRuntimeEngine;
 pub use memory::InMemoryOwnerBackend;
 pub use postgres::PostgresOwnerBackend;
+pub use providers::{
+    MODE_CLOUD_API, MODE_EXTERNAL_WS, MODE_LOCAL_ACP, MODE_MANAGED_LOCAL,
+    ProviderAuthStatusResponse, ProviderSetupService, RuntimeProviderCapabilities,
+    RuntimeProviderItem, RuntimeProviderStatus, RuntimeProvidersListResponse,
+    SubmitProviderAuthCodeRequest, UpdateRuntimeProviderRequest, capabilities_for_mode,
+    default_binary_for, default_mode_for, display_name_for,
+};
 pub use service::OwnerService;
 pub use types::*;
 pub use worktree::{
