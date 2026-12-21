@@ -500,7 +500,28 @@ impl HarnessProviderRegistry {
         if let Some(api_key) = non_empty_env(env, "DISPATCH_CURSOR_CLOUD_API_KEY") {
             let base = non_empty_env(env, "DISPATCH_CURSOR_CLOUD_API_URL")
                 .unwrap_or(super::cursor_cloud::DEFAULT_CURSOR_CLOUD_API_URL);
-            let cfg = CursorCloudAdapterConfig::new(base, RuntimeSecret::new(api_key));
+            let allow_insecure_local =
+                non_empty_env(env, "DISPATCH_ALLOW_INSECURE_LOCAL_PROVIDER_URLS")
+                    .map(|raw| {
+                        matches!(
+                            raw.to_ascii_lowercase().as_str(),
+                            "true" | "1" | "yes" | "on"
+                        )
+                    })
+                    .unwrap_or(false);
+            let allowed_api_hosts: Vec<String> = env
+                .get("DISPATCH_ALLOWED_CURSOR_API_HOSTS")
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.trim_end_matches('.').to_ascii_lowercase())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cfg = CursorCloudAdapterConfig::new(base, RuntimeSecret::new(api_key))
+                .with_enforce_public_api_ip(!allow_insecure_local)
+                .with_allowed_api_hosts(allowed_api_hosts);
             match CursorCloudChatProvider::new(cfg) {
                 Ok(provider) => {
                     reg.register(Arc::new(provider));
@@ -6240,7 +6261,6 @@ pub fn normalize_codex_notification(method: &str, params: &Value) -> Option<Chat
 pub struct CursorCloudChatProvider {
     config: Option<CursorCloudAdapterConfig>,
     base_url: Option<url::Url>,
-    client: Option<reqwest::Client>,
     models: Vec<String>,
     active_cancels: ActiveWatchCancels,
 }
@@ -6259,7 +6279,6 @@ impl CursorCloudChatProvider {
         Self {
             config: None,
             base_url: None,
-            client: None,
             models: vec!["cursor-cloud-default".to_string()],
             active_cancels: Arc::new(StdMutex::new(HashMap::new())),
         }
@@ -6272,7 +6291,9 @@ impl CursorCloudChatProvider {
                 reason: err.to_string(),
                 retryable: false,
             })?;
-        let client = build_secure_http_client(config.request_timeout, &config.user_agent).map_err(
+        // Validate timeout and user-agent eagerly on construction; each turn builds a freshly
+        // DNS-pinned client via `build_pinned_cursor_http_client`.
+        let _ = build_secure_http_client(config.request_timeout, &config.user_agent).map_err(
             |err| ChatProviderError::Unavailable {
                 reason: err.to_string(),
                 retryable: false,
@@ -6281,7 +6302,6 @@ impl CursorCloudChatProvider {
         Ok(Self {
             config: Some(config),
             base_url: Some(base_url),
-            client: Some(client),
             models: vec!["cursor-cloud-default".to_string()],
             active_cancels: Arc::new(StdMutex::new(HashMap::new())),
         })
@@ -6566,32 +6586,23 @@ impl HarnessProvider for CursorCloudChatProvider {
         req: ChatProviderTurnRequest,
         event_tx: mpsc::Sender<ChatTurnEvent>,
     ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
-        let (Some(cfg), Some(base_url), Some(default_client)) = (
-            self.config.as_ref(),
-            self.base_url.as_ref(),
-            self.client.as_ref(),
-        ) else {
+        let (Some(cfg), Some(base_url)) = (self.config.as_ref(), self.base_url.as_ref()) else {
             return Err(ChatProviderError::Unconfigured);
         };
         let secrets = [cfg.api_key.expose()];
-        let pinned_client_storage;
-        let client: &reqwest::Client = if cfg.enforce_public_api_ip {
-            pinned_client_storage = super::build_pinned_cursor_http_client(
-                base_url,
-                cfg.request_timeout,
-                &cfg.user_agent,
-                true,
-                &cfg.allowed_api_hosts,
-            )
-            .await
-            .map_err(|reason| ChatProviderError::Unavailable {
-                reason: redact_secrets(&reason, &secrets),
-                retryable: false,
-            })?;
-            &pinned_client_storage
-        } else {
-            default_client
-        };
+        let pinned_client = super::build_pinned_cursor_http_client(
+            base_url,
+            cfg.request_timeout,
+            &cfg.user_agent,
+            cfg.enforce_public_api_ip,
+            &cfg.allowed_api_hosts,
+        )
+        .await
+        .map_err(|reason| ChatProviderError::Unavailable {
+            reason: redact_secrets(&reason, &secrets),
+            retryable: false,
+        })?;
+        let client: &reqwest::Client = &pinned_client;
         let mut auth_val =
             HeaderValue::from_str(&cfg.api_key.bearer_header_value()).map_err(|_| {
                 ChatProviderError::Unavailable {

@@ -360,6 +360,20 @@ pub(crate) fn signal_process_group(_pgid: u32, _signal: &'static str) -> Option<
     None
 }
 
+/// Returns `true` when no processes remain in process group `-pgid`.
+///
+/// On Unix, probes `kill -0 -pgid`; on non-Unix platforms without POSIX process groups,
+/// returns `true` so callers do not stall for the full grace window after normal child exit.
+#[cfg(unix)]
+pub(crate) fn process_group_is_empty(pgid: u32) -> bool {
+    signal_process_group(pgid, "0") == Some(false)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn process_group_is_empty(_pgid: u32) -> bool {
+    true
+}
+
 /// Default HTTP/WS user-agent header sent by Dispatch runtime adapters.
 pub const DEFAULT_RUNTIME_USER_AGENT: &str = concat!("dispatch-server/", env!("CARGO_PKG_VERSION"));
 /// Default bounded response body limit (2 MiB) for runtime adapter HTTP responses.

@@ -842,7 +842,7 @@ impl ProviderSetupService {
                 Some(None)
             } else {
                 let base_dir = self.default_isolated_dir(&org_id, runtime_kind)?;
-                let confined = validate_confined_app_data_dir(&base_dir, trimmed)?;
+                let confined = validate_confined_app_data_dir(&self.data_dir, &base_dir, trimmed)?;
                 Some(Some(confined.display().to_string()))
             }
         } else {
@@ -2277,7 +2277,7 @@ impl ProviderSetupService {
         }
         let base_dir = self.default_isolated_dir(org_id, runtime_kind)?;
         if let Some(ref custom) = cfg.app_data_dir {
-            let confined = validate_confined_app_data_dir(&base_dir, custom)?;
+            let confined = validate_confined_app_data_dir(&self.data_dir, &base_dir, custom)?;
             return Ok(Some(confined));
         }
         Ok(Some(base_dir))
@@ -2331,7 +2331,7 @@ impl ProviderSetupService {
             let trimmed = dir.trim();
             if !trimmed.is_empty() {
                 let base_dir = self.default_isolated_dir(org_id, runtime_kind)?;
-                let _ = validate_confined_app_data_dir(&base_dir, trimmed)?;
+                let _ = validate_confined_app_data_dir(&self.data_dir, &base_dir, trimmed)?;
             }
         }
         Ok(())
@@ -2701,7 +2701,11 @@ fn canonicalize_with_nonexistent_tail(
     Ok(resolved)
 }
 
-fn validate_confined_app_data_dir(base_dir: &Path, raw: &str) -> Result<PathBuf, OwnerError> {
+fn validate_confined_app_data_dir(
+    data_dir: &Path,
+    base_dir: &Path,
+    raw: &str,
+) -> Result<PathBuf, OwnerError> {
     if raw.is_empty()
         || raw.len() > 512
         || raw.starts_with('-')
@@ -2719,54 +2723,87 @@ fn validate_confined_app_data_dir(base_dir: &Path, raw: &str) -> Result<PathBuf,
             "app_data_dir must be an absolute path inside the organization's isolated provider directory",
         ));
     }
-    let canon_base = canonicalize_with_nonexistent_tail(base_dir, None)?;
+    // Resolve `data_dir` allowing live OS/mount symlink ancestors strictly above `data_dir`, then
+    // reject any symlink from `data_dir` itself all the way down through `providers/<org>/<runtime>`
+    // to `candidate`.
+    let canon_data_dir = canonicalize_with_nonexistent_tail(data_dir, None)?;
+    let canon_base =
+        canonicalize_with_nonexistent_tail(base_dir, Some((data_dir, &canon_data_dir)))?;
     let canon_candidate =
-        canonicalize_with_nonexistent_tail(&candidate, Some((base_dir, &canon_base)))?;
-    if !canon_candidate.starts_with(&canon_base) {
+        canonicalize_with_nonexistent_tail(&candidate, Some((data_dir, &canon_data_dir)))?;
+    if !canon_base.starts_with(&canon_data_dir) || !canon_candidate.starts_with(&canon_base) {
         return Err(OwnerError::BadRequest(
             "app_data_dir must reside strictly inside the organization's isolated provider directory",
         ));
     }
-    // Walk `candidate` component-by-component: once we reach `base_dir`/`canon_base`, reject any
-    // symlink at `canon_base` or any intermediate/leaf component beneath it (even if the symlink
-    // target happens to lie inside `canon_base`, and even if `candidate` entered via an OS/mount
-    // symlink ancestor strictly above `base_dir`).
-    let mut walk = PathBuf::new();
-    let mut inside_base = false;
-    for comp in candidate.components() {
-        walk.push(comp.as_os_str());
-        if inside_base {
-            if let Ok(meta) = std::fs::symlink_metadata(&walk)
-                && meta.file_type().is_symlink()
+    // Walk both `base_dir` and `candidate` component-by-component: once we reach `data_dir` /
+    // `canon_data_dir`, reject any symlink at `data_dir`, `providers`, `<org_id>`, `<runtime>`, or
+    // any intermediate/leaf component beneath them (even if the symlink target lies inside
+    // `canon_base`, and even if `candidate` entered via an OS/mount symlink ancestor strictly
+    // above `data_dir`).
+    for target in [base_dir, candidate.as_path()] {
+        let mut walk = PathBuf::new();
+        let mut inside_root = false;
+        for comp in target.components() {
+            walk.push(comp.as_os_str());
+            if inside_root {
+                if let Ok(meta) = std::fs::symlink_metadata(&walk)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(OwnerError::BadRequest(
+                        "app_data_dir must not contain symbolic links",
+                    ));
+                }
+            } else if walk == data_dir
+                || walk == canon_data_dir
+                || std::fs::canonicalize(&walk)
+                    .ok()
+                    .is_some_and(|canon_w| canon_w == canon_data_dir)
             {
-                return Err(OwnerError::BadRequest(
-                    "app_data_dir must not contain symbolic links",
-                ));
+                if let Ok(meta) = std::fs::symlink_metadata(&walk)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(OwnerError::BadRequest(
+                        "app_data_dir must not contain symbolic links",
+                    ));
+                }
+                inside_root = true;
             }
-        } else if walk == base_dir
-            || walk == canon_base
-            || std::fs::canonicalize(&walk)
-                .ok()
-                .is_some_and(|canon_w| canon_w == canon_base)
-        {
-            if let Ok(meta) = std::fs::symlink_metadata(&walk)
-                && meta.file_type().is_symlink()
-            {
-                return Err(OwnerError::BadRequest(
-                    "app_data_dir must not contain symbolic links",
-                ));
-            }
-            inside_base = true;
         }
     }
     Ok(canon_candidate)
 }
 
+fn is_executable_file_path(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn resolve_bare_binary_on_path(name: &str) -> Option<PathBuf> {
     let path_env = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_env) {
+    resolve_bare_binary_in_path_list(name, &path_env)
+}
+
+fn resolve_bare_binary_in_path_list(name: &str, path_env: &std::ffi::OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(name);
-        if std::fs::symlink_metadata(&candidate).is_ok_and(|meta| !meta.is_dir()) {
+        if is_executable_file_path(&candidate) {
             return Some(candidate);
         }
     }
@@ -2795,6 +2832,9 @@ fn is_dir_on_server_path(parent: &Path) -> bool {
     };
     let canon_parent = std::fs::canonicalize(parent).ok();
     for dir in std::env::split_paths(&path_env) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
         if dir == parent {
             return true;
         }
@@ -3180,5 +3220,97 @@ fn map_auth_err(err: ProviderAuthError) -> OwnerError {
         ProviderAuthError::CommandFailed(_) => {
             OwnerError::ServiceUnavailable("provider sign-in CLI failed")
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn validate_confined_app_data_dir_rejects_org_dir_symlink_under_data_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "dispatch-r4-confined-{}",
+            generate_public_id("", 8).unwrap()
+        ));
+        let real_mount = root.join("real_mount");
+        let link_mount = root.join("link_mount");
+        let outside = root.join("outside_org");
+        std::fs::create_dir_all(&real_mount).unwrap();
+        std::fs::create_dir_all(outside.join("antigravity")).unwrap();
+        std::os::unix::fs::symlink(&real_mount, &link_mount).unwrap();
+
+        let data_dir = link_mount.join("data");
+        std::fs::create_dir_all(data_dir.join("providers")).unwrap();
+        // Place a symlink at `<data_dir>/providers/<org_id>` pointing outside.
+        let evil_org = data_dir.join("providers").join("org_evil");
+        std::os::unix::fs::symlink(&outside, &evil_org).unwrap();
+
+        let evil_base = evil_org.join("antigravity");
+        let evil_candidate = evil_base.join("profile");
+        assert!(
+            validate_confined_app_data_dir(
+                &data_dir,
+                &evil_base,
+                &evil_candidate.display().to_string(),
+            )
+            .is_err(),
+            "symlink at <data_dir>/providers/<org_id> must be rejected"
+        );
+
+        // Legitimate org under the same symlinked mount strictly above `data_dir` must pass.
+        let ok_base = data_dir
+            .join("providers")
+            .join("org_safe")
+            .join("antigravity");
+        let ok_candidate = ok_base.join("profile");
+        assert!(
+            validate_confined_app_data_dir(
+                &data_dir,
+                &ok_base,
+                &ok_candidate.display().to_string()
+            )
+            .is_ok(),
+            "live symlink strictly above data_dir must still be allowed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_bare_binary_skips_empty_relative_and_non_executable_path_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "dispatch-r4-path-{}",
+            generate_public_id("", 8).unwrap()
+        ));
+        let non_exec_dir = root.join("non_exec");
+        let exec_dir = root.join("exec_bin");
+        std::fs::create_dir_all(&non_exec_dir).unwrap();
+        std::fs::create_dir_all(&exec_dir).unwrap();
+
+        let non_exec_file = non_exec_dir.join("codex");
+        std::fs::write(&non_exec_file, "#!/bin/sh\necho nope\n").unwrap();
+        std::fs::set_permissions(&non_exec_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let exec_file = exec_dir.join("codex");
+        std::fs::write(&exec_file, "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&exec_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_list = std::env::join_paths([
+            PathBuf::from(""),
+            PathBuf::from("."),
+            PathBuf::from("relative/bin"),
+            non_exec_dir.clone(),
+            exec_dir.clone(),
+        ])
+        .unwrap();
+
+        let resolved = resolve_bare_binary_in_path_list("codex", &path_list);
+        assert_eq!(
+            resolved.as_deref(),
+            Some(exec_file.as_path()),
+            "must skip empty, relative, and non-executable PATH entries"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

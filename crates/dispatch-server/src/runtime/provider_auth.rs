@@ -38,7 +38,7 @@ use crate::auth::SecretToken;
 use crate::auth::crypto::generate_public_id;
 use crate::storage::Redactor;
 
-use super::{ensure_persistent_restricted_dir, signal_process_group};
+use super::{ensure_persistent_restricted_dir, process_group_is_empty, signal_process_group};
 
 /// Default bounded TTL for an active browser-OAuth CLI login session (5 minutes).
 pub const DEFAULT_AUTH_SESSION_TTL: Duration = Duration::from_secs(300);
@@ -339,7 +339,7 @@ impl StdAuthKillerInner {
                 *guard = None;
                 self.leader_exited.store(true, Ordering::SeqCst);
             }
-            if guard.is_none() && signal_process_group(self.pgid, "0") == Some(false) {
+            if guard.is_none() && process_group_is_empty(self.pgid) {
                 return;
             }
             let _ = signal_process_group(self.pgid, "TERM");
@@ -355,7 +355,7 @@ impl StdAuthKillerInner {
                     *guard = None;
                     self.leader_exited.store(true, Ordering::SeqCst);
                 }
-                guard.is_none() && signal_process_group(self.pgid, "0") == Some(false)
+                guard.is_none() && process_group_is_empty(self.pgid)
             };
             if done {
                 return;
@@ -376,7 +376,7 @@ impl StdAuthKillerInner {
             let _ = child.wait();
             *guard = None;
             self.leader_exited.store(true, Ordering::SeqCst);
-        } else if signal_process_group(self.pgid, "0") != Some(false) {
+        } else if !process_group_is_empty(self.pgid) {
             // Leader already exited/reaped, but descendants survived past grace — force-kill PGID.
             let _ = signal_process_group(self.pgid, "KILL");
         }
@@ -691,9 +691,7 @@ impl ProviderCliTransport for StdProviderCliTransport {
                                             // still torn down by `terminate_blocking`.
                                             *guard = None;
                                             wait_killer.leader_exited.store(true, Ordering::SeqCst);
-                                            if signal_process_group(wait_killer.pgid, "0")
-                                                == Some(false)
-                                            {
+                                            if process_group_is_empty(wait_killer.pgid) {
                                                 wait_killer
                                                     .terminated
                                                     .store(true, Ordering::SeqCst);
@@ -704,9 +702,7 @@ impl ProviderCliTransport for StdProviderCliTransport {
                                         Err(e) => {
                                             *guard = None;
                                             wait_killer.leader_exited.store(true, Ordering::SeqCst);
-                                            if signal_process_group(wait_killer.pgid, "0")
-                                                == Some(false)
-                                            {
+                                            if process_group_is_empty(wait_killer.pgid) {
                                                 wait_killer
                                                     .terminated
                                                     .store(true, Ordering::SeqCst);

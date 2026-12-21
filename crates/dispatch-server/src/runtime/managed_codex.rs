@@ -36,7 +36,9 @@ use super::chat_provider::{
 };
 use super::codex::CodexAdapterConfig;
 use super::types::RuntimeSecret;
-use super::{ensure_persistent_restricted_dir, redact_secrets, signal_process_group};
+use super::{
+    ensure_persistent_restricted_dir, process_group_is_empty, redact_secrets, signal_process_group,
+};
 
 /// Default Codex CLI binary name.
 pub const DEFAULT_CODEX_BINARY: &str = "codex";
@@ -183,7 +185,7 @@ impl StdManagedCodexInner {
                 // Only mark fully torn down if no descendants remain in the process group; if any
                 // descendants survived, keep `torn_down == false` so `teardown_blocking` cleans
                 // up the process group cleanly.
-                if signal_process_group(self.pgid, "0") == Some(false) {
+                if process_group_is_empty(self.pgid) {
                     self.torn_down.store(true, Ordering::SeqCst);
                 }
                 false
@@ -206,7 +208,7 @@ impl StdManagedCodexInner {
                 *guard = None;
                 self.leader_exited.store(true, Ordering::SeqCst);
             }
-            if guard.is_none() && signal_process_group(self.pgid, "0") == Some(false) {
+            if guard.is_none() && process_group_is_empty(self.pgid) {
                 return;
             }
             let _ = signal_process_group(self.pgid, "TERM");
@@ -222,7 +224,7 @@ impl StdManagedCodexInner {
                     *guard = None;
                     self.leader_exited.store(true, Ordering::SeqCst);
                 }
-                guard.is_none() && signal_process_group(self.pgid, "0") == Some(false)
+                guard.is_none() && process_group_is_empty(self.pgid)
             };
             if done {
                 return;
@@ -243,7 +245,7 @@ impl StdManagedCodexInner {
             let _ = child.wait();
             *guard = None;
             self.leader_exited.store(true, Ordering::SeqCst);
-        } else if signal_process_group(self.pgid, "0") != Some(false) {
+        } else if !process_group_is_empty(self.pgid) {
             // Leader already exited/reaped, but descendants survived past grace — force-kill PGID.
             let _ = signal_process_group(self.pgid, "KILL");
         }
@@ -683,21 +685,25 @@ impl ManagedCodexSupervisor {
         self
     }
 
-    fn set_active_port(&self, next: Option<u16>) {
-        let prev = {
-            let mut guard = self.active_port.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::replace(&mut *guard, next)
-        };
-        if let Some(ref tracker) = self.tracked_ports {
-            let mut set = tracker.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(old_port) = prev
-                && prev != next
-            {
-                set.remove(&old_port);
-            }
-            if let Some(new_port) = next {
-                set.insert(new_port);
-            }
+    fn track_active_port(&self, next: Option<u16>) {
+        *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        if let (Some(tracker), Some(new_port)) = (&self.tracked_ports, next) {
+            tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(new_port);
+        }
+    }
+
+    fn release_tracked_port(
+        tracked_ports: &Option<Arc<StdMutex<HashSet<u16>>>>,
+        port: Option<u16>,
+    ) {
+        if let (Some(tracker), Some(old_port)) = (tracked_ports, port) {
+            tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&old_port);
         }
     }
 
@@ -714,21 +720,22 @@ impl ManagedCodexSupervisor {
     /// Returns a live [`CodexChatProvider`] connected to the supervised loopback `codex app-server`,
     /// lazily spawning or restarting the managed process if needed.
     pub async fn ensure_provider(&self) -> Result<Arc<CodexChatProvider>, ChatProviderError> {
-        let mut stale_to_reap: Option<Box<dyn ManagedCodexProcess>> = None;
+        let mut stale_to_reap: Option<(Box<dyn ManagedCodexProcess>, Option<u16>)> = None;
         let mut guard = self.active.lock().await;
         if let Some(ref inst) = *guard {
             if inst.process.is_alive() {
                 return Ok(Arc::clone(&inst.provider));
             }
             if let Some(dead) = guard.take() {
-                stale_to_reap = Some(dead.process);
+                stale_to_reap = Some((dead.process, dead.port));
             }
-            self.set_active_port(None);
+            *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         drop(guard);
 
-        if let Some(stale) = stale_to_reap {
+        if let Some((stale, dead_port)) = stale_to_reap {
             let _ = tokio::task::spawn_blocking(move || stale.terminate()).await;
+            Self::release_tracked_port(&self.tracked_ports, dead_port);
         }
 
         let mut guard = self.active.lock().await;
@@ -754,7 +761,7 @@ impl ManagedCodexSupervisor {
             }
         };
         let cloned = Arc::clone(&provider);
-        self.set_active_port(port);
+        self.track_active_port(port);
         *guard = Some(ActiveManagedInstance {
             process,
             provider,
@@ -786,32 +793,39 @@ impl ManagedCodexSupervisor {
     pub async fn shutdown(&self) {
         let taken = {
             let mut guard = self.active.lock().await;
-            self.set_active_port(None);
+            *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = None;
             guard.take()
         };
         if let Some(inst) = taken {
-            let _ = inst.port;
+            let port = inst.port;
             let _ = tokio::task::spawn_blocking(move || {
                 inst.process.terminate();
             })
             .await;
+            Self::release_tracked_port(&self.tracked_ports, port);
         }
     }
 }
 
 impl Drop for ManagedCodexSupervisor {
     fn drop(&mut self) {
-        self.set_active_port(None);
+        *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Ok(mut guard) = self.active.try_lock()
             && let Some(inst) = guard.take()
         {
             let proc_handle = inst.process;
+            let port = inst.port;
+            let tracker = self.tracked_ports.clone();
             if std::thread::Builder::new()
                 .name("dispatch-codex-sup-drop".to_string())
-                .spawn(move || proc_handle.terminate())
+                .spawn(move || {
+                    proc_handle.terminate();
+                    Self::release_tracked_port(&tracker, port);
+                })
                 .is_err()
             {
                 // Best-effort fallback if OS refuses thread spawn.
+                Self::release_tracked_port(&self.tracked_ports, port);
             }
         }
     }
