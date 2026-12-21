@@ -17,6 +17,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -70,6 +71,9 @@ pub struct CodexAdapterConfig {
     /// (enforced for operator-configured `external_ws` providers unless local external WS is
     /// explicitly enabled by server policy).
     pub enforce_public_ws_ip: bool,
+    /// Optional live set of loopback ports currently owned by Dispatch-managed local Codex
+    /// supervisors, dynamically excluded when dialing `external_ws` endpoints.
+    pub forbidden_loopback_ports: Option<Arc<StdMutex<HashSet<u16>>>>,
 }
 
 impl CodexAdapterConfig {
@@ -85,6 +89,7 @@ impl CodexAdapterConfig {
             max_frame_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             mcp_bin: "dispatch-mcp".to_string(),
             enforce_public_ws_ip: false,
+            forbidden_loopback_ports: None,
         }
     }
 
@@ -103,6 +108,13 @@ impl CodexAdapterConfig {
     /// Configures whether loopback/private IPs are blocked when dialing `ws_url`.
     pub fn with_enforce_public_ws_ip(mut self, enforce: bool) -> Self {
         self.enforce_public_ws_ip = enforce;
+        self
+    }
+
+    /// Attaches a live set of managed local Codex loopback ports to exclude when dialing
+    /// `external_ws` endpoints.
+    pub fn with_forbidden_loopback_ports(mut self, ports: Arc<StdMutex<HashSet<u16>>>) -> Self {
+        self.forbidden_loopback_ports = Some(ports);
         self
     }
 

@@ -5297,7 +5297,56 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       }),
     );
 
-    // 6. Polling returning `{ session: null }` (e.g. server restart) transitions modal to terminal error.
+    // 6. Env-only `POST /test` probe error stays visible even when `GET /providers` has no DB
+    //    persisted `last_error`, and switching mode in Advanced resets `binaryDraft`.
+    const cursorCard = screen.getByLabelText("Cursor provider");
+    vi.mocked(client.testProvider).mockResolvedValueOnce({
+      runtime_kind: "cursor_cloud",
+      display_name: "Cursor",
+      mode: "cloud_api",
+      available_modes: ["local_acp", "cloud_api"],
+      args: [],
+      supports_browser_auth: false,
+      status: "error",
+      binary_found: true,
+      has_saved_secret: true,
+      enabled: true,
+      inherit_user_home: false,
+      last_error: "Env-only Cursor Cloud probe failed: HTTP 401",
+      capabilities: {
+        supports_streaming: false,
+        supports_session_resume: true,
+        supports_mcp: false,
+        supports_steer: false,
+        supports_interrupt: true,
+        supports_worktree_edits: false,
+        supports_live_approvals: false,
+      },
+    });
+    await user.click(
+      within(cursorCard).getByRole("button", { name: "Test Connection" }),
+    );
+    expect(
+      await within(cursorCard).findByText(
+        "Env-only Cursor Cloud probe failed: HTTP 401",
+      ),
+    ).toBeInTheDocument();
+
+    // Switching Codex mode resets an edited binary input back to the saved default.
+    await user.click(
+      within(codexCard).getByRole("button", { name: /Advanced/i }),
+    );
+    const codexBinInput = within(codexCard).getByLabelText("Codex CLI Binary");
+    await user.clear(codexBinInput);
+    await user.type(codexBinInput, "custom-codex");
+    const codexModeSelect = within(codexCard).getByLabelText("Connection Mode");
+    await user.selectOptions(codexModeSelect, "external_ws");
+    await user.selectOptions(codexModeSelect, "managed_local");
+    expect(within(codexCard).getByLabelText("Codex CLI Binary")).toHaveValue(
+      "codex",
+    );
+
+    // 7. Polling returning `{ session: null }` (e.g. server restart) transitions modal to terminal error.
     vi.mocked(client.startProviderAuth).mockResolvedValueOnce({
       session_id: "pauth_codex_expire",
       runtime_kind: "codex",
@@ -5327,10 +5376,17 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     ).toBeInTheDocument();
     await user.click(within(expireModal).getByRole("button", { name: "Done" }));
 
-    // 7. Settings tab clicks sync `?tab=` and navigating back to `/settings` resets to General.
-    await user.click(screen.getByRole("tab", { name: /General/i }));
+    // 7. Settings tab clicks sync `?tab=` and navigating back to `/settings` (no `?tab=`) resets to General.
+    await user.click(screen.getByRole("tab", { name: /Linear Sync/i }));
     await waitFor(() => {
-      expect(history.location.search).toContain("tab=general");
+      expect(history.location.search).toContain("tab=linear");
+    });
+    history.push("/settings");
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /General/i })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
     });
   });
 });

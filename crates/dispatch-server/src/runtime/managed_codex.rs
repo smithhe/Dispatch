@@ -7,7 +7,7 @@
 //! [`CodexChatProvider`] with the per-spawn CSPRNG capability token, and tears it down cleanly on
 //! config switch, disconnect, or [`Drop`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::Read as _;
 use std::path::PathBuf;
@@ -161,24 +161,31 @@ struct StdManagedCodexInner {
     pgid: u32,
     shutdown_grace: Duration,
     child: StdMutex<Option<Child>>,
+    leader_exited: AtomicBool,
     torn_down: AtomicBool,
 }
 
 impl StdManagedCodexInner {
     fn is_alive(&self) -> bool {
-        if self.torn_down.load(Ordering::SeqCst) {
+        if self.torn_down.load(Ordering::SeqCst) || self.leader_exited.load(Ordering::SeqCst) {
             return false;
         }
         let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ref mut child) = *guard else {
-            self.torn_down.store(true, Ordering::SeqCst);
+            self.leader_exited.store(true, Ordering::SeqCst);
             return false;
         };
         match child.try_wait() {
             Ok(None) => true,
             Ok(Some(_)) | Err(_) => {
                 *guard = None;
-                self.torn_down.store(true, Ordering::SeqCst);
+                self.leader_exited.store(true, Ordering::SeqCst);
+                // Only mark fully torn down if no descendants remain in the process group; if any
+                // descendants survived, keep `torn_down == false` so `teardown_blocking` cleans
+                // up the process group cleanly.
+                if signal_process_group(self.pgid, "0") == Some(false) {
+                    self.torn_down.store(true, Ordering::SeqCst);
+                }
                 false
             }
         }
@@ -188,15 +195,18 @@ impl StdManagedCodexInner {
         if self.torn_down.swap(true, Ordering::SeqCst) {
             return;
         }
-        // Hold the child lock across `try_wait()` and `SIGTERM` so the child cannot be reaped
-        // concurrently before we signal its PGID.
+        // Hold the child lock across `try_wait()` and `SIGTERM` so the leader cannot be reaped
+        // concurrently before we signal its PGID. Even if the leader already exited, check whether
+        // descendants survive in the process group before returning.
         {
             let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(ref mut child) = *guard else {
-                return;
-            };
-            if matches!(child.try_wait(), Ok(Some(_))) {
+            if let Some(ref mut child) = *guard
+                && matches!(child.try_wait(), Ok(Some(_)))
+            {
                 *guard = None;
+                self.leader_exited.store(true, Ordering::SeqCst);
+            }
+            if guard.is_none() && signal_process_group(self.pgid, "0") == Some(false) {
                 return;
             }
             let _ = signal_process_group(self.pgid, "TERM");
@@ -210,6 +220,7 @@ impl StdManagedCodexInner {
                     && matches!(child.try_wait(), Ok(Some(_)))
                 {
                     *guard = None;
+                    self.leader_exited.store(true, Ordering::SeqCst);
                 }
                 guard.is_none() && signal_process_group(self.pgid, "0") == Some(false)
             };
@@ -220,15 +231,21 @@ impl StdManagedCodexInner {
         }
 
         let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut child) = *guard
+            && matches!(child.try_wait(), Ok(Some(_)))
+        {
+            *guard = None;
+            self.leader_exited.store(true, Ordering::SeqCst);
+        }
         if let Some(ref mut child) = *guard {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                *guard = None;
-                return;
-            }
             let _ = signal_process_group(self.pgid, "KILL");
             let _ = child.kill();
             let _ = child.wait();
             *guard = None;
+            self.leader_exited.store(true, Ordering::SeqCst);
+        } else if signal_process_group(self.pgid, "0") != Some(false) {
+            // Leader already exited/reaped, but descendants survived past grace — force-kill PGID.
+            let _ = signal_process_group(self.pgid, "KILL");
         }
     }
 }
@@ -377,8 +394,8 @@ impl ManagedCodexTransport for StdManagedCodexTransport {
             let stderr_buf: Arc<StdMutex<Vec<u8>>> = Arc::new(StdMutex::new(Vec::new()));
             let stderr_buf_spawn = Arc::clone(&stderr_buf);
 
-            let inner = tokio::task::spawn_blocking(
-                move || -> Result<Arc<StdManagedCodexInner>, ChatProviderError> {
+            let mut startup_guard = tokio::task::spawn_blocking(
+                move || -> Result<StartupTeardownGuard, ChatProviderError> {
                     let mut cmd = Command::new(&binary_owned);
                     cmd.args([
                         "app-server",
@@ -480,12 +497,17 @@ impl ManagedCodexTransport for StdManagedCodexTransport {
                     }
 
                     let pgid = child.id();
-                    Ok(Arc::new(StdManagedCodexInner {
+                    let inner = Arc::new(StdManagedCodexInner {
                         pgid,
                         shutdown_grace,
                         child: StdMutex::new(Some(child)),
+                        leader_exited: AtomicBool::new(false),
                         torn_down: AtomicBool::new(false),
-                    }))
+                    });
+                    // Arm RAII teardown guard immediately inside `spawn_blocking` so cancelling or
+                    // dropping the outer `spawn()` future before `.await` returns still tears down
+                    // the spawned process group cleanly.
+                    Ok(StartupTeardownGuard(Some(inner)))
                 },
             )
             .await
@@ -493,10 +515,6 @@ impl ManagedCodexTransport for StdManagedCodexTransport {
                 reason: "managed codex app-server spawn task panicked".to_string(),
                 retryable: true,
             })??;
-
-            // Arm RAII teardown guard immediately so dropping/cancelling `spawn()` mid-readiness
-            // never leaks an orphaned `codex app-server` process group.
-            let mut startup_guard = StartupTeardownGuard(Some(inner));
 
             // Wait until the loopback WebSocket listener accepts our capability token handshake
             // AND the child remains alive (preventing false readiness against stale/foreign listeners).
@@ -625,6 +643,7 @@ pub struct ManagedCodexSupervisor {
     transport: Arc<dyn ManagedCodexTransport>,
     active: AsyncMutex<Option<ActiveManagedInstance>>,
     active_port: StdMutex<Option<u16>>,
+    tracked_ports: Option<Arc<StdMutex<HashSet<u16>>>>,
 }
 
 impl fmt::Debug for ManagedCodexSupervisor {
@@ -652,6 +671,33 @@ impl ManagedCodexSupervisor {
             transport,
             active: AsyncMutex::new(None),
             active_port: StdMutex::new(None),
+            tracked_ports: None,
+        }
+    }
+
+    /// Registers a shared port tracker updated whenever this supervisor starts or stops a managed
+    /// loopback `codex app-server` process, allowing `external_ws` providers to dynamically exclude
+    /// active managed Codex loopback ports at runtime.
+    pub fn with_tracked_ports(mut self, tracked_ports: Arc<StdMutex<HashSet<u16>>>) -> Self {
+        self.tracked_ports = Some(tracked_ports);
+        self
+    }
+
+    fn set_active_port(&self, next: Option<u16>) {
+        let prev = {
+            let mut guard = self.active_port.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, next)
+        };
+        if let Some(ref tracker) = self.tracked_ports {
+            let mut set = tracker.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(old_port) = prev
+                && prev != next
+            {
+                set.remove(&old_port);
+            }
+            if let Some(new_port) = next {
+                set.insert(new_port);
+            }
         }
     }
 
@@ -677,7 +723,7 @@ impl ManagedCodexSupervisor {
             if let Some(dead) = guard.take() {
                 stale_to_reap = Some(dead.process);
             }
-            *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.set_active_port(None);
         }
         drop(guard);
 
@@ -708,7 +754,7 @@ impl ManagedCodexSupervisor {
             }
         };
         let cloned = Arc::clone(&provider);
-        *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = port;
+        self.set_active_port(port);
         *guard = Some(ActiveManagedInstance {
             process,
             provider,
@@ -740,7 +786,7 @@ impl ManagedCodexSupervisor {
     pub async fn shutdown(&self) {
         let taken = {
             let mut guard = self.active.lock().await;
-            *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.set_active_port(None);
             guard.take()
         };
         if let Some(inst) = taken {
@@ -755,7 +801,7 @@ impl ManagedCodexSupervisor {
 
 impl Drop for ManagedCodexSupervisor {
     fn drop(&mut self) {
-        *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.set_active_port(None);
         if let Ok(mut guard) = self.active.try_lock()
             && let Some(inst) = guard.take()
         {
@@ -858,6 +904,71 @@ impl HarnessProvider for ManagedCodexChatProvider {
     async fn evict_session(&self, org_id: &OrgId, session_id: &ChatSessionId) {
         if let Some(provider) = self.supervisor.current_provider().await {
             provider.evict_session(org_id, session_id).await;
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt as _;
+
+    #[test]
+    fn teardown_kills_surviving_sigterm_ignoring_descendant_after_leader_exits() {
+        // Spawn a leader that forks a SIGTERM-ignoring descendant in the same process group and
+        // immediately exits 0.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "(/bin/sh -c 'trap \"\" TERM; sleep 60' >/dev/null 2>&1 </dev/null &); exit 0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+        let child = cmd.spawn().expect("spawn test process group");
+        let pgid = child.id();
+        let inner = StdManagedCodexInner {
+            pgid,
+            shutdown_grace: Duration::from_millis(80),
+            child: StdMutex::new(Some(child)),
+            leader_exited: AtomicBool::new(false),
+            torn_down: AtomicBool::new(false),
+        };
+
+        // Wait until the leader exits and `is_alive()` reaps it.
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while inner.is_alive() {
+            assert!(
+                Instant::now() < wait_deadline,
+                "leader did not exit in time"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Descendant must still be alive in the PGID, so `torn_down` MUST remain false.
+        assert_eq!(
+            signal_process_group(pgid, "0"),
+            Some(true),
+            "surviving descendant should keep process group alive after leader exits"
+        );
+        assert!(
+            !inner.torn_down.load(Ordering::SeqCst),
+            "is_alive() must not mark torn_down while descendants remain in PGID"
+        );
+
+        // `teardown_blocking()` must escalate to SIGKILL on `-pgid` even though the leader was
+        // already reaped.
+        inner.teardown_blocking();
+        assert!(inner.torn_down.load(Ordering::SeqCst));
+
+        let kill_deadline = Instant::now() + Duration::from_secs(2);
+        while signal_process_group(pgid, "0") != Some(false) {
+            assert!(
+                Instant::now() < kill_deadline,
+                "surviving descendant in PGID {pgid} was not killed by teardown_blocking"
+            );
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }

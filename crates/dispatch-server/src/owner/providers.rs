@@ -1,7 +1,7 @@
 //! Owner-facing runtime provider setup, encrypted credential management, official CLI browser-OAuth
 //! flows, connectivity probes, and live [`ChatRuntimeEngine`] hot-reloading.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
@@ -33,9 +33,10 @@ use crate::runtime::{
     ManagedCodexConfig, ManagedCodexSupervisor, ManagedCodexTransport, OnAuthCompletedCallback,
     ProviderAuthError, ProviderAuthManager, ProviderAuthSessionSnapshot, ProviderCliTransport,
     RuntimeSecret, StdManagedCodexTransport, build_official_login_spec, build_official_logout_spec,
-    build_official_status_spec, connect_pinned_ws, extract_account_hint, is_cli_authenticated,
-    is_forbidden_always_ip, is_local_or_private_ip, is_loopback_ip, read_redacted_error_snippet,
-    validate_http_endpoint_url, validate_ws_endpoint_url,
+    build_official_status_spec, connect_pinned_ws, ensure_persistent_restricted_dir_under,
+    extract_account_hint, is_cli_authenticated, is_forbidden_always_ip, is_local_or_private_ip,
+    is_loopback_ip, read_redacted_error_snippet, validate_http_endpoint_url,
+    validate_ws_endpoint_url,
 };
 use crate::storage::Redactor;
 use crate::writing::config::{AcpHarnessConfig, DEFAULT_ACP_ARGS, DEFAULT_ACP_BINARY};
@@ -433,6 +434,7 @@ pub struct ProviderSetupService {
     policy: ProviderSecurityPolicy,
     env_defaults: EnvProviderDefaults,
     managed_codex: Arc<StdMutex<HashMap<OrgId, Arc<ManagedCodexSupervisor>>>>,
+    active_managed_ports: Arc<StdMutex<HashSet<u16>>>,
     op_locks: ProviderOpLockMap,
 }
 
@@ -515,6 +517,7 @@ impl ProviderSetupService {
             policy: ProviderSecurityPolicy::default(),
             env_defaults: EnvProviderDefaults::default(),
             managed_codex: Arc::new(StdMutex::new(HashMap::new())),
+            active_managed_ports: Arc::new(StdMutex::new(HashSet::new())),
             op_locks: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
@@ -647,8 +650,20 @@ impl ProviderSetupService {
     }
 
     fn active_managed_codex_ports(&self) -> Vec<u16> {
+        let mut ports: HashSet<u16> = self
+            .active_managed_ports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect();
         let map = self.managed_codex.lock().unwrap_or_else(|e| e.into_inner());
-        map.values().filter_map(|sup| sup.current_port()).collect()
+        for sup in map.values() {
+            if let Some(p) = sup.current_port() {
+                ports.insert(p);
+            }
+        }
+        ports.into_iter().collect()
     }
 
     /// Hydrates `chat_runtime` from all persisted `runtime_provider_configs` rows on server startup.
@@ -1086,6 +1101,13 @@ impl ProviderSetupService {
             ));
         }
         let isolated_home = self.effective_isolated_home(&org_id, runtime_kind, &cfg)?;
+        if let Some(ref isolated_dir) = isolated_home {
+            ensure_persistent_restricted_dir_under(&self.data_dir, isolated_dir).map_err(|_| {
+                OwnerError::BadRequest(
+                    "isolated provider directory contains a symlink or cannot be secured",
+                )
+            })?;
+        }
         let spec = build_official_login_spec(runtime_kind, binary, isolated_home);
 
         // Register automatic completion callback awaited BEFORE `ProviderAuthManager` transitions
@@ -1386,6 +1408,17 @@ impl ProviderSetupService {
                         } else {
                             let isolated_home =
                                 self.effective_isolated_home(&org_id, runtime_kind, &cfg)?;
+                            if let Some(ref isolated_dir) = isolated_home {
+                                ensure_persistent_restricted_dir_under(
+                                    &self.data_dir,
+                                    isolated_dir,
+                                )
+                                .map_err(|_| {
+                                    OwnerError::BadRequest(
+                                        "isolated provider directory contains a symlink or cannot be secured",
+                                    )
+                                })?;
+                            }
                             let spec =
                                 build_official_status_spec(runtime_kind, binary, isolated_home);
                             match self.cli_transport().run_command(spec).await {
@@ -1520,13 +1553,23 @@ impl ProviderSetupService {
             .unwrap_or_default();
 
         // Only invoke CLI `logout` when using a Dispatch-owned isolated directory (`isolated_home`
-        // is `Some(...)`). When `inherit_user_home` is `true`, disconnect Dispatch's own state
-        // without mutating or logging out the operator's host `$HOME` CLI session.
+        // is `Some(...)`) AND the persisted config still satisfies current server security policy.
+        // When `inherit_user_home` is `true`, disconnect Dispatch's own state without mutating
+        // the operator's host `$HOME` CLI session; when persisted binary/path violates current
+        // policy, skip executing the untrusted binary while still clearing secrets and uninstalling.
         let mut logout_error: Option<String> = None;
         if mode_supports_browser_auth(runtime_kind, &mode_snapshot) {
-            let isolated_home =
-                self.effective_isolated_home(&org_id, runtime_kind, &cfg_snapshot)?;
-            if let Some(isolated_dir) = isolated_home {
+            if let Err(err) = self.validate_persisted_policy(&org_id, runtime_kind, &cfg_snapshot) {
+                tracing::warn!(
+                    org_id = %org_id,
+                    runtime_kind = ?runtime_kind,
+                    error = %err,
+                    "skipping CLI logout during delete_credentials because persisted provider config violates current server policy"
+                );
+            } else if let Ok(Some(isolated_dir)) =
+                self.effective_isolated_home(&org_id, runtime_kind, &cfg_snapshot)
+                && ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_dir).is_ok()
+            {
                 let binary = self.effective_binary(runtime_kind, &cfg_snapshot);
                 if self.cli_transport().binary_exists(&binary) {
                     let spec = build_official_logout_spec(runtime_kind, binary, Some(isolated_dir));
@@ -1777,19 +1820,52 @@ impl ProviderSetupService {
             self.shutdown_managed_codex(&record.org_id).await;
         }
 
-        // Re-enforce server security policy on persisted DB records before spawning/activating.
-        if is_connected
-            && let Err(err) =
-                self.validate_persisted_policy(&record.org_id, record.runtime_kind, &cfg)
-        {
-            if record.runtime_kind == RuntimeKind::Codex {
-                self.shutdown_managed_codex(&record.org_id).await;
+        // Re-enforce server security policy on persisted DB records (including binary, args,
+        // confined directories, inherit_user_home, and persisted endpoint URLs) before activating.
+        if is_connected {
+            let mut policy_failure: Option<String> = self
+                .validate_persisted_policy(&record.org_id, record.runtime_kind, &cfg)
+                .err()
+                .map(|err| sanitize_error(&err.to_string(), &[]));
+            if policy_failure.is_none()
+                && record.runtime_kind == RuntimeKind::CursorCloud
+                && record.mode == MODE_CLOUD_API
+            {
+                let base = cfg
+                    .api_base_url
+                    .as_deref()
+                    .unwrap_or(DEFAULT_CURSOR_CLOUD_API_URL);
+                if let Err(err) = self.validate_api_base_url(base, false).await {
+                    policy_failure = Some(sanitize_error(&err.to_string(), &[]));
+                }
             }
-            chat_runtime.set_org_provider(
-                &record.org_id,
-                unconfigured_provider_for(record.runtime_kind),
-            );
-            return Err(sanitize_error(&err.to_string(), &[]));
+            if policy_failure.is_none()
+                && record.runtime_kind == RuntimeKind::Codex
+                && record.mode == MODE_EXTERNAL_WS
+                && let Some(ref ws_url) = cfg.ws_url
+                && let Err(err) = self.validate_ws_url(ws_url, false).await
+            {
+                policy_failure = Some(sanitize_error(&err.to_string(), &[]));
+            }
+            if policy_failure.is_none()
+                && mode_uses_local_binary(record.runtime_kind, &record.mode)
+                && let Ok(Some(ref isolated_dir)) =
+                    self.effective_isolated_home(&record.org_id, record.runtime_kind, &cfg)
+                && let Err(err) =
+                    ensure_persistent_restricted_dir_under(&self.data_dir, isolated_dir)
+            {
+                policy_failure = Some(sanitize_error(&err.to_string(), &[]));
+            }
+            if let Some(err_msg) = policy_failure {
+                if record.runtime_kind == RuntimeKind::Codex {
+                    self.shutdown_managed_codex(&record.org_id).await;
+                }
+                chat_runtime.set_org_provider(
+                    &record.org_id,
+                    unconfigured_provider_for(record.runtime_kind),
+                );
+                return Err(err_msg);
+            }
         }
 
         let mut build_error: Option<String> = None;
@@ -1827,10 +1903,13 @@ impl ProviderSetupService {
                         {
                             (Arc::clone(existing_sup), None)
                         } else {
-                            let fresh = Arc::new(ManagedCodexSupervisor::with_transport(
-                                sup_cfg,
-                                Arc::clone(&self.codex_transport),
-                            ));
+                            let fresh = Arc::new(
+                                ManagedCodexSupervisor::with_transport(
+                                    sup_cfg,
+                                    Arc::clone(&self.codex_transport),
+                                )
+                                .with_tracked_ports(Arc::clone(&self.active_managed_ports)),
+                            );
                             let old = map.insert(record.org_id.clone(), Arc::clone(&fresh));
                             (fresh, old)
                         }
@@ -1847,7 +1926,8 @@ impl ProviderSetupService {
                 if is_connected && let Some(ref ws_url) = cfg.ws_url {
                     let mut adapter_cfg = CodexAdapterConfig::new(ws_url.clone())
                         .with_mcp_bin(&self.mcp_bin)
-                        .with_enforce_public_ws_ip(!self.policy.allow_local_external_ws);
+                        .with_enforce_public_ws_ip(!self.policy.allow_local_external_ws)
+                        .with_forbidden_loopback_ports(Arc::clone(&self.active_managed_ports));
                     if let Some(tok) = decrypted {
                         adapter_cfg = adapter_cfg
                             .with_auth_token(RuntimeSecret::new(tok.expose().to_string()));
@@ -1928,7 +2008,9 @@ impl ProviderSetupService {
                     let adapter_cfg = CursorCloudAdapterConfig::new(
                         base,
                         RuntimeSecret::new(api_key.expose().to_string()),
-                    );
+                    )
+                    .with_enforce_public_api_ip(!self.policy.allow_insecure_local_urls)
+                    .with_allowed_api_hosts(self.policy.allowed_cursor_api_hosts.clone());
                     match CursorCloudChatProvider::new(adapter_cfg) {
                         Ok(p) => Arc::new(p),
                         Err(err) => {
@@ -2306,11 +2388,20 @@ impl ProviderSetupService {
                 ));
             }
         }
-        // If the target exists on disk, canonicalize it and ensure the resolved executable basename
-        // ALSO matches the official canonical launcher allowlist (allowing e.g. npm-symlinked
-        // `codex -> .../codex.js` while preventing symlink-to-shell/interpreter bypasses).
-        if std::fs::symlink_metadata(path).is_ok() {
-            let Ok(canonical) = std::fs::canonicalize(path) else {
+        // If the target resolves to an existing binary (via PATH for bare names, or directly for
+        // absolute PATH-resident paths — never inspecting `./<name>` in CWD for bare names),
+        // canonicalize it and ensure the resolved executable basename ALSO matches the official
+        // canonical launcher allowlist (allowing e.g. npm-symlinked `codex -> .../codex.js` while
+        // preventing symlink-to-shell/interpreter bypasses).
+        let resolved_target: Option<PathBuf> = if is_bare {
+            resolve_bare_binary_on_path(file_name)
+        } else if std::fs::symlink_metadata(path).is_ok() {
+            Some(path.to_path_buf())
+        } else {
+            None
+        };
+        if let Some(target) = resolved_target {
+            let Ok(canonical) = std::fs::canonicalize(&target) else {
                 return Err(OwnerError::BadRequest(
                     "binary_path could not be resolved safely",
                 ));
@@ -2488,10 +2579,7 @@ impl ProviderSetupService {
                 Err(_) => {
                     // Fail closed on NXDOMAIN / DNS lookup failure unless explicitly allowlisted
                     // via DISPATCH_ALLOWED_CODEX_WS_HOSTS during non-probing config save.
-                    if require_dns_resolution
-                        || !host_allowlisted
-                        || self.policy.allow_local_external_ws
-                    {
+                    if require_dns_resolution || !host_allowlisted {
                         return Err(OwnerError::BadRequest("ws_url host failed DNS resolution"));
                     }
                     Vec::new()
@@ -2539,17 +2627,54 @@ fn validate_org_id_path_segment(org_id: &OrgId) -> Result<(), OwnerError> {
 }
 
 /// Canonicalizes `path` by resolving the longest existing ancestor on disk and appending the
-/// remaining normal path segments, rejecting both live and dangling symlinks along the tail.
-fn canonicalize_with_nonexistent_tail(path: &Path) -> Result<PathBuf, OwnerError> {
+/// remaining normal path segments.
+///
+/// Mirrors [`ensure_persistent_restricted_dir_under`]:
+/// - Allows live directory symlinks strictly *above* `confined_base` (e.g. macOS `/tmp -> /private/tmp`,
+///   `/var -> /private/var`, or symlinked data mounts).
+/// - Rejects dangling symlinks anywhere along the path and rejects any symlink at or beneath
+///   `confined_base` (and rejects `path` itself being a symlink when `confined_base` is `None`).
+fn canonicalize_with_nonexistent_tail(
+    path: &Path,
+    confined_base: Option<(&Path, &Path)>,
+) -> Result<PathBuf, OwnerError> {
     let mut existing = path.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     loop {
         match std::fs::symlink_metadata(&existing) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return Err(OwnerError::BadRequest(
-                        "app_data_dir must not contain symbolic links",
-                    ));
+                    // Reject dangling symlinks and non-directory symlinks unconditionally.
+                    let Ok(target_meta) = std::fs::metadata(&existing) else {
+                        return Err(OwnerError::BadRequest(
+                            "app_data_dir must not contain symbolic links",
+                        ));
+                    };
+                    if !target_meta.is_dir() || tail.is_empty() {
+                        return Err(OwnerError::BadRequest(
+                            "app_data_dir must not contain symbolic links",
+                        ));
+                    }
+                    // Only permit live directory symlinks strictly *above* the confined base
+                    // directory (OS/mount ancestors), never at or inside `confined_base`.
+                    if let Some((raw_base, canon_base)) = confined_base {
+                        if existing.starts_with(raw_base) || existing.starts_with(canon_base) {
+                            return Err(OwnerError::BadRequest(
+                                "app_data_dir must not contain symbolic links",
+                            ));
+                        }
+                        let Ok(canon_existing) = std::fs::canonicalize(&existing) else {
+                            return Err(OwnerError::BadRequest(
+                                "app_data_dir must not contain symbolic links",
+                            ));
+                        };
+                        if !canon_base.starts_with(&canon_existing) || canon_existing == canon_base
+                        {
+                            return Err(OwnerError::BadRequest(
+                                "app_data_dir must not contain symbolic links",
+                            ));
+                        }
+                    }
                 }
                 break;
             }
@@ -2594,14 +2719,58 @@ fn validate_confined_app_data_dir(base_dir: &Path, raw: &str) -> Result<PathBuf,
             "app_data_dir must be an absolute path inside the organization's isolated provider directory",
         ));
     }
-    let canon_base = canonicalize_with_nonexistent_tail(base_dir)?;
-    let canon_candidate = canonicalize_with_nonexistent_tail(&candidate)?;
+    let canon_base = canonicalize_with_nonexistent_tail(base_dir, None)?;
+    let canon_candidate =
+        canonicalize_with_nonexistent_tail(&candidate, Some((base_dir, &canon_base)))?;
     if !canon_candidate.starts_with(&canon_base) {
         return Err(OwnerError::BadRequest(
             "app_data_dir must reside strictly inside the organization's isolated provider directory",
         ));
     }
+    // Walk `candidate` component-by-component: once we reach `base_dir`/`canon_base`, reject any
+    // symlink at `canon_base` or any intermediate/leaf component beneath it (even if the symlink
+    // target happens to lie inside `canon_base`, and even if `candidate` entered via an OS/mount
+    // symlink ancestor strictly above `base_dir`).
+    let mut walk = PathBuf::new();
+    let mut inside_base = false;
+    for comp in candidate.components() {
+        walk.push(comp.as_os_str());
+        if inside_base {
+            if let Ok(meta) = std::fs::symlink_metadata(&walk)
+                && meta.file_type().is_symlink()
+            {
+                return Err(OwnerError::BadRequest(
+                    "app_data_dir must not contain symbolic links",
+                ));
+            }
+        } else if walk == base_dir
+            || walk == canon_base
+            || std::fs::canonicalize(&walk)
+                .ok()
+                .is_some_and(|canon_w| canon_w == canon_base)
+        {
+            if let Ok(meta) = std::fs::symlink_metadata(&walk)
+                && meta.file_type().is_symlink()
+            {
+                return Err(OwnerError::BadRequest(
+                    "app_data_dir must not contain symbolic links",
+                ));
+            }
+            inside_base = true;
+        }
+    }
     Ok(canon_candidate)
+}
+
+fn resolve_bare_binary_on_path(name: &str) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(name);
+        if std::fs::symlink_metadata(&candidate).is_ok_and(|meta| !meta.is_dir()) {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn allowed_binary_names_for(runtime_kind: RuntimeKind) -> &'static [&'static str] {

@@ -224,14 +224,18 @@ function ProviderCard({
           kind: "success",
           text: `${provider.display_name} connection verified.`,
         });
-      } else if (!updated.last_error) {
+      } else if (updated.last_error) {
+        // Keep probe errors visible for env-only providers; `showFeedback` deduplicates
+        // against `provider.last_error` once DB-backed providers refetch.
+        setFeedback({
+          kind: "error",
+          text: updated.last_error,
+        });
+      } else {
         setFeedback({
           kind: "error",
           text: `${provider.display_name} status: ${formatProviderStatusLabel(updated.status)}.`,
         });
-      } else {
-        // `updated.last_error` will be rendered once via `provider.last_error` after refetch.
-        setFeedback(null);
       }
       onMutated();
     },
@@ -454,6 +458,7 @@ function ProviderCard({
                     onChange={(e) => {
                       setModeDraft(e.target.value);
                       setSecretDraft("");
+                      setBinaryDraft(provider.binary_path ?? "");
                       setBinaryTouched(false);
                     }}
                   >
@@ -576,6 +581,7 @@ function ProviderCard({
                     onChange={(e) => {
                       setModeDraft(e.target.value);
                       setSecretDraft("");
+                      setBinaryDraft(provider.binary_path ?? "");
                       setBinaryTouched(false);
                     }}
                   >

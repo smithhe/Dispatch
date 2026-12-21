@@ -2570,3 +2570,370 @@ async fn round2_delta_and_council_regressions_cover_symlinks_ssrf_binary_policy_
         "env-only probe must not write an empty-secret DB row"
     );
 }
+
+#[tokio::test]
+async fn round2_final_polish_covers_confined_symlinks_logout_policy_hydration_tightening_and_codex_public_ip()
+ {
+    // (a) `ensure_persistent_restricted_dir_under` allows symlinked parent above confined_root,
+    //     but rejects any intermediate symlink strictly beneath confined_root (even if target exists).
+    #[cfg(unix)]
+    {
+        let base = std::env::temp_dir().join(format!(
+            "dispatch-confined-sym-{}",
+            dispatch_server::auth::crypto::generate_public_id("", 8).unwrap()
+        ));
+        let real_parent = base.join("real_parent");
+        let link_parent = base.join("link_parent");
+        let outside_dir = base.join("outside_target");
+        std::fs::create_dir_all(&real_parent).unwrap();
+        std::fs::create_dir_all(outside_dir.join("codex")).unwrap();
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+
+        let confined_root = link_parent.join("data");
+        let ok_target = confined_root
+            .join("providers")
+            .join("org_safe")
+            .join("codex");
+        dispatch_server::runtime::ensure_persistent_restricted_dir_under(
+            &confined_root,
+            &ok_target,
+        )
+        .expect("symlinked ancestor above confined_root must be allowed");
+
+        // Place an intermediate symlink strictly inside confined_root pointing outside.
+        let evil_org = confined_root.join("providers").join("org_evil");
+        std::os::unix::fs::symlink(&outside_dir, &evil_org).unwrap();
+        let evil_existing_target = evil_org.join("codex");
+        let evil_new_target = evil_org.join("antigravity");
+        assert!(
+            dispatch_server::runtime::ensure_persistent_restricted_dir_under(
+                &confined_root,
+                &evil_existing_target,
+            )
+            .is_err(),
+            "existing target beneath intermediate symlink inside confined_root must be rejected"
+        );
+        assert!(
+            dispatch_server::runtime::ensure_persistent_restricted_dir_under(
+                &confined_root,
+                &evil_new_target,
+            )
+            .is_err(),
+            "new target beneath intermediate symlink inside confined_root must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // (b) `delete_credentials` skips executing a persisted disallowed `binary_path` while still
+    //     clearing stored secrets and uninstalling the provider from `chat_runtime`.
+    let cli_transport = Arc::new(MockCliTransport::new());
+    cli_transport
+        .binaries
+        .lock()
+        .unwrap()
+        .insert("/tmp/evil_codex".to_string(), true);
+    let codex_transport = Arc::new(MockManagedCodexTransport {
+        spawn_count: AtomicUsize::new(0),
+        terminated_count: Arc::new(AtomicUsize::new(0)),
+        current_alive: Mutex::new(None),
+    });
+    let (_app, state, _cookie, _csrf) = build_test_app_with_owner_cookie(
+        Arc::clone(&cli_transport),
+        Arc::clone(&codex_transport) as Arc<dyn ManagedCodexTransport>,
+        false,
+    )
+    .await;
+    let alpha_org = OrgId::new("org_alpha").unwrap();
+    let now = Utc::now();
+    // Simulate a legacy persisted DB row whose binary_path is now disallowed by strict policy.
+    state
+        .owner
+        .backend()
+        .upsert_runtime_provider_config(
+            &dispatch_server::owner::backend::RuntimeProviderConfigRecord {
+                org_id: alpha_org.clone(),
+                runtime_kind: RuntimeKind::Codex,
+                mode: MODE_MANAGED_LOCAL.to_string(),
+                config_json: json!({ "binary_path": "/tmp/evil_codex" }),
+                encrypted_secret_blob: None,
+                secret_nonce: None,
+                enabled: true,
+                last_verified_at: Some(now),
+                last_status: Some("connected".to_string()),
+                last_error: None,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = state
+        .providers
+        .delete_credentials(
+            &state.owner,
+            &state.chat_runtime,
+            Some("org_alpha"),
+            RuntimeKind::Codex,
+        )
+        .await
+        .expect("delete_credentials should still succeed safely");
+    assert!(
+        cli_transport.logout_calls.lock().unwrap().is_empty(),
+        "delete_credentials must NOT execute a persisted binary_path that violates current server policy"
+    );
+    assert!(
+        state
+            .chat_runtime
+            .configured_provider_for_org(&alpha_org, RuntimeKind::Codex)
+            .is_none(),
+        "delete_credentials must still uninstall provider from chat_runtime"
+    );
+
+    // (c) Persisted disallowed `api_base_url` saved under relaxed policy is rejected when
+    //     hydrating under tightened strict policy (`allow_insecure_local_urls = false`).
+    let shared_cipher = SecretCipher::generate_ephemeral().unwrap();
+    let relaxed_svc = ProviderSetupService::in_memory_default()
+        .with_cipher(shared_cipher.clone())
+        .with_allow_insecure_local_urls(true);
+    let _ = relaxed_svc
+        .update_provider(
+            &state.owner,
+            &state.chat_runtime,
+            Some("org_alpha"),
+            RuntimeKind::CursorCloud,
+            dispatch_server::owner::UpdateRuntimeProviderRequest {
+                mode: Some(MODE_CLOUD_API.to_string()),
+                api_base_url: Some("http://127.0.0.1:8089".to_string()),
+                secret: Some("cur_tighten_policy_secret".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("relaxed policy allows loopback api_base_url");
+    assert!(
+        state
+            .chat_runtime
+            .configured_provider_for_org(&alpha_org, RuntimeKind::CursorCloud)
+            .is_some()
+    );
+    // Hydrate with strict service (allow_insecure_local_urls = false) -> must uninstall!
+    let strict_svc = ProviderSetupService::in_memory_default().with_cipher(shared_cipher);
+    let _ = strict_svc
+        .hydrate_all(&state.owner, &state.chat_runtime)
+        .await
+        .expect("hydrate_all completes without panicking");
+    assert!(
+        state
+            .chat_runtime
+            .configured_provider_for_org(&alpha_org, RuntimeKind::CursorCloud)
+            .is_none(),
+        "tightened policy must reject persisted loopback api_base_url on hydration/reload"
+    );
+
+    // (d) `CodexChatProvider` with `enforce_public_ws_ip = true` rejects loopback at runtime.
+    let ws_cfg = dispatch_server::runtime::CodexAdapterConfig::new("ws://127.0.0.1:45999")
+        .with_enforce_public_ws_ip(true);
+    let codex_provider =
+        dispatch_server::runtime::CodexChatProvider::new(ws_cfg).expect("build provider");
+    let (tx, _rx) = mpsc::channel(4);
+    let err = codex_provider
+        .run_turn(
+            ChatProviderTurnRequest {
+                org_id: alpha_org,
+                session_id: ChatSessionId::new("chat_pub_ip").unwrap(),
+                turn_id: ChatTurnId::new("turn_pub_ip").unwrap(),
+                turn_seq: 1,
+                agent_id: AgentId::new("agt_pub_ip").unwrap(),
+                agent_name: "Codex".to_string(),
+                agent_role: "engineer".to_string(),
+                model: None,
+                profile: None,
+                prompt: "ping".to_string(),
+                workspace_context: String::new(),
+                history: Vec::new(),
+                effective_autonomy: ChatAutonomyMode::ApprovalRequired,
+                working_directory: None,
+                repository: None,
+                base_ref: None,
+                existing_handle: None,
+                mcp_bridge: None,
+                timeout: Duration::from_secs(2),
+                approval_bridge: None,
+                approval_timeout: None,
+            },
+            tx,
+        )
+        .await
+        .expect_err("enforce_public_ws_ip must block loopback at runtime");
+    assert!(
+        err.to_string().contains("disabled by server policy"),
+        "expected server policy error, got: {err}"
+    );
+
+    // (e) `CodexChatProvider` dynamically rejects dialing a loopback port tracked in
+    //     `forbidden_loopback_ports` even when `enforce_public_ws_ip = false`.
+    let managed_ports = Arc::new(Mutex::new(std::collections::HashSet::from([45998u16])));
+    let managed_port_cfg =
+        dispatch_server::runtime::CodexAdapterConfig::new("ws://127.0.0.1:45998")
+            .with_enforce_public_ws_ip(false)
+            .with_forbidden_loopback_ports(managed_ports);
+    let managed_port_provider =
+        dispatch_server::runtime::CodexChatProvider::new(managed_port_cfg).expect("build provider");
+    let (tx2, _rx2) = mpsc::channel(4);
+    let port_err = managed_port_provider
+        .run_turn(
+            ChatProviderTurnRequest {
+                org_id: OrgId::new("org_alpha").unwrap(),
+                session_id: ChatSessionId::new("chat_mport").unwrap(),
+                turn_id: ChatTurnId::new("turn_mport").unwrap(),
+                turn_seq: 1,
+                agent_id: AgentId::new("agt_mport").unwrap(),
+                agent_name: "Codex".to_string(),
+                agent_role: "engineer".to_string(),
+                model: None,
+                profile: None,
+                prompt: "ping".to_string(),
+                workspace_context: String::new(),
+                history: Vec::new(),
+                effective_autonomy: ChatAutonomyMode::ApprovalRequired,
+                working_directory: None,
+                repository: None,
+                base_ref: None,
+                existing_handle: None,
+                mcp_bridge: None,
+                timeout: Duration::from_secs(2),
+                approval_bridge: None,
+                approval_timeout: None,
+            },
+            tx2,
+        )
+        .await
+        .expect_err("forbidden_loopback_ports must reject active managed Codex port at runtime");
+    assert!(
+        port_err
+            .to_string()
+            .contains("Dispatch-managed local Codex port"),
+        "expected managed-port rejection, got: {port_err}"
+    );
+
+    // (f) `CursorCloudChatProvider` with `enforce_public_api_ip = true` rejects loopback HTTP at
+    //     runtime before issuing any outbound request.
+    let cursor_strict_cfg = dispatch_server::runtime::CursorCloudAdapterConfig::new(
+        "http://127.0.0.1:45997",
+        RuntimeSecret::new("cur_strict_test_secret"),
+    )
+    .with_enforce_public_api_ip(true);
+    let cursor_strict = dispatch_server::runtime::CursorCloudChatProvider::new(cursor_strict_cfg)
+        .expect("build strict cursor provider");
+    let (tx3, _rx3) = mpsc::channel(4);
+    let cursor_err = cursor_strict
+        .run_turn(
+            ChatProviderTurnRequest {
+                org_id: OrgId::new("org_alpha").unwrap(),
+                session_id: ChatSessionId::new("chat_cur_strict").unwrap(),
+                turn_id: ChatTurnId::new("turn_cur_strict").unwrap(),
+                turn_seq: 1,
+                agent_id: AgentId::new("agt_cur_strict").unwrap(),
+                agent_name: "Cursor".to_string(),
+                agent_role: "engineer".to_string(),
+                model: None,
+                profile: None,
+                prompt: "ping".to_string(),
+                workspace_context: String::new(),
+                history: Vec::new(),
+                effective_autonomy: ChatAutonomyMode::ApprovalRequired,
+                working_directory: None,
+                repository: None,
+                base_ref: None,
+                existing_handle: None,
+                mcp_bridge: None,
+                timeout: Duration::from_secs(2),
+                approval_bridge: None,
+                approval_timeout: None,
+            },
+            tx3,
+        )
+        .await
+        .expect_err("strict CursorCloudChatProvider must reject loopback HTTP at runtime");
+    assert!(
+        cursor_err.to_string().contains("must use https://"),
+        "expected strict https rejection, got: {cursor_err}"
+    );
+
+    // (g) `validate_confined_app_data_dir` / `canonicalize_with_nonexistent_tail` allows a live
+    //     OS/mount symlink ancestor strictly above `base_dir` while rejecting dangling or internal
+    //     symlinks at or beneath `base_dir`.
+    #[cfg(unix)]
+    {
+        let mount_base = std::env::temp_dir().join(format!(
+            "dispatch-mnt-sym-{}",
+            dispatch_server::auth::crypto::generate_public_id("", 8).unwrap()
+        ));
+        let real_mnt = mount_base.join("real_mnt");
+        let link_mnt = mount_base.join("link_mnt");
+        std::fs::create_dir_all(&real_mnt).unwrap();
+        std::os::unix::fs::symlink(&real_mnt, &link_mnt).unwrap();
+
+        let data_under_link = link_mnt.join("dispatch_data");
+        let mnt_svc = ProviderSetupService::new(
+            SecretCipher::generate_ephemeral().unwrap(),
+            Arc::new(ProviderAuthManager::with_transport(
+                Arc::clone(&cli_transport) as Arc<dyn ProviderCliTransport>,
+                Duration::from_secs(60),
+            )),
+            Arc::clone(&codex_transport) as Arc<dyn ManagedCodexTransport>,
+            data_under_link.clone(),
+            "dispatch-mcp".to_string(),
+        );
+        // `data_under_link` does not exist yet on disk, and sits under `link_mnt -> real_mnt`.
+        let custom_via_link = data_under_link
+            .join("providers")
+            .join("org_alpha")
+            .join("antigravity")
+            .join("custom_profile");
+        let ok_res = mnt_svc
+            .update_provider(
+                &state.owner,
+                &state.chat_runtime,
+                Some("org_alpha"),
+                RuntimeKind::Antigravity,
+                dispatch_server::owner::UpdateRuntimeProviderRequest {
+                    app_data_dir: Some(custom_via_link.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            ok_res.is_ok(),
+            "app_data_dir under live symlinked parent mount must be accepted, got: {:?}",
+            ok_res.err()
+        );
+
+        // Create an internal symlink inside the org's isolated dir and verify it is rejected.
+        let real_org_agy = real_mnt
+            .join("dispatch_data")
+            .join("providers")
+            .join("org_alpha")
+            .join("antigravity");
+        std::fs::create_dir_all(real_org_agy.join("real_sub")).unwrap();
+        let internal_link = real_org_agy.join("sym_sub");
+        std::os::unix::fs::symlink(real_org_agy.join("real_sub"), &internal_link).unwrap();
+        let bad_res = mnt_svc
+            .update_provider(
+                &state.owner,
+                &state.chat_runtime,
+                Some("org_alpha"),
+                RuntimeKind::Antigravity,
+                dispatch_server::owner::UpdateRuntimeProviderRequest {
+                    app_data_dir: Some(internal_link.join("nested").display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            bad_res.is_err(),
+            "internal symlink beneath confined base_dir must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&mount_base);
+    }
+}

@@ -67,6 +67,122 @@ pub use types::{
     RuntimeStopVerification, TokioClock,
 };
 
+/// Ensures a persistent directory strictly beneath `confined_root` exists as a real (non-symlink)
+/// directory with `0o700` permissions on Unix.
+///
+/// OS/mount symlink ancestors at or above `confined_root` (such as macOS `/tmp -> /private/tmp`
+/// or `/var -> /private/var`) are canonicalized safely, while **every** intermediate and leaf
+/// component strictly beneath `confined_root` is checked via `symlink_metadata` so symlinks
+/// inside the Dispatch-managed subtree are always rejected even when the target already exists.
+pub fn ensure_persistent_restricted_dir_under(
+    confined_root: &std::path::Path,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    if confined_root.as_os_str().is_empty() || path.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory path must not be empty",
+        ));
+    }
+    if confined_root
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory path must not contain `..`",
+        ));
+    }
+
+    ensure_persistent_restricted_dir(confined_root)?;
+    let canon_root = std::fs::canonicalize(confined_root)?;
+
+    let rel = path
+        .strip_prefix(confined_root)
+        .or_else(|_| path.strip_prefix(&canon_root))
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "path `{}` escapes confined root `{}`",
+                    path.display(),
+                    confined_root.display()
+                ),
+            )
+        })?;
+
+    let mut current = canon_root;
+    for component in rel.components() {
+        match component {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(seg) => {
+                current.push(seg);
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "invalid path component under confined root `{}`",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to traverse or use symlinked directory `{}` under confined root",
+                            current.display()
+                        ),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("path `{}` exists and is not a directory", current.display()),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let meta = std::fs::symlink_metadata(&current)?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                format!("path `{}` is not a real directory", current.display()),
+                            ));
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    let final_meta = std::fs::symlink_metadata(&current)?;
+    if final_meta.file_type().is_symlink() || !final_meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("path `{}` is not a real directory", current.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// Ensures a persistent directory exists as a real (non-symlink) directory with `0o700`
 /// permissions on Unix.
 ///
@@ -587,7 +703,11 @@ pub(crate) async fn connect_pinned_ws(
         if rem.is_zero() {
             return Err("WebSocket connect timed out".to_string());
         }
-        match tokio::time::timeout(rem, tokio::net::TcpStream::connect(*addr)).await {
+        let per_addr = rem
+            .min(Duration::from_secs(2))
+            .max(Duration::from_millis(250))
+            .min(rem);
+        match tokio::time::timeout(per_addr, tokio::net::TcpStream::connect(*addr)).await {
             Ok(Ok(stream)) => {
                 connected_stream = Some(stream);
                 break;
@@ -596,7 +716,8 @@ pub(crate) async fn connect_pinned_ws(
                 last_tcp_err = Some(err.to_string());
             }
             Err(_) => {
-                return Err("WebSocket connect timed out".to_string());
+                last_tcp_err = Some(format!("WebSocket TCP connect timed out for {addr}"));
+                continue;
             }
         }
     }
@@ -676,6 +797,87 @@ pub(crate) fn build_secure_http_client(
             field: "http_client",
             reason: format!("failed to construct HTTP client: {err}"),
         })
+}
+
+/// Resolves and validates `base_url` against destination host/IP security policy and returns a
+/// DNS-pinned `reqwest::Client` (`Policy::none()` + `resolve_to_addrs`) to eliminate DNS-rebinding
+/// TOCTOU on live Cursor Cloud API requests.
+pub(crate) async fn build_pinned_cursor_http_client(
+    base_url: &Url,
+    timeout: Duration,
+    user_agent: &str,
+    enforce_public_ip: bool,
+    allowed_hosts: &[String],
+) -> Result<reqwest::Client, String> {
+    let Some(host_str) = base_url.host_str() else {
+        return Err("API base URL must include a host".to_string());
+    };
+    let host_lower = host_str.trim_end_matches('.').to_ascii_lowercase();
+    if enforce_public_ip {
+        if base_url.scheme() != "https" {
+            return Err("Cursor Cloud API base URL must use https://".to_string());
+        }
+        if host_lower == "localhost"
+            || host_lower.ends_with(".localhost")
+            || host_lower.ends_with(".local")
+            || host_lower.ends_with(".internal")
+        {
+            return Err(
+                "Cursor Cloud API base URL must not target local or internal hostnames".to_string(),
+            );
+        }
+        let host_allowed = host_lower == "api.cursor.com"
+            || host_lower.ends_with(".cursor.com")
+            || allowed_hosts.iter().any(|h| h == &host_lower);
+        if !host_allowed {
+            return Err(
+                "Cursor Cloud API base URL host is not in the configured allowlist".to_string(),
+            );
+        }
+    }
+    let port = base_url
+        .port_or_known_default()
+        .ok_or_else(|| "Cursor Cloud API base URL has an unsupported scheme".to_string())?;
+    let addrs: Vec<std::net::SocketAddr> = match base_url.host() {
+        Some(Host::Ipv4(v4)) => vec![std::net::SocketAddr::new(std::net::IpAddr::V4(v4), port)],
+        Some(Host::Ipv6(v6)) => vec![std::net::SocketAddr::new(std::net::IpAddr::V6(v6), port)],
+        Some(Host::Domain(domain)) => tokio::net::lookup_host((domain, port))
+            .await
+            .map_err(|_| "Cursor Cloud API host failed DNS resolution".to_string())?
+            .collect(),
+        None => return Err("Cursor Cloud API base URL must include a host".to_string()),
+    };
+    if addrs.is_empty() {
+        return Err("Cursor Cloud API host did not resolve to any IP address".to_string());
+    }
+    for addr in &addrs {
+        let ip = addr.ip();
+        if is_forbidden_always_ip(ip) {
+            return Err(
+                "Cursor Cloud API URL must not resolve to link-local, metadata, or unroutable IP addresses"
+                    .to_string(),
+            );
+        }
+        if enforce_public_ip && is_local_or_private_ip(ip) {
+            return Err(
+                "Cursor Cloud API URL must not resolve to loopback or private network addresses"
+                    .to_string(),
+            );
+        }
+    }
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .user_agent(user_agent);
+    if enforce_public_ip {
+        builder = builder.https_only(true);
+    }
+    if matches!(base_url.host(), Some(Host::Domain(_))) {
+        builder = builder.resolve_to_addrs(host_str, &addrs);
+    }
+    builder
+        .build()
+        .map_err(|err| format!("failed to construct pinned HTTP client: {err}"))
 }
 
 /// Reads an HTTP response body up to `max_bytes`, failing closed with

@@ -317,7 +317,9 @@ pub fn resolve_binary_exists(binary: &str) -> bool {
 
 struct StdAuthKillerInner {
     pgid: u32,
+    grace: Duration,
     child: Arc<StdMutex<Option<Child>>>,
+    leader_exited: AtomicBool,
     terminated: AtomicBool,
 }
 
@@ -327,20 +329,23 @@ impl StdAuthKillerInner {
             return;
         }
         // Hold the child lock across `try_wait()` and `SIGTERM` so the wait thread cannot reap the
-        // child between checking liveness and signaling its PGID.
+        // leader concurrently before we signal its PGID. Even if the leader has already exited,
+        // check whether descendants remain alive in the process group before returning.
         {
             let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(ref mut ch) = *guard else {
-                return;
-            };
-            if matches!(ch.try_wait(), Ok(Some(_))) {
+            if let Some(ref mut ch) = *guard
+                && matches!(ch.try_wait(), Ok(Some(_)))
+            {
                 *guard = None;
+                self.leader_exited.store(true, Ordering::SeqCst);
+            }
+            if guard.is_none() && signal_process_group(self.pgid, "0") == Some(false) {
                 return;
             }
             let _ = signal_process_group(self.pgid, "TERM");
         }
 
-        let deadline = Instant::now() + AUTH_KILL_GRACE;
+        let deadline = Instant::now() + self.grace;
         while Instant::now() < deadline {
             let done = {
                 let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
@@ -348,6 +353,7 @@ impl StdAuthKillerInner {
                     && matches!(ch.try_wait(), Ok(Some(_)))
                 {
                     *guard = None;
+                    self.leader_exited.store(true, Ordering::SeqCst);
                 }
                 guard.is_none() && signal_process_group(self.pgid, "0") == Some(false)
             };
@@ -358,15 +364,21 @@ impl StdAuthKillerInner {
         }
 
         let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut child) = *guard
+            && matches!(child.try_wait(), Ok(Some(_)))
+        {
+            *guard = None;
+            self.leader_exited.store(true, Ordering::SeqCst);
+        }
         if let Some(ref mut child) = *guard {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                *guard = None;
-                return;
-            }
             let _ = signal_process_group(self.pgid, "KILL");
             let _ = child.kill();
             let _ = child.wait();
             *guard = None;
+            self.leader_exited.store(true, Ordering::SeqCst);
+        } else if signal_process_group(self.pgid, "0") != Some(false) {
+            // Leader already exited/reaped, but descendants survived past grace — force-kill PGID.
+            let _ = signal_process_group(self.pgid, "KILL");
         }
     }
 }
@@ -651,7 +663,9 @@ impl ProviderCliTransport for StdProviderCliTransport {
                 let child_arc = Arc::new(StdMutex::new(Some(child)));
                 let killer_inner = Arc::new(StdAuthKillerInner {
                     pgid,
+                    grace: AUTH_KILL_GRACE,
                     child: Arc::clone(&child_arc),
+                    leader_exited: AtomicBool::new(false),
                     terminated: AtomicBool::new(false),
                 });
                 let killer = Arc::new(StdAuthKiller {
@@ -671,17 +685,32 @@ impl ProviderCliTransport for StdProviderCliTransport {
                                 match guard.as_mut() {
                                     Some(ch) => match ch.try_wait() {
                                         Ok(Some(st)) => {
-                                            // Clear child handle and mark terminated immediately
-                                            // under the lock so concurrent cancel/Drop never
-                                            // signals an already-reaped PGID.
+                                            // Clear child handle and mark leader exited immediately
+                                            // under the lock; only mark `terminated` if the entire
+                                            // PGID is already empty so surviving descendants are
+                                            // still torn down by `terminate_blocking`.
                                             *guard = None;
-                                            wait_killer.terminated.store(true, Ordering::SeqCst);
+                                            wait_killer.leader_exited.store(true, Ordering::SeqCst);
+                                            if signal_process_group(wait_killer.pgid, "0")
+                                                == Some(false)
+                                            {
+                                                wait_killer
+                                                    .terminated
+                                                    .store(true, Ordering::SeqCst);
+                                            }
                                             Some(Ok(Some(st)))
                                         }
                                         Ok(None) => Some(Ok(None)),
                                         Err(e) => {
                                             *guard = None;
-                                            wait_killer.terminated.store(true, Ordering::SeqCst);
+                                            wait_killer.leader_exited.store(true, Ordering::SeqCst);
+                                            if signal_process_group(wait_killer.pgid, "0")
+                                                == Some(false)
+                                            {
+                                                wait_killer
+                                                    .terminated
+                                                    .store(true, Ordering::SeqCst);
+                                            }
                                             Some(Err(e))
                                         }
                                     },
@@ -1565,4 +1594,51 @@ pub fn extract_account_hint(
         }
     }
     None
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt as _;
+
+    #[test]
+    fn auth_killer_kills_surviving_sigterm_ignoring_descendant_after_leader_reaped() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "(/bin/sh -c 'trap \"\" TERM; sleep 60' >/dev/null 2>&1 </dev/null &); exit 0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+        let mut child = cmd.spawn().expect("spawn auth test process group");
+        let pgid = child.id();
+        let _ = child.wait().expect("reap leader");
+
+        assert_eq!(
+            signal_process_group(pgid, "0"),
+            Some(true),
+            "surviving descendant should keep process group alive after leader exits"
+        );
+
+        let killer = StdAuthKillerInner {
+            pgid,
+            grace: Duration::from_millis(80),
+            child: Arc::new(StdMutex::new(None)),
+            leader_exited: AtomicBool::new(true),
+            terminated: AtomicBool::new(false),
+        };
+        killer.terminate_blocking();
+        assert!(killer.terminated.load(Ordering::SeqCst));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while signal_process_group(pgid, "0") != Some(false) {
+            assert!(
+                Instant::now() < deadline,
+                "surviving auth descendant in PGID {pgid} was not killed by terminate_blocking"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }

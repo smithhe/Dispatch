@@ -4975,13 +4975,27 @@ impl HarnessProvider for CodexChatProvider {
                     retryable: false,
                 }
             })?;
-        let validated_addrs =
-            super::resolve_and_validate_ws_addrs(&parsed_ws, !cfg.enforce_public_ws_ip, &[])
-                .await
-                .map_err(|reason| ChatProviderError::Unavailable {
-                    reason: redact_secrets(&reason, &secret_refs),
-                    retryable: false,
-                })?;
+        let forbidden_ports: Vec<u16> = cfg
+            .forbidden_loopback_ports
+            .as_ref()
+            .map(|set| {
+                set.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let validated_addrs = super::resolve_and_validate_ws_addrs(
+            &parsed_ws,
+            !cfg.enforce_public_ws_ip,
+            &forbidden_ports,
+        )
+        .await
+        .map_err(|reason| ChatProviderError::Unavailable {
+            reason: redact_secrets(&reason, &secret_refs),
+            retryable: false,
+        })?;
 
         let mut ws_req = parsed_ws.as_str().into_client_request().map_err(|err| {
             ChatProviderError::Unavailable {
@@ -6552,7 +6566,7 @@ impl HarnessProvider for CursorCloudChatProvider {
         req: ChatProviderTurnRequest,
         event_tx: mpsc::Sender<ChatTurnEvent>,
     ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
-        let (Some(cfg), Some(base_url), Some(client)) = (
+        let (Some(cfg), Some(base_url), Some(default_client)) = (
             self.config.as_ref(),
             self.base_url.as_ref(),
             self.client.as_ref(),
@@ -6560,6 +6574,24 @@ impl HarnessProvider for CursorCloudChatProvider {
             return Err(ChatProviderError::Unconfigured);
         };
         let secrets = [cfg.api_key.expose()];
+        let pinned_client_storage;
+        let client: &reqwest::Client = if cfg.enforce_public_api_ip {
+            pinned_client_storage = super::build_pinned_cursor_http_client(
+                base_url,
+                cfg.request_timeout,
+                &cfg.user_agent,
+                true,
+                &cfg.allowed_api_hosts,
+            )
+            .await
+            .map_err(|reason| ChatProviderError::Unavailable {
+                reason: redact_secrets(&reason, &secrets),
+                retryable: false,
+            })?;
+            &pinned_client_storage
+        } else {
+            default_client
+        };
         let mut auth_val =
             HeaderValue::from_str(&cfg.api_key.bearer_header_value()).map_err(|_| {
                 ChatProviderError::Unavailable {
