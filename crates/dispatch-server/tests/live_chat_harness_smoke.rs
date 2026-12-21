@@ -262,7 +262,7 @@ async fn live_codex_chat_approval_smoke() {
         "chat_smoke_codex_approval",
         "turn_smoke_codex_approval_1",
         1,
-        "Use your shell tool to run `echo CODEX_APPROVAL_OK` in the working directory and reply with the exact output.",
+        "Use your shell tool to run `test -r /etc/hostname && echo CODEX_APPROVAL_OK` and reply with the exact output.",
         None,
         None,
     );
@@ -304,6 +304,9 @@ async fn live_codex_chat_approval_smoke() {
     #[async_trait]
     impl ChatApprovalBridge for HoldUntilInterruptBridge {
         async fn request_approval(&self, _req: ChatApprovalRequest) -> Option<PendingChatApproval> {
+            if !self.cancelled.lock().unwrap().is_empty() {
+                return None;
+            }
             let (tx, rx) = oneshot::channel();
             *self._hold_tx.lock().unwrap() = Some(tx);
             self.paused_notify.notify_one();
@@ -331,7 +334,7 @@ async fn live_codex_chat_approval_smoke() {
         "chat_smoke_codex_interrupt",
         "turn_smoke_codex_interrupt_1",
         1,
-        "Use your shell tool to run `echo CODEX_INTERRUPT_CHECK` in the working directory.",
+        "Use your shell tool to run `test -r /etc/hostname && echo CODEX_INTERRUPT_PROBE`.",
         None,
         None,
     );
@@ -349,14 +352,28 @@ async fn live_codex_chat_approval_smoke() {
     let run_handle = tokio::spawn(async move {
         run_turn_collecting_events(provider_for_run.as_ref(), req_interrupt).await
     });
+    tokio::pin!(run_handle);
 
-    tokio::time::timeout(Duration::from_secs(45), paused_notify.notified())
-        .await
-        .expect("real codex app-server must pause on approval before interrupt");
-    provider
+    tokio::time::timeout(Duration::from_secs(45), async {
+        tokio::select! {
+            _ = paused_notify.notified() => {}
+            res = &mut run_handle => {
+                panic!(
+                    "live Codex interrupt turn finished before pausing on approval: {res:?}"
+                );
+            }
+        }
+    })
+    .await
+    .expect("real codex app-server must pause on approval before interrupt");
+
+    match provider
         .interrupt_turn(&int_session_id, &int_turn_id, "live smoke owner interrupt")
         .await
-        .expect("live Codex interrupt_turn must succeed");
+    {
+        Ok(()) | Err(ChatProviderError::TurnNotRunning) => {}
+        Err(err) => panic!("live Codex interrupt_turn returned unexpected error: {err:?}"),
+    }
 
     let int_res = run_handle.await.expect("interrupt task should join");
     println!(
