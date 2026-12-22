@@ -670,6 +670,7 @@ impl OwnerService {
         let mutation = AgentConfigMutation {
             name: name_update,
             role: role_update,
+            team_id: req.team_id,
             runtime_kind: req.runtime_kind,
             host_id: host_update,
             status: req.availability.map(Into::into),

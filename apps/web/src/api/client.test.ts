@@ -611,4 +611,63 @@ describe("createApiClient", () => {
       /^wss?:\/\/api\.example\.com\/api\/v1\/chat\/sessions\/chat_live_1\/ws$/,
     );
   });
+
+  it("supports all runtime provider setup endpoints with CSRF headers and runtime_kind validation", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const client = createApiClient({
+      baseUrl: "https://dispatch.example.test",
+      fetchImpl,
+      getCsrfToken: () => "csrf_prov_42",
+    });
+
+    await client.listProviders("org_1");
+    await client.updateProvider(
+      "cursor_cloud",
+      { mode: "local_acp", binary_path: "cursor-agent" },
+      { orgId: "org_1" },
+    );
+    await client.startProviderAuth("antigravity", { orgId: "org_1" });
+    await client.getProviderAuthStatus("antigravity", "org_1");
+    await client.submitProviderAuthCode(
+      "antigravity",
+      { code: "oauth-code-1" },
+      { orgId: "org_1" },
+    );
+    await client.cancelProviderAuth("antigravity", { orgId: "org_1" });
+    await client.testProvider("codex", { orgId: "org_1" });
+    await client.deleteProviderCredentials("codex", { orgId: "org_1" });
+
+    expect(fetchImpl).toHaveBeenCalledTimes(8);
+    expect(fetchImpl.mock.calls[0]?.[0]).toBe(
+      "https://dispatch.example.test/api/v1/providers?org_id=org_1",
+    );
+    expect(fetchImpl.mock.calls[1]?.[1]?.method).toBe("PUT");
+    expect(
+      (fetchImpl.mock.calls[1]?.[1]?.headers as Headers).get(CSRF_HEADER_NAME),
+    ).toBe("csrf_prov_42");
+    expect(fetchImpl.mock.calls[2]?.[0]).toBe(
+      "https://dispatch.example.test/api/v1/providers/antigravity/auth/start?org_id=org_1",
+    );
+    expect(fetchImpl.mock.calls[4]?.[0]).toBe(
+      "https://dispatch.example.test/api/v1/providers/antigravity/auth/submit-code?org_id=org_1",
+    );
+    expect(fetchImpl.mock.calls[7]?.[1]?.method).toBe("DELETE");
+    expect(
+      (fetchImpl.mock.calls[7]?.[1]?.headers as Headers).get(CSRF_HEADER_NAME),
+    ).toBe("csrf_prov_42");
+
+    // Reject invalid runtime_kind values before invoking fetch.
+    fetchImpl.mockClear();
+    await expect(
+      // @ts-expect-error testing invalid runtime_kind rejection
+      client.testProvider("../codex"),
+    ).rejects.toBeInstanceOf(TypeError);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
 });

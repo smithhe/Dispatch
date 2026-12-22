@@ -3597,6 +3597,97 @@
         ],
         "type": "object"
       },
+      "ProviderAuthSessionSnapshot": {
+        "description": "Public secret-free snapshot of a provider browser-OAuth login session.",
+        "properties": {
+          "auth_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "needs_code_input": {
+            "type": "boolean"
+          },
+          "runtime_kind": {
+            "$ref": "#/components/schemas/RuntimeKind"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ProviderAuthSessionState"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "runtime_kind",
+          "status",
+          "needs_code_input",
+          "started_at",
+          "updated_at",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "ProviderAuthSessionState": {
+        "description": "Lifecycle state of an active or recently finished browser-OAuth CLI login session.",
+        "enum": [
+          "starting",
+          "awaiting_browser",
+          "awaiting_code",
+          "completed",
+          "failed",
+          "cancelled"
+        ],
+        "type": "string"
+      },
+      "ProviderAuthStatusResponse": {
+        "description": "Response payload for `GET /api/v1/providers/{runtime_kind}/auth/status`.",
+        "properties": {
+          "runtime_kind": {
+            "$ref": "#/components/schemas/RuntimeKind"
+          },
+          "session": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProviderAuthSessionSnapshot"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "runtime_kind"
+        ],
+        "type": "object"
+      },
       "RepoIdentifier": {
         "description": "Canonical lowercase `<owner>/<repo>` repository identifier.",
         "maxLength": 140,
@@ -3861,6 +3952,187 @@
           "antigravity"
         ],
         "type": "string"
+      },
+      "RuntimeProviderCapabilities": {
+        "description": "Honest per-mode capabilities exposed by `GET /api/v1/providers`.",
+        "properties": {
+          "supports_interrupt": {
+            "type": "boolean"
+          },
+          "supports_live_approvals": {
+            "type": "boolean"
+          },
+          "supports_mcp": {
+            "type": "boolean"
+          },
+          "supports_session_resume": {
+            "type": "boolean"
+          },
+          "supports_steer": {
+            "type": "boolean"
+          },
+          "supports_streaming": {
+            "type": "boolean"
+          },
+          "supports_worktree_edits": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "supports_streaming",
+          "supports_session_resume",
+          "supports_mcp",
+          "supports_steer",
+          "supports_interrupt",
+          "supports_worktree_edits",
+          "supports_live_approvals"
+        ],
+        "type": "object"
+      },
+      "RuntimeProviderItem": {
+        "description": "Secret-free runtime provider status & configuration summary returned by `/api/v1/providers*`.",
+        "properties": {
+          "account_hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "active_auth_session": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProviderAuthSessionSnapshot"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "api_base_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "app_data_dir": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "args": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "available_modes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "binary_found": {
+            "type": "boolean"
+          },
+          "binary_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/RuntimeProviderCapabilities"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "has_saved_secret": {
+            "type": "boolean"
+          },
+          "inherit_user_home": {
+            "type": "boolean"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_verified_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "type": "string"
+          },
+          "runtime_kind": {
+            "$ref": "#/components/schemas/RuntimeKind"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RuntimeProviderStatus"
+          },
+          "supports_browser_auth": {
+            "type": "boolean"
+          },
+          "ws_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "runtime_kind",
+          "display_name",
+          "status",
+          "mode",
+          "available_modes",
+          "enabled",
+          "binary_found",
+          "has_saved_secret",
+          "supports_browser_auth",
+          "capabilities",
+          "args",
+          "inherit_user_home"
+        ],
+        "type": "object"
+      },
+      "RuntimeProviderStatus": {
+        "description": "High-level readiness status for a runtime provider card.",
+        "enum": [
+          "connected",
+          "auth_required",
+          "binary_missing",
+          "unconfigured",
+          "error"
+        ],
+        "type": "string"
+      },
+      "RuntimeProvidersListResponse": {
+        "description": "Response payload for `GET /api/v1/providers`.",
+        "properties": {
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/RuntimeProviderItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "org_id",
+          "providers"
+        ],
+        "type": "object"
       },
       "RuntimePulseSummary": {
         "description": "Per-runtime distribution across Dispatch's three first-class execution runtimes.",
@@ -4276,6 +4548,18 @@
           "reason",
           "affected_executions",
           "stopped_at"
+        ],
+        "type": "object"
+      },
+      "SubmitProviderAuthCodeRequest": {
+        "description": "Request payload for `POST /api/v1/providers/{runtime_kind}/auth/submit-code`.",
+        "properties": {
+          "code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
         ],
         "type": "object"
       },
@@ -4723,6 +5007,17 @@
                 "type": "null"
               }
             ]
+          },
+          "team_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TeamId",
+                "description": "Optional updated team assignment within the same organization."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object"
@@ -4946,6 +5241,85 @@
             ]
           },
           "schedule_cron": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UpdateRuntimeProviderRequest": {
+        "description": "Request payload for `PUT /api/v1/providers/{runtime_kind}`.",
+        "properties": {
+          "api_base_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "app_data_dir": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "args": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "binary_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clear_api_base_url": {
+            "type": "boolean"
+          },
+          "clear_app_data_dir": {
+            "type": "boolean"
+          },
+          "clear_binary_path": {
+            "type": "boolean"
+          },
+          "clear_secret": {
+            "type": "boolean"
+          },
+          "clear_ws_url": {
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "inherit_user_home": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secret": {
+            "description": "Optional secret material (e.g. Cursor Cloud API key or Codex external WS auth token).\nEncrypted at rest with AES-256-GCM and NEVER returned or logged.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ws_url": {
             "type": [
               "string",
               "null"
@@ -7164,6 +7538,17 @@
     "/api/v1/chat/providers": {
       "get": {
         "operationId": "list_chat_providers",
+        "parameters": [
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -7175,6 +7560,16 @@
             },
             "description": "Registered chat harness providers and declared capabilities"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid org_id parameter"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -7184,6 +7579,16 @@
               }
             },
             "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Requested organization not found"
           }
         },
         "security": [
@@ -9868,6 +10273,734 @@
           }
         ],
         "summary": "`POST /api/v1/projects/{project_id}/stop` — triggers `Stop Project` (`StopScope::Project`), propagating\ncancellation atomically across all active executions under the project.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/providers": {
+      "get": {
+        "operationId": "list_providers",
+        "parameters": [
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeProvidersListResponse"
+                }
+              }
+            },
+            "description": "Secret-free runtime provider statuses and capabilities"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid org_id parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/providers` — returns status, capabilities, and secret-free configuration for all\nfirst-class runtimes (`codex`, `antigravity`, `cursor_cloud` / display name `Cursor`).",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/providers/{runtime_kind}": {
+      "put": {
+        "operationId": "update_provider",
+        "parameters": [
+          {
+            "description": "Runtime provider kind (codex, antigravity, or cursor_cloud)",
+            "in": "path",
+            "name": "runtime_kind",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RuntimeKind"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateRuntimeProviderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeProviderItem"
+                }
+              }
+            },
+            "description": "Updated secret-free runtime provider configuration and status"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid provider configuration payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`PUT /api/v1/providers/{runtime_kind}` — updates runtime provider mode, non-secret settings,\nand optional encrypted secret material, hot-reloading the live chat provider registry.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/providers/{runtime_kind}/auth/cancel": {
+      "post": {
+        "operationId": "cancel_provider_auth",
+        "parameters": [
+          {
+            "description": "Runtime provider kind",
+            "in": "path",
+            "name": "runtime_kind",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RuntimeKind"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional auth session ID guard; when supplied and mismatched, cancellation is a safe no-op.",
+            "in": "query",
+            "name": "session_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderAuthSessionSnapshot"
+                }
+              }
+            },
+            "description": "Cancelled sign-in session snapshot"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid runtime_kind or org_id parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization or active sign-in session not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/providers/{runtime_kind}/auth/cancel` — cleanly terminates an active\nbrowser-OAuth CLI sign-in session.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/providers/{runtime_kind}/auth/start": {
+      "post": {
+        "operationId": "start_provider_auth",
+        "parameters": [
+          {
+            "description": "Runtime provider kind",
+            "in": "path",
+            "name": "runtime_kind",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RuntimeKind"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderAuthSessionSnapshot"
+                }
+              }
+            },
+            "description": "Active browser-OAuth sign-in session details"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Browser OAuth not supported in active mode"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CLI binary missing or sign-in session already active"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/providers/{runtime_kind}/auth/start` — initiates an official CLI browser-OAuth\nsign-in session and returns the official HTTPS sign-in URL and optional device code.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/providers/{runtime_kind}/auth/status": {
+      "get": {
+        "operationId": "get_provider_auth_status",
+        "parameters": [
+          {
+            "description": "Runtime provider kind",
+            "in": "path",
+            "name": "runtime_kind",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RuntimeKind"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderAuthStatusResponse"
+                }
+              }
+            },
+            "description": "Current or most recent browser-OAuth sign-in session state"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid runtime_kind or org_id parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/providers/{runtime_kind}/auth/status` — polls live browser-OAuth sign-in session\nstate (`starting`, `awaiting_browser`, `awaiting_code`, `completed`, `failed`, `cancelled`).",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/providers/{runtime_kind}/auth/submit-code": {
+      "post": {
+        "operationId": "submit_provider_auth_code",
+        "parameters": [
+          {
+            "description": "Runtime provider kind",
+            "in": "path",
+            "name": "runtime_kind",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RuntimeKind"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitProviderAuthCodeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderAuthSessionSnapshot"
+                }
+              }
+            },
+            "description": "Updated sign-in session state after submitting authorization code"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid authorization code or provider does not accept pasted codes"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization or active sign-in session not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/providers/{runtime_kind}/auth/submit-code` — pipes a user-pasted OAuth\nauthorization code to the active login session's stdin (bounded, never logged or stored).",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/providers/{runtime_kind}/credentials": {
+      "delete": {
+        "operationId": "delete_provider_credentials",
+        "parameters": [
+          {
+            "description": "Runtime provider kind",
+            "in": "path",
+            "name": "runtime_kind",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RuntimeKind"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeProviderItem"
+                }
+              }
+            },
+            "description": "Updated disconnected runtime provider status item"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid runtime_kind or org_id parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`DELETE /api/v1/providers/{runtime_kind}/credentials` — clears stored encrypted credentials,\ninvokes official CLI logout when applicable, shuts down managed harnesses, and hot-reloads the\nlive provider registry.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/providers/{runtime_kind}/test": {
+      "post": {
+        "operationId": "test_provider",
+        "parameters": [
+          {
+            "description": "Runtime provider kind",
+            "in": "path",
+            "name": "runtime_kind",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RuntimeKind"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeProviderItem"
+                }
+              }
+            },
+            "description": "Verified runtime provider status item"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid runtime_kind or org_id parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/providers/{runtime_kind}/test` — runs a fast, non-destructive connectivity/auth\nprobe, persists `last_verified_at` and `last_status`, and hot-reloads the live provider registry.",
         "tags": [
           "owner"
         ]

@@ -23,6 +23,11 @@ use crate::auth::handlers::{
 };
 use crate::auth::{CSRF_HEADER_NAME, ErrorResponse, SESSION_COOKIE_NAME, SessionKind};
 use crate::db::{BoardLayoutMode, SavedViewFilters};
+use crate::owner::providers::{
+    ProviderAuthStatusResponse, RuntimeProviderCapabilities, RuntimeProviderItem,
+    RuntimeProviderStatus, RuntimeProvidersListResponse, SubmitProviderAuthCodeRequest,
+    UpdateRuntimeProviderRequest,
+};
 use crate::owner::types::{
     ActiveExecutionSummary, AgentChatEventItem, AgentChatMessageItem,
     AgentChatSessionDetailResponse, AgentChatSessionSummary, AgentChatTurnItem, AgentPresenceState,
@@ -55,7 +60,10 @@ use crate::owner::types::{
     WorkspaceAiChatResponse, WorkspaceAiChatStatus, WorkspaceAiContextHint, WorkspaceAiHistoryTurn,
     WorkspaceSearchResponse, WritingPipelineStatusSummary,
 };
-use crate::runtime::{HarnessCapabilities, HarnessProviderDescriptor};
+use crate::runtime::{
+    HarnessCapabilities, HarnessProviderDescriptor, ProviderAuthSessionSnapshot,
+    ProviderAuthSessionState,
+};
 use crate::worker::types::{
     WorkerArtifactCategory, WorkerArtifactEncoding, WorkerArtifactRetentionClass,
     WorkerAskQuestionRequest, WorkerAskQuestionResponse, WorkerConsultAgentRequest,
@@ -121,6 +129,14 @@ use crate::{HealthResponse, MetaResponse};
         crate::owner::handlers::update_product_policy,
         crate::owner::handlers::get_settings,
         crate::owner::handlers::update_linear_mappings,
+        crate::owner::handlers::list_providers,
+        crate::owner::handlers::update_provider,
+        crate::owner::handlers::start_provider_auth,
+        crate::owner::handlers::get_provider_auth_status,
+        crate::owner::handlers::submit_provider_auth_code,
+        crate::owner::handlers::cancel_provider_auth,
+        crate::owner::handlers::test_provider,
+        crate::owner::handlers::delete_provider_credentials,
         crate::owner::handlers::workspace_ai_chat,
         crate::owner::handlers::list_chat_sessions,
         crate::owner::handlers::create_chat_session,
@@ -298,6 +314,15 @@ use crate::{HealthResponse, MetaResponse};
             TeamLinearMappingsItem,
             OwnerSettingsResponse,
             UpdateLinearMappingsRequest,
+            RuntimeProviderStatus,
+            RuntimeProviderCapabilities,
+            ProviderAuthSessionState,
+            ProviderAuthSessionSnapshot,
+            RuntimeProviderItem,
+            RuntimeProvidersListResponse,
+            UpdateRuntimeProviderRequest,
+            SubmitProviderAuthCodeRequest,
+            ProviderAuthStatusResponse,
             AiChatRole,
             WorkspaceAiHistoryTurn,
             WorkspaceAiContextHint,
@@ -644,6 +669,15 @@ mod tests {
             "UpdateProductPolicyRequest",
             "OwnerSettingsResponse",
             "UpdateLinearMappingsRequest",
+            "RuntimeProviderStatus",
+            "RuntimeProviderCapabilities",
+            "ProviderAuthSessionState",
+            "ProviderAuthSessionSnapshot",
+            "RuntimeProviderItem",
+            "RuntimeProvidersListResponse",
+            "UpdateRuntimeProviderRequest",
+            "SubmitProviderAuthCodeRequest",
+            "ProviderAuthStatusResponse",
             "WorkspaceAiChatRequest",
             "WorkspaceAiChatResponse",
             "ChatSessionId",

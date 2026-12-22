@@ -24,7 +24,7 @@ use thiserror::Error;
 use url::{Host, Url};
 use utoipa::ToSchema;
 
-pub use crypto::SecretToken;
+pub use crypto::{CryptoError, SecretCipher, SecretToken};
 pub use extractors::{OwnerPrincipal, WorkerPrincipal};
 pub use oidc::{MAX_PENDING_FLOWS, OidcAuthenticator, OidcFailure, VerifiedIdentity};
 pub use session::{AuthStoreError, InMemorySessionStore, OwnerSession, SessionKind, SessionStore};

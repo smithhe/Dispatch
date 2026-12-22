@@ -25,6 +25,8 @@ async fn main() -> anyhow::Result<()> {
 
     let config = ServerConfig::from_env().context("failed to load Dispatch server config")?;
     let bind_addr = config.bind_addr;
+    let providers = dispatch_server::owner::ProviderSetupService::try_from_env()
+        .context("failed to initialize runtime provider setup service and secret master key")?;
 
     let mut purge_handle = None;
     let state = if let Some(database_url) = config.database_url.as_deref() {
@@ -53,7 +55,27 @@ async fn main() -> anyhow::Result<()> {
             }
         }));
 
-        let state = AppState::with_postgres(Arc::new(config), pool);
+        let state =
+            AppState::with_postgres(Arc::new(config), pool).with_provider_setup_service(providers);
+        match state
+            .providers
+            .hydrate_all(&state.owner, &state.chat_runtime)
+            .await
+        {
+            Ok(0) => {}
+            Ok(hydrated) => {
+                tracing::info!(
+                    hydrated,
+                    "hydrated persisted runtime provider configurations"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = ?err,
+                    "failed to hydrate persisted runtime provider configurations during startup"
+                );
+            }
+        }
         match state
             .chat_runtime
             .recover_stale_turns(&state.owner, &state.auth, &state.ai_chat)
@@ -75,9 +97,10 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(
             "DATABASE_URL is not configured; using in-memory session and worker token stores"
         );
-        AppState::new(config)
+        AppState::new(config).with_provider_setup_service(providers)
     };
 
+    let providers_for_shutdown = state.providers.clone();
     let router = build_router(state).context("failed to initialize Dispatch HTTP router")?;
 
     let listener = TcpListener::bind(bind_addr)
@@ -90,6 +113,8 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("dispatch-server terminated with error");
+
+    providers_for_shutdown.shutdown_all().await;
 
     if let Some(handle) = purge_handle {
         handle.abort();

@@ -7514,3 +7514,397 @@ async fn migration_0012_upgrades_populated_0011_database_cleanly() {
         .await;
     admin_pool.close().await;
 }
+
+#[tokio::test]
+async fn postgres_runtime_provider_configs_persist_encrypted_secrets_and_enforce_constraints() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+
+    use dispatch_server::owner::{OwnerBackend as _, PostgresOwnerBackend};
+
+    let backend = PostgresOwnerBackend::new(db.repos());
+    let org_id = OrgId::new("org_pg_prov").unwrap();
+    let now = Utc::now();
+    sqlx::query(
+        "INSERT INTO organizations (id, name, slug) VALUES ($1, 'Provider Org', 'prov-org')",
+    )
+    .bind(org_id.as_str())
+    .execute(db.repos().pool())
+    .await
+    .expect("seed org");
+
+    let cipher = dispatch_server::auth::SecretCipher::generate_ephemeral().expect("cipher");
+    let aad = b"dispatch:provider-secret:v1:org_pg_prov:cursor_cloud";
+    let (ct, nonce) = cipher
+        .encrypt(aad, b"cursor_pg_encrypted_secret_value")
+        .expect("encrypt");
+
+    let record = dispatch_server::owner::backend::RuntimeProviderConfigRecord {
+        org_id: org_id.clone(),
+        runtime_kind: RuntimeKind::CursorCloud,
+        mode: "cloud_api".to_string(),
+        config_json: json!({ "api_base_url": "https://api.cursor.com" }),
+        encrypted_secret_blob: Some(ct.clone()),
+        secret_nonce: Some(nonce.clone()),
+        enabled: true,
+        last_verified_at: Some(now),
+        last_status: Some("connected".to_string()),
+        last_error: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let saved = backend
+        .upsert_runtime_provider_config(&record)
+        .await
+        .expect("upsert provider config");
+    assert_eq!(saved.mode, "cloud_api");
+    assert_eq!(saved.encrypted_secret_blob.as_deref(), Some(ct.as_slice()));
+    assert_eq!(saved.secret_nonce.as_deref(), Some(nonce.as_slice()));
+
+    let fetched = backend
+        .get_runtime_provider_config(&org_id, RuntimeKind::CursorCloud)
+        .await
+        .expect("get provider config")
+        .expect("record exists");
+    let decrypted = cipher
+        .decrypt_token(
+            aad,
+            fetched.encrypted_secret_blob.as_deref().unwrap(),
+            fetched.secret_nonce.as_deref().unwrap(),
+        )
+        .expect("decrypt persisted secret");
+    assert_eq!(decrypted.expose(), "cursor_pg_encrypted_secret_value");
+
+    let listed = backend
+        .list_runtime_provider_configs(&org_id)
+        .await
+        .expect("list org configs");
+    assert_eq!(listed.len(), 1);
+
+    let all = backend
+        .list_all_runtime_provider_configs()
+        .await
+        .expect("list all configs");
+    assert!(
+        all.iter()
+            .any(|r| r.org_id == org_id && r.runtime_kind == RuntimeKind::CursorCloud)
+    );
+
+    // ON CONFLICT ... DO UPDATE: secret rotation & config update preserves `created_at`.
+    let (ct2, nonce2) = cipher
+        .encrypt(aad, b"cursor_pg_rotated_secret_v2")
+        .expect("encrypt rotated");
+    let rotated = dispatch_server::owner::backend::RuntimeProviderConfigRecord {
+        encrypted_secret_blob: Some(ct2.clone()),
+        secret_nonce: Some(nonce2.clone()),
+        updated_at: now + chrono::Duration::seconds(5),
+        ..record.clone()
+    };
+    let saved_rotated = backend
+        .upsert_runtime_provider_config(&rotated)
+        .await
+        .expect("rotate encrypted secret");
+    assert_eq!(saved_rotated.created_at, saved.created_at);
+    assert_eq!(
+        cipher
+            .decrypt_token(
+                aad,
+                saved_rotated.encrypted_secret_blob.as_deref().unwrap(),
+                saved_rotated.secret_nonce.as_deref().unwrap(),
+            )
+            .expect("decrypt rotated")
+            .expose(),
+        "cursor_pg_rotated_secret_v2"
+    );
+
+    // ON CONFLICT ... DO UPDATE: mode switch (`cloud_api` -> `local_acp`) and clearing secret to NULL.
+    let cleared = dispatch_server::owner::backend::RuntimeProviderConfigRecord {
+        mode: "local_acp".to_string(),
+        config_json: json!({}),
+        encrypted_secret_blob: None,
+        secret_nonce: None,
+        last_status: Some("auth_required".to_string()),
+        updated_at: now + chrono::Duration::seconds(10),
+        ..record.clone()
+    };
+    let saved_cleared = backend
+        .upsert_runtime_provider_config(&cleared)
+        .await
+        .expect("switch mode and clear secret");
+    assert_eq!(saved_cleared.mode, "local_acp");
+    assert!(saved_cleared.encrypted_secret_blob.is_none());
+    assert!(saved_cleared.secret_nonce.is_none());
+    assert_eq!(saved_cleared.created_at, saved.created_at);
+
+    // Reject unpaired secrets (`(Some(blob), None)` & `(None, Some(nonce))`) and invalid nonce length
+    // both via backend and directly against Postgres CHECK constraints.
+    let bad_nonce = dispatch_server::owner::backend::RuntimeProviderConfigRecord {
+        secret_nonce: Some(vec![1, 2, 3]),
+        ..record.clone()
+    };
+    assert!(
+        backend
+            .upsert_runtime_provider_config(&bad_nonce)
+            .await
+            .is_err()
+    );
+    let blob_without_nonce = dispatch_server::owner::backend::RuntimeProviderConfigRecord {
+        encrypted_secret_blob: Some(ct.clone()),
+        secret_nonce: None,
+        ..record.clone()
+    };
+    assert!(
+        backend
+            .upsert_runtime_provider_config(&blob_without_nonce)
+            .await
+            .is_err()
+    );
+    let nonce_without_blob = dispatch_server::owner::backend::RuntimeProviderConfigRecord {
+        encrypted_secret_blob: None,
+        secret_nonce: Some(nonce.clone()),
+        ..record
+    };
+    assert!(
+        backend
+            .upsert_runtime_provider_config(&nonce_without_blob)
+            .await
+            .is_err()
+    );
+    // Verify the database-level CHECK constraint rejects raw SQL unpaired inserts directly.
+    assert!(
+        sqlx::query(
+            "INSERT INTO runtime_provider_configs (org_id, runtime_kind, mode, encrypted_secret_blob, secret_nonce) \
+             VALUES ($1, 'codex', 'external_ws', $2, NULL)"
+        )
+        .bind(org_id.as_str())
+        .bind(&ct)
+        .execute(db.repos().pool())
+        .await
+        .is_err(),
+        "DB CHECK must reject (Some(blob), None)"
+    );
+    assert!(
+        sqlx::query(
+            "INSERT INTO runtime_provider_configs (org_id, runtime_kind, mode, encrypted_secret_blob, secret_nonce) \
+             VALUES ($1, 'codex', 'external_ws', NULL, $2)"
+        )
+        .bind(org_id.as_str())
+        .bind(&nonce)
+        .execute(db.repos().pool())
+        .await
+        .is_err(),
+        "DB CHECK must reject (None, Some(nonce))"
+    );
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn postgres_mutate_agent_config_team_reassignment_enforces_org_and_active_lock() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+
+    use dispatch_server::owner::backend::{AgentConfigMutation, OwnerBackend as _};
+    use dispatch_server::owner::{OwnerError, PostgresOwnerBackend};
+
+    let repos = db.repos();
+    let backend = PostgresOwnerBackend::new(repos.clone());
+    let now = Utc::now();
+
+    let org_a = OrgId::new("org_pg_team_a").unwrap();
+    let org_b = OrgId::new("org_pg_team_b").unwrap();
+    let team_core = TeamId::new("team_pg_core").unwrap();
+    let team_platform = TeamId::new("team_pg_platform").unwrap();
+    let team_other_org = TeamId::new("team_pg_other_org").unwrap();
+    let agent_a = AgentId::new("agt_pg_team_a").unwrap();
+    let prod_a = ProductId::new("prod_pg_team_a").unwrap();
+    let proj_a = ProjectId::new("proj_pg_team_a").unwrap();
+    let ticket_a = TicketId::new("tkt_pg_team_a").unwrap();
+
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_a.clone(), "Team Org A", "team-a").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_b.clone(), "Team Org B", "team-b").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_core.clone(), org_a.clone(), "Core", "COR").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_platform.clone(), org_a.clone(), "Platform", "PLT").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_other_org.clone(), org_b.clone(), "Other", "OTH").unwrap())
+        .await
+        .unwrap();
+    backend
+        .create_agent(
+            &Agent::new(
+                agent_a.clone(),
+                org_a.clone(),
+                team_core.clone(),
+                "Reassignable Agent",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+            None,
+            None,
+        )
+        .await
+        .expect("create agent_a");
+
+    // 1. Same-org team reassignment succeeds and persists in Postgres.
+    assert!(
+        backend
+            .mutate_agent_config(
+                &org_a,
+                &agent_a,
+                &AgentConfigMutation {
+                    team_id: Some(team_platform.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("same-org team reassignment should succeed")
+    );
+    let reassigned = backend
+        .get_agent(&org_a, &agent_a)
+        .await
+        .unwrap()
+        .expect("agent exists");
+    assert_eq!(reassigned.team_id(), &team_platform);
+
+    // 2. Cross-org and nonexistent team_id return OwnerError::NotFound.
+    assert!(matches!(
+        backend
+            .mutate_agent_config(
+                &org_a,
+                &agent_a,
+                &AgentConfigMutation {
+                    team_id: Some(team_other_org),
+                    ..Default::default()
+                },
+            )
+            .await,
+        Err(OwnerError::NotFound(_))
+    ));
+    assert!(matches!(
+        backend
+            .mutate_agent_config(
+                &org_a,
+                &agent_a,
+                &AgentConfigMutation {
+                    team_id: Some(TeamId::new("team_pg_missing").unwrap()),
+                    ..Default::default()
+                },
+            )
+            .await,
+        Err(OwnerError::NotFound(_))
+    ));
+
+    // 3. Active execution locks team_id reassignment with OwnerError::Conflict, while rename works.
+    repos
+        .policy()
+        .upsert_product(&sample_product(&org_a, &prod_a))
+        .await
+        .unwrap();
+    repos
+        .policy()
+        .upsert_product_policy(&sample_product_policy(&org_a, &prod_a))
+        .await
+        .unwrap();
+    repos
+        .work()
+        .create_project(&ProjectRecord {
+            id: proj_a.clone(),
+            org_id: org_a.clone(),
+            product_id: prod_a.clone(),
+            title: "Team Lock Project".to_string(),
+            description: String::new(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    repos
+        .work()
+        .create_ticket(&TicketRecord {
+            id: ticket_a.clone(),
+            org_id: org_a.clone(),
+            product_id: prod_a.clone(),
+            project_id: proj_a.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(agent_a.clone()),
+            linear_issue_id: None,
+            title: "Active Team Lock Ticket".to_string(),
+            description: String::new(),
+            workflow: TicketWorkflow::new(TicketStage::InProgress).unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    let active_run = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_pg_team_lock").unwrap(),
+        org_a.clone(),
+        proj_a,
+        ticket_a,
+        vec![],
+        agent_a.clone(),
+        None,
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    repos
+        .work()
+        .insert_execution_run(&active_run)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        backend
+            .mutate_agent_config(
+                &org_a,
+                &agent_a,
+                &AgentConfigMutation {
+                    team_id: Some(team_core),
+                    ..Default::default()
+                },
+            )
+            .await,
+        Err(OwnerError::Conflict(_))
+    ));
+    assert!(
+        backend
+            .mutate_agent_config(
+                &org_a,
+                &agent_a,
+                &AgentConfigMutation {
+                    name: Some("Renamed While Active".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("renaming while active should still succeed")
+    );
+
+    db.cleanup().await;
+}

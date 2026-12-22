@@ -77,6 +77,12 @@ pub struct AcpHarnessConfig {
     /// local user auth config under `HOME`/`XDG_*`.
     #[serde(default)]
     pub inherit_user_home: bool,
+    /// Optional persistent Dispatch-owned isolated home directory (created with `0700` permissions)
+    /// used for `HOME`, `XDG_CONFIG_HOME`, and `XDG_CACHE_HOME` when `inherit_user_home` is
+    /// `false`. Allows Dispatch-managed CLI logins (such as `agy login --no-browser`) and ACP
+    /// sessions to share persistent auth state without colliding with other host tools.
+    #[serde(default)]
+    pub isolated_home_dir: Option<PathBuf>,
     /// Additional non-secret environment variable names explicitly permitted past `env_clear()`.
     /// Secret-looking keys (`*TOKEN*`, `*SECRET*`, `*KEY*`, `*PASSWORD*`, etc.) are always blocked.
     pub extra_env_allowlist: Vec<String>,
@@ -91,6 +97,7 @@ impl Default for AcpHarnessConfig {
             args: DEFAULT_ACP_ARGS.iter().map(|s| (*s).to_string()).collect(),
             working_directory: None,
             inherit_user_home: false,
+            isolated_home_dir: None,
             extra_env_allowlist: Vec::new(),
             handshake_timeout: DEFAULT_ACP_HANDSHAKE_TIMEOUT,
             cancel_grace: DEFAULT_ACP_CANCEL_GRACE,
@@ -123,6 +130,21 @@ impl AcpHarnessConfig {
                     MAX_ACP_CANCEL_GRACE
                 ),
             });
+        }
+        if let Some(ref isolated_dir) = self.isolated_home_dir {
+            let raw = isolated_dir.to_string_lossy();
+            if raw.trim().is_empty()
+                || raw.bytes().any(|b| b.is_ascii_control())
+                || isolated_dir
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(WritingError::InvalidConfig {
+                    field: "acp.isolated_home_dir",
+                    reason: "ACP isolated_home_dir must be non-empty without `..` or control chars"
+                        .to_string(),
+                });
+            }
         }
         Ok(())
     }

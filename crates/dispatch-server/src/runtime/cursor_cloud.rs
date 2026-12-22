@@ -61,6 +61,12 @@ pub struct CursorCloudAdapterConfig {
     pub user_agent: String,
     /// Optional private tailnet / network hint retained for operator diagnostics.
     pub private_network_hint: Option<String>,
+    /// When `true`, enforce `https://`, destination host allowlist, public-IP checks, and
+    /// DNS-pinned `reqwest::Client` (`resolve_to_addrs` + `Policy::none()`) on live requests.
+    pub enforce_public_api_ip: bool,
+    /// Additional operator-allowlisted Cursor Cloud API hostnames (lowercase) permitted when
+    /// `enforce_public_api_ip` is enabled.
+    pub allowed_api_hosts: Vec<String>,
 }
 
 impl CursorCloudAdapterConfig {
@@ -75,7 +81,22 @@ impl CursorCloudAdapterConfig {
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             user_agent: DEFAULT_RUNTIME_USER_AGENT.to_string(),
             private_network_hint: None,
+            enforce_public_api_ip: false,
+            allowed_api_hosts: Vec::new(),
         }
+    }
+
+    /// Configures whether strict HTTPS, host-allowlist, public-IP, and DNS-pinned HTTP clients are
+    /// enforced on live Cursor Cloud API requests.
+    pub fn with_enforce_public_api_ip(mut self, enforce: bool) -> Self {
+        self.enforce_public_api_ip = enforce;
+        self
+    }
+
+    /// Configures additional operator-allowlisted API hostnames permitted under strict policy.
+    pub fn with_allowed_api_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.allowed_api_hosts = hosts;
+        self
     }
 
     /// Validates endpoint TLS policy, API key safety, timeouts, and response size bounds.
@@ -104,6 +125,8 @@ impl fmt::Debug for CursorCloudAdapterConfig {
             .field("max_response_bytes", &self.max_response_bytes)
             .field("user_agent", &self.user_agent)
             .field("private_network_hint", &self.private_network_hint)
+            .field("enforce_public_api_ip", &self.enforce_public_api_ip)
+            .field("allowed_api_hosts", &self.allowed_api_hosts)
             .finish()
     }
 }

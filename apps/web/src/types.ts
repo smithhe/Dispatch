@@ -114,6 +114,24 @@ export type OwnerSettingsResponse =
 export type UpdateLinearMappingsRequest =
   components["schemas"]["UpdateLinearMappingsRequest"];
 
+export type RuntimeProviderStatus =
+  components["schemas"]["RuntimeProviderStatus"];
+export type RuntimeProviderCapabilities =
+  components["schemas"]["RuntimeProviderCapabilities"];
+export type ProviderAuthSessionState =
+  components["schemas"]["ProviderAuthSessionState"];
+export type ProviderAuthSessionSnapshot =
+  components["schemas"]["ProviderAuthSessionSnapshot"];
+export type RuntimeProviderItem = components["schemas"]["RuntimeProviderItem"];
+export type RuntimeProvidersListResponse =
+  components["schemas"]["RuntimeProvidersListResponse"];
+export type UpdateRuntimeProviderRequest =
+  components["schemas"]["UpdateRuntimeProviderRequest"];
+export type SubmitProviderAuthCodeRequest =
+  components["schemas"]["SubmitProviderAuthCodeRequest"];
+export type ProviderAuthStatusResponse =
+  components["schemas"]["ProviderAuthStatusResponse"];
+
 export type AiChatRole = components["schemas"]["AiChatRole"];
 export type WorkspaceAiHistoryTurn =
   components["schemas"]["WorkspaceAiHistoryTurn"];

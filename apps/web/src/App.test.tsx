@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory } from "@tanstack/react-router";
 import {
@@ -26,13 +27,92 @@ import type {
   OwnerSettingsResponse,
   OwnerTicketDetailResponse,
   OwnerTicketSummary,
+  ProviderAuthSessionSnapshot,
   RotateAgentTokenResponse,
+  RuntimeKind,
+  RuntimeProviderItem,
   SavedViewItem,
   WorkspaceAiChatResponse,
 } from "./types";
 
 function createMockClient() {
   const now = "2026-12-13T18:00:00Z";
+
+  let providersState: RuntimeProviderItem[] = [
+    {
+      runtime_kind: "codex",
+      display_name: "Codex",
+      status: "connected",
+      mode: "managed_local",
+      available_modes: ["managed_local", "external_ws"],
+      enabled: true,
+      binary_found: true,
+      has_saved_secret: false,
+      supports_browser_auth: true,
+      capabilities: {
+        supports_streaming: true,
+        supports_session_resume: true,
+        supports_mcp: true,
+        supports_steer: true,
+        supports_interrupt: true,
+        supports_worktree_edits: true,
+        supports_live_approvals: true,
+      },
+      binary_path: "codex",
+      args: ["app-server"],
+      inherit_user_home: true,
+      account_hint: "Logged in using ChatGPT",
+      last_verified_at: now,
+    },
+    {
+      runtime_kind: "antigravity",
+      display_name: "Antigravity",
+      status: "auth_required",
+      mode: "local_acp",
+      available_modes: ["local_acp"],
+      enabled: true,
+      binary_found: true,
+      has_saved_secret: false,
+      supports_browser_auth: true,
+      capabilities: {
+        supports_streaming: true,
+        supports_session_resume: true,
+        supports_mcp: true,
+        supports_steer: false,
+        supports_interrupt: true,
+        supports_worktree_edits: true,
+        supports_live_approvals: true,
+      },
+      binary_path: "agy",
+      args: ["acp", "--stdio"],
+      app_data_dir: "./.data/providers/antigravity",
+      inherit_user_home: false,
+    },
+    {
+      runtime_kind: "cursor_cloud",
+      display_name: "Cursor",
+      status: "auth_required",
+      mode: "local_acp",
+      available_modes: ["local_acp", "cloud_api"],
+      enabled: true,
+      binary_found: true,
+      has_saved_secret: false,
+      supports_browser_auth: true,
+      capabilities: {
+        supports_streaming: true,
+        supports_session_resume: true,
+        supports_mcp: true,
+        supports_steer: false,
+        supports_interrupt: true,
+        supports_worktree_edits: true,
+        supports_live_approvals: true,
+      },
+      binary_path: "cursor-agent",
+      args: ["acp"],
+      inherit_user_home: true,
+    },
+  ];
+  const authSessionsState = new Map<RuntimeKind, ProviderAuthSessionSnapshot>();
 
   let tickets: OwnerTicketSummary[] = [
     {
@@ -806,8 +886,16 @@ function createMockClient() {
     updateAgentConfig: vi.fn<DispatchApiClient["updateAgentConfig"]>(
       async (agentId, body) => {
         const existing = agentsState.agents.find((a) => a.id === agentId)!;
+        const nextTeamId = body.team_id ?? existing.team_id;
+        const nextTeamName =
+          agentsState.teams.find((t) => t.id === nextTeamId)?.name ??
+          existing.team_name;
         const updated = {
           ...existing,
+          name: body.name ?? existing.name,
+          role: body.role ?? existing.role,
+          team_id: nextTeamId,
+          team_name: nextTeamName,
           runtime: body.runtime_kind ?? existing.runtime,
           status: body.availability ?? existing.status,
           host_id: body.clear_host_id
@@ -1245,6 +1333,163 @@ function createMockClient() {
     listChatProviders: vi.fn<DispatchApiClient["listChatProviders"]>(
       async () => ({ providers: [] }),
     ),
+    listProviders: vi.fn<DispatchApiClient["listProviders"]>(async () => ({
+      org_id: "org_demo",
+      providers: providersState.map((p) => ({ ...p })),
+    })),
+    updateProvider: vi.fn<DispatchApiClient["updateProvider"]>(
+      async (runtimeKind, body) => {
+        providersState = providersState.map((item) => {
+          if (item.runtime_kind !== runtimeKind) return item;
+          const nextMode = body.mode ?? item.mode;
+          const isCloud = runtimeKind === "cursor_cloud" && nextMode === "cloud_api";
+          return {
+            ...item,
+            mode: nextMode,
+            binary_path: body.clear_binary_path
+              ? undefined
+              : (body.binary_path ?? item.binary_path),
+            ws_url: body.clear_ws_url ? undefined : (body.ws_url ?? item.ws_url),
+            api_base_url: body.api_base_url ?? item.api_base_url,
+            app_data_dir: body.clear_app_data_dir
+              ? undefined
+              : (body.app_data_dir ?? item.app_data_dir),
+            inherit_user_home:
+              body.inherit_user_home ?? item.inherit_user_home,
+            has_saved_secret: body.clear_secret
+              ? false
+              : body.secret
+                ? true
+                : item.has_saved_secret,
+            supports_browser_auth: !isCloud && nextMode !== "external_ws",
+            capabilities: isCloud
+              ? {
+                  supports_streaming: false,
+                  supports_session_resume: true,
+                  supports_mcp: false,
+                  supports_steer: false,
+                  supports_interrupt: true,
+                  supports_worktree_edits: false,
+                  supports_live_approvals: false,
+                }
+              : item.capabilities,
+            status:
+              isCloud && (body.secret || item.has_saved_secret)
+                ? "connected"
+                : item.status,
+          };
+        });
+        return {
+          ...providersState.find((p) => p.runtime_kind === runtimeKind)!,
+        };
+      },
+    ),
+    startProviderAuth: vi.fn<DispatchApiClient["startProviderAuth"]>(
+      async (runtimeKind) => {
+        const snap: ProviderAuthSessionSnapshot = {
+          session_id: `pauth_${runtimeKind}_1`,
+          runtime_kind: runtimeKind,
+          status:
+            runtimeKind === "antigravity"
+              ? "awaiting_code"
+              : "awaiting_browser",
+          auth_url:
+            runtimeKind === "antigravity"
+              ? "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo"
+              : runtimeKind === "codex"
+                ? "https://auth.openai.com/codex/device"
+                : "https://cursor.com/login/device",
+          device_code: runtimeKind === "codex" ? "ABCD-1234" : undefined,
+          needs_code_input: runtimeKind === "antigravity",
+          started_at: now,
+          updated_at: now,
+          expires_at: now,
+        };
+        authSessionsState.set(runtimeKind, snap);
+        return { ...snap };
+      },
+    ),
+    getProviderAuthStatus: vi.fn<DispatchApiClient["getProviderAuthStatus"]>(
+      async (runtimeKind) => ({
+        runtime_kind: runtimeKind,
+        session: authSessionsState.get(runtimeKind) ?? undefined,
+      }),
+    ),
+    submitProviderAuthCode: vi.fn<DispatchApiClient["submitProviderAuthCode"]>(
+      async (runtimeKind) => {
+        const existing = authSessionsState.get(runtimeKind);
+        const completed: ProviderAuthSessionSnapshot = {
+          ...(existing ?? {
+            session_id: `pauth_${runtimeKind}_1`,
+            runtime_kind: runtimeKind,
+            needs_code_input: true,
+            started_at: now,
+            expires_at: now,
+          }),
+          status: "completed",
+          updated_at: now,
+        };
+        authSessionsState.set(runtimeKind, completed);
+        providersState = providersState.map((p) =>
+          p.runtime_kind === runtimeKind
+            ? { ...p, status: "connected", last_verified_at: now }
+            : p,
+        );
+        return { ...completed };
+      },
+    ),
+    cancelProviderAuth: vi.fn<DispatchApiClient["cancelProviderAuth"]>(
+      async (runtimeKind) => {
+        const existing = authSessionsState.get(runtimeKind);
+        const cancelled: ProviderAuthSessionSnapshot = {
+          ...(existing ?? {
+            session_id: `pauth_${runtimeKind}_1`,
+            runtime_kind: runtimeKind,
+            needs_code_input: false,
+            started_at: now,
+            expires_at: now,
+          }),
+          status: "cancelled",
+          updated_at: now,
+        };
+        authSessionsState.set(runtimeKind, cancelled);
+        return { ...cancelled };
+      },
+    ),
+    testProvider: vi.fn<DispatchApiClient["testProvider"]>(
+      async (runtimeKind) => {
+        providersState = providersState.map((p) =>
+          p.runtime_kind === runtimeKind
+            ? {
+                ...p,
+                status: "connected",
+                last_verified_at: now,
+                last_error: undefined,
+              }
+            : p,
+        );
+        return {
+          ...providersState.find((p) => p.runtime_kind === runtimeKind)!,
+        };
+      },
+    ),
+    deleteProviderCredentials: vi.fn<
+      DispatchApiClient["deleteProviderCredentials"]
+    >(async (runtimeKind) => {
+      providersState = providersState.map((p) =>
+        p.runtime_kind === runtimeKind
+          ? {
+              ...p,
+              status: p.supports_browser_auth ? "auth_required" : "unconfigured",
+              has_saved_secret: false,
+              account_hint: undefined,
+            }
+          : p,
+      );
+      return {
+        ...providersState.find((p) => p.runtime_kind === runtimeKind)!,
+      };
+    }),
     createChatTurn: vi.fn<DispatchApiClient["createChatTurn"]>(
       async (sessionId, body) => ({
         session: chatSessionsState[0]!,
@@ -2277,32 +2522,35 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       screen.queryByDisplayValue("dsp_wrk_onetime_secret_token_xyz"),
     ).not.toBeInTheDocument();
 
-    // Submit roster change request -> routes to Decision Inbox
-    await user.click(
-      screen.getByRole("button", { name: "Request Roster Change" }),
-    );
-    const rosterDialog = await screen.findByRole("dialog");
+    // Hire a new agent directly via POST /api/v1/agents
+    await user.click(screen.getByRole("button", { name: "Hire Agent" }));
+    const hireDialog = await screen.findByRole("dialog", {
+      name: "Hire Agent",
+    });
     await user.type(
-      within(rosterDialog).getByLabelText("Proposed name"),
+      within(hireDialog).getByLabelText("Name"),
       "Release Verifier",
     );
+    await user.selectOptions(within(hireDialog).getByLabelText("Role"), "QA");
     await user.type(
-      within(rosterDialog).getByLabelText("Proposed role"),
-      "qa-engineer",
-    );
-    await user.type(
-      within(rosterDialog).getByLabelText("Justification"),
-      "Need dedicated release QA.",
+      within(hireDialog).getByLabelText("Model (optional)"),
+      "gpt-5.3-codex",
     );
     await user.click(
-      within(rosterDialog).getByRole("button", { name: "Submit to Inbox" }),
+      within(hireDialog).getByRole("button", { name: "Hire Agent" }),
     );
     await waitFor(() => {
-      expect(client.createRosterRequest).toHaveBeenCalled();
+      expect(client.createAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "Release Verifier",
+          role: "QA",
+          runtime_kind: "codex",
+          model: "gpt-5.3-codex",
+          profile: undefined,
+        }),
+      );
     });
-    expect(
-      await screen.findByText(/Roster request queued in Decision Inbox/),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/Hired/)).toBeInTheDocument();
   });
 
   it("renders Projects & Routines, creates a project, triggers Stop Project, and toggles a routine", async () => {
@@ -2659,37 +2907,38 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(reconcileBtn).toBeEnabled();
     inboxRender.unmount();
 
-    // 2. Roster Change modal omits hidden target_team_id & proposed_runtime on Retire.
+    // 2. Hire Agent modal omits blank optional model & profile fields on submit.
     const agentsHistory = createMemoryHistory({ initialEntries: ["/agents"] });
     const agentsRender = render(
       <App apiClient={client} history={agentsHistory} />,
     );
     await user.click(
-      await screen.findByRole("button", { name: "Request Roster Change" }),
+      await screen.findByRole("button", { name: "Hire Agent" }),
     );
-    const rosterDialog = await screen.findByRole("dialog", {
-      name: "Request Roster Change",
+    const hireDialog = await screen.findByRole("dialog", {
+      name: "Hire Agent",
     });
-    await user.selectOptions(
-      within(rosterDialog).getByLabelText("Action"),
-      "retire",
+    await user.type(within(hireDialog).getByLabelText("Name"), "Docs Writer");
+    await user.type(
+      within(hireDialog).getByLabelText("Model (optional)"),
+      "   ",
     );
     await user.type(
-      within(rosterDialog).getByLabelText("Justification"),
-      "Decommissioning redundant worker",
+      within(hireDialog).getByLabelText("Profile (optional)"),
+      "   ",
     );
     await user.click(
-      within(rosterDialog).getByRole("button", {
-        name: "Submit to Inbox",
+      within(hireDialog).getByRole("button", {
+        name: "Hire Agent",
       }),
     );
     await waitFor(() => {
-      expect(client.createRosterRequest).toHaveBeenCalled();
+      expect(client.createAgent).toHaveBeenCalled();
     });
-    const rosterPayload = vi.mocked(client.createRosterRequest).mock.calls[0]?.[0];
-    expect(rosterPayload?.action).toBe("retire");
-    expect(rosterPayload?.target_team_id).toBeUndefined();
-    expect(rosterPayload?.proposed_runtime).toBeUndefined();
+    const hirePayload = vi.mocked(client.createAgent).mock.calls[0]?.[0];
+    expect(hirePayload?.name).toBe("Docs Writer");
+    expect(hirePayload?.model).toBeUndefined();
+    expect(hirePayload?.profile).toBeUndefined();
     agentsRender.unmount();
 
     // 3. Dedicated Routines route shows error banner on listRoutines failure.
@@ -4851,5 +5100,472 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     );
     expect(screen.getByLabelText("Message Codex Builder")).not.toBeDisabled();
     expect(screen.getByRole("button", { name: "Archive" })).not.toBeDisabled();
+  });
+
+  it("renders Settings -> Providers cards, runs Browser OAuth paste-code sign-in, and switches Cursor modes", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const history = createMemoryHistory({
+      initialEntries: ["/settings?tab=providers"],
+    });
+    render(<App apiClient={client} history={history} />);
+
+    const agyCard = await screen.findByLabelText("Antigravity provider");
+    expect(screen.getByLabelText("Codex provider")).toBeInTheDocument();
+    expect(screen.getByLabelText("Cursor provider")).toBeInTheDocument();
+
+    // Antigravity starts as Sign in required -> open Browser OAuth modal & submit pasted code.
+    await user.click(
+      within(agyCard).getByRole("button", { name: "Sign In with Browser" }),
+    );
+    const modal = await screen.findByRole("dialog", {
+      name: "Sign in to Antigravity",
+    });
+    // Raw OAuth URL string is hidden; only the Open in Browser link (href) and Copy Link button render.
+    expect(
+      within(modal).queryByText(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo",
+      ),
+    ).not.toBeInTheDocument();
+    const openLink = within(modal).getByRole("link", {
+      name: "Open in Browser",
+    });
+    expect(openLink).toHaveAttribute(
+      "href",
+      "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo",
+    );
+    expect(
+      within(modal).getByRole("button", { name: "Copy Link" }),
+    ).toBeInTheDocument();
+
+    // First submit returns `awaiting_browser` (needs_code_input still true) -> paste-code form must
+    // be replaced by the verifying loading status until polling observes `completed`.
+    // Queue the `completed` status response inside `submitProviderAuthCode` so a slow CI runner
+    // cannot consume it during an earlier 1500ms poll before Submit Code is clicked.
+    vi.mocked(client.submitProviderAuthCode).mockImplementationOnce(
+      async () => {
+        vi.mocked(client.getProviderAuthStatus).mockResolvedValueOnce({
+          runtime_kind: "antigravity",
+          session: {
+            session_id: "pauth_agy_1",
+            runtime_kind: "antigravity",
+            status: "completed",
+            auth_url:
+              "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo",
+            needs_code_input: true,
+            started_at: "2026-12-13T18:00:00Z",
+            updated_at: "2026-12-13T18:00:03Z",
+            expires_at: "2026-12-13T18:05:00Z",
+          },
+        });
+        return {
+          session_id: "pauth_agy_1",
+          runtime_kind: "antigravity",
+          status: "awaiting_browser",
+          auth_url:
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo",
+          needs_code_input: true,
+          started_at: "2026-12-13T18:00:00Z",
+          updated_at: "2026-12-13T18:00:02Z",
+          expires_at: "2026-12-13T18:05:00Z",
+        };
+      },
+    );
+    await user.type(
+      within(modal).getByLabelText("Paste Authorization Code"),
+      "4/0A-browser-code",
+    );
+    await user.click(
+      within(modal).getByRole("button", { name: "Submit Code" }),
+    );
+    expect(
+      await within(modal).findByRole("status"),
+    ).toHaveTextContent(/Verifying authorization code/i);
+    expect(
+      within(modal).queryByLabelText("Paste Authorization Code"),
+    ).not.toBeInTheDocument();
+    expect(
+      await within(modal).findByText(/Connected!/i, {}, { timeout: 4000 }),
+    ).toBeInTheDocument();
+    await user.click(within(modal).getByRole("button", { name: "Done" }));
+    expect(client.submitProviderAuthCode).toHaveBeenCalledWith("antigravity", {
+      code: "4/0A-browser-code",
+    });
+
+    // Cursor card -> open Advanced -> switch to Cloud REST API Key mode and save.
+    const cursorCard = screen.getByLabelText("Cursor provider");
+    await user.click(
+      within(cursorCard).getByRole("button", { name: /Advanced/i }),
+    );
+    await user.selectOptions(
+      within(cursorCard).getByLabelText("Connection Mode"),
+      "cloud_api",
+    );
+    await user.type(
+      within(cursorCard).getByLabelText(/Cursor Cloud API Key/i),
+      "cur_secret_test_key",
+    );
+    await user.click(
+      within(cursorCard).getByRole("button", { name: "Save Settings" }),
+    );
+    expect(client.updateProvider).toHaveBeenCalledWith(
+      "cursor_cloud",
+      expect.objectContaining({
+        mode: "cloud_api",
+        secret: "cur_secret_test_key",
+      }),
+    );
+  });
+
+  it("surfaces live provider readiness badges in /agents Hire modal and links to Settings -> Providers", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const history = createMemoryHistory({ initialEntries: ["/agents"] });
+    render(<App apiClient={client} history={history} />);
+
+    // Existing agent card whose runtime is not connected surfaces a clickable readiness pill.
+    const agyAgentCard = await screen.findByLabelText(
+      "Agent Antigravity Planner",
+    );
+    expect(
+      await within(agyAgentCard).findByRole("button", {
+        name: "Sign in required",
+      }),
+    ).toBeInTheDocument();
+
+    const hireBtn = await screen.findByRole("button", {
+      name: /^Hire Agent$/i,
+    });
+    await user.click(hireBtn);
+    const modal = await screen.findByRole("dialog", {
+      name: "Hire Agent",
+    });
+
+    // Live provider readiness bar shows statuses for Codex, Antigravity, and Cursor.
+    const readiness = await within(modal).findByLabelText(
+      "Runtime provider readiness",
+    );
+    expect(within(readiness).getByText("Codex")).toBeInTheDocument();
+    expect(within(readiness).getByText("Connected")).toBeInTheDocument();
+
+    // Selecting an unauthenticated runtime (Antigravity) surfaces the Settings -> Providers link.
+    await user.selectOptions(
+      within(modal).getByLabelText("Runtime"),
+      "antigravity",
+    );
+    const configBtn = await within(modal).findByRole("button", {
+      name: /Configure in Settings → Providers/i,
+    });
+    await user.click(configBtn);
+
+    // Navigates straight to Settings -> Providers tab.
+    expect(
+      await screen.findByLabelText("Antigravity provider"),
+    ).toBeInTheDocument();
+
+    // Verify inline Team reassignment via agent's own Edit Runtime Config panel calls
+    // updateAgentConfig with team_id.
+    const baseAgents = await client.listAgentsAndTeams();
+    vi.mocked(client.listAgentsAndTeams).mockResolvedValue({
+      ...baseAgents,
+      teams: [
+        ...baseAgents.teams,
+        {
+          id: "team_platform",
+          org_id: "org_demo",
+          name: "Platform",
+          key: "PLAT",
+          agent_count: 0,
+        },
+      ],
+    });
+    const reassignHistory = createMemoryHistory({
+      initialEntries: ["/agents"],
+    });
+    const reassignRender = render(
+      <App apiClient={client} history={reassignHistory} />,
+    );
+    const agyCardAfter = await within(reassignRender.container).findByLabelText(
+      "Agent Antigravity Planner",
+    );
+    await user.click(
+      within(agyCardAfter).getByRole("button", { name: "Edit Runtime Config" }),
+    );
+    await user.selectOptions(
+      within(agyCardAfter).getByLabelText("Team"),
+      "team_platform",
+    );
+    await user.click(
+      within(agyCardAfter).getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_antigravity",
+        expect.objectContaining({
+          team_id: "team_platform",
+        }),
+      );
+    });
+    reassignRender.unmount();
+
+    // When no teams exist, Hire Agent modal shows an upfront notice and disables submit.
+    vi.mocked(client.listAgentsAndTeams).mockResolvedValue({
+      org_id: "org_demo",
+      teams: [],
+      agents: [],
+    });
+    const emptyHistory = createMemoryHistory({ initialEntries: ["/agents"] });
+    const emptyRender = render(
+      <App apiClient={client} history={emptyHistory} />,
+    );
+    await user.click(
+      await within(emptyRender.container).findByRole("button", {
+        name: /^Hire Agent$/i,
+      }),
+    );
+    const emptyDialog = await screen.findByRole("dialog", {
+      name: "Hire Agent",
+    });
+    expect(
+      within(emptyDialog).getByText("Create a team before hiring an agent."),
+    ).toBeInTheDocument();
+    expect(
+      within(emptyDialog).getByRole("button", { name: "Hire Agent" }),
+    ).toBeDisabled();
+    emptyRender.unmount();
+
+    // When roster data fails to load (!data), Hire Agent modal shows the load-error notice
+    // (NOT "Create a team before hiring an agent.") and keeps submit disabled.
+    vi.mocked(client.listAgentsAndTeams).mockRejectedValue(
+      new ApiError(500, "internal_error", "roster load failed"),
+    );
+    const errorHistory = createMemoryHistory({ initialEntries: ["/agents"] });
+    const errorRender = render(
+      <App apiClient={client} history={errorHistory} />,
+    );
+    await within(errorRender.container).findByText(
+      /Unable to load agent roster from dispatch-server/i,
+    );
+    await user.click(
+      within(errorRender.container).getByRole("button", {
+        name: /^Hire Agent$/i,
+      }),
+    );
+    const errorDialog = await screen.findByRole("dialog", {
+      name: "Hire Agent",
+    });
+    expect(
+      within(errorDialog).getByText(
+        "Unable to load workspace teams. Close and refresh to try again.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(errorDialog).queryByText("Create a team before hiring an agent."),
+    ).not.toBeInTheDocument();
+    expect(
+      within(errorDialog).getByRole("button", { name: "Hire Agent" }),
+    ).toBeDisabled();
+    errorRender.unmount();
+  });
+
+  it("covers Test Connection, Disconnect, Codex device-code modal Cancel, StrictMode single start, and non-HTTPS URL blocking", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const history = createMemoryHistory({
+      initialEntries: ["/settings?tab=providers"],
+    });
+    render(
+      <StrictMode>
+        <App apiClient={client} history={history} />
+      </StrictMode>,
+    );
+
+    const codexCard = await screen.findByLabelText("Codex provider");
+
+    // 1. Test Connection on Codex verifies and shows success banner.
+    await user.click(
+      within(codexCard).getByRole("button", { name: "Test Connection" }),
+    );
+    expect(client.testProvider).toHaveBeenCalledWith("codex");
+    expect(
+      await within(codexCard).findByText(/Codex connection verified/i),
+    ).toBeInTheDocument();
+
+    // 2. Codex device-code Browser OAuth under React StrictMode fires POST /auth/start ONCE and supports Cancel.
+    vi.mocked(client.startProviderAuth).mockResolvedValueOnce({
+      session_id: "pauth_codex_strict",
+      runtime_kind: "codex",
+      status: "awaiting_browser",
+      auth_url: "https://auth.openai.com/codex/device",
+      device_code: "ABCD-EFGH",
+      needs_code_input: false,
+      started_at: "2026-12-13T18:00:00Z",
+      updated_at: "2026-12-13T18:00:01Z",
+      expires_at: "2026-12-13T18:05:00Z",
+    });
+    await user.click(
+      within(codexCard).getByRole("button", { name: "Re-authenticate" }),
+    );
+    const codexModal = await screen.findByRole("dialog", {
+      name: "Sign in to Codex",
+    });
+    expect(client.startProviderAuth).toHaveBeenCalledTimes(1);
+    expect(within(codexModal).getByText("ABCD-EFGH")).toBeInTheDocument();
+    expect(
+      within(codexModal).queryByLabelText("Paste Authorization Code"),
+    ).not.toBeInTheDocument();
+    await user.click(within(codexModal).getByRole("button", { name: "Cancel" }));
+    expect(client.cancelProviderAuth).toHaveBeenCalledWith("codex", {
+      sessionId: "pauth_codex_strict",
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Sign in to Codex" }),
+      ).not.toBeInTheDocument();
+    });
+
+    // 3. Sign Out calls DELETE /credentials.
+    await user.click(
+      within(codexCard).getByRole("button", { name: "Sign Out" }),
+    );
+    expect(client.deleteProviderCredentials).toHaveBeenCalledWith("codex");
+
+    // 4. Non-HTTPS auth_url (e.g. javascript:) is blocked and never rendered as an <a href>.
+    const agyCard = screen.getByLabelText("Antigravity provider");
+    vi.mocked(client.startProviderAuth).mockResolvedValueOnce({
+      session_id: "pauth_agy_unsafe",
+      runtime_kind: "antigravity",
+      status: "awaiting_code",
+      auth_url: "javascript:alert(1)",
+      needs_code_input: true,
+      started_at: "2026-12-13T18:00:00Z",
+      updated_at: "2026-12-13T18:00:01Z",
+      expires_at: "2026-12-13T18:05:00Z",
+    });
+    await user.click(
+      within(agyCard).getByRole("button", { name: "Sign In with Browser" }),
+    );
+    const agyModal = await screen.findByRole("dialog", {
+      name: "Sign in to Antigravity",
+    });
+    expect(
+      within(agyModal).getByText(/unsupported non-HTTPS sign-in URL/i),
+    ).toBeInTheDocument();
+    expect(
+      within(agyModal).queryByRole("link", { name: "Open in Browser" }),
+    ).not.toBeInTheDocument();
+    // Password-masked code input for Antigravity paste-code flow.
+    expect(
+      within(agyModal).getByLabelText("Paste Authorization Code"),
+    ).toHaveAttribute("type", "password");
+    await user.click(within(agyModal).getByRole("button", { name: "Cancel" }));
+
+    // 5. Antigravity Save Settings without editing default binary_path or app_data_dir omits both.
+    await user.click(
+      within(agyCard).getByRole("button", { name: /Advanced/i }),
+    );
+    await user.click(
+      within(agyCard).getByRole("button", { name: "Save Settings" }),
+    );
+    expect(client.updateProvider).toHaveBeenLastCalledWith(
+      "antigravity",
+      expect.objectContaining({
+        binary_path: undefined,
+        clear_binary_path: false,
+        app_data_dir: undefined,
+      }),
+    );
+
+    // 6. Env-only `POST /test` probe error stays visible even when `GET /providers` has no DB
+    //    persisted `last_error`, and switching mode in Advanced resets `binaryDraft`.
+    const cursorCard = screen.getByLabelText("Cursor provider");
+    vi.mocked(client.testProvider).mockResolvedValueOnce({
+      runtime_kind: "cursor_cloud",
+      display_name: "Cursor",
+      mode: "cloud_api",
+      available_modes: ["local_acp", "cloud_api"],
+      args: [],
+      supports_browser_auth: false,
+      status: "error",
+      binary_found: true,
+      has_saved_secret: true,
+      enabled: true,
+      inherit_user_home: false,
+      last_error: "Env-only Cursor Cloud probe failed: HTTP 401",
+      capabilities: {
+        supports_streaming: false,
+        supports_session_resume: true,
+        supports_mcp: false,
+        supports_steer: false,
+        supports_interrupt: true,
+        supports_worktree_edits: false,
+        supports_live_approvals: false,
+      },
+    });
+    await user.click(
+      within(cursorCard).getByRole("button", { name: "Test Connection" }),
+    );
+    expect(
+      await within(cursorCard).findByText(
+        "Env-only Cursor Cloud probe failed: HTTP 401",
+      ),
+    ).toBeInTheDocument();
+
+    // Switching Codex mode resets an edited binary input back to the saved default.
+    await user.click(
+      within(codexCard).getByRole("button", { name: /Advanced/i }),
+    );
+    const codexBinInput = within(codexCard).getByLabelText("Codex CLI Binary");
+    await user.clear(codexBinInput);
+    await user.type(codexBinInput, "custom-codex");
+    const codexModeSelect = within(codexCard).getByLabelText("Connection Mode");
+    await user.selectOptions(codexModeSelect, "external_ws");
+    await user.selectOptions(codexModeSelect, "managed_local");
+    expect(within(codexCard).getByLabelText("Codex CLI Binary")).toHaveValue(
+      "codex",
+    );
+
+    // 7. Polling returning `{ session: null }` (e.g. server restart) transitions modal to terminal error.
+    vi.mocked(client.startProviderAuth).mockResolvedValueOnce({
+      session_id: "pauth_codex_expire",
+      runtime_kind: "codex",
+      status: "awaiting_browser",
+      auth_url: "https://auth.openai.com/codex/device",
+      needs_code_input: false,
+      started_at: "2026-12-13T18:00:00Z",
+      updated_at: "2026-12-13T18:00:01Z",
+      expires_at: "2026-12-13T18:05:00Z",
+    });
+    vi.mocked(client.getProviderAuthStatus).mockResolvedValueOnce({
+      runtime_kind: "codex",
+      session: undefined,
+    });
+    await user.click(
+      within(codexCard).getByRole("button", { name: /Sign In with Browser/i }),
+    );
+    const expireModal = await screen.findByRole("dialog", {
+      name: "Sign in to Codex",
+    });
+    expect(
+      await within(expireModal).findByText(
+        /Sign-in session expired or the server restarted/i,
+        {},
+        { timeout: 4000 },
+      ),
+    ).toBeInTheDocument();
+    await user.click(within(expireModal).getByRole("button", { name: "Done" }));
+
+    // 7. Settings tab clicks sync `?tab=` and navigating back to `/settings` (no `?tab=`) resets to General.
+    await user.click(screen.getByRole("tab", { name: /Linear Sync/i }));
+    await waitFor(() => {
+      expect(history.location.search).toContain("tab=linear");
+    });
+    history.push("/settings");
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: /General/i })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+    });
   });
 });

@@ -1702,14 +1702,66 @@ async fn agents_config_update_token_rotation_and_roster_request_to_inbox() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // 3. Changing runtime_kind while agent owns an active execution returns 409 Conflict,
-    //    but renaming an agent with an active execution succeeds.
+    // 3. Changing runtime_kind or team_id while agent owns an active execution returns 409 Conflict,
+    //    while same-org team reassignment on an idle agent succeeds and cross-org/missing teams fail 404.
+    let team_platform = TeamId::new("team_platform").unwrap();
+    h.backend
+        .seed_team(Team::new(team_platform.clone(), h.org_a.clone(), "Platform", "PLAT").unwrap())
+        .await
+        .unwrap();
+
+    // Valid same-org team reassignment on idle agent.
+    let (status, reassigned) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{}?org_id={}", h.agent_antigravity, h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "team_id": team_platform })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reassigned["team_id"], "team_platform");
+    assert_eq!(reassigned["team_name"], "Platform");
+
+    // Cross-org team reassignment rejected with 404 Not Found.
+    let (status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{}?org_id={}", h.agent_antigravity, h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "team_id": "team_beta" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Missing team rejected with 404 Not Found.
+    let (status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{}?org_id={}", h.agent_antigravity, h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "team_id": "team_nonexistent" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Active execution blocks runtime_kind and team_id changes (409 Conflict), while rename succeeds.
     let (status, _) = send_json(
         &h.app,
         Method::PATCH,
         &format!("/api/v1/agents/{}?org_id={}", h.agent_codex, h.org_a),
         Some(&h.owner_bearer),
         Some(json!({ "runtime_kind": "cursor_cloud" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{}?org_id={}", h.agent_codex, h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "team_id": "team_platform" })),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);

@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::{HeaderName, HeaderValue, Method, Request, header};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use dispatch_core::config::canonicalize_strict_origin;
 use dispatch_core::{
@@ -35,9 +35,11 @@ use crate::auth::{AuthPolicy, AuthService, CSRF_HEADER_NAME, system_clock};
 use crate::db::{PostgresSessionStore, PostgresWorkerTokenStore, Repositories};
 use crate::owner::{
     ChatRuntimeEngine, ChatWorktreeManager, InMemoryOwnerBackend, OwnerBackend, OwnerService,
-    PostgresOwnerBackend, WorkspaceAiHarness, WorkspaceAiService,
+    PostgresOwnerBackend, ProviderSetupService, WorkspaceAiHarness, WorkspaceAiService,
 };
-use crate::runtime::{HarnessProvider, HarnessProviderRegistry};
+use crate::runtime::{
+    HarnessProvider, HarnessProviderRegistry, ManagedCodexTransport, ProviderAuthManager,
+};
 use crate::storage::{ArtifactStore, Redactor};
 use crate::worker::{InMemoryWorkerBackend, PostgresWorkerBackend, WorkerBackend, WorkerService};
 use crate::writing::{AcpWritingHarness, WritingPipeline, WritingPipelineConfig};
@@ -52,6 +54,7 @@ pub struct AppState {
     pub writing_pipeline: Option<Arc<WritingPipeline>>,
     pub ai_chat: WorkspaceAiService,
     pub chat_runtime: ChatRuntimeEngine,
+    pub providers: ProviderSetupService,
 }
 
 /// Builds an optional shared [`WritingPipeline`] from environment key/value pairs using fail-open
@@ -155,6 +158,7 @@ impl AppState {
         let ai_chat =
             WorkspaceAiService::from_env().with_extra_secrets(collect_ai_extra_secrets(&config));
         let chat_runtime = ChatRuntimeEngine::from_env();
+        let providers = ProviderSetupService::in_memory_default();
         Self {
             config,
             auth,
@@ -164,6 +168,7 @@ impl AppState {
             writing_pipeline,
             ai_chat,
             chat_runtime,
+            providers,
         }
     }
 
@@ -178,6 +183,7 @@ impl AppState {
         let ai_chat =
             WorkspaceAiService::from_env().with_extra_secrets(collect_ai_extra_secrets(&config));
         let chat_runtime = ChatRuntimeEngine::from_env();
+        let providers = ProviderSetupService::in_memory_default();
         Self {
             config,
             auth,
@@ -187,6 +193,7 @@ impl AppState {
             writing_pipeline,
             ai_chat,
             chat_runtime,
+            providers,
         }
     }
 
@@ -218,6 +225,7 @@ impl AppState {
         let ai_chat =
             WorkspaceAiService::from_env().with_extra_secrets(collect_ai_extra_secrets(&config));
         let chat_runtime = ChatRuntimeEngine::from_env();
+        let providers = ProviderSetupService::in_memory_default();
         Self {
             config,
             auth,
@@ -227,6 +235,7 @@ impl AppState {
             writing_pipeline,
             ai_chat,
             chat_runtime,
+            providers,
         }
     }
 
@@ -320,6 +329,27 @@ impl AppState {
     /// Overrides the per-approval wait timeout for live mid-turn chat approvals.
     pub fn with_chat_approval_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.chat_runtime = self.chat_runtime.with_approval_timeout(timeout);
+        self
+    }
+
+    /// Replaces the [`ProviderSetupService`] backing `/api/v1/providers*`.
+    pub fn with_provider_setup_service(mut self, providers: ProviderSetupService) -> Self {
+        self.providers = providers;
+        self
+    }
+
+    /// Replaces the [`ProviderAuthManager`] used for official CLI login/probe/logout flows.
+    pub fn with_provider_auth_manager(mut self, auth_manager: Arc<ProviderAuthManager>) -> Self {
+        self.providers = self.providers.with_auth_manager(auth_manager);
+        self
+    }
+
+    /// Replaces the [`ManagedCodexTransport`] used when Codex runs in `managed_local` mode.
+    pub fn with_managed_codex_transport(
+        mut self,
+        transport: Arc<dyn ManagedCodexTransport>,
+    ) -> Self {
+        self.providers = self.providers.with_codex_transport(transport);
         self
     }
 }
@@ -497,6 +527,42 @@ define_api_routes!(
         patch,
         "/api/v1/settings/linear-mappings/{team_id}",
         owner::handlers::update_linear_mappings
+    ),
+    (get, "/api/v1/providers", owner::handlers::list_providers),
+    (
+        put,
+        "/api/v1/providers/{runtime_kind}",
+        owner::handlers::update_provider
+    ),
+    (
+        post,
+        "/api/v1/providers/{runtime_kind}/auth/start",
+        owner::handlers::start_provider_auth
+    ),
+    (
+        get,
+        "/api/v1/providers/{runtime_kind}/auth/status",
+        owner::handlers::get_provider_auth_status
+    ),
+    (
+        post,
+        "/api/v1/providers/{runtime_kind}/auth/submit-code",
+        owner::handlers::submit_provider_auth_code
+    ),
+    (
+        post,
+        "/api/v1/providers/{runtime_kind}/auth/cancel",
+        owner::handlers::cancel_provider_auth
+    ),
+    (
+        post,
+        "/api/v1/providers/{runtime_kind}/test",
+        owner::handlers::test_provider
+    ),
+    (
+        delete,
+        "/api/v1/providers/{runtime_kind}/credentials",
+        owner::handlers::delete_provider_credentials
     ),
     (post, "/api/v1/ai/chat", owner::handlers::workspace_ai_chat),
     (

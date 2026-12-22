@@ -10,7 +10,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -27,7 +27,6 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
-use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -36,13 +35,13 @@ use utoipa::ToSchema;
 use crate::storage::Redactor;
 use crate::writing::config::{AcpHarnessConfig, DEFAULT_ACP_ARGS, DEFAULT_ACP_BINARY};
 
-use super::antigravity_transport::classify_kill_output;
 use super::codex::CodexAdapterConfig;
 use super::cursor_cloud::{CursorCloudAdapterConfig, normalize_cursor_repository};
 use super::types::{McpBridgeConfig, RuntimeSecret};
 use super::{
     DEFAULT_MAX_RESPONSE_BYTES, build_secure_http_client, build_session_url,
-    read_bounded_http_body, read_redacted_error_snippet, redact_secrets,
+    ensure_persistent_restricted_dir, read_bounded_http_body, read_redacted_error_snippet,
+    redact_secrets, signal_process_group,
 };
 
 /// Capability flags honestly declared by a [`HarnessProvider`] instance.
@@ -407,10 +406,26 @@ pub trait HarnessProvider: Send + Sync {
     async fn evict_session(&self, _org_id: &OrgId, _session_id: &ChatSessionId) {}
 }
 
-/// Registry mapping [`RuntimeKind`] variants to concrete [`HarnessProvider`] instances.
+/// Default local Cursor ACP binary (`cursor-agent`).
+pub const DEFAULT_CURSOR_ACP_BINARY: &str = "cursor-agent";
+/// Default CLI arguments for Cursor Local ACP (`cursor-agent acp`).
+pub const DEFAULT_CURSOR_ACP_ARGS: &[&str] = &["acp"];
+
+#[derive(Clone, Default)]
+struct HarnessProviderRegistryInner {
+    providers: BTreeMap<RuntimeKind, Arc<dyn HarnessProvider>>,
+    org_providers: HashMap<OrgId, BTreeMap<RuntimeKind, Arc<dyn HarnessProvider>>>,
+}
+
+/// Hot-reloadable registry mapping [`RuntimeKind`] (and optional per-organization overrides) to
+/// concrete [`HarnessProvider`] instances.
+///
+/// Cloning a [`HarnessProviderRegistry`] shares the underlying `Arc<RwLock<...>>` so updates
+/// applied through the provider setup API immediately take effect across all cloned [`crate::AppState`]
+/// handles without restarting `dispatch-server`.
 #[derive(Clone, Default)]
 pub struct HarnessProviderRegistry {
-    providers: BTreeMap<RuntimeKind, Arc<dyn HarnessProvider>>,
+    inner: Arc<StdRwLock<HarnessProviderRegistryInner>>,
 }
 
 impl fmt::Debug for HarnessProviderRegistry {
@@ -425,6 +440,15 @@ impl HarnessProviderRegistry {
     /// Creates an empty [`HarnessProviderRegistry`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a deep, independent snapshot clone of this registry (used by builder helpers that
+    /// want isolated mutations without mutating other instances).
+    pub fn deep_clone(&self) -> Self {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        Self {
+            inner: Arc::new(StdRwLock::new(guard.clone())),
+        }
     }
 
     /// Creates a registry populated with all 3 first-class Dispatch runtimes (`Codex`,
@@ -463,10 +487,41 @@ impl HarnessProviderRegistry {
             }
         }
 
+        let cursor_local_enabled = env
+            .get("DISPATCH_CURSOR_LOCAL_ACP_ENABLED")
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false);
+
         if let Some(api_key) = non_empty_env(env, "DISPATCH_CURSOR_CLOUD_API_KEY") {
             let base = non_empty_env(env, "DISPATCH_CURSOR_CLOUD_API_URL")
                 .unwrap_or(super::cursor_cloud::DEFAULT_CURSOR_CLOUD_API_URL);
-            let cfg = CursorCloudAdapterConfig::new(base, RuntimeSecret::new(api_key));
+            let allow_insecure_local =
+                non_empty_env(env, "DISPATCH_ALLOW_INSECURE_LOCAL_PROVIDER_URLS")
+                    .map(|raw| {
+                        matches!(
+                            raw.to_ascii_lowercase().as_str(),
+                            "true" | "1" | "yes" | "on"
+                        )
+                    })
+                    .unwrap_or(false);
+            let allowed_api_hosts: Vec<String> = env
+                .get("DISPATCH_ALLOWED_CURSOR_API_HOSTS")
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.trim_end_matches('.').to_ascii_lowercase())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cfg = CursorCloudAdapterConfig::new(base, RuntimeSecret::new(api_key))
+                .with_enforce_public_api_ip(!allow_insecure_local)
+                .with_allowed_api_hosts(allowed_api_hosts);
             match CursorCloudChatProvider::new(cfg) {
                 Ok(provider) => {
                     reg.register(Arc::new(provider));
@@ -475,6 +530,60 @@ impl HarnessProviderRegistry {
                     tracing::warn!(
                         error = %err,
                         "ignoring invalid DISPATCH_CURSOR_CLOUD_API_URL chat provider configuration"
+                    );
+                }
+            }
+        } else if cursor_local_enabled {
+            let binary = non_empty_env(env, "DISPATCH_CURSOR_ACP_BIN")
+                .unwrap_or(DEFAULT_CURSOR_ACP_BINARY)
+                .to_string();
+            let args = match env.get("DISPATCH_CURSOR_ACP_ARGS") {
+                Some(raw) => {
+                    let parsed: Vec<String> = raw
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if parsed.is_empty() {
+                        DEFAULT_CURSOR_ACP_ARGS
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect()
+                    } else {
+                        parsed
+                    }
+                }
+                None => DEFAULT_CURSOR_ACP_ARGS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            };
+            let inherit_user_home = non_empty_env(env, "DISPATCH_CURSOR_ACP_INHERIT_HOME")
+                .map(|raw| {
+                    matches!(
+                        raw.to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes" | "on"
+                    )
+                })
+                .unwrap_or(true);
+            let cfg = AcpHarnessConfig {
+                binary,
+                args,
+                inherit_user_home,
+                ..AcpHarnessConfig::default()
+            };
+            match AcpChatProvider::cursor_local(cfg) {
+                Ok(mut provider) => {
+                    if let Some(bin) = non_empty_env(env, "DISPATCH_MCP_BIN") {
+                        provider = provider.with_mcp_bin(bin);
+                    }
+                    reg.register(Arc::new(provider));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "ignoring invalid Cursor Local ACP chat provider configuration"
                     );
                 }
             }
@@ -555,29 +664,120 @@ impl HarnessProviderRegistry {
         Self::from_env_map(&map)
     }
 
-    /// Registers (or replaces) a [`HarnessProvider`] for its declared [`RuntimeKind`].
+    /// Registers (or replaces) a base [`HarnessProvider`] for its declared [`RuntimeKind`].
     pub fn register(&mut self, provider: Arc<dyn HarnessProvider>) -> &mut Self {
-        self.providers.insert(provider.runtime_kind(), provider);
+        self.register_live(provider);
         self
     }
 
-    /// Looks up the registered provider for `kind`.
+    /// Hot-reloads a base [`HarnessProvider`] in place without restarting the server.
+    /// Drops any replaced provider outside the registry write lock.
+    pub fn register_live(&self, provider: Arc<dyn HarnessProvider>) {
+        let replaced = {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            guard.providers.insert(provider.runtime_kind(), provider)
+        };
+        drop(replaced);
+    }
+
+    /// Hot-reloads an organization-scoped [`HarnessProvider`] override, returning the previously
+    /// installed org override (if any) so callers can perform async teardown if needed.
+    pub fn set_org_provider(
+        &self,
+        org_id: &OrgId,
+        provider: Arc<dyn HarnessProvider>,
+    ) -> Option<Arc<dyn HarnessProvider>> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard
+            .org_providers
+            .entry(org_id.clone())
+            .or_default()
+            .insert(provider.runtime_kind(), provider)
+    }
+
+    /// Removes an organization-scoped [`HarnessProvider`] override so the org falls back to the
+    /// base/env-configured provider (or unconfigured default).
+    pub fn clear_org_provider(
+        &self,
+        org_id: &OrgId,
+        kind: RuntimeKind,
+    ) -> Option<Arc<dyn HarnessProvider>> {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let removed = guard
+            .org_providers
+            .get_mut(org_id)
+            .and_then(|map| map.remove(&kind));
+        if guard
+            .org_providers
+            .get(org_id)
+            .is_some_and(BTreeMap::is_empty)
+        {
+            guard.org_providers.remove(org_id);
+        }
+        removed
+    }
+
+    /// Looks up the base registered provider for `kind`.
     pub fn get(&self, kind: RuntimeKind) -> Option<Arc<dyn HarnessProvider>> {
-        self.providers.get(&kind).cloned()
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard.providers.get(&kind).cloned()
     }
 
-    /// Returns descriptors for all registered providers in deterministic [`RuntimeKind`] order.
+    /// Looks up the effective provider for `(org_id, kind)`, checking org overrides before base
+    /// env/default providers.
+    pub fn get_for_org(
+        &self,
+        org_id: &OrgId,
+        kind: RuntimeKind,
+    ) -> Option<Arc<dyn HarnessProvider>> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .org_providers
+            .get(org_id)
+            .and_then(|map| map.get(&kind))
+            .or_else(|| guard.providers.get(&kind))
+            .cloned()
+    }
+
+    /// Returns descriptors for all base registered providers in deterministic [`RuntimeKind`] order.
     pub fn list_descriptors(&self) -> Vec<HarnessProviderDescriptor> {
-        self.providers.values().map(|p| p.descriptor()).collect()
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        guard.providers.values().map(|p| p.descriptor()).collect()
     }
 
-    /// Evicts any pooled live session state across all registered providers for `(org_id, session_id)`.
+    /// Returns descriptors for all effective providers for `org_id` in deterministic
+    /// [`RuntimeKind`] order.
+    pub fn list_descriptors_for_org(&self, org_id: &OrgId) -> Vec<HarnessProviderDescriptor> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut merged = guard.providers.clone();
+        if let Some(overrides) = guard.org_providers.get(org_id) {
+            for (kind, provider) in overrides {
+                merged.insert(*kind, Arc::clone(provider));
+            }
+        }
+        merged.values().map(|p| p.descriptor()).collect()
+    }
+
+    /// Evicts any pooled live session state across all registered base and org-scoped providers
+    /// for `(org_id, session_id)`.
     pub async fn evict_session(&self, org_id: &OrgId, session_id: &ChatSessionId) {
-        for provider in self.providers.values() {
+        let providers: Vec<Arc<dyn HarnessProvider>> = {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let mut list: Vec<Arc<dyn HarnessProvider>> =
+                guard.providers.values().cloned().collect();
+            if let Some(overrides) = guard.org_providers.get(org_id) {
+                list.extend(overrides.values().cloned());
+            }
+            list
+        };
+        for provider in providers {
             provider.evict_session(org_id, session_id).await;
         }
     }
 }
+
+/// Alias kept for clarity across runtime and owner modules.
+pub type ChatProviderRegistry = HarnessProviderRegistry;
 
 fn non_empty_env<'a>(env: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
     env.get(key)
@@ -2132,33 +2332,8 @@ fn resolve_acp_abs_path(path: &Path) -> Result<PathBuf, ChatProviderError> {
     }
 }
 
-#[cfg(unix)]
 fn signal_acp_process_group(pgid: u32, signal: &'static str) -> Option<bool> {
-    if pgid == 0 {
-        return None;
-    }
-    let script = match signal {
-        "0" => "kill -0 \"-$1\"",
-        "TERM" => "kill -TERM \"-$1\"",
-        "KILL" => "kill -KILL \"-$1\"",
-        _ => return None,
-    };
-    let output = Command::new("/bin/sh")
-        .args(["-c", script, "_", &pgid.to_string()])
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    classify_kill_output(output.status.code(), &stderr)
-}
-
-#[cfg(not(unix))]
-fn signal_acp_process_group(_pgid: u32, _signal: &'static str) -> Option<bool> {
-    None
+    signal_process_group(pgid, signal)
 }
 
 struct AcpChatSandboxDir {
@@ -2333,6 +2508,7 @@ impl Drop for StdAcpProcessGuard {
 }
 
 struct StdAcpChatConnection {
+    diagnostic_label: &'static str,
     guard: StdAcpProcessGuard,
     stdout_rx: mpsc::Receiver<Value>,
     stderr_tail: Arc<StdMutex<Vec<u8>>>,
@@ -2361,7 +2537,7 @@ impl AcpChatConnection for StdAcpChatConnection {
     async fn send_frame(&mut self, frame: Value) -> Result<(), ChatProviderError> {
         let Some(inner) = self.guard.inner.as_ref() else {
             return Err(ChatProviderError::Unavailable {
-                reason: "antigravity ACP process already terminated".to_string(),
+                reason: format!("{} ACP process already terminated", self.diagnostic_label),
                 retryable: true,
             });
         };
@@ -2369,19 +2545,19 @@ impl AcpChatConnection for StdAcpChatConnection {
         let guard = inner.stdin_tx.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ref tx) = *guard else {
             return Err(ChatProviderError::Unavailable {
-                reason: "antigravity ACP stdin is closed".to_string(),
+                reason: format!("{} ACP stdin is closed", self.diagnostic_label),
                 retryable: true,
             });
         };
         match tx.try_send(serialized) {
             Ok(()) => Ok(()),
             Err(std::sync::mpsc::TrySendError::Full(_)) => Err(ChatProviderError::Unavailable {
-                reason: "antigravity ACP stdin queue is full".to_string(),
+                reason: format!("{} ACP stdin queue is full", self.diagnostic_label),
                 retryable: true,
             }),
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
                 Err(ChatProviderError::Unavailable {
-                    reason: "antigravity ACP stdin writer disconnected".to_string(),
+                    reason: format!("{} ACP stdin writer disconnected", self.diagnostic_label),
                     retryable: true,
                 })
             }
@@ -2394,7 +2570,11 @@ impl AcpChatConnection for StdAcpChatConnection {
             None => {
                 let snippet = self.stderr_snippet();
                 if !snippet.is_empty() && !self.is_alive() {
-                    tracing::debug!(stderr = %snippet, "antigravity ACP stdout closed with stderr");
+                    tracing::debug!(
+                        provider = self.diagnostic_label,
+                        stderr = %snippet,
+                        "ACP stdout closed with stderr"
+                    );
                 }
                 Ok(None)
             }
@@ -2416,16 +2596,25 @@ impl AcpChatConnection for StdAcpChatConnection {
     }
 }
 
-/// Production [`AcpChatTransport`] spawning the user's official `agy acp --stdio` binary in an
-/// isolated process group with strict environment hygiene and RAII cleanup.
+/// Production [`AcpChatTransport`] spawning an official ACP binary (`agy acp --stdio` or
+/// `cursor-agent acp`) in an isolated process group with strict environment hygiene and RAII
+/// cleanup.
 #[derive(Debug, Clone)]
 pub struct StdAcpChatTransport {
     config: AcpHarnessConfig,
+    diagnostic_label: &'static str,
 }
 
 impl StdAcpChatTransport {
     pub fn new(config: AcpHarnessConfig) -> Self {
-        Self { config }
+        Self::with_diagnostic_label(config, "antigravity")
+    }
+
+    pub fn with_diagnostic_label(config: AcpHarnessConfig, diagnostic_label: &'static str) -> Self {
+        Self {
+            config,
+            diagnostic_label,
+        }
     }
 }
 
@@ -2436,6 +2625,7 @@ impl AcpChatTransport for StdAcpChatTransport {
         working_directory: Option<&Path>,
     ) -> Result<(Box<dyn AcpChatConnection>, PathBuf), ChatProviderError> {
         let config = self.config.clone();
+        let diagnostic_label = self.diagnostic_label;
         let explicit_wd = working_directory.map(Path::to_path_buf);
 
         tokio::task::spawn_blocking(
@@ -2458,7 +2648,11 @@ impl AcpChatTransport for StdAcpChatTransport {
                     .stderr(Stdio::piped());
 
                 for allowed in ACP_CHAT_SAFE_INHERITED_ENV {
-                    if let Some(val) = std::env::var_os(allowed) {
+                    if *allowed == "PATH" {
+                        if let Some(val) = super::sanitized_absolute_path_env() {
+                            cmd.env(allowed, val);
+                        }
+                    } else if let Some(val) = std::env::var_os(allowed) {
                         cmd.env(allowed, val);
                     }
                 }
@@ -2468,6 +2662,25 @@ impl AcpChatTransport for StdAcpChatTransport {
                             cmd.env(allowed, val);
                         }
                     }
+                    cmd.env("TMPDIR", &sandbox.tmp);
+                } else if let Some(ref isolated_home) = config.isolated_home_dir {
+                    let abs_home = resolve_acp_abs_path(isolated_home)?;
+                    let iso_config = abs_home.join("config");
+                    let iso_cache = abs_home.join("cache");
+                    for dir in [&abs_home, &iso_config, &iso_cache] {
+                        ensure_persistent_restricted_dir(dir).map_err(|err| {
+                            ChatProviderError::Unavailable {
+                                reason: format!(
+                                    "failed preparing {diagnostic_label} isolated directory `{}`: {err}",
+                                    dir.display()
+                                ),
+                                retryable: false,
+                            }
+                        })?;
+                    }
+                    cmd.env("HOME", &abs_home);
+                    cmd.env("XDG_CONFIG_HOME", &iso_config);
+                    cmd.env("XDG_CACHE_HOME", &iso_cache);
                     cmd.env("TMPDIR", &sandbox.tmp);
                 } else {
                     cmd.env("HOME", &sandbox.home);
@@ -2638,6 +2851,7 @@ impl AcpChatTransport for StdAcpChatTransport {
                     })),
                 };
                 let conn = StdAcpChatConnection {
+                    diagnostic_label,
                     guard,
                     stdout_rx,
                     stderr_tail,
@@ -2647,7 +2861,7 @@ impl AcpChatTransport for StdAcpChatTransport {
         )
         .await
         .map_err(|_| ChatProviderError::Unavailable {
-            reason: "antigravity ACP connect task panicked".to_string(),
+            reason: format!("{diagnostic_label} ACP connect task panicked"),
             retryable: true,
         })?
     }
@@ -2890,8 +3104,10 @@ fn is_acp_session_expired_error(code: Option<i64>, message: &str) -> bool {
         || lower.contains("unsupported")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_acp_handshake_response(
     conn: &mut dyn AcpChatConnection,
+    diagnostic_label: &'static str,
     expected_id: u64,
     operation: &'static str,
     deadline: tokio::time::Instant,
@@ -2910,7 +3126,7 @@ async fn read_acp_handshake_response(
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err(ChatProviderError::Unavailable {
-                reason: format!("antigravity ACP `{operation}` timed out"),
+                reason: format!("{diagnostic_label} ACP `{operation}` timed out"),
                 retryable: true,
             });
         }
@@ -2928,7 +3144,7 @@ async fn read_acp_handshake_response(
             res = timeout(remaining, conn.recv_frame()) => match res {
                 Err(_) => {
                     return Err(ChatProviderError::Unavailable {
-                        reason: format!("antigravity ACP `{operation}` timed out"),
+                        reason: format!("{diagnostic_label} ACP `{operation}` timed out"),
                         retryable: true,
                     });
                 }
@@ -2938,7 +3154,9 @@ async fn read_acp_handshake_response(
 
         let Some(val) = next_frame else {
             return Err(ChatProviderError::Unavailable {
-                reason: format!("antigravity ACP stdout closed before `{operation}` completed"),
+                reason: format!(
+                    "{diagnostic_label} ACP stdout closed before `{operation}` completed"
+                ),
                 retryable: true,
             });
         };
@@ -2990,7 +3208,7 @@ async fn read_acp_handshake_response(
                 return Err(ChatProviderError::HandleExpired { reason: clean_msg });
             }
             return Err(ChatProviderError::Unavailable {
-                reason: format!("antigravity ACP `{operation}` error: {clean_msg}"),
+                reason: format!("{diagnostic_label} ACP `{operation}` error: {clean_msg}"),
                 retryable: true,
             });
         }
@@ -3180,8 +3398,14 @@ fn classify_acp_permission_request(
     (tool_kind, action, safe_summary)
 }
 
-/// First-class persistent streaming Antigravity ACP v1 stdio chat harness provider (`agy acp --stdio`).
-pub struct AntigravityChatProvider {
+/// Reusable persistent streaming ACP v1 stdio chat harness provider shared by
+/// Antigravity (`agy acp --stdio`) and Local Cursor (`cursor-agent acp`).
+pub struct AcpChatProvider {
+    runtime_kind: RuntimeKind,
+    provider_id: String,
+    display_name: String,
+    handle_provider_tag: &'static str,
+    diagnostic_label: &'static str,
     config: Option<AcpHarnessConfig>,
     transport: Option<Arc<dyn AcpChatTransport>>,
     mcp_bin: String,
@@ -3192,9 +3416,12 @@ pub struct AntigravityChatProvider {
     live_session_idle_ttl: Duration,
 }
 
-impl fmt::Debug for AntigravityChatProvider {
+impl fmt::Debug for AcpChatProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AntigravityChatProvider")
+        f.debug_struct("AcpChatProvider")
+            .field("runtime_kind", &self.runtime_kind)
+            .field("provider_id", &self.provider_id)
+            .field("display_name", &self.display_name)
             .field("configured", &self.transport.is_some())
             .field("mcp_bin", &self.mcp_bin)
             .field("models", &self.models)
@@ -3204,13 +3431,59 @@ impl fmt::Debug for AntigravityChatProvider {
     }
 }
 
-impl AntigravityChatProvider {
-    pub fn unconfigured() -> Self {
+impl AcpChatProvider {
+    fn metadata_for(
+        runtime_kind: RuntimeKind,
+    ) -> (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        Vec<String>,
+    ) {
+        match runtime_kind {
+            RuntimeKind::Antigravity => (
+                "antigravity-acp",
+                "Antigravity ACP",
+                "antigravity",
+                "antigravity",
+                vec!["gemini-2.5-pro".to_string(), "gemini-2.5-flash".to_string()],
+            ),
+            RuntimeKind::CursorCloud => (
+                "cursor-acp",
+                "Cursor Local ACP",
+                "cursor_acp",
+                "cursor",
+                vec![
+                    "auto".to_string(),
+                    "claude-4.5-sonnet".to_string(),
+                    "gpt-5".to_string(),
+                ],
+            ),
+            RuntimeKind::Codex => (
+                "codex-acp",
+                "Codex ACP",
+                "codex_acp",
+                "codex",
+                vec!["gpt-5.3-codex".to_string()],
+            ),
+        }
+    }
+
+    /// Creates an honest unconfigured [`AcpChatProvider`] for `runtime_kind`.
+    pub fn unconfigured(runtime_kind: RuntimeKind) -> Self {
+        let (provider_id, display_name, handle_provider_tag, diagnostic_label, models) =
+            Self::metadata_for(runtime_kind);
         Self {
+            runtime_kind,
+            provider_id: provider_id.to_string(),
+            display_name: display_name.to_string(),
+            handle_provider_tag,
+            diagnostic_label,
             config: None,
             transport: None,
             mcp_bin: "dispatch-mcp".to_string(),
-            models: vec!["gemini-2.5-pro".to_string(), "gemini-2.5-flash".to_string()],
+            models,
             active_cancels: Arc::new(StdMutex::new(HashMap::new())),
             live_sessions: Arc::new(StdMutex::new(HashMap::new())),
             max_live_sessions: DEFAULT_MAX_LIVE_ACP_SESSIONS,
@@ -3218,40 +3491,85 @@ impl AntigravityChatProvider {
         }
     }
 
-    pub fn new(config: AcpHarnessConfig) -> Result<Self, ChatProviderError> {
+    /// Creates a configured [`AcpChatProvider`] for `runtime_kind` backed by
+    /// [`StdAcpChatTransport`].
+    pub fn new(
+        runtime_kind: RuntimeKind,
+        config: AcpHarnessConfig,
+    ) -> Result<Self, ChatProviderError> {
         config
             .validate()
             .map_err(|err| ChatProviderError::Unavailable {
                 reason: err.to_string(),
                 retryable: false,
             })?;
-        let transport: Arc<dyn AcpChatTransport> =
-            Arc::new(StdAcpChatTransport::new(config.clone()));
-        Ok(Self {
-            config: Some(config),
-            transport: Some(transport),
-            mcp_bin: "dispatch-mcp".to_string(),
-            models: vec!["gemini-2.5-pro".to_string(), "gemini-2.5-flash".to_string()],
-            active_cancels: Arc::new(StdMutex::new(HashMap::new())),
-            live_sessions: Arc::new(StdMutex::new(HashMap::new())),
-            max_live_sessions: DEFAULT_MAX_LIVE_ACP_SESSIONS,
-            live_session_idle_ttl: DEFAULT_LIVE_ACP_SESSION_IDLE_TTL,
-        })
+        let (_, _, _, diagnostic_label, _) = Self::metadata_for(runtime_kind);
+        let transport: Arc<dyn AcpChatTransport> = Arc::new(
+            StdAcpChatTransport::with_diagnostic_label(config.clone(), diagnostic_label),
+        );
+        Ok(Self::with_transport(runtime_kind, config, transport))
     }
 
-    /// Constructs a configured [`AntigravityChatProvider`] backed by a custom [`AcpChatTransport`]
-    /// (for deterministic in-process mock testing without spawning an external `agy` binary).
-    pub fn with_transport(config: AcpHarnessConfig, transport: Arc<dyn AcpChatTransport>) -> Self {
+    /// Constructs a configured [`AcpChatProvider`] backed by a custom [`AcpChatTransport`]
+    /// (for deterministic in-process mock testing without spawning an external binary).
+    pub fn with_transport(
+        runtime_kind: RuntimeKind,
+        config: AcpHarnessConfig,
+        transport: Arc<dyn AcpChatTransport>,
+    ) -> Self {
+        let (provider_id, display_name, handle_provider_tag, diagnostic_label, models) =
+            Self::metadata_for(runtime_kind);
         Self {
+            runtime_kind,
+            provider_id: provider_id.to_string(),
+            display_name: display_name.to_string(),
+            handle_provider_tag,
+            diagnostic_label,
             config: Some(config),
             transport: Some(transport),
             mcp_bin: "dispatch-mcp".to_string(),
-            models: vec!["gemini-2.5-pro".to_string(), "gemini-2.5-flash".to_string()],
+            models,
             active_cancels: Arc::new(StdMutex::new(HashMap::new())),
             live_sessions: Arc::new(StdMutex::new(HashMap::new())),
             max_live_sessions: DEFAULT_MAX_LIVE_ACP_SESSIONS,
             live_session_idle_ttl: DEFAULT_LIVE_ACP_SESSION_IDLE_TTL,
         }
+    }
+
+    /// Convenience constructor for unconfigured Antigravity ACP (`agy acp --stdio`).
+    pub fn antigravity_unconfigured() -> Self {
+        Self::unconfigured(RuntimeKind::Antigravity)
+    }
+
+    /// Convenience constructor for Antigravity ACP (`agy acp --stdio`).
+    pub fn antigravity(config: AcpHarnessConfig) -> Result<Self, ChatProviderError> {
+        Self::new(RuntimeKind::Antigravity, config)
+    }
+
+    /// Convenience constructor for Antigravity ACP backed by a custom transport.
+    pub fn antigravity_with_transport(
+        config: AcpHarnessConfig,
+        transport: Arc<dyn AcpChatTransport>,
+    ) -> Self {
+        Self::with_transport(RuntimeKind::Antigravity, config, transport)
+    }
+
+    /// Convenience constructor for unconfigured Cursor Local ACP (`cursor-agent acp`).
+    pub fn cursor_local_unconfigured() -> Self {
+        Self::unconfigured(RuntimeKind::CursorCloud)
+    }
+
+    /// Convenience constructor for Cursor Local ACP (`cursor-agent acp`).
+    pub fn cursor_local(config: AcpHarnessConfig) -> Result<Self, ChatProviderError> {
+        Self::new(RuntimeKind::CursorCloud, config)
+    }
+
+    /// Convenience constructor for Cursor Local ACP backed by a custom transport.
+    pub fn cursor_local_with_transport(
+        config: AcpHarnessConfig,
+        transport: Arc<dyn AcpChatTransport>,
+    ) -> Self {
+        Self::with_transport(RuntimeKind::CursorCloud, config, transport)
     }
 
     /// Overrides the `dispatch-mcp` binary name/path injected into ACP `mcpServers` entries.
@@ -3359,16 +3677,16 @@ impl AntigravityChatProvider {
 }
 
 #[async_trait]
-impl HarnessProvider for AntigravityChatProvider {
+impl HarnessProvider for AcpChatProvider {
     fn runtime_kind(&self) -> RuntimeKind {
-        RuntimeKind::Antigravity
+        self.runtime_kind
     }
 
     fn descriptor(&self) -> HarnessProviderDescriptor {
         HarnessProviderDescriptor {
-            runtime_kind: RuntimeKind::Antigravity,
-            provider_id: "antigravity-acp".to_string(),
-            display_name: "Antigravity ACP".to_string(),
+            runtime_kind: self.runtime_kind,
+            provider_id: self.provider_id.clone(),
+            display_name: self.display_name.clone(),
             configured: self.transport.is_some(),
             models: self.models.clone(),
             capabilities: Self::CAPABILITIES,
@@ -3423,7 +3741,7 @@ impl HarnessProvider for AntigravityChatProvider {
         // `autonomy` must all match fail-closed so PlanReadOnly and AutoEdit/ApprovalRequired
         // sessions are never cross-reused).
         let candidate_session_id = req.existing_handle.as_ref().and_then(|v| {
-            if v.get("provider").and_then(Value::as_str) != Some("antigravity") {
+            if v.get("provider").and_then(Value::as_str) != Some(self.handle_provider_tag) {
                 return None;
             }
             let sid = v
@@ -3499,6 +3817,7 @@ impl HarnessProvider for AntigravityChatProvider {
                 }
                 let init_res = match read_acp_handshake_response(
                     conn.as_mut(),
+                    self.diagnostic_label,
                     1,
                     "initialize",
                     handshake_deadline,
@@ -3522,95 +3841,98 @@ impl HarnessProvider for AntigravityChatProvider {
                 // 2. `session/load` (when resuming compatible handle and agent did not declare
                 //    `loadSession: false`) or `session/new` (id = 2).
                 let mcp_servers = build_acp_chat_mcp_servers(&self.mcp_bin, effective_mcp_bridge);
-                let (acp_session_id, resumed) = if agent_supports_load_session
-                    && let Some(prev_sid) = candidate_session_id
-                {
-                    let load_msg = json!({
-                        "jsonrpc": "2.0",
-                        "id": 2,
-                        "method": "session/load",
-                        "params": {
-                            "sessionId": prev_sid,
-                            "cwd": resolved_cwd,
-                            "mcpServers": mcp_servers,
-                        }
-                    });
-                    if let Err(err) = conn.send_frame(load_msg).await {
-                        conn.terminate().await;
-                        return Err(err);
-                    }
-                    let load_res = match read_acp_handshake_response(
-                        conn.as_mut(),
-                        2,
-                        "session/load",
-                        handshake_deadline,
-                        &mut cancel_rx,
-                        &secret_refs,
-                        true,
-                    )
-                    .await
-                    {
-                        Ok(res) => res,
-                        Err(err) => {
-                            conn.terminate().await;
-                            return Err(err);
-                        }
-                    };
-                    let resolved_sid = load_res
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&prev_sid)
-                        .to_string();
-                    (resolved_sid, true)
-                } else {
-                    let new_msg = json!({
-                        "jsonrpc": "2.0",
-                        "id": 2,
-                        "method": "session/new",
-                        "params": {
-                            "cwd": resolved_cwd,
-                            "mcpServers": mcp_servers,
-                        }
-                    });
-                    if let Err(err) = conn.send_frame(new_msg).await {
-                        conn.terminate().await;
-                        return Err(err);
-                    }
-                    let new_res = match read_acp_handshake_response(
-                        conn.as_mut(),
-                        2,
-                        "session/new",
-                        handshake_deadline,
-                        &mut cancel_rx,
-                        &secret_refs,
-                        false,
-                    )
-                    .await
-                    {
-                        Ok(res) => res,
-                        Err(err) => {
-                            conn.terminate().await;
-                            return Err(err);
-                        }
-                    };
-                    let Some(sid) = new_res
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                    else {
-                        conn.terminate().await;
-                        return Err(ChatProviderError::Unavailable {
-                            reason: "antigravity ACP `session/new` response omitted `sessionId`"
-                                .to_string(),
-                            retryable: true,
+                let (acp_session_id, resumed) =
+                    if agent_supports_load_session && let Some(prev_sid) = candidate_session_id {
+                        let load_msg = json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "session/load",
+                            "params": {
+                                "sessionId": prev_sid,
+                                "cwd": resolved_cwd,
+                                "mcpServers": mcp_servers,
+                            }
                         });
+                        if let Err(err) = conn.send_frame(load_msg).await {
+                            conn.terminate().await;
+                            return Err(err);
+                        }
+                        let load_res = match read_acp_handshake_response(
+                            conn.as_mut(),
+                            self.diagnostic_label,
+                            2,
+                            "session/load",
+                            handshake_deadline,
+                            &mut cancel_rx,
+                            &secret_refs,
+                            true,
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(err) => {
+                                conn.terminate().await;
+                                return Err(err);
+                            }
+                        };
+                        let resolved_sid = load_res
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&prev_sid)
+                            .to_string();
+                        (resolved_sid, true)
+                    } else {
+                        let new_msg = json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "session/new",
+                            "params": {
+                                "cwd": resolved_cwd,
+                                "mcpServers": mcp_servers,
+                            }
+                        });
+                        if let Err(err) = conn.send_frame(new_msg).await {
+                            conn.terminate().await;
+                            return Err(err);
+                        }
+                        let new_res = match read_acp_handshake_response(
+                            conn.as_mut(),
+                            self.diagnostic_label,
+                            2,
+                            "session/new",
+                            handshake_deadline,
+                            &mut cancel_rx,
+                            &secret_refs,
+                            false,
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(err) => {
+                                conn.terminate().await;
+                                return Err(err);
+                            }
+                        };
+                        let Some(sid) = new_res
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                        else {
+                            conn.terminate().await;
+                            return Err(ChatProviderError::Unavailable {
+                                reason: format!(
+                                    "{} ACP `session/new` response omitted `sessionId`",
+                                    self.diagnostic_label
+                                ),
+                                retryable: true,
+                            });
+                        };
+                        (sid, false)
                     };
-                    (sid, false)
-                };
 
                 (
                     LiveAcpSession {
@@ -3630,7 +3952,7 @@ impl HarnessProvider for AntigravityChatProvider {
 
         let _ = event_tx
             .send(ChatTurnEvent::TurnStarted {
-                runtime_kind: RuntimeKind::Antigravity,
+                runtime_kind: self.runtime_kind,
                 model: req.model.clone(),
                 resumed_session,
             })
@@ -3752,7 +4074,7 @@ impl HarnessProvider for AntigravityChatProvider {
                 let _ = live.conn.send_frame(cancel_note).await;
                 live.conn.terminate().await;
                 return Err(ChatProviderError::Unavailable {
-                    reason: "antigravity ACP chat turn timed out".to_string(),
+                    reason: format!("{} ACP chat turn timed out", self.diagnostic_label),
                     retryable: true,
                 });
             }
@@ -3788,7 +4110,7 @@ impl HarnessProvider for AntigravityChatProvider {
                             let _ = live.conn.send_frame(cancel_note).await;
                             live.conn.terminate().await;
                             return Err(ChatProviderError::Unavailable {
-                                reason: "antigravity ACP chat turn timed out".to_string(),
+                                reason: format!("{} ACP chat turn timed out", self.diagnostic_label),
                                 retryable: true,
                             });
                         }
@@ -3808,8 +4130,10 @@ impl HarnessProvider for AntigravityChatProvider {
                                 });
                             }
                             return Err(ChatProviderError::Unavailable {
-                                reason: "antigravity ACP process closed before turn completed"
-                                    .to_string(),
+                                reason: format!(
+                                    "{} ACP process closed before turn completed",
+                                    self.diagnostic_label
+                                ),
                                 retryable: true,
                             });
                         }
@@ -3928,7 +4252,7 @@ impl HarnessProvider for AntigravityChatProvider {
                                                             {
                                                                 break AcpApprovalWaitOutcome::TransportClosed(
                                                                     ChatProviderError::Unavailable {
-                                                                        reason: "antigravity ACP buffered frame/byte limit exceeded while awaiting approval".to_string(),
+                                                                        reason: format!("{} ACP buffered frame/byte limit exceeded while awaiting approval", self.diagnostic_label),
                                                                         retryable: true,
                                                                     },
                                                                 );
@@ -3940,7 +4264,7 @@ impl HarnessProvider for AntigravityChatProvider {
                                                         Ok(None) => {
                                                             break AcpApprovalWaitOutcome::TransportClosed(
                                                                 ChatProviderError::Unavailable {
-                                                                    reason: "antigravity ACP process closed while awaiting approval".to_string(),
+                                                                    reason: format!("{} ACP process closed while awaiting approval", self.diagnostic_label),
                                                                     retryable: true,
                                                                 },
                                                             );
@@ -4147,8 +4471,10 @@ impl HarnessProvider for AntigravityChatProvider {
                                                         live.conn.terminate().await;
                                                         return Err(
                                                             ChatProviderError::Unavailable {
-                                                                reason: "antigravity ACP chat turn timed out waiting for approval"
-                                                                    .to_string(),
+                                                                reason: format!(
+                                                                    "{} ACP chat turn timed out waiting for approval",
+                                                                    self.diagnostic_label
+                                                                ),
                                                                 retryable: true,
                                                             },
                                                         );
@@ -4207,7 +4533,8 @@ impl HarnessProvider for AntigravityChatProvider {
                     live.conn.terminate().await;
                     return Err(ChatProviderError::Unavailable {
                         reason: format!(
-                            "antigravity ACP `session/prompt` error: {}",
+                            "{} ACP `session/prompt` error: {}",
+                            self.diagnostic_label,
                             sanitize_provider_text(&raw, &secret_refs)
                         ),
                         retryable: true,
@@ -4246,7 +4573,7 @@ impl HarnessProvider for AntigravityChatProvider {
                             .map(|m| sanitize_provider_text(m, &secret_refs))
                             .or(req.model);
                         let new_handle = json!({
-                            "provider": "antigravity",
+                            "provider": self.handle_provider_tag,
                             "session_id": live.acp_session_id,
                             "cwd": effective_handle_cwd,
                             "has_mcp": desired_has_mcp,
@@ -4271,10 +4598,9 @@ impl HarnessProvider for AntigravityChatProvider {
                     "cancelled" => {
                         live.conn.terminate().await;
                         let safe_partial = sanitize_provider_text(&accumulated, &secret_refs);
-                        let raw_reason = cancel_rx
-                            .borrow()
-                            .clone()
-                            .unwrap_or_else(|| "antigravity ACP turn cancelled".to_string());
+                        let raw_reason = cancel_rx.borrow().clone().unwrap_or_else(|| {
+                            format!("{} ACP turn cancelled", self.diagnostic_label)
+                        });
                         return Err(ChatProviderError::Interrupted {
                             partial_text: (!safe_partial.trim().is_empty()).then_some(safe_partial),
                             reason: sanitize_provider_text(&raw_reason, &secret_refs),
@@ -4283,7 +4609,7 @@ impl HarnessProvider for AntigravityChatProvider {
                     "refusal" => {
                         live.conn.terminate().await;
                         return Err(ChatProviderError::Unavailable {
-                            reason: "antigravity ACP refused prompt".to_string(),
+                            reason: format!("{} ACP refused prompt", self.diagnostic_label),
                             retryable: false,
                         });
                     }
@@ -4291,7 +4617,8 @@ impl HarnessProvider for AntigravityChatProvider {
                         live.conn.terminate().await;
                         return Err(ChatProviderError::Unavailable {
                             reason: format!(
-                                "antigravity ACP returned unexpected stopReason `{}`",
+                                "{} ACP returned unexpected stopReason `{}`",
+                                self.diagnostic_label,
                                 sanitize_provider_text(other, &secret_refs)
                             ),
                             retryable: true,
@@ -4361,7 +4688,10 @@ impl HarnessProvider for AntigravityChatProvider {
         _guidance: &str,
     ) -> Result<(), ChatProviderError> {
         Err(ChatProviderError::UnsupportedCapability(
-            "antigravity ACP provider does not support mid-turn steer",
+            match self.runtime_kind {
+                RuntimeKind::CursorCloud => "cursor ACP provider does not support mid-turn steer",
+                _ => "antigravity ACP provider does not support mid-turn steer",
+            },
         ))
     }
 
@@ -4398,6 +4728,83 @@ impl HarnessProvider for AntigravityChatProvider {
         if let Some(mut live) = evicted {
             live.conn.terminate().await;
         }
+    }
+}
+
+/// First-class persistent streaming Antigravity ACP v1 stdio chat harness provider (`agy acp --stdio`),
+/// backed by the shared generic [`AcpChatProvider`].
+#[derive(Debug)]
+pub struct AntigravityChatProvider(AcpChatProvider);
+
+impl AntigravityChatProvider {
+    pub const CAPABILITIES: HarnessCapabilities = AcpChatProvider::CAPABILITIES;
+
+    pub fn unconfigured() -> Self {
+        Self(AcpChatProvider::antigravity_unconfigured())
+    }
+
+    pub fn new(config: AcpHarnessConfig) -> Result<Self, ChatProviderError> {
+        Ok(Self(AcpChatProvider::antigravity(config)?))
+    }
+
+    /// Constructs a configured [`AntigravityChatProvider`] backed by a custom [`AcpChatTransport`]
+    /// (for deterministic in-process mock testing without spawning an external `agy` binary).
+    pub fn with_transport(config: AcpHarnessConfig, transport: Arc<dyn AcpChatTransport>) -> Self {
+        Self(AcpChatProvider::antigravity_with_transport(
+            config, transport,
+        ))
+    }
+
+    /// Overrides the `dispatch-mcp` binary name/path injected into ACP `mcpServers` entries.
+    pub fn with_mcp_bin(self, bin: impl Into<String>) -> Self {
+        Self(self.0.with_mcp_bin(bin))
+    }
+
+    /// Overrides the maximum number of pooled idle non-MCP ACP sessions (for bounded memory/FD
+    /// hygiene and deterministic LRU eviction tests).
+    pub fn with_pool_limits(self, max_sessions: usize, idle_ttl: Duration) -> Self {
+        Self(self.0.with_pool_limits(max_sessions, idle_ttl))
+    }
+}
+
+#[async_trait]
+impl HarnessProvider for AntigravityChatProvider {
+    fn runtime_kind(&self) -> RuntimeKind {
+        self.0.runtime_kind()
+    }
+
+    fn descriptor(&self) -> HarnessProviderDescriptor {
+        self.0.descriptor()
+    }
+
+    async fn run_turn(
+        &self,
+        req: ChatProviderTurnRequest,
+        event_tx: mpsc::Sender<ChatTurnEvent>,
+    ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+        self.0.run_turn(req, event_tx).await
+    }
+
+    async fn steer_turn(
+        &self,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+        guidance: &str,
+    ) -> Result<(), ChatProviderError> {
+        self.0.steer_turn(session_id, turn_id, guidance).await
+    }
+
+    async fn interrupt_turn(
+        &self,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+        reason: &str,
+    ) -> Result<(), ChatProviderError> {
+        self.0.interrupt_turn(session_id, turn_id, reason).await
+    }
+
+    async fn evict_session(&self, org_id: &OrgId, session_id: &ChatSessionId) {
+        self.0.evict_session(org_id, session_id).await;
     }
 }
 
@@ -4586,7 +4993,36 @@ impl HarnessProvider for CodexChatProvider {
             secret_refs.push(bridge.worker_token.expose());
         }
 
-        let mut ws_req = cfg.ws_url.as_str().into_client_request().map_err(|err| {
+        let parsed_ws =
+            super::validate_ws_endpoint_url("codex.ws_url", &cfg.ws_url).map_err(|err| {
+                ChatProviderError::Unavailable {
+                    reason: redact_secrets(&err.to_string(), &secret_refs),
+                    retryable: false,
+                }
+            })?;
+        let forbidden_ports: Vec<u16> = cfg
+            .forbidden_loopback_ports
+            .as_ref()
+            .map(|map| {
+                map.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keys()
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let validated_addrs = super::resolve_and_validate_ws_addrs(
+            &parsed_ws,
+            !cfg.enforce_public_ws_ip,
+            &forbidden_ports,
+        )
+        .await
+        .map_err(|reason| ChatProviderError::Unavailable {
+            reason: redact_secrets(&reason, &secret_refs),
+            retryable: false,
+        })?;
+
+        let mut ws_req = parsed_ws.as_str().into_client_request().map_err(|err| {
             ChatProviderError::Unavailable {
                 reason: redact_secrets(&err.to_string(), &secret_refs),
                 retryable: false,
@@ -4607,19 +5043,13 @@ impl HarnessProvider for CodexChatProvider {
         ws_cfg.max_message_size = Some(cfg.max_frame_bytes);
         ws_cfg.max_frame_size = Some(cfg.max_frame_bytes);
 
-        let (mut ws, _) = timeout(
-            cfg.connect_timeout,
-            connect_async_with_config(ws_req, Some(ws_cfg), false),
-        )
-        .await
-        .map_err(|_| ChatProviderError::Unavailable {
-            reason: "timed out connecting to codex app-server".to_string(),
-            retryable: true,
-        })?
-        .map_err(|err| ChatProviderError::Unavailable {
-            reason: redact_secrets(&err.to_string(), &secret_refs),
-            retryable: true,
-        })?;
+        let mut ws =
+            super::connect_pinned_ws(ws_req, &validated_addrs, ws_cfg, cfg.connect_timeout)
+                .await
+                .map_err(|reason| ChatProviderError::Unavailable {
+                    reason: redact_secrets(&reason, &secret_refs),
+                    retryable: true,
+                })?;
 
         // 1. JSON-RPC initialize + initialized handshake.
         let init_msg = json!({
@@ -5835,7 +6265,6 @@ pub fn normalize_codex_notification(method: &str, params: &Value) -> Option<Chat
 pub struct CursorCloudChatProvider {
     config: Option<CursorCloudAdapterConfig>,
     base_url: Option<url::Url>,
-    client: Option<reqwest::Client>,
     models: Vec<String>,
     active_cancels: ActiveWatchCancels,
 }
@@ -5854,7 +6283,6 @@ impl CursorCloudChatProvider {
         Self {
             config: None,
             base_url: None,
-            client: None,
             models: vec!["cursor-cloud-default".to_string()],
             active_cancels: Arc::new(StdMutex::new(HashMap::new())),
         }
@@ -5867,7 +6295,9 @@ impl CursorCloudChatProvider {
                 reason: err.to_string(),
                 retryable: false,
             })?;
-        let client = build_secure_http_client(config.request_timeout, &config.user_agent).map_err(
+        // Validate timeout and user-agent eagerly on construction; each turn builds a freshly
+        // DNS-pinned client via `build_pinned_cursor_http_client`.
+        let _ = build_secure_http_client(config.request_timeout, &config.user_agent).map_err(
             |err| ChatProviderError::Unavailable {
                 reason: err.to_string(),
                 retryable: false,
@@ -5876,7 +6306,6 @@ impl CursorCloudChatProvider {
         Ok(Self {
             config: Some(config),
             base_url: Some(base_url),
-            client: Some(client),
             models: vec!["cursor-cloud-default".to_string()],
             active_cancels: Arc::new(StdMutex::new(HashMap::new())),
         })
@@ -6161,14 +6590,23 @@ impl HarnessProvider for CursorCloudChatProvider {
         req: ChatProviderTurnRequest,
         event_tx: mpsc::Sender<ChatTurnEvent>,
     ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
-        let (Some(cfg), Some(base_url), Some(client)) = (
-            self.config.as_ref(),
-            self.base_url.as_ref(),
-            self.client.as_ref(),
-        ) else {
+        let (Some(cfg), Some(base_url)) = (self.config.as_ref(), self.base_url.as_ref()) else {
             return Err(ChatProviderError::Unconfigured);
         };
         let secrets = [cfg.api_key.expose()];
+        let pinned_client = super::build_pinned_cursor_http_client(
+            base_url,
+            cfg.request_timeout,
+            &cfg.user_agent,
+            cfg.enforce_public_api_ip,
+            &cfg.allowed_api_hosts,
+        )
+        .await
+        .map_err(|reason| ChatProviderError::Unavailable {
+            reason: redact_secrets(&reason, &secrets),
+            retryable: false,
+        })?;
+        let client: &reqwest::Client = &pinned_client;
         let mut auth_val =
             HeaderValue::from_str(&cfg.api_key.bearer_header_value()).map_err(|_| {
                 ChatProviderError::Unavailable {

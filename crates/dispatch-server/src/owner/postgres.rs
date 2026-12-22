@@ -9,9 +9,9 @@ use dispatch_core::{
     ChatMessageStatus, ChatScopeKind, ChatSessionId, ChatSessionStatus, ChatTurnId, ChatTurnMode,
     ChatTurnStatus, DecisionCard, DecisionCardId, DecisionCardKind, HostId, OrgId, Organization,
     Product, ProductId, ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope,
-    RepoIdentifier, ReviewGate, StopControl, Team, TeamId, TicketId, TicketStage, WorkflowError,
-    validate_chat_base_ref, validate_chat_message_content, validate_chat_scope_binding,
-    validate_chat_session_title, validate_session_autonomy_override,
+    RepoIdentifier, ReviewGate, RuntimeKind, StopControl, Team, TeamId, TicketId, TicketStage,
+    WorkflowError, validate_chat_base_ref, validate_chat_message_content,
+    validate_chat_scope_binding, validate_chat_session_title, validate_session_autonomy_override,
 };
 use serde_json::{Value, json};
 
@@ -33,8 +33,8 @@ use super::backend::{
     CompleteChatTurnInput, DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord,
     DecisionCardResolutionPlan, EnqueueChatTurnInput, NewChatSessionInput, OwnerBackend,
     ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
-    RoutineMutation, TicketMutation, format_chat_message_preview, merge_locked_product_policy,
-    resolve_locked_decision_card, resolve_locked_workflow,
+    RoutineMutation, RuntimeProviderConfigRecord, TicketMutation, format_chat_message_preview,
+    merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
 };
 
 /// PostgreSQL-backed [`OwnerBackend`] wired into `AppState::with_postgres`.
@@ -934,7 +934,7 @@ impl OwnerBackend for PostgresOwnerBackend {
 
         let existing = sqlx::query(
             r#"
-            SELECT name, role, runtime_kind, host_id, status, model, profile, chat_autonomy_mode
+            SELECT team_id, name, role, runtime_kind, host_id, status, model, profile, chat_autonomy_mode
             FROM agents
             WHERE org_id = $1 AND id = $2
             FOR NO KEY UPDATE
@@ -950,6 +950,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             return Ok(false);
         };
 
+        let current_team: String = existing
+            .try_get("team_id")
+            .map_err(|e| map_db_err(e.into()))?;
         let current_name: String = existing.try_get("name").map_err(|e| map_db_err(e.into()))?;
         let current_role: String = existing.try_get("role").map_err(|e| map_db_err(e.into()))?;
         let current_runtime: String = existing
@@ -971,6 +974,24 @@ impl OwnerBackend for PostgresOwnerBackend {
             .try_get("chat_autonomy_mode")
             .map_err(|e| map_db_err(e.into()))?;
 
+        if let Some(ref requested_team) = mutation.team_id {
+            let team_exists =
+                sqlx::query("SELECT 1 FROM teams WHERE org_id = $1 AND id = $2 FOR SHARE")
+                    .bind(org_id.as_str())
+                    .bind(requested_team.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err(e.into()))?;
+            if team_exists.is_none() {
+                return Err(OwnerError::NotFound("team not found in organization"));
+            }
+        }
+
+        let next_team_str: &str = mutation
+            .team_id
+            .as_ref()
+            .map(TeamId::as_str)
+            .unwrap_or(current_team.as_str());
         let next_runtime_str = mutation
             .runtime_kind
             .map(runtime_kind_to_str)
@@ -979,10 +1000,11 @@ impl OwnerBackend for PostgresOwnerBackend {
             Some(opt) => opt.as_ref().map(HostId::as_str),
             None => current_host.as_deref(),
         };
+        let team_changes = next_team_str != current_team.as_str();
         let host_changes = next_host != current_host.as_deref();
         let runtime_changes = next_runtime_str != current_runtime.as_str();
 
-        if host_changes || runtime_changes {
+        if team_changes || host_changes || runtime_changes {
             let has_active_run = sqlx::query(
                 r#"
                 SELECT 1
@@ -1000,7 +1022,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?;
             if has_active_run.is_some() {
                 return Err(OwnerError::Conflict(
-                    "cannot change runtime or host binding while agent holds an active execution",
+                    "cannot change team, runtime, or host binding while agent holds an active execution",
                 ));
             }
         }
@@ -1028,20 +1050,22 @@ impl OwnerBackend for PostgresOwnerBackend {
             r#"
             UPDATE agents
             SET
-                name = $3,
-                role = $4,
-                runtime_kind = $5,
-                host_id = $6,
-                status = $7,
-                model = $8,
-                profile = $9,
-                chat_autonomy_mode = $10,
+                team_id = $3,
+                name = $4,
+                role = $5,
+                runtime_kind = $6,
+                host_id = $7,
+                status = $8,
+                model = $9,
+                profile = $10,
+                chat_autonomy_mode = $11,
                 updated_at = NOW()
             WHERE org_id = $1 AND id = $2
             "#,
         )
         .bind(org_id.as_str())
         .bind(agent_id.as_str())
+        .bind(next_team_str)
         .bind(next_name)
         .bind(next_role)
         .bind(next_runtime_str)
@@ -4119,6 +4143,209 @@ impl OwnerBackend for PostgresOwnerBackend {
         }
         Ok(())
     }
+
+    async fn list_runtime_provider_configs(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<RuntimeProviderConfigRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                org_id, runtime_kind, mode, config_json,
+                encrypted_secret_blob, secret_nonce,
+                enabled, last_verified_at, last_status, last_error,
+                created_at, updated_at
+            FROM runtime_provider_configs
+            WHERE org_id = $1
+            ORDER BY runtime_kind ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match map_runtime_provider_config_row(row) {
+                Ok(record) => out.push(record),
+                Err(err) => {
+                    let org_id = row
+                        .try_get::<String, _>("org_id")
+                        .unwrap_or_else(|_| "<unknown>".to_string());
+                    let runtime_kind = row
+                        .try_get::<String, _>("runtime_kind")
+                        .unwrap_or_else(|_| "<unknown>".to_string());
+                    tracing::warn!(
+                        org_id = %org_id,
+                        runtime_kind = %runtime_kind,
+                        error = %err,
+                        "skipping malformed runtime_provider_configs row during hydration"
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn get_runtime_provider_config(
+        &self,
+        org_id: &OrgId,
+        runtime_kind: RuntimeKind,
+    ) -> Result<Option<RuntimeProviderConfigRecord>, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                org_id, runtime_kind, mode, config_json,
+                encrypted_secret_blob, secret_nonce,
+                enabled, last_verified_at, last_status, last_error,
+                created_at, updated_at
+            FROM runtime_provider_configs
+            WHERE org_id = $1 AND runtime_kind = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(runtime_kind_to_str(runtime_kind))
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        row.as_ref()
+            .map(map_runtime_provider_config_row)
+            .transpose()
+            .map_err(map_db_err)
+    }
+
+    async fn upsert_runtime_provider_config(
+        &self,
+        record: &RuntimeProviderConfigRecord,
+    ) -> Result<RuntimeProviderConfigRecord, OwnerError> {
+        if record.mode.trim().is_empty() {
+            return Err(OwnerError::BadRequest("provider mode must not be empty"));
+        }
+        if !record.config_json.is_object() {
+            return Err(OwnerError::BadRequest(
+                "provider config_json must be a JSON object",
+            ));
+        }
+        match (&record.encrypted_secret_blob, &record.secret_nonce) {
+            (None, None) => {}
+            (Some(_), Some(nonce)) if nonce.len() == 12 => {}
+            _ => {
+                return Err(OwnerError::BadRequest(
+                    "provider secret ciphertext and 12-byte nonce must be paired",
+                ));
+            }
+        }
+        let row = sqlx::query(
+            r#"
+            INSERT INTO runtime_provider_configs (
+                org_id, runtime_kind, mode, config_json,
+                encrypted_secret_blob, secret_nonce,
+                enabled, last_verified_at, last_status, last_error,
+                created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            ON CONFLICT (org_id, runtime_kind)
+            DO UPDATE SET
+                mode = EXCLUDED.mode,
+                config_json = EXCLUDED.config_json,
+                encrypted_secret_blob = EXCLUDED.encrypted_secret_blob,
+                secret_nonce = EXCLUDED.secret_nonce,
+                enabled = EXCLUDED.enabled,
+                last_verified_at = EXCLUDED.last_verified_at,
+                last_status = EXCLUDED.last_status,
+                last_error = EXCLUDED.last_error,
+                updated_at = EXCLUDED.updated_at
+            RETURNING
+                org_id, runtime_kind, mode, config_json,
+                encrypted_secret_blob, secret_nonce,
+                enabled, last_verified_at, last_status, last_error,
+                created_at, updated_at
+            "#,
+        )
+        .bind(record.org_id.as_str())
+        .bind(runtime_kind_to_str(record.runtime_kind))
+        .bind(record.mode.trim())
+        .bind(sqlx::types::Json(&record.config_json))
+        .bind(record.encrypted_secret_blob.as_deref())
+        .bind(record.secret_nonce.as_deref())
+        .bind(record.enabled)
+        .bind(record.last_verified_at)
+        .bind(record.last_status.as_deref())
+        .bind(record.last_error.as_deref())
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .fetch_one(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        map_runtime_provider_config_row(&row).map_err(map_db_err)
+    }
+
+    async fn list_all_runtime_provider_configs(
+        &self,
+    ) -> Result<Vec<RuntimeProviderConfigRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                org_id, runtime_kind, mode, config_json,
+                encrypted_secret_blob, secret_nonce,
+                enabled, last_verified_at, last_status, last_error,
+                created_at, updated_at
+            FROM runtime_provider_configs
+            ORDER BY org_id ASC, runtime_kind ASC
+            "#,
+        )
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match map_runtime_provider_config_row(row) {
+                Ok(record) => out.push(record),
+                Err(err) => {
+                    let org_id = row
+                        .try_get::<String, _>("org_id")
+                        .unwrap_or_else(|_| "<unknown>".to_string());
+                    let runtime_kind = row
+                        .try_get::<String, _>("runtime_kind")
+                        .unwrap_or_else(|_| "<unknown>".to_string());
+                    tracing::warn!(
+                        org_id = %org_id,
+                        runtime_kind = %runtime_kind,
+                        error = %err,
+                        "skipping malformed runtime_provider_configs row during hydration"
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn map_runtime_provider_config_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<RuntimeProviderConfigRecord, DbError> {
+    let org_id_raw: String = row.try_get("org_id")?;
+    let runtime_raw: String = row.try_get("runtime_kind")?;
+    let config_json: sqlx::types::Json<Value> = row.try_get("config_json")?;
+    Ok(RuntimeProviderConfigRecord {
+        org_id: OrgId::new(org_id_raw)
+            .map_err(|e| DbError::InvalidData(format!("invalid org_id: {e}")))?,
+        runtime_kind: runtime_kind_from_str(&runtime_raw)?,
+        mode: row.try_get("mode")?,
+        config_json: config_json.0,
+        encrypted_secret_blob: row.try_get("encrypted_secret_blob")?,
+        secret_nonce: row.try_get("secret_nonce")?,
+        enabled: row.try_get("enabled")?,
+        last_verified_at: row.try_get("last_verified_at")?,
+        last_status: row.try_get("last_status")?,
+        last_error: row.try_get("last_error")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
 }
 
 async fn insert_chat_message_in_locked_tx(

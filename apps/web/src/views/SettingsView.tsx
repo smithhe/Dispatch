@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
+import { ProviderSetupPanel } from "../components/ProviderSetupPanel";
 import { formatStageLabel, stagePillClass } from "../lib/format";
 import { formatGuardrailDuration } from "../lib/meta";
 import {
@@ -261,14 +263,30 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
   );
 }
 
-type SettingsTab = "general" | "linear" | "system";
+export type SettingsTab = "general" | "providers" | "linear" | "system";
 
-export function SettingsView() {
+export function SettingsView({ initialTab }: { initialTab?: SettingsTab }) {
   const api = useWorkspaceApi();
+  const navigate = useNavigate();
   const [prefs, updatePrefs] = useWorkspacePreferences();
-  const [activeTab, setActiveTab] = useState<SettingsTab>("general");
+  const [activeTab, setActiveTab] = useState<SettingsTab>(
+    initialTab ?? "general",
+  );
   const [newRoleDraft, setNewRoleDraft] = useState("");
   const [roleError, setRoleError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setActiveTab(initialTab ?? "general");
+  }, [initialTab]);
+
+  function selectTab(tab: SettingsTab) {
+    setActiveTab(tab);
+    void navigate({
+      to: "/settings",
+      search: { tab },
+      replace: true,
+    });
+  }
 
   function handleAddRole() {
     const trimmed = newRoleDraft.trim();
@@ -308,6 +326,19 @@ export function SettingsView() {
     retry: false,
   });
 
+  const providersSummaryQuery = useQuery({
+    queryKey: ["providers"],
+    queryFn: ({ signal }) => api.listProviders(undefined, signal),
+    staleTime: 10_000,
+    retry: false,
+  });
+
+  const connectedProvidersCount =
+    providersSummaryQuery.data?.providers.filter((p) => p.status === "connected")
+      .length ?? 0;
+  const totalProvidersCount =
+    providersSummaryQuery.data?.providers.length ?? 0;
+
   const data = settingsQuery.data;
 
   return (
@@ -326,10 +357,13 @@ export function SettingsView() {
         <div className="proj-header-controls">
           <button
             type="button"
-            className={`dash-action-icon${settingsQuery.isFetching ? " is-spinning" : ""}`}
+            className={`dash-action-icon${settingsQuery.isFetching || providersSummaryQuery.isFetching ? " is-spinning" : ""}`}
             aria-label="Refresh"
             title="Refresh workspace settings"
-            onClick={() => void settingsQuery.refetch()}
+            onClick={() => {
+              void settingsQuery.refetch();
+              void providersSummaryQuery.refetch();
+            }}
           >
             <svg
               width="14"
@@ -360,7 +394,7 @@ export function SettingsView() {
           role="tab"
           aria-selected={activeTab === "general"}
           className={`settings-tab-btn${activeTab === "general" ? " active" : ""}`}
-          onClick={() => setActiveTab("general")}
+          onClick={() => selectTab("general")}
         >
           <svg
             width="13"
@@ -389,9 +423,39 @@ export function SettingsView() {
         <button
           type="button"
           role="tab"
+          aria-selected={activeTab === "providers"}
+          className={`settings-tab-btn${activeTab === "providers" ? " active" : ""}`}
+          onClick={() => selectTab("providers")}
+        >
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M5.5 2.5v3M10.5 2.5v3M3.5 5.5h9v2.25a4.5 4.5 0 0 1-9 0V5.5ZM8 12.25V14"
+              stroke="currentColor"
+              strokeWidth="1.35"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+          <span>Providers</span>
+          {totalProvidersCount > 0 ? (
+            <span className="settings-tab-count">
+              {connectedProvidersCount}/{totalProvidersCount}
+            </span>
+          ) : null}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeTab === "linear"}
           className={`settings-tab-btn${activeTab === "linear" ? " active" : ""}`}
-          onClick={() => setActiveTab("linear")}
+          onClick={() => selectTab("linear")}
         >
           <svg
             width="13"
@@ -420,7 +484,7 @@ export function SettingsView() {
           role="tab"
           aria-selected={activeTab === "system"}
           className={`settings-tab-btn${activeTab === "system" ? " active" : ""}`}
-          onClick={() => setActiveTab("system")}
+          onClick={() => selectTab("system")}
         >
           <svg
             width="13"
@@ -456,7 +520,9 @@ export function SettingsView() {
         </div>
       ) : null}
 
-      {activeTab === "general" ? (
+      {activeTab === "providers" ? (
+        <ProviderSetupPanel />
+      ) : activeTab === "general" ? (
         <div className="settings-stack" role="tabpanel" aria-label="General">
           {/* Workspace Preferences */}
           <section className="settings-card" aria-label="Workspace Preferences">
