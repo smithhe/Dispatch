@@ -2514,32 +2514,35 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       screen.queryByDisplayValue("dsp_wrk_onetime_secret_token_xyz"),
     ).not.toBeInTheDocument();
 
-    // Submit roster change request -> routes to Decision Inbox
-    await user.click(
-      screen.getByRole("button", { name: "Request Roster Change" }),
-    );
-    const rosterDialog = await screen.findByRole("dialog");
+    // Hire a new agent directly via POST /api/v1/agents
+    await user.click(screen.getByRole("button", { name: "Hire Agent" }));
+    const hireDialog = await screen.findByRole("dialog", {
+      name: "Hire Agent",
+    });
     await user.type(
-      within(rosterDialog).getByLabelText("Proposed name"),
+      within(hireDialog).getByLabelText("Name"),
       "Release Verifier",
     );
+    await user.selectOptions(within(hireDialog).getByLabelText("Role"), "QA");
     await user.type(
-      within(rosterDialog).getByLabelText("Proposed role"),
-      "qa-engineer",
-    );
-    await user.type(
-      within(rosterDialog).getByLabelText("Justification"),
-      "Need dedicated release QA.",
+      within(hireDialog).getByLabelText("Model (optional)"),
+      "gpt-5.3-codex",
     );
     await user.click(
-      within(rosterDialog).getByRole("button", { name: "Submit to Inbox" }),
+      within(hireDialog).getByRole("button", { name: "Hire Agent" }),
     );
     await waitFor(() => {
-      expect(client.createRosterRequest).toHaveBeenCalled();
+      expect(client.createAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "Release Verifier",
+          role: "QA",
+          runtime_kind: "codex",
+          model: "gpt-5.3-codex",
+          profile: undefined,
+        }),
+      );
     });
-    expect(
-      await screen.findByText(/Roster request queued in Decision Inbox/),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/Hired/)).toBeInTheDocument();
   });
 
   it("renders Projects & Routines, creates a project, triggers Stop Project, and toggles a routine", async () => {
@@ -2896,37 +2899,38 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(reconcileBtn).toBeEnabled();
     inboxRender.unmount();
 
-    // 2. Roster Change modal omits hidden target_team_id & proposed_runtime on Retire.
+    // 2. Hire Agent modal omits blank optional model & profile fields on submit.
     const agentsHistory = createMemoryHistory({ initialEntries: ["/agents"] });
     const agentsRender = render(
       <App apiClient={client} history={agentsHistory} />,
     );
     await user.click(
-      await screen.findByRole("button", { name: "Request Roster Change" }),
+      await screen.findByRole("button", { name: "Hire Agent" }),
     );
-    const rosterDialog = await screen.findByRole("dialog", {
-      name: "Request Roster Change",
+    const hireDialog = await screen.findByRole("dialog", {
+      name: "Hire Agent",
     });
-    await user.selectOptions(
-      within(rosterDialog).getByLabelText("Action"),
-      "retire",
+    await user.type(within(hireDialog).getByLabelText("Name"), "Docs Writer");
+    await user.type(
+      within(hireDialog).getByLabelText("Model (optional)"),
+      "   ",
     );
     await user.type(
-      within(rosterDialog).getByLabelText("Justification"),
-      "Decommissioning redundant worker",
+      within(hireDialog).getByLabelText("Profile (optional)"),
+      "   ",
     );
     await user.click(
-      within(rosterDialog).getByRole("button", {
-        name: "Submit to Inbox",
+      within(hireDialog).getByRole("button", {
+        name: "Hire Agent",
       }),
     );
     await waitFor(() => {
-      expect(client.createRosterRequest).toHaveBeenCalled();
+      expect(client.createAgent).toHaveBeenCalled();
     });
-    const rosterPayload = vi.mocked(client.createRosterRequest).mock.calls[0]?.[0];
-    expect(rosterPayload?.action).toBe("retire");
-    expect(rosterPayload?.target_team_id).toBeUndefined();
-    expect(rosterPayload?.proposed_runtime).toBeUndefined();
+    const hirePayload = vi.mocked(client.createAgent).mock.calls[0]?.[0];
+    expect(hirePayload?.name).toBe("Docs Writer");
+    expect(hirePayload?.model).toBeUndefined();
+    expect(hirePayload?.profile).toBeUndefined();
     agentsRender.unmount();
 
     // 3. Dedicated Routines route shows error banner on listRoutines failure.
@@ -5211,12 +5215,22 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     const history = createMemoryHistory({ initialEntries: ["/agents"] });
     render(<App apiClient={client} history={history} />);
 
-    const requestBtn = await screen.findByRole("button", {
-      name: /Request Roster Change/i,
+    // Existing agent card whose runtime is not connected surfaces a clickable readiness pill.
+    const agyAgentCard = await screen.findByLabelText(
+      "Agent Antigravity Planner",
+    );
+    expect(
+      await within(agyAgentCard).findByRole("button", {
+        name: "Sign in required",
+      }),
+    ).toBeInTheDocument();
+
+    const hireBtn = await screen.findByRole("button", {
+      name: /^Hire Agent$/i,
     });
-    await user.click(requestBtn);
+    await user.click(hireBtn);
     const modal = await screen.findByRole("dialog", {
-      name: "Request Roster Change",
+      name: "Hire Agent",
     });
 
     // Live provider readiness bar shows statuses for Codex, Antigravity, and Cursor.

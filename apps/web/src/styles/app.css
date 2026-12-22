@@ -6235,6 +6235,7 @@ a {
   border-bottom: 1px solid var(--border-subtle);
   padding-bottom: 0;
   overflow-x: auto;
+  overflow-y: hidden;
 }
 
 .settings-tab-btn {
@@ -6247,7 +6248,6 @@ a {
   padding: 0 14px;
   border: none;
   border-bottom: 2px solid transparent;
-  margin-bottom: -1px;
   background: transparent;
   color: var(--text-muted);
   font-family: inherit;
@@ -7399,6 +7399,18 @@ a {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.roster-provider-pill-btn {
+  cursor: pointer;
+  font-family: inherit;
+  transition:
+    opacity 0.12s ease,
+    transform 0.12s ease;
+}
+
+.roster-provider-pill-btn:hover {
+  opacity: 0.85;
 }
 
 .provider-readiness-box {

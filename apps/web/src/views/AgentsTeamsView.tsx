@@ -20,7 +20,6 @@ import {
   type OwnerAgentDetail,
   type OwnerAgentStatus,
   type RotateAgentTokenResponse,
-  type RosterChangeAction,
   type RuntimeKind,
 } from "../types";
 
@@ -139,21 +138,17 @@ export function AgentsTeamsView() {
   // Interactive agent chat drawer state (tracked by agent ID so live roster refreshes stay current)
   const [chatAgentId, setChatAgentId] = useState<string | null>(null);
 
-  // Roster Change Request modal state
-  const [rosterModalOpen, setRosterModalOpen] = useState(false);
-  const [rosterAction, setRosterAction] = useState<RosterChangeAction>("hire");
-  const [rosterTargetAgentId, setRosterTargetAgentId] = useState<string>("");
-  const [rosterProposedName, setRosterProposedName] = useState<string>("");
-  const [rosterProposedRole, setRosterProposedRole] = useState<string>("");
-  const [rosterTargetTeamId, setRosterTargetTeamId] = useState<string>("");
-  const [rosterRuntime, setRosterRuntime] = useState<RuntimeKind>("codex");
-  const [rosterJustification, setRosterJustification] = useState<string>("");
-  const [rosterError, setRosterError] = useState<string | null>(null);
-  const [rosterBanner, setRosterBanner] = useState<{
-    cardId: string;
-    title: string;
-  } | null>(null);
-  const rosterSessionRef = useRef(0);
+  // Dedicated Hire Agent modal state
+  const [hireModalOpen, setHireModalOpen] = useState(false);
+  const [hireName, setHireName] = useState<string>("");
+  const [hireRole, setHireRole] = useState<string>("");
+  const [hireTeamId, setHireTeamId] = useState<string>("");
+  const [hireRuntime, setHireRuntime] = useState<RuntimeKind>("codex");
+  const [hireModel, setHireModel] = useState<string>("");
+  const [hireProfile, setHireProfile] = useState<string>("");
+  const [hireError, setHireError] = useState<string | null>(null);
+  const [hireBanner, setHireBanner] = useState<{ name: string } | null>(null);
+  const hireSessionRef = useRef(0);
 
   function openRotateModal(agent: OwnerAgentDetail) {
     rotateSessionRef.current += 1;
@@ -181,10 +176,10 @@ export function AgentsTeamsView() {
     setCopied(false);
   }
 
-  function closeRosterModal() {
-    rosterSessionRef.current += 1;
-    setRosterModalOpen(false);
-    setRosterError(null);
+  function closeHireModal() {
+    hireSessionRef.current += 1;
+    setHireModalOpen(false);
+    setHireError(null);
   }
 
   function resolveInitialRole(rawRole: string): string {
@@ -322,14 +317,14 @@ export function AgentsTeamsView() {
       rotateTargetAgentIdRef.current = null;
       editingSessionRef.current += 1;
       editingAgentIdRef.current = null;
-      rosterSessionRef.current += 1;
+      hireSessionRef.current += 1;
       rotateResetRef.current();
     };
   }, []);
 
   // Allow Escape key to dismiss active modals cleanly (clearing one-time token secrets).
   useEffect(() => {
-    if (!rotateTarget && !rosterModalOpen) return;
+    if (!rotateTarget && !hireModalOpen) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented) {
         return;
@@ -337,42 +332,37 @@ export function AgentsTeamsView() {
       event.preventDefault();
       if (rotateTarget) {
         closeRotateModal();
-      } else if (rosterModalOpen) {
-        closeRosterModal();
+      } else if (hireModalOpen) {
+        closeHireModal();
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [rotateTarget, rosterModalOpen]);
+  }, [rotateTarget, hireModalOpen]);
 
-  const rosterMutation = useMutation({
+  const hireMutation = useMutation({
     mutationFn: (payload: {
       sessionId: number;
-      body: Parameters<typeof api.createRosterRequest>[0];
-    }) => api.createRosterRequest(payload.body),
+      body: Parameters<typeof api.createAgent>[0];
+    }) => api.createAgent(payload.body),
     onSuccess: (res, variables) => {
-      if (rosterSessionRef.current === variables.sessionId) {
-        setRosterModalOpen(false);
-        setRosterError(null);
-        setRosterJustification("");
-        setRosterProposedName("");
-        setRosterProposedRole("");
+      if (hireSessionRef.current === variables.sessionId) {
+        setHireModalOpen(false);
+        setHireError(null);
+        setHireName("");
+        setHireModel("");
+        setHireProfile("");
       }
-      setRosterBanner({
-        cardId: res.decision_card.id,
-        title: res.decision_card.title,
-      });
-      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+      setHireBanner({ name: res.name });
+      void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
     },
     onError: (err, variables) => {
-      if (rosterSessionRef.current !== variables.sessionId) {
+      if (hireSessionRef.current !== variables.sessionId) {
         return;
       }
-      setRosterError(
-        err instanceof ApiError
-          ? err.message
-          : "Failed to submit roster change request.",
+      setHireError(
+        err instanceof ApiError ? err.message : "Failed to hire agent.",
       );
     },
   });
@@ -400,50 +390,37 @@ export function AgentsTeamsView() {
     });
   }
 
-  function handleRosterSubmit(event: FormEvent) {
+  function handleHireSubmit(event: FormEvent) {
     event.preventDefault();
-    setRosterError(null);
-    if (!rosterJustification.trim()) {
-      setRosterError("Provide a justification for this roster change.");
+    if (hireMutation.isPending) return;
+    setHireError(null);
+    const trimmedName = hireName.trim();
+    const trimmedRole = hireRole.trim();
+    if (!trimmedName) {
+      setHireError("Agent name is required.");
       return;
     }
-    if (rosterAction === "hire" && !rosterProposedName.trim()) {
-      setRosterError("Proposed agent name is required to hire a new agent.");
+    if (!trimmedRole) {
+      setHireError("Agent role is required.");
       return;
     }
-    if (
-      (rosterAction === "hire" || rosterAction === "promote") &&
-      !rosterProposedRole.trim()
-    ) {
-      setRosterError("Proposed role is required.");
+    const resolvedTeamId = hireTeamId || teams[0]?.id || "";
+    if (!resolvedTeamId) {
+      setHireError("Create a team before hiring an agent.");
       return;
     }
-    if (rosterAction !== "hire" && !rosterTargetAgentId) {
-      setRosterError("Select a target agent.");
-      return;
-    }
-    rosterMutation.mutate({
-      sessionId: rosterSessionRef.current,
+    const trimmedModel = hireModel.trim();
+    const trimmedProfile = hireProfile.trim();
+    hireMutation.mutate({
+      sessionId: hireSessionRef.current,
       body: {
         org_id: agentsQuery.data?.org_id,
-        action: rosterAction,
-        target_agent_id:
-          rosterAction !== "hire" && rosterTargetAgentId
-            ? rosterTargetAgentId
-            : undefined,
-        proposed_name:
-          rosterAction === "hire" ? rosterProposedName.trim() : undefined,
-        proposed_role:
-          rosterAction === "hire" || rosterAction === "promote"
-            ? rosterProposedRole.trim()
-            : undefined,
-        target_team_id:
-          (rosterAction === "hire" || rosterAction === "reassign") &&
-          rosterTargetTeamId
-            ? rosterTargetTeamId
-            : undefined,
-        proposed_runtime: rosterAction === "hire" ? rosterRuntime : undefined,
-        justification: rosterJustification.trim(),
+        team_id: resolvedTeamId,
+        name: trimmedName,
+        role: trimmedRole,
+        runtime_kind: hireRuntime,
+        model: trimmedModel || undefined,
+        profile: trimmedProfile || undefined,
       },
     });
   }
@@ -500,11 +477,15 @@ export function AgentsTeamsView() {
             type="button"
             className="dash-action-btn dash-action-primary"
             onClick={() => {
-              rosterSessionRef.current += 1;
-              setRosterError(null);
-              setRosterTargetTeamId(teams[0]?.id ?? "");
-              setRosterTargetAgentId(agents[0]?.id ?? "");
-              setRosterModalOpen(true);
+              hireSessionRef.current += 1;
+              setHireName("");
+              setHireRole(prefs.agentRoles[0] ?? "Engineer");
+              setHireTeamId(teams[0]?.id ?? "");
+              setHireRuntime("codex");
+              setHireModel("");
+              setHireProfile("");
+              setHireError(null);
+              setHireModalOpen(true);
             }}
           >
             <svg
@@ -521,7 +502,7 @@ export function AgentsTeamsView() {
                 strokeLinecap="round"
               />
             </svg>
-            Request Roster Change
+            Hire Agent
           </button>
           <button
             type="button"
@@ -565,18 +546,17 @@ export function AgentsTeamsView() {
         </div>
       ) : null}
 
-      {rosterBanner ? (
+      {hireBanner ? (
         <div className="success-banner" role="status">
-          <span title={`Card ID: ${rosterBanner.cardId}`}>
-            Roster request queued in Decision Inbox:{" "}
-            <strong>{rosterBanner.title}</strong>
+          <span>
+            Hired <strong>{hireBanner.name}</strong>.
           </span>
           <button
             type="button"
-            className="btn btn-sm"
-            onClick={() => void navigate({ to: "/inbox" })}
+            className="btn btn-sm btn-ghost"
+            onClick={() => setHireBanner(null)}
           >
-            Open Inbox →
+            Dismiss
           </button>
         </div>
       ) : null}
@@ -607,8 +587,7 @@ export function AgentsTeamsView() {
         <section className="inbox-empty-card">
           <h2 className="inbox-empty-title">No Teams or Agents Configured</h2>
           <p className="inbox-empty-sub">
-            Submit a roster change request to propose onboarding your first
-            agent.
+            Click Hire Agent to onboard your first agent once a team is created.
           </p>
         </section>
       ) : data ? (
@@ -709,6 +688,35 @@ export function AgentsTeamsView() {
                               <span className="roster-runtime-tag">
                                 {formatRuntimeLabel(agent.runtime)}
                               </span>
+                              {(() => {
+                                const runtimeProvider = providersByRuntime.get(
+                                  agent.runtime,
+                                );
+                                if (
+                                  !runtimeProvider ||
+                                  runtimeProvider.status === "connected"
+                                ) {
+                                  return null;
+                                }
+                                const statusLabel = formatProviderStatusLabel(
+                                  runtimeProvider.status,
+                                );
+                                return (
+                                  <button
+                                    type="button"
+                                    className={`${providerStatusPillClass(runtimeProvider.status)} roster-provider-pill-btn`}
+                                    title={`${runtimeProvider.display_name}: ${statusLabel} — click to configure in Settings → Providers`}
+                                    onClick={() =>
+                                      void navigate({
+                                        to: "/settings",
+                                        search: { tab: "providers" },
+                                      })
+                                    }
+                                  >
+                                    {statusLabel}
+                                  </button>
+                                );
+                              })()}
                               <span
                                 className={
                                   isHold
@@ -1253,99 +1261,111 @@ export function AgentsTeamsView() {
         </div>
       ) : null}
 
-      {/* Request Roster Change Modal */}
-      {rosterModalOpen ? (
+      {/* Dedicated Hire Agent Modal */}
+      {hireModalOpen ? (
         <div className="modal-backdrop" role="presentation">
           <form
             className="modal-dialog"
             role="dialog"
             aria-modal="true"
-            aria-labelledby="roster-req-title"
-            onSubmit={handleRosterSubmit}
+            aria-labelledby="hire-agent-title"
+            onSubmit={handleHireSubmit}
           >
             <div className="modal-head">
-              <h2 id="roster-req-title" className="modal-title">
-                Request Roster Change
+              <h2 id="hire-agent-title" className="modal-title">
+                Hire Agent
               </h2>
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
-                onClick={closeRosterModal}
+                onClick={closeHireModal}
               >
                 Close
               </button>
             </div>
             <div className="modal-body">
               <p className="view-subtitle">
-                Roster changes are routed as a Decision Card in your Decision
-                Inbox for explicit owner approval.
+                Create a new persistent agent on your workspace roster.
               </p>
 
               <div className="form-row-2">
                 <div className="form-field">
-                  <label htmlFor="roster-action">Action</label>
+                  <label htmlFor="hire-name">Name</label>
+                  <input
+                    id="hire-name"
+                    className="field-input inbox-field-control"
+                    value={hireName}
+                    onChange={(e) => setHireName(e.target.value)}
+                    placeholder="e.g. QA Automation Runner"
+                    required
+                  />
+                </div>
+                <div className="form-field">
+                  <label htmlFor="hire-role">Role</label>
                   <select
-                    id="roster-action"
+                    id="hire-role"
                     className="field-select inbox-field-control"
-                    value={rosterAction}
-                    onChange={(e) =>
-                      setRosterAction(e.target.value as RosterChangeAction)
-                    }
+                    value={hireRole}
+                    onChange={(e) => setHireRole(e.target.value)}
                   >
-                    <option value="hire">Hire new agent</option>
-                    <option value="promote">Promote agent</option>
-                    <option value="reassign">Reassign agent</option>
-                    <option value="retire">Retire agent</option>
+                    {(prefs.agentRoles.length > 0
+                      ? prefs.agentRoles
+                      : ["Engineer"]
+                    ).map((roleOption) => (
+                      <option key={roleOption} value={roleOption}>
+                        {roleOption}
+                      </option>
+                    ))}
                   </select>
                 </div>
+              </div>
 
-                {rosterAction !== "hire" ? (
+              <div className="form-row-2">
+                {teams.length > 0 ? (
                   <div className="form-field">
-                    <label htmlFor="roster-agent">Target agent</label>
+                    <label htmlFor="hire-team">Team</label>
                     <select
-                      id="roster-agent"
+                      id="hire-team"
                       className="field-select inbox-field-control"
-                      value={rosterTargetAgentId}
-                      onChange={(e) => setRosterTargetAgentId(e.target.value)}
+                      value={hireTeamId}
+                      onChange={(e) => setHireTeamId(e.target.value)}
                     >
-                      {agents.map((a) => (
-                        <option key={a.id} value={a.id}>
-                          {a.name} ({formatRoleLabel(a.role)})
+                      {teams.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name} ({t.key})
                         </option>
                       ))}
                     </select>
                   </div>
-                ) : (
-                  <div className="form-field">
-                    <label htmlFor="roster-runtime">Runtime</label>
-                    <select
-                      id="roster-runtime"
-                      className="field-select inbox-field-control"
-                      value={rosterRuntime}
-                      onChange={(e) =>
-                        setRosterRuntime(e.target.value as RuntimeKind)
-                      }
-                    >
-                      {ALL_RUNTIMES.map((rt) => {
-                        const providerInfo = providersByRuntime.get(rt);
-                        const statusSuffix = providerInfo
-                          ? ` — ${formatProviderStatusLabel(providerInfo.status)}`
-                          : "";
-                        return (
-                          <option key={rt} value={rt}>
-                            {providerInfo?.display_name ??
-                              formatRuntimeLabel(rt)}
-                            {statusSuffix}
-                          </option>
-                        );
-                      })}
-                    </select>
-                  </div>
-                )}
+                ) : null}
+
+                <div className="form-field">
+                  <label htmlFor="hire-runtime">Runtime</label>
+                  <select
+                    id="hire-runtime"
+                    className="field-select inbox-field-control"
+                    value={hireRuntime}
+                    onChange={(e) =>
+                      setHireRuntime(e.target.value as RuntimeKind)
+                    }
+                  >
+                    {ALL_RUNTIMES.map((rt) => {
+                      const providerInfo = providersByRuntime.get(rt);
+                      const statusSuffix = providerInfo
+                        ? ` — ${formatProviderStatusLabel(providerInfo.status)}`
+                        : "";
+                      return (
+                        <option key={rt} value={rt}>
+                          {providerInfo?.display_name ?? formatRuntimeLabel(rt)}
+                          {statusSuffix}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
               </div>
 
-              {rosterAction === "hire" &&
-              providersQuery.data &&
+              {providersQuery.data &&
               providersQuery.data.providers.length > 0 ? (
                 <div
                   className="provider-readiness-box"
@@ -1357,9 +1377,11 @@ export function AgentsTeamsView() {
                         key={item.runtime_kind}
                         type="button"
                         className={`provider-readiness-chip${
-                          rosterRuntime === item.runtime_kind ? " is-selected" : ""
+                          hireRuntime === item.runtime_kind
+                            ? " is-selected"
+                            : ""
                         }`}
-                        onClick={() => setRosterRuntime(item.runtime_kind)}
+                        onClick={() => setHireRuntime(item.runtime_kind)}
                       >
                         <span>{item.display_name}</span>
                         <span className={providerStatusPillClass(item.status)}>
@@ -1370,7 +1392,7 @@ export function AgentsTeamsView() {
                   </div>
                   {(() => {
                     const selectedProvider =
-                      providersByRuntime.get(rosterRuntime);
+                      providersByRuntime.get(hireRuntime);
                     if (
                       !selectedProvider ||
                       selectedProvider.status === "connected"
@@ -1390,7 +1412,7 @@ export function AgentsTeamsView() {
                           type="button"
                           className="roster-inline-link"
                           onClick={() => {
-                            closeRosterModal();
+                            closeHireModal();
                             void navigate({
                               to: "/settings",
                               search: { tab: "providers" },
@@ -1405,76 +1427,32 @@ export function AgentsTeamsView() {
                 </div>
               ) : null}
 
-              {rosterAction === "hire" ? (
-                <div className="form-row-2">
-                  <div className="form-field">
-                    <label htmlFor="roster-name">Proposed name</label>
-                    <input
-                      id="roster-name"
-                      className="field-input inbox-field-control"
-                      value={rosterProposedName}
-                      onChange={(e) => setRosterProposedName(e.target.value)}
-                      placeholder="e.g. QA Automation Runner"
-                    />
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="roster-role">Proposed role</label>
-                    <input
-                      id="roster-role"
-                      className="field-input inbox-field-control"
-                      value={rosterProposedRole}
-                      onChange={(e) => setRosterProposedRole(e.target.value)}
-                      placeholder="e.g. qa-engineer"
-                    />
-                  </div>
-                </div>
-              ) : rosterAction === "promote" ? (
+              <div className="form-row-2">
                 <div className="form-field">
-                  <label htmlFor="roster-role">New role</label>
+                  <label htmlFor="hire-model">Model (optional)</label>
                   <input
-                    id="roster-role"
-                    className="field-input inbox-field-control"
-                    value={rosterProposedRole}
-                    onChange={(e) => setRosterProposedRole(e.target.value)}
-                    placeholder="e.g. staff-reviewer"
+                    id="hire-model"
+                    className="field-input inbox-field-control mono-ref"
+                    value={hireModel}
+                    onChange={(e) => setHireModel(e.target.value)}
+                    placeholder="Default runtime model"
                   />
                 </div>
-              ) : null}
-
-              {(rosterAction === "hire" || rosterAction === "reassign") &&
-              teams.length > 0 ? (
                 <div className="form-field">
-                  <label htmlFor="roster-team">Target team</label>
-                  <select
-                    id="roster-team"
-                    className="field-select inbox-field-control"
-                    value={rosterTargetTeamId}
-                    onChange={(e) => setRosterTargetTeamId(e.target.value)}
-                  >
-                    {teams.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name} ({t.key})
-                      </option>
-                    ))}
-                  </select>
+                  <label htmlFor="hire-profile">Profile (optional)</label>
+                  <input
+                    id="hire-profile"
+                    className="field-input inbox-field-control mono-ref"
+                    value={hireProfile}
+                    onChange={(e) => setHireProfile(e.target.value)}
+                    placeholder="Optional runtime profile"
+                  />
                 </div>
-              ) : null}
-
-              <div className="form-field">
-                <label htmlFor="roster-justification">Justification</label>
-                <textarea
-                  id="roster-justification"
-                  className="field-textarea inbox-note-input"
-                  rows={3}
-                  value={rosterJustification}
-                  onChange={(e) => setRosterJustification(e.target.value)}
-                  placeholder="Explain why this roster change is needed..."
-                />
               </div>
 
-              {rosterError ? (
+              {hireError ? (
                 <div className="form-error" role="alert">
-                  {rosterError}
+                  {hireError}
                 </div>
               ) : null}
             </div>
@@ -1482,16 +1460,16 @@ export function AgentsTeamsView() {
               <button
                 type="button"
                 className="inbox-btn"
-                onClick={closeRosterModal}
+                onClick={closeHireModal}
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 className="inbox-btn inbox-btn-primary"
-                disabled={rosterMutation.isPending}
+                disabled={hireMutation.isPending}
               >
-                Submit to Inbox
+                {hireMutation.isPending ? "Hiring..." : "Hire Agent"}
               </button>
             </div>
           </form>
