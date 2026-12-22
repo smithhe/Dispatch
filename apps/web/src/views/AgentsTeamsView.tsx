@@ -1089,8 +1089,9 @@ export function AgentsTeamsView() {
                                   ))}
                                 </select>
                                 <span className="chat-hub-field-hint">
-                                  Product safety policies always cap an
-                                  agent&apos;s effective authority.
+                                  Product safety policies and Review-vs-Trust
+                                  settings always cap an agent&apos;s effective
+                                  authority.
                                 </span>
                               </div>
 
@@ -1550,8 +1551,8 @@ export function AgentsTeamsView() {
                   ))}
                 </select>
                 <span className="chat-hub-field-hint">
-                  Product safety policies always cap an agent&apos;s effective
-                  authority.
+                  Product safety policies and Review-vs-Trust settings always
+                  cap an agent&apos;s effective authority.
                 </span>
               </div>
 

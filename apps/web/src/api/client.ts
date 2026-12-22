@@ -135,20 +135,38 @@ export interface ParsedSseFrame {
   data: string;
 }
 
+const MAX_SSE_BUFFER_CHARS = 2 * 1024 * 1024;
+const SSE_STABLE_OPEN_RESET_MS = 5_000;
+
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /**
  * Incremental Server-Sent Events (SSE) frame parser supporting chunked UTF-8 streams,
- * `\r\n` and `\n` line endings, multi-line `data:` fields, and `:` keepalive comments.
+ * `\r\n`, `\n`, and standalone `\r` line endings, multi-line `data:` fields, `:` keepalive
+ * comments, bounded buffer growth, and WHATWG-compliant EOF handling (unterminated frames
+ * without a trailing blank line are discarded).
  */
 export function createSseParser(onFrame: (frame: ParsedSseFrame) => void) {
   let buffer = "";
   let currentEvent: string | undefined;
   let currentId: string | undefined;
   let dataLines: string[] = [];
+  let dataChars = 0;
+  let droppingOversizedFrame = false;
+
+  function resetFrame() {
+    currentEvent = undefined;
+    currentId = undefined;
+    dataLines = [];
+    dataChars = 0;
+    droppingOversizedFrame = false;
+  }
 
   function dispatchFrame() {
-    if (dataLines.length === 0) {
-      currentEvent = undefined;
-      currentId = undefined;
+    if (droppingOversizedFrame || dataLines.length === 0) {
+      resetFrame();
       return;
     }
     const frame: ParsedSseFrame = {
@@ -156,16 +174,16 @@ export function createSseParser(onFrame: (frame: ParsedSseFrame) => void) {
       id: currentId,
       data: dataLines.join("\n"),
     };
-    currentEvent = undefined;
-    currentId = undefined;
-    dataLines = [];
+    resetFrame();
     onFrame(frame);
   }
 
-  function processLine(rawLine: string) {
-    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+  function processLine(line: string) {
     if (line === "") {
       dispatchFrame();
+      return;
+    }
+    if (droppingOversizedFrame) {
       return;
     }
     if (line.startsWith(":")) {
@@ -178,6 +196,12 @@ export function createSseParser(onFrame: (frame: ParsedSseFrame) => void) {
       value = value.slice(1);
     }
     if (field === "data") {
+      dataChars += value.length + 1;
+      if (dataChars > MAX_SSE_BUFFER_CHARS) {
+        droppingOversizedFrame = true;
+        dataLines = [];
+        return;
+      }
       dataLines.push(value);
     } else if (field === "event") {
       currentEvent = value;
@@ -188,21 +212,47 @@ export function createSseParser(onFrame: (frame: ParsedSseFrame) => void) {
 
   return {
     push(chunk: string) {
+      if (!chunk) return;
+      if (buffer.length + chunk.length > MAX_SSE_BUFFER_CHARS) {
+        // Bound buffer memory on malformed streams lacking line delimiters.
+        buffer = "";
+        droppingOversizedFrame = true;
+        return;
+      }
       buffer += chunk;
-      let newlineIdx = buffer.indexOf("\n");
-      while (newlineIdx !== -1) {
-        const line = buffer.slice(0, newlineIdx);
-        buffer = buffer.slice(newlineIdx + 1);
-        processLine(line);
-        newlineIdx = buffer.indexOf("\n");
+
+      let idx = 0;
+      while (idx < buffer.length) {
+        const ch = buffer[idx];
+        if (ch === "\n") {
+          processLine(buffer.slice(0, idx));
+          buffer = buffer.slice(idx + 1);
+          idx = 0;
+        } else if (ch === "\r") {
+          // If `\r` is the very last char of the chunk, wait for the next chunk
+          // to distinguish `\r\n` from standalone `\r`.
+          if (idx === buffer.length - 1) {
+            break;
+          }
+          processLine(buffer.slice(0, idx));
+          const skip = buffer[idx + 1] === "\n" ? 2 : 1;
+          buffer = buffer.slice(idx + skip);
+          idx = 0;
+        } else {
+          idx += 1;
+        }
       }
     },
+    /**
+     * Finalizes EOF cleanly per WHATWG SSE semantics: if a trailing `\r` completed a
+     * blank-line delimiter, process it; discard any unterminated partial frame.
+     */
     flush() {
-      if (buffer.length > 0) {
-        processLine(buffer);
-        buffer = "";
+      if (buffer === "\r") {
+        processLine("");
       }
-      dispatchFrame();
+      buffer = "";
+      resetFrame();
     },
   };
 }
@@ -811,7 +861,6 @@ export function createApiClient(
 
   function openSseStream<T>(config: {
     buildUrl: () => string;
-    getLastEventId?: () => string | undefined;
     signal?: AbortSignal;
     initialRetryMs?: number;
     maxRetryMs?: number;
@@ -823,12 +872,21 @@ export function createApiClient(
   }): ChatStreamSubscription {
     let closed = false;
     let activeController: AbortController | null = null;
+    let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let stableOpenTimer: ReturnType<typeof setTimeout> | null = null;
     let retryCount = 0;
 
     const initialRetryMs = Math.max(50, config.initialRetryMs ?? 1_000);
     const maxRetryMs = Math.max(initialRetryMs, config.maxRetryMs ?? 15_000);
     const maxRetries = config.maxRetries ?? 12;
+
+    const clearStableTimer = () => {
+      if (stableOpenTimer !== null) {
+        clearTimeout(stableOpenTimer);
+        stableOpenTimer = null;
+      }
+    };
 
     const setState = (state: ChatStreamState) => {
       if (!closed || state === "closed") {
@@ -839,9 +897,15 @@ export function createApiClient(
     const close = () => {
       if (closed) return;
       closed = true;
+      clearStableTimer();
       if (retryTimer !== null) {
         clearTimeout(retryTimer);
         retryTimer = null;
+      }
+      const readerToCancel = activeReader;
+      activeReader = null;
+      if (readerToCancel) {
+        void readerToCancel.cancel().catch(() => {});
       }
       activeController?.abort();
       activeController = null;
@@ -856,15 +920,20 @@ export function createApiClient(
     config.signal?.addEventListener("abort", close, { once: true });
 
     const scheduleReconnect = (err: unknown) => {
+      clearStableTimer();
       if (closed) return;
       config.onError?.(err);
       if (retryCount >= maxRetries) {
         setState("error");
         return;
       }
-      const delayMs = Math.min(
+      const baseDelay = Math.min(
         maxRetryMs,
         initialRetryMs * Math.pow(2, retryCount),
+      );
+      const jitteredDelay = Math.min(
+        maxRetryMs,
+        Math.max(50, Math.round(baseDelay * (0.75 + Math.random() * 0.5))),
       );
       retryCount += 1;
       setState("reconnecting");
@@ -873,7 +942,7 @@ export function createApiClient(
         if (!closed) {
           void connect();
         }
-      }, delayMs);
+      }, jitteredDelay);
     };
 
     const connect = async () => {
@@ -883,20 +952,19 @@ export function createApiClient(
       setState(retryCount === 0 ? "connecting" : "reconnecting");
 
       try {
+        // Keep headers strictly within the backend CORS allowlist (Accept + optional Authorization).
         const headers = new Headers({
           Accept: "text/event-stream",
-          "Cache-Control": "no-cache",
         });
         const bearer = await resolveOptionalToken(options.getBearerToken);
+        if (closed || controller.signal.aborted) {
+          return;
+        }
         if (bearer !== undefined) {
           headers.set(
             "Authorization",
             `Bearer ${assertValidHeaderToken(bearer, "bearer")}`,
           );
-        }
-        const lastEventId = config.getLastEventId?.();
-        if (lastEventId) {
-          headers.set("Last-Event-ID", lastEventId);
         }
         const isCookieAuth = bearer === undefined;
         const credentials: RequestCredentials = isCookieAuth
@@ -907,6 +975,7 @@ export function createApiClient(
         const response = await fetchFn(url, {
           method: "GET",
           headers,
+          cache: "no-store",
           credentials,
           signal: controller.signal,
         });
@@ -948,15 +1017,39 @@ export function createApiClient(
           return;
         }
 
-        retryCount = 0;
+        const contentType = response.headers.get("content-type") ?? "";
+        if (!contentType.toLowerCase().includes("text/event-stream")) {
+          scheduleReconnect(
+            new ApiError(
+              response.status,
+              "invalid_content_type",
+              `Expected text/event-stream from ${url} but received "${contentType || "unknown"}".`,
+            ),
+          );
+          return;
+        }
+
+        // Only reset retry backoff after a valid event frame arrives or the stream stays open >= 5s.
+        clearStableTimer();
+        stableOpenTimer = setTimeout(() => {
+          stableOpenTimer = null;
+          if (!closed) {
+            retryCount = 0;
+          }
+        }, SSE_STABLE_OPEN_RESET_MS);
+
         setState("open");
         config.onOpen?.();
 
         const parser = createSseParser((frame) => {
           if (closed || !frame.data) return;
           try {
-            const payload = JSON.parse(frame.data) as T;
-            config.onFrame(payload, frame);
+            const payload: unknown = JSON.parse(frame.data);
+            if (!isPlainJsonObject(payload)) {
+              return;
+            }
+            retryCount = 0;
+            config.onFrame(payload as T, frame);
           } catch {
             // Ignore malformed SSE JSON frames rather than tearing down the stream.
           }
@@ -970,6 +1063,7 @@ export function createApiClient(
           }
         } else {
           const reader = response.body.getReader();
+          activeReader = reader;
           const decoder = new TextDecoder();
           try {
             while (!closed) {
@@ -984,6 +1078,9 @@ export function createApiClient(
               parser.flush();
             }
           } finally {
+            if (activeReader === reader) {
+              activeReader = null;
+            }
             try {
               reader.releaseLock();
             } catch {
@@ -1001,6 +1098,7 @@ export function createApiClient(
         }
         scheduleReconnect(err);
       } finally {
+        clearStableTimer();
         if (activeController === controller) {
           activeController = null;
         }
@@ -1808,7 +1906,9 @@ export function createApiClient(
     },
     openChatSessionStream(sessionId, streamOpts) {
       assertValidDomainId(sessionId, "sessionId");
-      let lastSeenSeq = Math.max(0, streamOpts.sinceSeq ?? 0);
+      const rawSince = streamOpts.sinceSeq ?? 0;
+      let lastSeenSeq =
+        Number.isFinite(rawSince) && rawSince > 0 ? Math.floor(rawSince) : 0;
       return openSseStream<components["schemas"]["AgentChatEventItem"]>({
         buildUrl: () => {
           const qs = buildQueryString({
@@ -1817,8 +1917,6 @@ export function createApiClient(
           });
           return `${baseUrl}/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/stream${qs}`;
         },
-        getLastEventId: () =>
-          lastSeenSeq > 0 ? String(lastSeenSeq) : undefined,
         signal: streamOpts.signal,
         initialRetryMs: streamOpts.initialRetryMs,
         maxRetryMs: streamOpts.maxRetryMs,
@@ -1830,9 +1928,9 @@ export function createApiClient(
           const parsedId = frame.id ? Number(frame.id) : Number.NaN;
           const eventSeq =
             typeof payload?.seq === "number" && Number.isFinite(payload.seq)
-              ? payload.seq
+              ? Math.floor(payload.seq)
               : Number.isFinite(parsedId)
-                ? parsedId
+                ? Math.floor(parsedId)
                 : 0;
           if (eventSeq > 0 && eventSeq <= lastSeenSeq) {
             return;

@@ -55,7 +55,6 @@ describe("SafeMarkdown", () => {
     expect(screen.queryByRole("link", { name: "Payload" })).toBeNull();
     expect(screen.queryByRole("link", { name: "Creds" })).toBeNull();
 
-    // Blocked link labels still render safely as plain text.
     expect(screen.getByText("Click me")).toBeInTheDocument();
     expect(screen.getByText("Payload")).toBeInTheDocument();
     expect(screen.getByText("Creds")).toBeInTheDocument();
@@ -71,7 +70,7 @@ describe("SafeMarkdown", () => {
     );
   });
 
-  it("renders fenced code blocks with language badge and working copy button", async () => {
+  it("renders fenced code blocks with language badge, copy success, and copy failure feedback", async () => {
     const user = userEvent.setup();
     const writeText = vi.fn(async () => undefined);
     Object.defineProperty(navigator, "clipboard", {
@@ -93,5 +92,60 @@ describe("SafeMarkdown", () => {
     expect(
       await screen.findByRole("button", { name: "Copied" }),
     ).toBeInTheDocument();
+
+    writeText.mockRejectedValueOnce(new Error("permission denied"));
+    await user.click(screen.getByRole("button", { name: "Copied" }));
+    expect(
+      await screen.findByRole("button", { name: "Copy failed" }),
+    ).toBeInTheDocument();
+  });
+
+  it("terminates safely on mid-stream headings, rich code fences, nested backticks, and pathological bracket strings", () => {
+    // Previously caused an infinite loop on "# ", "## ", ```ts title="a.ts", ```c#, ````md
+    const cases = [
+      "# ",
+      "## ",
+      '```ts title="a.ts"\nconst x = 1;\n```',
+      "```c#\nConsole.WriteLine(1);\n```",
+      "````md\n```ts\ninner()\n```\n````",
+    ];
+
+    for (const input of cases) {
+      const { unmount } = render(<SafeMarkdown content={input} />);
+      unmount();
+    }
+
+    render(
+      <SafeMarkdown
+        content={'```ts title="a.ts"\nexport const n = 1;\n```\n\n````md\n```js\n1+1\n```\n````'}
+      />,
+    );
+    expect(screen.getByText("ts")).toBeInTheDocument();
+    expect(screen.getByText("export const n = 1;")).toBeInTheDocument();
+    expect(screen.getByText("md")).toBeInTheDocument();
+    expect(screen.getByText(/```js/)).toBeInTheDocument();
+
+    // Pathological repeated '[' should complete quickly without quadratic ReDoS.
+    const start = performance.now();
+    const adversarial = "[".repeat(4_000) + "a](https://example.org)";
+    const { unmount } = render(<SafeMarkdown content={adversarial} />);
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(500);
+    unmount();
+  });
+
+  it("preserves unquoted snake_case identifiers while still rendering standalone underscore emphasis", () => {
+    render(
+      <SafeMarkdown
+        content="Set chat_autonomy_mode on agent_chat_sessions (and foo__bar__baz), with _italic_ and __bold__."
+      />,
+    );
+
+    expect(
+      screen.getByText(/chat_autonomy_mode on agent_chat_sessions/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/foo__bar__baz/)).toBeInTheDocument();
+    expect(screen.getByText("italic").tagName).toBe("EM");
+    expect(screen.getByText("bold").tagName).toBe("STRONG");
   });
 });

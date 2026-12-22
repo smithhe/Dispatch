@@ -5466,7 +5466,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     );
     expect(
       within(codexAgentCard).getByText(
-        /Product safety policies always cap an agent's effective authority/i,
+        /Product safety policies and Review-vs-Trust settings always cap an agent's effective authority/i,
       ),
     ).toBeInTheDocument();
     await user.selectOptions(editAutonomySelect, "plan_read_only");
@@ -5500,7 +5500,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     );
     expect(
       within(hireAutonomyDialog).getByText(
-        /Product safety policies always cap an agent's effective authority/i,
+        /Product safety policies and Review-vs-Trust settings always cap an agent's effective authority/i,
       ),
     ).toBeInTheDocument();
     await user.click(

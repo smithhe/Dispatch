@@ -1,4 +1,6 @@
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, memo, useEffect, useRef, useState, type ReactNode } from "react";
+
+const MAX_INLINE_RECURSION_DEPTH = 6;
 
 /**
  * Strictly validates that a link destination uses `https:` or `http:` without
@@ -34,15 +36,38 @@ interface CodeBlockProps {
 }
 
 function FencedCodeBlock({ language, code }: CodeBlockProps) {
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
+    "idle",
+  );
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
 
   async function handleCopy() {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
     try {
       await navigator.clipboard.writeText(code);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      setCopyState("copied");
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        setCopyState("idle");
+      }, 1800);
     } catch {
-      setCopied(false);
+      setCopyState("failed");
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        setCopyState("idle");
+      }, 2200);
     }
   }
 
@@ -55,7 +80,11 @@ function FencedCodeBlock({ language, code }: CodeBlockProps) {
           className="md-code-copy-btn"
           onClick={() => void handleCopy()}
         >
-          {copied ? "Copied" : "Copy"}
+          {copyState === "copied"
+            ? "Copied"
+            : copyState === "failed"
+              ? "Copy failed"
+              : "Copy"}
         </button>
       </div>
       <pre className="md-code-pre">
@@ -67,13 +96,21 @@ function FencedCodeBlock({ language, code }: CodeBlockProps) {
 
 /**
  * Parses inline markdown tokens (inline code, links, bold, italic) into React nodes
- * without ever using HTML injection or `dangerouslySetInnerHTML`.
+ * without ever using HTML injection.
+ * Uses bounded character classes (no nested `[` or `(` in link tokens) and a strict
+ * recursion depth cap to prevent quadratic backtracking or stack overflows.
  */
-function renderInline(text: string, keyPrefix: string): ReactNode[] {
+function renderInline(
+  text: string,
+  keyPrefix: string,
+  depth = 0,
+): ReactNode[] {
+  if (depth >= MAX_INLINE_RECURSION_DEPTH) {
+    return [text];
+  }
   const nodes: ReactNode[] = [];
-  // Token order: inline code, markdown link, bold (** or __), italic (* or _).
   const pattern =
-    /(`[^`\n]+`)|(\[([^\]\n]+)\]\(([^)\n]+)\))|(\*\*([^*\n]+)\*\*|__([^_\n]+)__)|(\*([^*\n]+)\*|_([^_\n]+)_)/g;
+    /(`[^`\n]+`)|(\[([^\]\[\n]+)\]\(((?:[^()\n]|\([^()\n]*\))+)\))|(\*\*([^*\n]+)\*\*|(?<![A-Za-z0-9_])__([^_\n]+)__(?![A-Za-z0-9_]))|(\*([^*\n]+)\*|(?<![A-Za-z0-9_])_([^_\n]+)_(?![A-Za-z0-9_]))/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let tokenIndex = 0;
@@ -118,11 +155,13 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
     } else if (match[5]) {
       // Bold
       const content = match[6] ?? match[7] ?? "";
-      nodes.push(<strong key={key}>{renderInline(content, key)}</strong>);
+      nodes.push(
+        <strong key={key}>{renderInline(content, key, depth + 1)}</strong>,
+      );
     } else if (match[8]) {
       // Italic
       const content = match[9] ?? match[10] ?? "";
-      nodes.push(<em key={key}>{renderInline(content, key)}</em>);
+      nodes.push(<em key={key}>{renderInline(content, key, depth + 1)}</em>);
     }
     lastIndex = pattern.lastIndex;
   }
@@ -141,8 +180,56 @@ type BlockNode =
   | { type: "ol"; items: string[] }
   | { type: "paragraph"; lines: string[] };
 
+// Shared block-start matchers so branch detection and paragraph stop-guards stay 100% identical.
+function matchFenceOpen(
+  line: string,
+): { tickLen: number; language: string } | null {
+  const m = /^(`{3,})\s*([^\n]*)$/.exec(line.trim());
+  if (!m) return null;
+  const ticks = m[1]!;
+  const info = (m[2] ?? "").trim();
+  const language = info.split(/\s+/)[0] ?? "";
+  return { tickLen: ticks.length, language };
+}
+
+function isFenceClose(line: string, minTicks: number): boolean {
+  const m = /^(`{3,})\s*$/.exec(line.trim());
+  return Boolean(m && m[1]!.length >= minTicks);
+}
+
+function matchHeading(line: string): { level: number; text: string } | null {
+  const m = /^(#{1,6})\s+(.+)$/.exec(line);
+  if (!m) return null;
+  const text = m[2]!.trim();
+  if (!text) return null;
+  return { level: m[1]!.length, text };
+}
+
+function isBlockquoteLine(line: string): boolean {
+  return /^>\s?/.test(line);
+}
+
+function isUnorderedListLine(line: string): boolean {
+  return /^\s*[-*]\s+/.test(line);
+}
+
+function isOrderedListLine(line: string): boolean {
+  return /^\s*\d+\.\s+/.test(line);
+}
+
+function isSpecialBlockStart(line: string): boolean {
+  return (
+    line.trim() === "" ||
+    matchFenceOpen(line) !== null ||
+    matchHeading(line) !== null ||
+    isBlockquoteLine(line) ||
+    isUnorderedListLine(line) ||
+    isOrderedListLine(line)
+  );
+}
+
 function parseMarkdownBlocks(content: string): BlockNode[] {
-  const normalized = content.replace(/\r\n/g, "\n");
+  const normalized = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const lines = normalized.split("\n");
   const blocks: BlockNode[] = [];
   let i = 0;
@@ -156,43 +243,42 @@ function parseMarkdownBlocks(content: string): BlockNode[] {
       continue;
     }
 
-    // Fenced code block ```lang
-    const fenceMatch = /^```([A-Za-z0-9_+-]*)\s*$/.exec(line.trim());
-    if (fenceMatch) {
-      const language = fenceMatch[1] ?? "";
+    // Fenced code block (3+ backticks, optional info string with language token)
+    const fence = matchFenceOpen(line);
+    if (fence) {
       const codeLines: string[] = [];
       i += 1;
-      while (i < lines.length && !/^```\s*$/.test((lines[i] ?? "").trim())) {
+      while (i < lines.length && !isFenceClose(lines[i] ?? "", fence.tickLen)) {
         codeLines.push(lines[i] ?? "");
         i += 1;
       }
       if (i < lines.length) {
-        i += 1; // consume closing ```
+        i += 1; // consume closing fence
       }
       blocks.push({
         type: "code",
-        language,
+        language: fence.language,
         code: codeLines.join("\n"),
       });
       continue;
     }
 
-    // ATX Heading (# .. ######)
-    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(line);
-    if (headingMatch) {
+    // ATX Heading (# .. ###### with non-empty text)
+    const heading = matchHeading(line);
+    if (heading) {
       blocks.push({
         type: "heading",
-        level: headingMatch[1]!.length,
-        text: headingMatch[2]!.trim(),
+        level: heading.level,
+        text: heading.text,
       });
       i += 1;
       continue;
     }
 
     // Blockquote (> ...)
-    if (/^>\s?/.test(line)) {
+    if (isBlockquoteLine(line)) {
       const quoteLines: string[] = [];
-      while (i < lines.length && /^>\s?/.test(lines[i] ?? "")) {
+      while (i < lines.length && isBlockquoteLine(lines[i] ?? "")) {
         quoteLines.push((lines[i] ?? "").replace(/^>\s?/, ""));
         i += 1;
       }
@@ -201,9 +287,9 @@ function parseMarkdownBlocks(content: string): BlockNode[] {
     }
 
     // Unordered list (- or * item)
-    if (/^\s*[-*]\s+/.test(line)) {
+    if (isUnorderedListLine(line)) {
       const items: string[] = [];
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i] ?? "")) {
+      while (i < lines.length && isUnorderedListLine(lines[i] ?? "")) {
         items.push((lines[i] ?? "").replace(/^\s*[-*]\s+/, ""));
         i += 1;
       }
@@ -212,9 +298,9 @@ function parseMarkdownBlocks(content: string): BlockNode[] {
     }
 
     // Ordered list (1. item)
-    if (/^\s*\d+\.\s+/.test(line)) {
+    if (isOrderedListLine(line)) {
       const items: string[] = [];
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i] ?? "")) {
+      while (i < lines.length && isOrderedListLine(lines[i] ?? "")) {
         items.push((lines[i] ?? "").replace(/^\s*\d+\.\s+/, ""));
         i += 1;
       }
@@ -224,21 +310,16 @@ function parseMarkdownBlocks(content: string): BlockNode[] {
 
     // Paragraph (accumulate consecutive non-special lines)
     const paraLines: string[] = [];
-    while (
-      i < lines.length &&
-      (lines[i] ?? "").trim() !== "" &&
-      !/^```/.test((lines[i] ?? "").trim()) &&
-      !/^#{1,6}\s+/.test(lines[i] ?? "") &&
-      !/^>\s?/.test(lines[i] ?? "") &&
-      !/^\s*[-*]\s+/.test(lines[i] ?? "") &&
-      !/^\s*\d+\.\s+/.test(lines[i] ?? "")
-    ) {
+    while (i < lines.length && !isSpecialBlockStart(lines[i] ?? "")) {
       paraLines.push(lines[i] ?? "");
       i += 1;
     }
-    if (paraLines.length > 0) {
-      blocks.push({ type: "paragraph", lines: paraLines });
+    // Unconditional progress invariant: never stall on any line.
+    if (paraLines.length === 0) {
+      paraLines.push(line);
+      i += 1;
     }
+    blocks.push({ type: "paragraph", lines: paraLines });
   }
 
   return blocks;
@@ -250,10 +331,13 @@ export interface SafeMarkdownProps {
 }
 
 /**
- * XSS-safe Markdown renderer that produces pure React elements (zero `dangerouslySetInnerHTML`)
- * and validates all link targets strictly to `http://` and `https://`.
+ * XSS-safe Markdown renderer that produces pure React elements and validates
+ * all link targets strictly to `http://` and `https://`.
  */
-export function SafeMarkdown({ content, className }: SafeMarkdownProps) {
+export const SafeMarkdown = memo(function SafeMarkdown({
+  content,
+  className,
+}: SafeMarkdownProps) {
   const blocks = parseMarkdownBlocks(content);
   if (blocks.length === 0) {
     return null;
@@ -347,4 +431,4 @@ export function SafeMarkdown({ content, className }: SafeMarkdownProps) {
       })}
     </div>
   );
-}
+});

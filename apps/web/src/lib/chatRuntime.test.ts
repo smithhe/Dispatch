@@ -1,0 +1,228 @@
+import { describe, expect, it } from "vitest";
+import type {
+  AgentChatEventItem,
+  AgentChatSessionSummary,
+  AgentChatTurnItem,
+  OrgChatStreamEvent,
+} from "../types";
+import {
+  deriveChatRuntimeState,
+  mergeOrgStreamEvent,
+  parseCustomSnoozeIso,
+  reconcileOrgChatEvent,
+} from "./chatRuntime";
+
+const TS = "2026-12-20T12:00:00Z";
+
+function makeEvent(
+  seq: number,
+  eventType: string,
+  payload: unknown,
+  turnId?: string,
+): AgentChatEventItem {
+  return {
+    org_id: "org_demo",
+    session_id: "chat_1",
+    seq,
+    turn_id: turnId,
+    event_type: eventType,
+    payload,
+    created_at: TS,
+  };
+}
+
+describe("chatRuntime state machine & helpers", () => {
+  it("deduplicates duplicate seq events before folding delta_text", () => {
+    const turns: AgentChatTurnItem[] = [
+      {
+        id: "turn_1",
+        session_id: "chat_1",
+        turn_seq: 1,
+        mode: "send",
+        status: "running",
+        created_at: TS,
+      },
+    ];
+    const events = [
+      makeEvent(1, "delta_text", { delta: "Hello " }, "turn_1"),
+      makeEvent(1, "delta_text", { delta: "Hello " }, "turn_1"),
+      makeEvent(2, "delta_text", { delta: "world" }, "turn_1"),
+    ];
+
+    const state = deriveChatRuntimeState(turns, events);
+    expect(state.streamingTextByTurn.get("turn_1")).toBe("Hello world");
+  });
+
+  it("surfaces cardless policy-blocked approval_resolved events", () => {
+    const events = [
+      makeEvent(
+        1,
+        "approval_resolved",
+        {
+          approved: false,
+          resolution: "policy_denied",
+          reason: "Product policy blocks deploy_production.",
+        },
+        "turn_1",
+      ),
+    ];
+
+    const state = deriveChatRuntimeState([], events);
+    expect(state.approvals).toHaveLength(1);
+    expect(state.approvals[0]).toMatchObject({
+      status: "rejected",
+      resolution: "policy_denied",
+      reason: "Product policy blocks deploy_production.",
+    });
+  });
+
+  it("expires orphaned pending approvals on terminal turns and keeps multi-approval turns awaiting until all resolve", () => {
+    // 1. Multi-approval turn stays awaiting_approval when only 1 of 2 cards resolves.
+    const multiEvents = [
+      makeEvent(
+        1,
+        "approval_requested",
+        {
+          decision_card_id: "card_1",
+          action: "run_tests",
+          summary: "Run tests",
+        },
+        "turn_live",
+      ),
+      makeEvent(
+        2,
+        "approval_requested",
+        {
+          decision_card_id: "card_2",
+          action: "push_code",
+          summary: "Push branch",
+        },
+        "turn_live",
+      ),
+      makeEvent(
+        3,
+        "approval_resolved",
+        {
+          decision_card_id: "card_1",
+          approved: true,
+          resolution: "approved",
+        },
+        "turn_live",
+      ),
+    ];
+    const multiTurns: AgentChatTurnItem[] = [
+      {
+        id: "turn_live",
+        session_id: "chat_1",
+        turn_seq: 1,
+        mode: "send",
+        status: "running",
+        created_at: TS,
+      },
+    ];
+    const multiState = deriveChatRuntimeState(multiTurns, multiEvents);
+    expect(multiState.turnStatuses.get("turn_live")).toBe("awaiting_approval");
+    expect(multiState.activeTurn?.status).toBe("awaiting_approval");
+
+    // 2. When the turn terminates, remaining pending approval card is expired/rejected.
+    const terminalState = deriveChatRuntimeState(multiTurns, [
+      ...multiEvents,
+      makeEvent(4, "turn_interrupted", { reason: "stopped" }, "turn_live"),
+    ]);
+    expect(terminalState.turnStatuses.get("turn_live")).toBe("interrupted");
+    expect(terminalState.approvals[1]?.status).toBe("rejected");
+    expect(terminalState.approvals[1]?.resolution).toBe("expired");
+  });
+
+  it("preserves durable unavailable turn status when turn_failed event is also present", () => {
+    const turns: AgentChatTurnItem[] = [
+      {
+        id: "turn_unavail",
+        session_id: "chat_1",
+        turn_seq: 1,
+        mode: "send",
+        status: "unavailable",
+        created_at: TS,
+      },
+    ];
+    const events = [
+      makeEvent(
+        1,
+        "turn_failed",
+        { error: "Provider not configured", retryable: false },
+        "turn_unavail",
+      ),
+    ];
+
+    const state = deriveChatRuntimeState(turns, events);
+    expect(state.turnStatuses.get("turn_unavail")).toBe("unavailable");
+    expect(state.errorByTurn.get("turn_unavail")).toBe(
+      "Provider not configured",
+    );
+  });
+
+  it("validates custom snooze timestamps strictly in the future", () => {
+    const now = new Date("2026-12-20T12:00:00Z");
+    expect(parseCustomSnoozeIso("", now).ok).toBe(false);
+    expect(parseCustomSnoozeIso("not-a-date", now).ok).toBe(false);
+    expect(parseCustomSnoozeIso("2026-12-20T11:59:00Z", now).ok).toBe(false);
+    const future = parseCustomSnoozeIso("2026-12-20T14:30:00Z", now);
+    expect(future).toEqual({ ok: true, iso: "2026-12-20T14:30:00.000Z" });
+  });
+
+  it("reconciles OrgChatStreamEvent monotonically by sequence and timestamp without wall-clock regressions", () => {
+    const baseSession: AgentChatSessionSummary = {
+      id: "chat_1",
+      org_id: "org_demo",
+      agent_id: "agent_1",
+      agent_name: "Codex",
+      agent_role: "Engineer",
+      agent_runtime_kind: "codex",
+      agent_status: "active",
+      scope_kind: "workspace",
+      title: "Session",
+      pinned: false,
+      status: "active",
+      needs_attention: false,
+      last_read_seq: 5,
+      latest_event_seq: 5,
+      unread_count: 0,
+      message_count: 2,
+      created_at: TS,
+      updated_at: "2026-12-20T12:05:00Z",
+      last_message_at: TS,
+    };
+
+    // Stale SSE event behind fetched session must NOT regress read state or re-add unread count.
+    const staleEvent: OrgChatStreamEvent = {
+      org_id: "org_demo",
+      session_id: "chat_1",
+      kind: "turn_completed",
+      needs_attention: true,
+      last_read_seq: 2,
+      latest_event_seq: 4,
+      unread_count: 2,
+      timestamp: "2026-12-20T12:04:00Z",
+    };
+    expect(reconcileOrgChatEvent(baseSession, staleEvent)).toEqual(baseSession);
+
+    // Newer sequence advances unread count and attention cleanly.
+    const newerEvent: OrgChatStreamEvent = {
+      org_id: "org_demo",
+      session_id: "chat_1",
+      kind: "turn_completed",
+      needs_attention: true,
+      last_read_seq: 5,
+      latest_event_seq: 7,
+      unread_count: 2,
+      timestamp: "2026-12-20T12:06:00Z",
+    };
+    const reconciled = reconcileOrgChatEvent(baseSession, newerEvent);
+    expect(reconciled.latest_event_seq).toBe(7);
+    expect(reconciled.unread_count).toBe(2);
+    expect(reconciled.needs_attention).toBe(true);
+
+    // Merging older event onto newer cached stream event keeps the newer one.
+    expect(mergeOrgStreamEvent(newerEvent, staleEvent)).toEqual(newerEvent);
+  });
+});

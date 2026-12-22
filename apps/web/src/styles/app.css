@@ -7504,6 +7504,12 @@ a {
   border: 1px solid var(--status-blocked);
 }
 
+.chat-stream-error-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .chat-snooze-wrap {
   position: relative;
 }
@@ -7514,8 +7520,8 @@ a {
   right: 0;
   top: calc(100% + 4px);
   z-index: 30;
-  min-width: 164px;
-  padding: 4px;
+  min-width: 210px;
+  padding: 6px;
   border-radius: 9px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
@@ -7523,6 +7529,24 @@ a {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.chat-snooze-custom-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 6px 4px;
+}
+
+.chat-snooze-custom-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.chat-snooze-custom-input {
+  font-size: 11.5px;
+  padding: 4px 6px;
 }
 
 .chat-snooze-item {
@@ -7971,11 +7995,11 @@ a {
 
 /* Chat Hub (/chat) layout */
 .chat-hub-page {
-  height: calc(100vh - var(--topbar-height, 56px));
-  padding: 14px 18px;
+  flex: 1;
+  min-height: 0;
+  padding: 0;
   display: flex;
   flex-direction: column;
-  min-height: 0;
 }
 
 .chat-hub-shell {
@@ -8077,7 +8101,7 @@ a {
 .chat-hub-list {
   flex: 1;
   overflow-y: auto;
-  padding: 8px;
+  padding: 8px 8px 180px;
   display: flex;
   flex-direction: column;
   gap: 10px;

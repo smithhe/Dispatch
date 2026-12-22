@@ -12,21 +12,24 @@ import {
   allowedAutonomyStepDownOptions,
   classifySessionBucket,
   computeSnoozeUntilIso,
+  defaultCustomSnoozeInputValue,
   formatAutonomyModeLabel,
   getSessionUnreadCount,
   isSessionAttentionOrUnread,
   isSessionSnoozed,
+  parseCustomSnoozeIso,
+  reconcileOrgChatEvent,
   type ChatHubBucket,
   type SnoozePreset,
 } from "../lib/chatRuntime";
 import { formatRelativeTime, formatRuntimeLabel } from "../lib/format";
+import { useGlobalChatStream } from "../lib/globalChatStream";
 import type {
   AgentChatSessionDetailResponse,
   AgentChatSessionSummary,
   ChatAutonomyMode,
   ChatScopeKind,
   ChatSessionListResponse,
-  OrgChatStreamEvent,
 } from "../types";
 
 export interface ChatHubSearchParams {
@@ -61,25 +64,6 @@ const GROUP_SECTIONS: readonly {
   { id: "archived", label: "Archived" },
 ];
 
-function applyOrgEventToSession(
-  session: AgentChatSessionSummary,
-  event: OrgChatStreamEvent,
-): AgentChatSessionSummary {
-  if (session.id !== event.session_id) {
-    return session;
-  }
-  return {
-    ...session,
-    needs_attention: event.needs_attention,
-    last_read_seq: event.last_read_seq,
-    latest_event_seq: event.latest_event_seq,
-    unread_count:
-      event.unread_count ??
-      Math.max(0, event.latest_event_seq - event.last_read_seq),
-    snoozed_until: event.snoozed_until,
-  };
-}
-
 export function ChatHubView({
   initialSearch = {},
 }: {
@@ -88,9 +72,13 @@ export function ChatHubView({
   const api = useWorkspaceApi();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { eventsBySession, clearSessionEvent } = useGlobalChatStream();
 
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
     initialSearch.session ?? null,
+  );
+  const [explicitSelection, setExplicitSelection] = useState<boolean>(() =>
+    Boolean(initialSearch.session),
   );
   const [bucket, setBucket] = useState<ChatHubBucket>(
     initialSearch.bucket ?? "all",
@@ -108,21 +96,34 @@ export function ChatHubView({
     initialSearch.ticketId ?? "",
   );
   const [searchQuery, setSearchQuery] = useState("");
-  const [liveOverrides, setLiveOverrides] = useState<
-    Record<string, { event: OrgChatStreamEvent; receivedAt: number }>
-  >({});
 
-  // Quick row actions menu / rename state
+  // 30s clock tick so useMemo stays stable between ticks and expired snoozes auto-resurface.
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Quick row actions menu / rename / custom snooze state
   const [openMenuSessionId, setOpenMenuSessionId] = useState<string | null>(
     null,
   );
+  const [rowCustomSnoozeDraft, setRowCustomSnoozeDraft] = useState(() =>
+    defaultCustomSnoozeInputValue(),
+  );
+  const [rowCustomSnoozeError, setRowCustomSnoozeError] = useState<
+    string | null
+  >(null);
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(
     null,
   );
   const [renameDraft, setRenameDraft] = useState("");
   const [hubActionError, setHubActionError] = useState<string | null>(null);
+  const openMenuContainerRef = useRef<HTMLDivElement | null>(null);
 
-  // + New Chat modal state
+  // + New Chat modal state & focus management refs
   const [newChatOpen, setNewChatOpen] = useState(false);
   const [newAgentId, setNewAgentId] = useState("");
   const [newScopeKind, setNewScopeKind] = useState<ChatScopeKind>("workspace");
@@ -138,18 +139,45 @@ export function ChatHubView({
     ChatAutonomyMode | ""
   >("");
   const [newChatError, setNewChatError] = useState<string | null>(null);
+  const newChatTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const modalAgentSelectRef = useRef<HTMLSelectElement | null>(null);
 
-  const isMountedRef = useRef(true);
+  function closeNewChatModal() {
+    setNewChatOpen(false);
+    setNewChatError(null);
+    window.setTimeout(() => {
+      newChatTriggerRef.current?.focus();
+    }, 0);
+  }
+
   useEffect(() => {
-    isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-    };
-  }, []);
+    if (newChatOpen) {
+      modalAgentSelectRef.current?.focus();
+    }
+  }, [newChatOpen]);
+
+  // Dismiss row action menu on outside pointerdown.
+  useEffect(() => {
+    if (!openMenuSessionId) return;
+    function onPointerDown(event: PointerEvent) {
+      if (
+        openMenuContainerRef.current &&
+        !openMenuContainerRef.current.contains(event.target as Node)
+      ) {
+        setOpenMenuSessionId(null);
+        setRowCustomSnoozeError(null);
+      }
+    }
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [openMenuSessionId]);
 
   // Sync state when URL search params change externally (e.g. back/forward or deep link).
   useEffect(() => {
     setSelectedSessionId(initialSearch.session ?? null);
+    if (initialSearch.session) {
+      setExplicitSelection(true);
+    }
     setBucket(initialSearch.bucket ?? "all");
     setAgentFilter(initialSearch.agentId ?? "");
     setProductFilter(initialSearch.productId ?? "");
@@ -250,47 +278,17 @@ export function ChatHubView({
     retry: false,
   });
 
-  // Subscribe to org-level chat stream for real-time unread, attention, and snooze updates.
-  const knownSessionIdsRef = useRef<Set<string>>(new Set());
-  useEffect(() => {
-    knownSessionIdsRef.current = new Set(
-      (sessionsQuery.data?.sessions ?? []).map((s) => s.id),
-    );
-  }, [sessionsQuery.data?.sessions]);
-
-  useEffect(() => {
-    const subscription = api.openGlobalChatStream({
-      onEvent: (event) => {
-        if (!isMountedRef.current) return;
-        setLiveOverrides((prev) => ({
-          ...prev,
-          [event.session_id]: { event, receivedAt: Date.now() },
-        }));
-        if (!knownSessionIdsRef.current.has(event.session_id)) {
-          void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
-        }
-      },
-    });
-    return () => {
-      subscription.close();
-    };
-  }, [api, queryClient]);
-
   const rawSessions = useMemo(
     () => sessionsQuery.data?.sessions ?? [],
     [sessionsQuery.data?.sessions],
   );
 
-  const sessionsFetchedAt = sessionsQuery.dataUpdatedAt;
   const sessions = useMemo(
     () =>
-      rawSessions.map((session) => {
-        const liveEntry = liveOverrides[session.id];
-        return liveEntry && liveEntry.receivedAt >= sessionsFetchedAt
-          ? applyOrgEventToSession(session, liveEntry.event)
-          : session;
-      }),
-    [liveOverrides, rawSessions, sessionsFetchedAt],
+      rawSessions.map((session) =>
+        reconcileOrgChatEvent(session, eventsBySession[session.id]),
+      ),
+    [eventsBySession, rawSessions],
   );
 
   const agents = useMemo(
@@ -353,8 +351,6 @@ export function ChatHubView({
     ticketFilter,
   ]);
 
-  const nowMs = Date.now();
-
   const bucketCounts = useMemo(() => {
     const counts: Record<ChatHubBucket, number> = {
       all: 0,
@@ -366,9 +362,24 @@ export function ChatHubView({
     };
     for (const session of entityFilteredSessions) {
       const b = classifySessionBucket(session, nowMs);
-      counts[b] += 1;
-      if (b !== "archived") {
+      if (b === "archived") {
+        counts.archived += 1;
+      } else {
         counts.all += 1;
+        if (b === "snoozed") {
+          counts.snoozed += 1;
+        } else {
+          if (b === "attention") {
+            counts.attention += 1;
+          } else if (b === "active") {
+            counts.active += 1;
+          }
+          // Explicit Pinned tab includes all active non-snoozed pinned threads,
+          // even when they also need attention or have unread messages.
+          if (session.pinned) {
+            counts.pinned += 1;
+          }
+        }
       }
     }
     return counts;
@@ -378,40 +389,43 @@ export function ChatHubView({
     if (bucket === "all") {
       return entityFilteredSessions.filter((s) => s.status !== "archived");
     }
+    if (bucket === "pinned") {
+      return entityFilteredSessions.filter(
+        (s) =>
+          s.status === "active" && !isSessionSnoozed(s, nowMs) && s.pinned,
+      );
+    }
     return entityFilteredSessions.filter(
       (s) => classifySessionBucket(s, nowMs) === bucket,
     );
   }, [bucket, entityFilteredSessions, nowMs]);
 
-  // Auto-select first visible session if none is selected yet.
+  // Auto-select strictly from visibleSessions so an empty bucket never selects an out-of-bucket thread.
+  // Passive initial selection keeps `explicitSelection === false` so unread/attention state is preserved
+  // until the operator explicitly clicks a thread or interacts with it.
   useEffect(() => {
     if (selectedSessionId !== null) return;
     if (sessionsQuery.isFetching) return;
-    const first = visibleSessions[0] ?? entityFilteredSessions[0];
+    const first = visibleSessions[0];
     if (first) {
       setSelectedSessionId(first.id);
     }
-  }, [
-    entityFilteredSessions,
-    selectedSessionId,
-    sessionsQuery.isFetching,
-    visibleSessions,
-  ]);
+  }, [selectedSessionId, sessionsQuery.isFetching, visibleSessions]);
 
-  // Escape closes New Chat modal or row action menu.
+  // Escape closes New Chat modal, inline rename, or row action menu.
   useEffect(() => {
     if (!newChatOpen && !openMenuSessionId && !renamingSessionId) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       event.preventDefault();
       if (newChatOpen) {
-        setNewChatOpen(false);
-        setNewChatError(null);
+        closeNewChatModal();
       } else if (renamingSessionId) {
         setRenamingSessionId(null);
         setRenameDraft("");
       } else if (openMenuSessionId) {
         setOpenMenuSessionId(null);
+        setRowCustomSnoozeError(null);
       }
     }
     window.addEventListener("keydown", onKeyDown);
@@ -437,11 +451,7 @@ export function ChatHubView({
         needs_attention: payload.needs_attention,
       }),
     onSuccess: (updated) => {
-      setLiveOverrides((prev) => {
-        const next = { ...prev };
-        delete next[updated.id];
-        return next;
-      });
+      clearSessionEvent(updated.id);
       queryClient.setQueryData<ChatSessionListResponse>(
         sessionsQueryKey,
         (prev) =>
@@ -459,6 +469,7 @@ export function ChatHubView({
         (prev) => (prev ? { ...prev, session: updated } : prev),
       );
       setOpenMenuSessionId(null);
+      setRowCustomSnoozeError(null);
       setRenamingSessionId(null);
       setRenameDraft("");
       setHubActionError(null);
@@ -479,23 +490,29 @@ export function ChatHubView({
         read_seq: payload.readSeq,
       }),
     onSuccess: (res) => {
-      setLiveOverrides((prev) => {
-        const next = { ...prev };
-        delete next[res.session.id];
-        return next;
-      });
+      clearSessionEvent(res.session.id);
       setOpenMenuSessionId(null);
       setHubActionError(null);
-      void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
-      void queryClient.invalidateQueries({
-        queryKey: ["chat-session-detail", res.session.id, null],
-      });
+      queryClient.setQueriesData<ChatSessionListResponse>(
+        { queryKey: ["chat-sessions"] },
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                sessions: prev.sessions.map((s) =>
+                  s.id === res.session.id ? res.session : s,
+                ),
+              }
+            : prev,
+      );
+      queryClient.setQueryData<AgentChatSessionDetailResponse>(
+        ["chat-session-detail", res.session.id, null],
+        (prev) => (prev ? { ...prev, session: res.session } : prev),
+      );
     },
     onError: (err) => {
       setHubActionError(
-        err instanceof ApiError
-          ? err.message
-          : "Failed to mark thread read.",
+        err instanceof ApiError ? err.message : "Failed to mark thread read.",
       );
     },
   });
@@ -522,6 +539,7 @@ export function ChatHubView({
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       setNewChatOpen(false);
       setNewChatError(null);
+      setExplicitSelection(true);
       setSelectedSessionId(created.session.id);
       syncUrlSearch({ session: created.session.id });
     },
@@ -575,8 +593,10 @@ export function ChatHubView({
   }
 
   function handleSelectSession(sessionId: string | null) {
+    setExplicitSelection(Boolean(sessionId));
     setSelectedSessionId(sessionId);
     setOpenMenuSessionId(null);
+    setRowCustomSnoozeError(null);
     syncUrlSearch({ session: sessionId ?? undefined });
   }
 
@@ -604,10 +624,13 @@ export function ChatHubView({
       setNewChatError("Select a Ticket for a ticket-scoped chat.");
       return;
     }
-    const repoTrimmed = newAttachWorktree ? newRepo.trim() : "";
+    const canBindWorktree = newScopeKind !== "workspace";
+    const repoTrimmed = canBindWorktree && newAttachWorktree ? newRepo.trim() : "";
     const baseTrimmed =
-      newAttachWorktree && repoTrimmed ? newBaseRef.trim() : "";
-    if (newAttachWorktree && !repoTrimmed) {
+      canBindWorktree && newAttachWorktree && repoTrimmed
+        ? newBaseRef.trim()
+        : "";
+    if (canBindWorktree && newAttachWorktree && !repoTrimmed) {
       setNewChatError(
         "Enter a repository (<owner>/<repo>) or disable worktree binding.",
       );
@@ -621,15 +644,15 @@ export function ChatHubView({
       newScopeKind === "product"
         ? newProductId
         : newScopeKind === "project"
-          ? selectedProject?.product_id ?? (newProductId || undefined)
+          ? (selectedProject?.product_id ?? (newProductId || undefined))
           : newScopeKind === "ticket"
-            ? selectedTicket?.product_id ?? (newProductId || undefined)
+            ? (selectedTicket?.product_id ?? (newProductId || undefined))
             : undefined;
     const resolvedProjectId =
       newScopeKind === "project"
         ? newProjectId
         : newScopeKind === "ticket"
-          ? selectedTicket?.project_id ?? (newProjectId || undefined)
+          ? (selectedTicket?.project_id ?? (newProjectId || undefined))
           : undefined;
 
     createSessionMutation.mutate({
@@ -657,6 +680,20 @@ export function ChatHubView({
     updateSessionMutation.mutate({ sessionId, title: trimmed });
   }
 
+  function handleRowCustomSnoozeSubmit(event: FormEvent, sessionId: string) {
+    event.preventDefault();
+    const parsed = parseCustomSnoozeIso(rowCustomSnoozeDraft);
+    if (!parsed.ok) {
+      setRowCustomSnoozeError(parsed.error);
+      return;
+    }
+    setRowCustomSnoozeError(null);
+    updateSessionMutation.mutate({
+      sessionId,
+      snoozed_until: parsed.iso,
+    });
+  }
+
   const selectedModalAgent = selectableAgents.find((a) => a.id === newAgentId);
   const selectedModalProvider = selectedModalAgent
     ? providersByRuntime.get(selectedModalAgent.runtime)
@@ -664,8 +701,20 @@ export function ChatHubView({
   const modalAllowedAutonomyOptions = allowedAutonomyStepDownOptions(
     selectedModalAgent?.chat_autonomy_mode,
   );
+
+  // Scope-aware product resolution so repository suggestions populate for Product, Project, and Ticket scopes.
+  const selectedModalProductId =
+    newScopeKind === "product"
+      ? newProductId
+      : newScopeKind === "project"
+        ? (projects.find((p) => p.id === newProjectId)?.product_id ??
+          newProductId)
+        : newScopeKind === "ticket"
+          ? (tickets.find((t) => t.id === newTicketId)?.product_id ??
+            newProductId)
+          : "";
   const selectedModalProduct = products.find(
-    (p) => p.product_id === newProductId,
+    (p) => p.product_id === selectedModalProductId,
   );
 
   const hasEntityFilters = Boolean(
@@ -778,17 +827,23 @@ export function ChatHubView({
               </span>
             </button>
 
-            <div className="chat-hub-row-menu-wrap">
+            <div
+              className="chat-hub-row-menu-wrap"
+              ref={menuOpen ? openMenuContainerRef : undefined}
+            >
               <button
                 type="button"
                 className="btn btn-sm btn-ghost chat-hub-row-menu-btn"
                 aria-label={`Thread actions for ${session.title}`}
+                aria-haspopup="menu"
                 aria-expanded={menuOpen}
-                onClick={() =>
+                onClick={() => {
+                  setRowCustomSnoozeError(null);
+                  setRowCustomSnoozeDraft(defaultCustomSnoozeInputValue());
                   setOpenMenuSessionId((curr) =>
                     curr === session.id ? null : session.id,
-                  )
-                }
+                  );
+                }}
               >
                 ···
               </button>
@@ -877,6 +932,41 @@ export function ChatHubView({
                           {label}
                         </button>
                       ))}
+                      <form
+                        className="chat-snooze-custom-form"
+                        onSubmit={(e) =>
+                          handleRowCustomSnoozeSubmit(e, session.id)
+                        }
+                      >
+                        <label
+                          htmlFor={`row-custom-snooze-${session.id}`}
+                          className="chat-snooze-custom-label"
+                        >
+                          Custom snooze
+                        </label>
+                        <input
+                          id={`row-custom-snooze-${session.id}`}
+                          type="datetime-local"
+                          className="field-input inbox-field-control chat-snooze-custom-input"
+                          value={rowCustomSnoozeDraft}
+                          onChange={(e) => {
+                            setRowCustomSnoozeDraft(e.target.value);
+                            setRowCustomSnoozeError(null);
+                          }}
+                        />
+                        {rowCustomSnoozeError ? (
+                          <div className="form-error" role="alert">
+                            {rowCustomSnoozeError}
+                          </div>
+                        ) : null}
+                        <button
+                          type="submit"
+                          className="inbox-btn inbox-btn-primary roster-btn-sm"
+                          disabled={updateSessionMutation.isPending}
+                        >
+                          Set Snooze
+                        </button>
+                      </form>
                       {snoozed ? (
                         <button
                           type="button"
@@ -929,6 +1019,7 @@ export function ChatHubView({
               <h1 className="chat-hub-title">Chat Hub</h1>
             </div>
             <button
+              ref={newChatTriggerRef}
               type="button"
               className="inbox-btn inbox-btn-primary roster-btn-sm"
               disabled={selectableAgents.length === 0}
@@ -1123,6 +1214,7 @@ export function ChatHubView({
             variant="embedded"
             hideSessionRail
             controlledSessionId={selectedSessionId}
+            autoMarkRead={explicitSelection}
             onSessionSelect={handleSelectSession}
             onOpenNewChat={openNewChatModal}
             onNavigateProviders={() =>
@@ -1139,8 +1231,7 @@ export function ChatHubView({
           role="presentation"
           onClick={(e) => {
             if (e.target === e.currentTarget) {
-              setNewChatOpen(false);
-              setNewChatError(null);
+              closeNewChatModal();
             }
           }}
         >
@@ -1158,10 +1249,7 @@ export function ChatHubView({
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
-                onClick={() => {
-                  setNewChatOpen(false);
-                  setNewChatError(null);
-                }}
+                onClick={closeNewChatModal}
               >
                 Close
               </button>
@@ -1171,6 +1259,7 @@ export function ChatHubView({
               <div className="form-field">
                 <label htmlFor="hub-new-agent">Agent</label>
                 <select
+                  ref={modalAgentSelectRef}
                   id="hub-new-agent"
                   className="field-select inbox-field-control"
                   value={newAgentId}
@@ -1236,9 +1325,15 @@ export function ChatHubView({
                     id="hub-new-scope"
                     className="field-select inbox-field-control"
                     value={newScopeKind}
-                    onChange={(e) =>
-                      setNewScopeKind(e.target.value as ChatScopeKind)
-                    }
+                    onChange={(e) => {
+                      const nextScope = e.target.value as ChatScopeKind;
+                      setNewScopeKind(nextScope);
+                      if (nextScope === "workspace") {
+                        setNewAttachWorktree(false);
+                        setNewRepo("");
+                        setNewBaseRef("");
+                      }
+                    }}
                   >
                     <option value="workspace">Workspace</option>
                     <option value="product">Product</option>
@@ -1316,15 +1411,22 @@ export function ChatHubView({
               <label className="agent-chat-pin-check">
                 <input
                   type="checkbox"
-                  checked={newAttachWorktree}
+                  checked={newScopeKind !== "workspace" && newAttachWorktree}
+                  disabled={newScopeKind === "workspace"}
                   onChange={(e) => setNewAttachWorktree(e.target.checked)}
                 />
                 <span>
                   Attach isolated Git worktree &amp; per-turn checkpoints
                 </span>
               </label>
+              {newScopeKind === "workspace" ? (
+                <span className="chat-hub-field-hint">
+                  Select a Product, Project, or Ticket scope to attach an
+                  isolated Git worktree.
+                </span>
+              ) : null}
 
-              {newAttachWorktree ? (
+              {newScopeKind !== "workspace" && newAttachWorktree ? (
                 <div className="form-row-2">
                   <div className="form-field">
                     <label htmlFor="hub-new-repo">Repository</label>
@@ -1390,7 +1492,8 @@ export function ChatHubView({
                   </select>
                   <span className="chat-hub-field-hint">
                     Sessions can narrow autonomy below the hired agent ceiling,
-                    never escalate above it or Product safety policies.
+                    never escalate above it, Product safety policies, or
+                    Review-vs-Trust settings.
                   </span>
                 </div>
               ) : null}
@@ -1415,10 +1518,7 @@ export function ChatHubView({
               <button
                 type="button"
                 className="inbox-btn"
-                onClick={() => {
-                  setNewChatOpen(false);
-                  setNewChatError(null);
-                }}
+                onClick={closeNewChatModal}
               >
                 Cancel
               </button>

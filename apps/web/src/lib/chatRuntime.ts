@@ -4,6 +4,7 @@ import type {
   AgentChatTurnItem,
   ChatAutonomyMode,
   ChatTurnStatus,
+  OrgChatStreamEvent,
 } from "../types";
 
 export const CHAT_AUTONOMY_MODES: readonly {
@@ -18,21 +19,24 @@ export const CHAT_AUTONOMY_MODES: readonly {
     label: "Plan / Read-Only",
     shortLabel: "Read-Only",
     rank: 0,
-    description: "Inspect code and discuss plans without modifying files or running mutating tools.",
+    description:
+      "Inspect code and discuss plans without modifying files or running mutating tools.",
   },
   {
     value: "approval_required",
     label: "Approval-Required",
     shortLabel: "Approval-Required",
     rank: 1,
-    description: "Pause for inline operator approval before edits, commands, or repository actions.",
+    description:
+      "Pause for inline operator approval before edits, commands, or repository actions.",
   },
   {
     value: "auto_edit",
     label: "Auto-Edit",
     shortLabel: "Auto-Edit",
     rank: 2,
-    description: "Apply worktree edits automatically up to Product safety policy ceilings.",
+    description:
+      "Apply worktree edits automatically up to Product safety policy ceilings.",
   },
 ];
 
@@ -90,6 +94,39 @@ export function computeSnoozeUntilIso(
     target.setHours(9, 0, 0, 0);
   }
   return target.toISOString();
+}
+
+export function formatLocalDatetimeInputValue(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function defaultCustomSnoozeInputValue(now: Date = new Date()): string {
+  return formatLocalDatetimeInputValue(
+    new Date(now.getTime() + 2 * 60 * 60 * 1000),
+  );
+}
+
+/**
+ * Parses a `<input type="datetime-local">` value and validates that it is strictly in the future.
+ */
+export function parseCustomSnoozeIso(
+  rawValue: string,
+  now: Date = new Date(),
+): { ok: true; iso: string } | { ok: false; error: string } {
+  const trimmed = rawValue.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Choose a date and time to snooze until." };
+  }
+  const parsed = new Date(trimmed);
+  const ts = parsed.getTime();
+  if (Number.isNaN(ts)) {
+    return { ok: false, error: "Enter a valid date and time." };
+  }
+  if (ts <= now.getTime()) {
+    return { ok: false, error: "Custom snooze time must be in the future." };
+  }
+  return { ok: true, iso: parsed.toISOString() };
 }
 
 export type ChatHubBucket =
@@ -151,7 +188,97 @@ export function classifySessionBucket(
   return "active";
 }
 
+/**
+ * Monotonically merges an incoming `OrgChatStreamEvent` with a prior cached stream event
+ * for the same session using server sequence numbers and timestamps (no local wall clock).
+ */
+export function mergeOrgStreamEvent(
+  prev: OrgChatStreamEvent | undefined,
+  next: OrgChatStreamEvent,
+): OrgChatStreamEvent {
+  if (!prev) {
+    return next;
+  }
+  const prevTs = Date.parse(prev.timestamp);
+  const nextTs = Date.parse(next.timestamp);
+  const nextSeq = Math.max(prev.latest_event_seq, next.latest_event_seq);
+  const nextRead = Math.max(prev.last_read_seq, next.last_read_seq);
+  const nextIsNewer =
+    next.latest_event_seq > prev.latest_event_seq ||
+    next.last_read_seq > prev.last_read_seq ||
+    (!Number.isNaN(nextTs) && (Number.isNaN(prevTs) || nextTs >= prevTs));
+
+  if (!nextIsNewer) {
+    return prev;
+  }
+
+  const unread = Math.max(0, nextSeq - nextRead);
+  return {
+    ...next,
+    latest_event_seq: nextSeq,
+    last_read_seq: nextRead,
+    unread_count:
+      next.latest_event_seq >= prev.latest_event_seq &&
+      next.last_read_seq >= prev.last_read_seq &&
+      typeof next.unread_count === "number"
+        ? next.unread_count
+        : unread,
+  };
+}
+
+/**
+ * Monotonically reconciles a live `OrgChatStreamEvent` onto a fetched `AgentChatSessionSummary`
+ * using server `latest_event_seq`, `last_read_seq`, and `timestamp` (never local wall clock).
+ */
+export function reconcileOrgChatEvent(
+  session: AgentChatSessionSummary,
+  event: OrgChatStreamEvent | undefined,
+): AgentChatSessionSummary {
+  if (!event || session.id !== event.session_id) {
+    return session;
+  }
+  const baseLatest = session.latest_event_seq ?? 0;
+  const baseRead = session.last_read_seq ?? 0;
+  const baseUpdatedMs = Date.parse(session.updated_at);
+  const eventTsMs = Date.parse(event.timestamp);
+
+  // Ignore events that are strictly behind the freshly fetched server record.
+  const eventHasNewerSeq =
+    event.latest_event_seq > baseLatest || event.last_read_seq > baseRead;
+  const eventIsAtLeastAsFresh =
+    event.latest_event_seq >= baseLatest &&
+    event.last_read_seq >= baseRead &&
+    !Number.isNaN(eventTsMs) &&
+    (Number.isNaN(baseUpdatedMs) || eventTsMs >= baseUpdatedMs);
+
+  if (!eventHasNewerSeq && !eventIsAtLeastAsFresh) {
+    return session;
+  }
+
+  const mergedLatest = Math.max(baseLatest, event.latest_event_seq);
+  const mergedRead = Math.max(baseRead, event.last_read_seq);
+  const unreadCount = Math.max(0, mergedLatest - mergedRead);
+
+  return {
+    ...session,
+    latest_event_seq: mergedLatest,
+    last_read_seq: mergedRead,
+    unread_count: unreadCount,
+    needs_attention: event.needs_attention,
+    snoozed_until: event.snoozed_until,
+  };
+}
+
 export type DerivedTurnStatus = ChatTurnStatus | "awaiting_approval";
+
+export function isTerminalTurnStatus(status: DerivedTurnStatus | undefined): boolean {
+  return (
+    status === "completed" ||
+    status === "interrupted" ||
+    status === "failed" ||
+    status === "unavailable"
+  );
+}
 
 export interface ChatToolCallCardState {
   key: string;
@@ -243,13 +370,23 @@ export function deriveChatRuntimeState(
     }
   }
 
+  // Deduplicate events by monotonic `seq` before folding state so duplicate deliveries
+  // never double-append `delta_text` or duplicate cards.
+  const eventsBySeq = new Map<number, AgentChatEventItem>();
+  for (const ev of events) {
+    if (!eventsBySeq.has(ev.seq)) {
+      eventsBySeq.set(ev.seq, ev);
+    }
+  }
+  const sortedEvents = Array.from(eventsBySeq.values()).sort(
+    (a, b) => a.seq - b.seq,
+  );
+
   const toolCallsByKey = new Map<string, ChatToolCallCardState>();
   const toolCallOrder: string[] = [];
   const approvalsByKey = new Map<string, ChatApprovalCardState>();
   const approvalOrder: string[] = [];
-  const pendingApprovalTurnIds = new Set<string>();
 
-  const sortedEvents = [...events].sort((a, b) => a.seq - b.seq);
   let latestEventSeq = 0;
 
   for (const ev of sortedEvents) {
@@ -353,9 +490,6 @@ export function deriveChatRuntimeState(
           status: "pending",
           createdAt: ev.created_at,
         });
-        if (turnId) {
-          pendingApprovalTurnIds.add(turnId);
-        }
         break;
       }
       case "approval_resolved": {
@@ -363,21 +497,38 @@ export function deriveChatRuntimeState(
         const approved = asBool(payload.approved) ?? false;
         const resolution = asString(payload.resolution);
         const reason = asString(payload.reason);
-        const key = decisionCardId ?? `approval_${ev.seq}`;
-        const existing = approvalsByKey.get(key);
+        const key = decisionCardId ?? `approval_resolved_${ev.seq}`;
+        const existing = decisionCardId
+          ? approvalsByKey.get(decisionCardId)
+          : undefined;
         if (existing) {
-          approvalsByKey.set(key, {
+          approvalsByKey.set(existing.key, {
             ...existing,
             status: approved ? "approved" : "rejected",
             resolution,
             reason,
           });
-          if (existing.turnId) {
-            pendingApprovalTurnIds.delete(existing.turnId);
+        } else {
+          // Surface cardless/policy-blocked approval resolutions explicitly rather than dropping them.
+          if (!approvalsByKey.has(key)) {
+            approvalOrder.push(key);
           }
-        }
-        if (turnId) {
-          pendingApprovalTurnIds.delete(turnId);
+          approvalsByKey.set(key, {
+            key,
+            decisionCardId,
+            turnId,
+            seq: ev.seq,
+            action: resolution ?? "policy_gate",
+            summary:
+              reason ??
+              (approved
+                ? "Action approved."
+                : "Action blocked by safety policy."),
+            status: approved ? "approved" : "rejected",
+            resolution,
+            reason,
+            createdAt: ev.created_at,
+          });
         }
         break;
       }
@@ -396,7 +547,6 @@ export function deriveChatRuntimeState(
       case "turn_completed": {
         if (turnId) {
           turnStatuses.set(turnId, "completed");
-          pendingApprovalTurnIds.delete(turnId);
           const finalText = asString(payload.final_text);
           if (finalText !== undefined) {
             finalTextByTurn.set(turnId, finalText);
@@ -407,7 +557,6 @@ export function deriveChatRuntimeState(
       case "turn_interrupted": {
         if (turnId) {
           turnStatuses.set(turnId, "interrupted");
-          pendingApprovalTurnIds.delete(turnId);
           const partial = asString(payload.partial_text);
           if (partial) {
             finalTextByTurn.set(turnId, partial);
@@ -417,8 +566,10 @@ export function deriveChatRuntimeState(
       }
       case "turn_failed": {
         if (turnId) {
-          turnStatuses.set(turnId, "failed");
-          pendingApprovalTurnIds.delete(turnId);
+          // Preserve durable `unavailable` turn status if already recorded by backend.
+          if (turnStatuses.get(turnId) !== "unavailable") {
+            turnStatuses.set(turnId, "failed");
+          }
           const errMsg = asString(payload.error);
           if (errMsg) {
             errorByTurn.set(turnId, errMsg);
@@ -428,6 +579,29 @@ export function deriveChatRuntimeState(
       }
       default:
         break;
+    }
+  }
+
+  // Expire orphaned pending approvals on terminal turns, and compute `awaiting_approval`
+  // solely from remaining pending approvals on non-terminal turns (handling multi-approval turns).
+  const pendingApprovalTurnIds = new Set<string>();
+  for (const key of approvalOrder) {
+    const card = approvalsByKey.get(key);
+    if (!card || card.status !== "pending") {
+      continue;
+    }
+    const turnStatus = card.turnId ? turnStatuses.get(card.turnId) : undefined;
+    if (card.turnId && isTerminalTurnStatus(turnStatus)) {
+      approvalsByKey.set(key, {
+        ...card,
+        status: "rejected",
+        resolution: card.resolution ?? "expired",
+        reason:
+          card.reason ??
+          `Turn ended (${turnStatus}) before approval was resolved.`,
+      });
+    } else if (card.turnId) {
+      pendingApprovalTurnIds.add(card.turnId);
     }
   }
 
@@ -464,7 +638,6 @@ export function deriveChatRuntimeState(
     }
   }
 
-  // If no running turn but there's a queued turn, treat the head queued turn as active for stop control.
   if (!activeTurn && queuedTurns.length > 0) {
     const firstQueued = queuedTurns[0]!;
     activeTurn = {

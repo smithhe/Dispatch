@@ -1,8 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useRouterState } from "@tanstack/react-router";
 import { useWorkspaceApi } from "../api/workspace";
-import { isSessionAttentionOrUnread } from "../lib/chatRuntime";
+import {
+  isSessionAttentionOrUnread,
+  mergeOrgStreamEvent,
+  reconcileOrgChatEvent,
+} from "../lib/chatRuntime";
+import { GlobalChatStreamContext } from "../lib/globalChatStream";
 import { initialAiDrawerOpen } from "../lib/layout";
 import { isServerMeta } from "../lib/meta";
 import type { NavSection, OrgChatStreamEvent } from "../types";
@@ -37,6 +42,7 @@ const NAV_ITEMS: readonly {
 
 export function ShellLayout() {
   const api = useWorkspaceApi();
+  const queryClient = useQueryClient();
   const pathname = useRouterState({
     select: (state) => state.location.pathname,
   });
@@ -51,7 +57,7 @@ export function ShellLayout() {
   );
   const [quickAddOpen, setQuickAddOpen] = useState(false);
   const [liveChatBadgeEvents, setLiveChatBadgeEvents] = useState<
-    Record<string, { event: OrgChatStreamEvent; receivedAt: number }>
+    Record<string, OrgChatStreamEvent>
   >({});
 
   const metaQuery = useQuery({
@@ -70,62 +76,119 @@ export function ShellLayout() {
     retry: false,
   });
 
+  const dashboard = dashboardQuery.data;
+  const activeOrgId = dashboard?.org_id;
+
+  // Include archived sessions so archived IDs stay in `seenIds` and never inflate
+  // the Chat attention badge via global SSE updates.
   const chatSessionsBadgeQuery = useQuery({
-    queryKey: ["chat-sessions", { navBadge: true, includeArchived: false }],
+    queryKey: [
+      "chat-sessions",
+      { navBadge: true, includeArchived: true, orgId: activeOrgId ?? null },
+    ],
     queryFn: ({ signal }) =>
-      api.listChatSessions({ include_archived: false }, signal),
+      api.listChatSessions(
+        { org_id: activeOrgId, include_archived: true },
+        signal,
+      ),
     staleTime: 15_000,
     retry: false,
   });
 
+  const knownSessionIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
+    knownSessionIdsRef.current = new Set(
+      (chatSessionsBadgeQuery.data?.sessions ?? []).map((s) => s.id),
+    );
+  }, [chatSessionsBadgeQuery.data?.sessions]);
+
+  // Clear live SSE overlays whenever the API client or active organization changes.
+  useEffect(() => {
+    setLiveChatBadgeEvents({});
+  }, [api, activeOrgId]);
+
+  const isGlobalStreamReady =
+    Boolean(activeOrgId) && chatSessionsBadgeQuery.isSuccess;
+
+  // Single org-wide `/api/v1/chat/stream` connection shared by ShellLayout and ChatHubView.
+  useEffect(() => {
+    if (!isGlobalStreamReady) {
+      return;
+    }
+    let invalidateTimer: number | null = null;
+    const scheduleSessionsRefresh = () => {
+      if (invalidateTimer !== null) return;
+      invalidateTimer = window.setTimeout(() => {
+        invalidateTimer = null;
+        void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+      }, 400);
+    };
+
     const subscription = api.openGlobalChatStream({
+      orgId: activeOrgId,
       onEvent: (event) => {
         setLiveChatBadgeEvents((prev) => ({
           ...prev,
-          [event.session_id]: { event, receivedAt: Date.now() },
+          [event.session_id]: mergeOrgStreamEvent(
+            prev[event.session_id],
+            event,
+          ),
         }));
+        if (
+          !knownSessionIdsRef.current.has(event.session_id) ||
+          event.kind === "session_updated" ||
+          event.kind === "turn_completed" ||
+          event.kind === "message_completed"
+        ) {
+          scheduleSessionsRefresh();
+        }
       },
     });
     return () => {
+      if (invalidateTimer !== null) {
+        window.clearTimeout(invalidateTimer);
+        invalidateTimer = null;
+      }
       subscription.close();
     };
-  }, [api]);
+  }, [activeOrgId, api, isGlobalStreamReady, queryClient]);
+
+  const clearSessionEvent = useCallback((sessionId: string) => {
+    setLiveChatBadgeEvents((prev) => {
+      if (!(sessionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+  }, []);
+
+  const globalChatStreamValue = useMemo(
+    () => ({
+      eventsBySession: liveChatBadgeEvents,
+      clearSessionEvent,
+    }),
+    [clearSessionEvent, liveChatBadgeEvents],
+  );
 
   const chatAttentionCount = useMemo(() => {
     const sessions = chatSessionsBadgeQuery.data?.sessions ?? [];
-    const fetchedAt = chatSessionsBadgeQuery.dataUpdatedAt;
     const seenIds = new Set<string>();
     const nowMs = Date.now();
     let count = 0;
 
     for (const session of sessions) {
       seenIds.add(session.id);
-      const liveEntry = liveChatBadgeEvents[session.id];
-      const live =
-        liveEntry && liveEntry.receivedAt >= fetchedAt
-          ? liveEntry.event
-          : undefined;
-      const merged = live
-        ? {
-            ...session,
-            needs_attention: live.needs_attention,
-            last_read_seq: live.last_read_seq,
-            latest_event_seq: live.latest_event_seq,
-            unread_count:
-              live.unread_count ??
-              Math.max(0, live.latest_event_seq - live.last_read_seq),
-            snoozed_until: live.snoozed_until,
-          }
-        : session;
+      const merged = reconcileOrgChatEvent(
+        session,
+        liveChatBadgeEvents[session.id],
+      );
       if (isSessionAttentionOrUnread(merged, nowMs)) {
         count += 1;
       }
     }
 
-    for (const [sessionId, liveEntry] of Object.entries(liveChatBadgeEvents)) {
-      if (seenIds.has(sessionId) || liveEntry.receivedAt < fetchedAt) continue;
-      const live = liveEntry.event;
+    for (const [sessionId, live] of Object.entries(liveChatBadgeEvents)) {
+      if (seenIds.has(sessionId)) continue;
       const snoozed =
         Boolean(live.snoozed_until) && Date.parse(live.snoozed_until!) > nowMs;
       const unread =
@@ -136,15 +199,10 @@ export function ShellLayout() {
       }
     }
     return count;
-  }, [
-    chatSessionsBadgeQuery.data?.sessions,
-    chatSessionsBadgeQuery.dataUpdatedAt,
-    liveChatBadgeEvents,
-  ]);
+  }, [chatSessionsBadgeQuery.data?.sessions, liveChatBadgeEvents]);
 
   const serverMeta =
     metaQuery.data && isServerMeta(metaQuery.data) ? metaQuery.data : null;
-  const dashboard = dashboardQuery.data;
   const attentionCount = dashboard?.attention.total_attention_count ?? 0;
 
   return (
@@ -273,7 +331,9 @@ export function ShellLayout() {
         </aside>
 
         <main className="main-pane">
-          <Outlet />
+          <GlobalChatStreamContext.Provider value={globalChatStreamValue}>
+            <Outlet />
+          </GlobalChatStreamContext.Provider>
         </main>
 
         <AiDrawer

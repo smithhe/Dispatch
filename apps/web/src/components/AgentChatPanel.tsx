@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -18,10 +19,13 @@ import { useWorkspaceApi } from "../api/workspace";
 import {
   allowedAutonomyStepDownOptions,
   computeSnoozeUntilIso,
+  defaultCustomSnoozeInputValue,
   deriveChatRuntimeState,
   formatAutonomyModeLabel,
   getSessionUnreadCount,
   isSessionSnoozed,
+  isTerminalTurnStatus,
+  parseCustomSnoozeIso,
   type ChatApprovalCardState,
   type ChatToolCallCardState,
   type DerivedTurnStatus,
@@ -86,6 +90,8 @@ export interface AgentChatPanelProps {
   subheading?: string;
   /** Close handler (enables Close button and Escape dismissal in drawer mode). */
   onClose?: () => void;
+  /** Whether viewing the active session should automatically advance the read cursor (default `true`). */
+  autoMarkRead?: boolean;
 }
 
 function formatScopeLabel(
@@ -183,6 +189,8 @@ function compareChatSessions(
 }
 
 const SEND_CHAT_TURN_MUTATION_KEY = ["chat-create-turn"] as const;
+const MARK_READ_DEBOUNCE_MS = 750;
+const TERMINAL_REFETCH_RETRY_DELAYS_MS = [250, 750] as const;
 
 function sendFlightKey(requestOrgId: string | null, sessionId: string): string {
   return `${requestOrgId ?? ""}:${sessionId}`;
@@ -371,7 +379,9 @@ function InlineApprovalCard({
 function UnifiedDiffViewer({ diff }: { diff: string }) {
   if (!diff.trim()) {
     return (
-      <div className="chat-diff-empty">No file changes recorded in this turn.</div>
+      <div className="chat-diff-empty">
+        No file changes recorded in this turn.
+      </div>
     );
   }
   const lines = diff.replace(/\r\n/g, "\n").split("\n");
@@ -416,6 +426,7 @@ export function AgentChatPanel({
   heading,
   subheading,
   onClose,
+  autoMarkRead = true,
 }: AgentChatPanelProps) {
   const api = useWorkspaceApi();
   const queryClient = useQueryClient();
@@ -453,62 +464,186 @@ export function AgentChatPanel({
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
   const [snoozeMenuOpen, setSnoozeMenuOpen] = useState(false);
+  const [customSnoozeDraft, setCustomSnoozeDraft] = useState(() =>
+    defaultCustomSnoozeInputValue(),
+  );
+  const [customSnoozeError, setCustomSnoozeError] = useState<string | null>(
+    null,
+  );
   const [actionError, setActionError] = useState<string | null>(null);
+  const snoozeWrapRef = useRef<HTMLDivElement | null>(null);
 
   // Composer state
   const [messageDraft, setMessageDraft] = useState("");
 
+  // Page visibility state for auto mark-read gating
+  const [isTabVisible, setIsTabVisible] = useState(() =>
+    typeof document === "undefined"
+      ? true
+      : document.visibilityState === "visible",
+  );
+
   // Live SSE streaming state per active session
   const [streamState, setStreamState] = useState<ChatStreamState>("closed");
+  const [streamReconnectNonce, setStreamReconnectNonce] = useState(0);
   const [liveEvents, setLiveEvents] = useState<AgentChatEventItem[]>([]);
+  const [hasInteractedWithSession, setHasInteractedWithSession] =
+    useState(false);
 
-  // Inline approval local overrides (optimistic feedback before SSE/refetch settles)
+  // Inline approval optimistic overlays & concurrent in-flight tracking
   const [localApprovalOverrides, setLocalApprovalOverrides] = useState<
     Record<string, { status: "approved" | "rejected"; reason?: string }>
   >({});
-  const [resolvingCardId, setResolvingCardId] = useState<string | null>(null);
+  const [resolvingCardIds, setResolvingCardIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const resolvingCardIdsRef = useRef<Set<string>>(new Set());
   const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
     {},
   );
 
-  // Checkpoint diff & rollback state
-  const [diffTurnId, setDiffTurnId] = useState<string | null>(null);
-  const [rollbackConfirmTurnId, setRollbackConfirmTurnId] = useState<
-    string | null
-  >(null);
+  // Session-scoped checkpoint diff & rollback state (prevents cross-session bleed)
+  const [diffTarget, setDiffTarget] = useState<{
+    sessionId: string;
+    turnId: string;
+  } | null>(null);
+  const [rollbackConfirmTarget, setRollbackConfirmTarget] = useState<{
+    sessionId: string;
+    turnId: string;
+  } | null>(null);
   const [rollbackNotice, setRollbackNotice] = useState<string | null>(null);
 
-  // Refs for mount lifecycle, active scope/session targeting, and double-submit guarding
+  // Refs for mount lifecycle, active scope/session targeting, SSE initial cursor, and timers
   const isMountedRef = useRef(true);
   const interactionEpochRef = useRef(0);
   const activeOrgIdRef = useRef<string | null>(orgId ?? null);
   activeOrgIdRef.current = orgId ?? null;
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
+  const streamStateRef = useRef<ChatStreamState>("closed");
+  streamStateRef.current = streamState;
   const inFlightSendRef = useRef<Record<string, number>>({});
   const didMountScopeEffectRef = useRef(false);
   const lastMarkedReadSeqRef = useRef<Record<string, number>>({});
+  const pendingReadTimerRef = useRef<number | null>(null);
+  const pendingReadTargetRef = useRef<{
+    sessionId: string;
+    seq: number;
+    orgId?: string;
+  } | null>(null);
+  const terminalRetryTimersRef = useRef<number[]>([]);
+  const capturedStreamSinceSeqRef = useRef<{
+    sessionId: string;
+    sinceSeq: number;
+  } | null>(null);
+
+  const clearTerminalRetryTimers = useCallback(() => {
+    for (const id of terminalRetryTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    terminalRetryTimersRef.current = [];
+  }, []);
+
+  const flushPendingMarkRead = useCallback(() => {
+    if (pendingReadTimerRef.current !== null) {
+      window.clearTimeout(pendingReadTimerRef.current);
+      pendingReadTimerRef.current = null;
+    }
+    const pending = pendingReadTargetRef.current;
+    pendingReadTargetRef.current = null;
+    if (!pending) return;
+
+    const alreadyMarked = lastMarkedReadSeqRef.current[pending.sessionId] ?? 0;
+    if (alreadyMarked >= pending.seq) return;
+    lastMarkedReadSeqRef.current[pending.sessionId] = pending.seq;
+
+    void api
+      .markChatSessionRead(
+        pending.sessionId,
+        { read_seq: pending.seq },
+        { orgId: pending.orgId },
+      )
+      .then((res) => {
+        if (!isMountedRef.current) return;
+        queryClient.setQueryData<AgentChatSessionDetailResponse>(
+          ["chat-session-detail", pending.sessionId, pending.orgId ?? null],
+          (prev) => (prev ? { ...prev, session: res.session } : prev),
+        );
+        // Patch cached session lists in-place rather than triggering a full list refetch.
+        queryClient.setQueriesData<ChatSessionListResponse>(
+          { queryKey: ["chat-sessions"] },
+          (prev) =>
+            prev
+              ? {
+                  ...prev,
+                  sessions: prev.sessions.map((s) =>
+                    s.id === res.session.id ? res.session : s,
+                  ),
+                }
+              : prev,
+        );
+      })
+      .catch(() => {
+        if (lastMarkedReadSeqRef.current[pending.sessionId] === pending.seq) {
+          lastMarkedReadSeqRef.current[pending.sessionId] = alreadyMarked;
+        }
+      });
+  }, [api, queryClient]);
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
+      flushPendingMarkRead();
+      clearTerminalRetryTimers();
       isMountedRef.current = false;
       interactionEpochRef.current += 1;
     };
+  }, [clearTerminalRetryTimers, flushPendingMarkRead]);
+
+  // Track document visibility so hidden tabs never mark unread threads read.
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    function onVisibilityChange() {
+      setIsTabVisible(document.visibilityState === "visible");
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () =>
+      document.removeEventListener("visibilitychange", onVisibilityChange);
   }, []);
 
+  // Dismiss Snooze popover on outside pointerdown.
+  useEffect(() => {
+    if (!snoozeMenuOpen) return;
+    function onPointerDown(event: PointerEvent) {
+      if (
+        snoozeWrapRef.current &&
+        !snoozeWrapRef.current.contains(event.target as Node)
+      ) {
+        setSnoozeMenuOpen(false);
+        setCustomSnoozeError(null);
+      }
+    }
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [snoozeMenuOpen]);
+
   function resetSessionTransientState() {
+    flushPendingMarkRead();
+    clearTerminalRetryTimers();
     setRenaming(false);
     setRenameDraft("");
     setSnoozeMenuOpen(false);
+    setCustomSnoozeError(null);
     setActionError(null);
     setMessageDraft("");
     setLiveEvents([]);
+    setHasInteractedWithSession(false);
     setLocalApprovalOverrides({});
     setApprovalErrors({});
-    setDiffTurnId(null);
-    setRollbackConfirmTurnId(null);
+    setDiffTarget(null);
+    setRollbackConfirmTarget(null);
     setRollbackNotice(null);
+    capturedStreamSinceSeqRef.current = null;
   }
 
   const listFilterAgentId =
@@ -533,6 +668,7 @@ export function AgentChatPanel({
     setNewAutonomyOverride("");
     setNewAgentId(defaultAgentId ?? "");
     resetSessionTransientState();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isControlled,
     orgId,
@@ -552,6 +688,7 @@ export function AgentChatPanel({
       prevSessionIdRef.current = activeSessionId;
       resetSessionTransientState();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSessionId]);
 
   const sessionsQueryKey = useMemo(
@@ -715,6 +852,7 @@ export function AgentChatPanel({
       resetSessionTransientState();
       setInternalSessionId(null);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     activeSessionId,
     creatingNew,
@@ -767,32 +905,49 @@ export function AgentChatPanel({
     retry: false,
   });
 
+  const activeDiffTurnId =
+    diffTarget && diffTarget.sessionId === activeSessionId
+      ? diffTarget.turnId
+      : null;
+  const activeRollbackConfirmTurnId =
+    rollbackConfirmTarget && rollbackConfirmTarget.sessionId === activeSessionId
+      ? rollbackConfirmTarget.turnId
+      : null;
+
   const diffQuery = useQuery({
     queryKey: [
       "chat-turn-diff",
       activeSessionId,
-      diffTurnId,
+      activeDiffTurnId,
       orgId ?? null,
     ] as const,
     queryFn: ({ signal }) =>
-      api.getChatTurnDiff(activeSessionId!, diffTurnId!, orgId, signal),
-    enabled: Boolean(activeSessionId && diffTurnId),
+      api.getChatTurnDiff(activeSessionId!, activeDiffTurnId!, orgId, signal),
+    enabled: Boolean(activeSessionId && activeDiffTurnId),
     staleTime: 30_000,
     retry: false,
   });
 
   const activeSession: AgentChatSessionSummary | null =
-    detailQuery.data?.session ??
-    sessions.find((s) => s.id === activeSessionId) ??
-    null;
-  const messages: AgentChatMessageItem[] = detailQuery.data?.messages ?? [];
-  const turns: AgentChatTurnItem[] = turnsQuery.data?.turns ?? [];
+    detailQuery.data?.session.id === activeSessionId
+      ? detailQuery.data.session
+      : (sessions.find((s) => s.id === activeSessionId) ?? null);
+  const messages: AgentChatMessageItem[] =
+    detailQuery.data?.session.id === activeSessionId
+      ? detailQuery.data.messages
+      : [];
+  const turns: AgentChatTurnItem[] =
+    turnsQuery.data?.session_id === activeSessionId
+      ? turnsQuery.data.turns
+      : [];
 
   // Merge persisted initial events with live SSE events, deduplicated by seq.
   const mergedEvents = useMemo(() => {
     const bySeq = new Map<number, AgentChatEventItem>();
-    for (const ev of eventsQuery.data?.events ?? []) {
-      bySeq.set(ev.seq, ev);
+    if (eventsQuery.data?.session_id === activeSessionId) {
+      for (const ev of eventsQuery.data.events) {
+        bySeq.set(ev.seq, ev);
+      }
     }
     for (const ev of liveEvents) {
       if (ev.session_id === activeSessionId) {
@@ -800,27 +955,54 @@ export function AgentChatPanel({
       }
     }
     return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
-  }, [activeSessionId, eventsQuery.data?.events, liveEvents]);
+  }, [activeSessionId, eventsQuery.data, liveEvents]);
 
-  const initialEventsMaxSeq = eventsQuery.data?.latest_seq ?? 0;
+  // Capture initial `sinceSeq` ONCE per activeSessionId so `eventsQuery` refetches
+  // never tear down and reconnect an active live SSE stream mid-turn.
+  const eventsReadyForSession = Boolean(
+    activeSessionId &&
+      eventsQuery.isFetched &&
+      (eventsQuery.isError || eventsQuery.data?.session_id === activeSessionId),
+  );
+  if (
+    eventsReadyForSession &&
+    activeSessionId &&
+    capturedStreamSinceSeqRef.current?.sessionId !== activeSessionId
+  ) {
+    capturedStreamSinceSeqRef.current = {
+      sessionId: activeSessionId,
+      sinceSeq: eventsQuery.data?.latest_seq ?? 0,
+    };
+  }
 
   // Live SSE subscription for active session with clean abort & reconnect replay.
   useEffect(() => {
-    if (!activeSessionId || !eventsQuery.isFetched) {
+    if (!activeSessionId || !eventsReadyForSession) {
       setStreamState("closed");
       return;
     }
     const targetSessionId = activeSessionId;
+    const initialSinceSeq =
+      capturedStreamSinceSeqRef.current?.sessionId === targetSessionId
+        ? capturedStreamSinceSeqRef.current.sinceSeq
+        : 0;
+
     const subscription = api.openChatSessionStream(targetSessionId, {
       orgId,
-      sinceSeq: initialEventsMaxSeq,
+      sinceSeq: initialSinceSeq,
       onStateChange: (nextState) => {
-        if (isMountedRef.current && activeSessionIdRef.current === targetSessionId) {
+        if (
+          isMountedRef.current &&
+          activeSessionIdRef.current === targetSessionId
+        ) {
           setStreamState(nextState);
         }
       },
       onEvent: (event) => {
-        if (!isMountedRef.current || activeSessionIdRef.current !== targetSessionId) {
+        if (
+          !isMountedRef.current ||
+          activeSessionIdRef.current !== targetSessionId
+        ) {
           return;
         }
         setLiveEvents((prev) => {
@@ -834,8 +1016,61 @@ export function AgentChatPanel({
         if (
           kind === "turn_completed" ||
           kind === "turn_interrupted" ||
-          kind === "turn_failed" ||
-          kind === "checkpoint_created"
+          kind === "turn_failed"
+        ) {
+          const detailKey = [
+            "chat-session-detail",
+            targetSessionId,
+            orgId ?? null,
+          ] as const;
+          const turnsKey = [
+            "chat-turns",
+            targetSessionId,
+            orgId ?? null,
+          ] as const;
+          void queryClient.invalidateQueries({ queryKey: detailKey });
+          void queryClient.invalidateQueries({ queryKey: turnsKey });
+          void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+
+          // Flush any debounced mark-read on turn settlement.
+          flushPendingMarkRead();
+
+          // Schedule short bounded retry invalidations in case `turn_completed` arrived
+          // slightly before `complete_chat_turn` committed `agent_message_id`.
+          clearTerminalRetryTimers();
+          for (const delayMs of TERMINAL_REFETCH_RETRY_DELAYS_MS) {
+            const timerId = window.setTimeout(() => {
+              if (
+                !isMountedRef.current ||
+                activeSessionIdRef.current !== targetSessionId
+              ) {
+                return;
+              }
+              const cachedDetail =
+                queryClient.getQueryData<AgentChatSessionDetailResponse>(
+                  detailKey,
+                );
+              const cachedTurns =
+                queryClient.getQueryData<ChatTurnListResponse>(turnsKey);
+              const targetTurn = event.turn_id
+                ? cachedTurns?.turns.find((t) => t.id === event.turn_id)
+                : undefined;
+              const alreadyPersisted = Boolean(
+                targetTurn?.agent_message_id &&
+                  cachedDetail?.messages.some(
+                    (m) => m.id === targetTurn.agent_message_id,
+                  ),
+              );
+              if (!alreadyPersisted) {
+                void queryClient.invalidateQueries({ queryKey: detailKey });
+                void queryClient.invalidateQueries({ queryKey: turnsKey });
+              }
+            }, delayMs);
+            terminalRetryTimersRef.current.push(timerId);
+          }
+        } else if (
+          kind === "checkpoint_created" ||
+          kind === "checkpoint_rolled_back"
         ) {
           void queryClient.invalidateQueries({
             queryKey: ["chat-session-detail", targetSessionId, orgId ?? null],
@@ -858,14 +1093,33 @@ export function AgentChatPanel({
     return () => {
       subscription.close();
     };
-  }, [activeSessionId, api, eventsQuery.isFetched, initialEventsMaxSeq, orgId, queryClient]);
+  }, [
+    activeSessionId,
+    api,
+    clearTerminalRetryTimers,
+    eventsReadyForSession,
+    flushPendingMarkRead,
+    orgId,
+    queryClient,
+    streamReconnectNonce,
+  ]);
 
   const runtimeState = useMemo(
     () => deriveChatRuntimeState(turns, mergedEvents),
     [turns, mergedEvents],
   );
 
-  // Automatically mark the active session read when viewed and unread events exist.
+  const isTranscriptReady = Boolean(
+    activeSession &&
+      !detailQuery.isLoading &&
+      detailQuery.data?.session.id === activeSession.id,
+  );
+  const activeTurn = runtimeState.activeTurn;
+  const hasActiveTurn = activeTurn !== null;
+
+  // Coalesced auto mark-read: strictly gated on transcript ready, not creatingNew,
+  // active (not archived/snoozed), and visible tab. Immediate on idle view; debounced
+  // during live streaming so every delta_text token never triggers an HTTP request storm.
   const activeSessionLatestSeq = Math.max(
     activeSession?.latest_event_seq ?? 0,
     runtimeState.latestEventSeq,
@@ -874,9 +1128,18 @@ export function AgentChatPanel({
     ? getSessionUnreadCount(activeSession)
     : 0;
   const activeSessionLastReadSeq = activeSession?.last_read_seq ?? 0;
+  const isSnoozed = activeSession ? isSessionSnoozed(activeSession) : false;
 
   useEffect(() => {
-    if (!activeSession || activeSession.status === "archived") {
+    if (
+      !activeSession ||
+      !isTranscriptReady ||
+      creatingNew ||
+      !isTabVisible ||
+      (!autoMarkRead && !hasInteractedWithSession) ||
+      activeSession.status !== "active" ||
+      isSnoozed
+    ) {
       return;
     }
     const targetSeq = Math.max(activeSessionLatestSeq, 0);
@@ -889,38 +1152,41 @@ export function AgentChatPanel({
     if (alreadyMarked >= targetSeq) {
       return;
     }
-    lastMarkedReadSeqRef.current[activeSession.id] = targetSeq;
-    void api
-      .markChatSessionRead(
-        activeSession.id,
-        { read_seq: targetSeq },
-        { orgId },
-      )
-      .then((res) => {
-        if (!isMountedRef.current) return;
-        queryClient.setQueryData<AgentChatSessionDetailResponse>(
-          ["chat-session-detail", activeSession.id, orgId ?? null],
-          (prev) => (prev ? { ...prev, session: res.session } : prev),
-        );
-        void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
-      })
-      .catch(() => {
-        // Allow retry on next state update if transient failure occurred.
-        if (lastMarkedReadSeqRef.current[activeSession.id] === targetSeq) {
-          lastMarkedReadSeqRef.current[activeSession.id] = alreadyMarked;
-        }
-      });
+
+    pendingReadTargetRef.current = {
+      sessionId: activeSession.id,
+      seq: targetSeq,
+      orgId,
+    };
+
+    if (!hasActiveTurn) {
+      flushPendingMarkRead();
+      return;
+    }
+
+    if (pendingReadTimerRef.current === null) {
+      pendingReadTimerRef.current = window.setTimeout(() => {
+        pendingReadTimerRef.current = null;
+        flushPendingMarkRead();
+      }, MARK_READ_DEBOUNCE_MS);
+    }
   }, [
     activeSession,
     activeSessionLastReadSeq,
     activeSessionLatestSeq,
     activeSessionUnread,
-    api,
+    autoMarkRead,
+    creatingNew,
+    flushPendingMarkRead,
+    hasActiveTurn,
+    hasInteractedWithSession,
+    isSnoozed,
+    isTabVisible,
+    isTranscriptReady,
     orgId,
-    queryClient,
   ]);
 
-  // Escape-key handling for diff drawer -> rename -> new chat -> drawer close.
+  // Escape-key handling for diff drawer -> rollback confirm -> snooze menu -> rename -> new chat -> drawer close.
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented) {
@@ -932,19 +1198,20 @@ export function AgentChatPanel({
       ) {
         return;
       }
-      if (diffTurnId) {
+      if (activeDiffTurnId) {
         event.preventDefault();
-        setDiffTurnId(null);
+        setDiffTarget(null);
         return;
       }
-      if (rollbackConfirmTurnId) {
+      if (activeRollbackConfirmTurnId) {
         event.preventDefault();
-        setRollbackConfirmTurnId(null);
+        setRollbackConfirmTarget(null);
         return;
       }
       if (snoozeMenuOpen) {
         event.preventDefault();
         setSnoozeMenuOpen(false);
+        setCustomSnoozeError(null);
         return;
       }
       if (renaming) {
@@ -968,11 +1235,11 @@ export function AgentChatPanel({
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [
+    activeDiffTurnId,
+    activeRollbackConfirmTurnId,
     creatingNew,
-    diffTurnId,
     onClose,
     renaming,
-    rollbackConfirmTurnId,
     snoozeMenuOpen,
     variant,
   ]);
@@ -1132,6 +1399,7 @@ export function AgentChatPanel({
       );
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       if (
+        !isMountedRef.current ||
         interactionEpochRef.current !== variables.epoch ||
         activeSessionIdRef.current !== variables.sessionId
       ) {
@@ -1139,6 +1407,7 @@ export function AgentChatPanel({
       }
       setActionError(null);
       setSnoozeMenuOpen(false);
+      setCustomSnoozeError(null);
       if (variables.title !== undefined) {
         setRenaming(false);
         setRenameDraft("");
@@ -1146,6 +1415,7 @@ export function AgentChatPanel({
     },
     onError: (err, variables) => {
       if (
+        !isMountedRef.current ||
         interactionEpochRef.current !== variables.epoch ||
         activeSessionIdRef.current !== variables.sessionId
       ) {
@@ -1275,7 +1545,13 @@ export function AgentChatPanel({
       });
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (
+        !isMountedRef.current ||
+        activeSessionIdRef.current !== variables.sessionId
+      ) {
+        return;
+      }
       setActionError(
         err instanceof ApiError
           ? err.message
@@ -1314,7 +1590,9 @@ export function AgentChatPanel({
         isMountedRef.current &&
         activeSessionIdRef.current === variables.sessionId
       ) {
-        setMessageDraft((prev) => (prev.trim() === variables.content ? "" : prev));
+        setMessageDraft((prev) =>
+          prev.trim() === variables.content ? "" : prev,
+        );
         setActionError(null);
       }
       void queryClient.invalidateQueries({
@@ -1322,7 +1600,13 @@ export function AgentChatPanel({
       });
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (
+        !isMountedRef.current ||
+        activeSessionIdRef.current !== variables.sessionId
+      ) {
+        return;
+      }
       setActionError(
         err instanceof ApiError
           ? err.message
@@ -1345,8 +1629,8 @@ export function AgentChatPanel({
         isMountedRef.current &&
         activeSessionIdRef.current === variables.sessionId
       ) {
-        setRollbackConfirmTurnId(null);
-        setDiffTurnId(null);
+        setRollbackConfirmTarget(null);
+        setDiffTarget(null);
         setActionError(null);
         setRollbackNotice(
           `Restored checkpoint ${res.checkpoint_ref} (${res.restored_commit_sha.slice(0, 8)}).`,
@@ -1362,12 +1646,20 @@ export function AgentChatPanel({
       void queryClient.invalidateQueries({
         queryKey: ["chat-turns", variables.sessionId, variables.requestOrgId],
       });
-      void queryClient.invalidateQueries({
-        queryKey: ["chat-events", variables.sessionId, variables.requestOrgId],
-      });
+      if (streamStateRef.current !== "open") {
+        void queryClient.invalidateQueries({
+          queryKey: ["chat-events", variables.sessionId, variables.requestOrgId],
+        });
+      }
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (
+        !isMountedRef.current ||
+        activeSessionIdRef.current !== variables.sessionId
+      ) {
+        return;
+      }
       setActionError(
         err instanceof ApiError
           ? err.message
@@ -1423,7 +1715,9 @@ export function AgentChatPanel({
         id: mutation.mutationId,
         status: mutation.state.status,
         error: mutation.state.error,
-        flightKey: vars ? sendFlightKey(vars.requestOrgId, vars.sessionId) : null,
+        flightKey: vars
+          ? sendFlightKey(vars.requestOrgId, vars.sessionId)
+          : null,
         baselineSeq: vars?.baselineSeq ?? 0,
       };
     },
@@ -1449,21 +1743,29 @@ export function AgentChatPanel({
       return;
     }
     setCreateError(null);
+    const canAttachWorktreeInPanel = Boolean(
+      scopeKind && scopeKind !== "workspace" && productId,
+    );
     createSessionMutation.mutate({
       epoch: interactionEpochRef.current,
       requestOrgId: orgId ?? null,
       agent_id: newAgentId,
       title: newTitle.trim() || undefined,
       pinned: newPinned,
-      repository: newRepo.trim() || undefined,
-      base_ref: newRepo.trim() && newBaseRef.trim() ? newBaseRef.trim() : undefined,
+      repository: canAttachWorktreeInPanel
+        ? newRepo.trim() || undefined
+        : undefined,
+      base_ref:
+        canAttachWorktreeInPanel && newRepo.trim() && newBaseRef.trim()
+          ? newBaseRef.trim()
+          : undefined,
       autonomy_override: newAutonomyOverride || undefined,
     });
   }
 
   function handleRenameSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!activeSession || isScopeArchived || updateSessionMutation.isPending) {
+    if (!activeSession || isScopeArchived || isUpdatePendingForActive) {
       return;
     }
     const trimmed = renameDraft.trim();
@@ -1485,7 +1787,12 @@ export function AgentChatPanel({
     approve: boolean,
     note?: string,
   ) {
-    setResolvingCardId(decisionCardId);
+    const targetSessionId = activeSessionIdRef.current;
+    if (!targetSessionId || resolvingCardIdsRef.current.has(decisionCardId)) {
+      return;
+    }
+    resolvingCardIdsRef.current.add(decisionCardId);
+    setResolvingCardIds(new Set(resolvingCardIdsRef.current));
     setApprovalErrors((prev) => {
       const next = { ...prev };
       delete next[decisionCardId];
@@ -1502,7 +1809,10 @@ export function AgentChatPanel({
             },
         { orgId },
       );
-      if (isMountedRef.current) {
+      if (
+        isMountedRef.current &&
+        activeSessionIdRef.current === targetSessionId
+      ) {
         setLocalApprovalOverrides((prev) => ({
           ...prev,
           [decisionCardId]: {
@@ -1514,16 +1824,19 @@ export function AgentChatPanel({
       void queryClient.invalidateQueries({ queryKey: ["inbox"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
-      if (activeSessionId) {
+      if (streamStateRef.current !== "open") {
         void queryClient.invalidateQueries({
-          queryKey: ["chat-events", activeSessionId, orgId ?? null],
-        });
-        void queryClient.invalidateQueries({
-          queryKey: ["chat-turns", activeSessionId, orgId ?? null],
+          queryKey: ["chat-events", targetSessionId, orgId ?? null],
         });
       }
+      void queryClient.invalidateQueries({
+        queryKey: ["chat-turns", targetSessionId, orgId ?? null],
+      });
     } catch (err) {
-      if (isMountedRef.current) {
+      if (
+        isMountedRef.current &&
+        activeSessionIdRef.current === targetSessionId
+      ) {
         setApprovalErrors((prev) => ({
           ...prev,
           [decisionCardId]:
@@ -1533,8 +1846,9 @@ export function AgentChatPanel({
         }));
       }
     } finally {
+      resolvingCardIdsRef.current.delete(decisionCardId);
       if (isMountedRef.current) {
-        setResolvingCardId((curr) => (curr === decisionCardId ? null : curr));
+        setResolvingCardIds(new Set(resolvingCardIdsRef.current));
       }
     }
   }
@@ -1547,6 +1861,24 @@ export function AgentChatPanel({
     sendMutations.some(
       (m) => m.status === "pending" && m.flightKey === activeSendKey,
     );
+
+  // Scope mutation pending indicators strictly to the active session.
+  const isUpdatePendingForActive = Boolean(
+    updateSessionMutation.isPending &&
+      updateSessionMutation.variables?.sessionId === activeSession?.id,
+  );
+  const isInterruptPendingForActive = Boolean(
+    interruptTurnMutation.isPending &&
+      interruptTurnMutation.variables?.sessionId === activeSession?.id,
+  );
+  const isSteerPendingForActive = Boolean(
+    steerTurnMutation.isPending &&
+      steerTurnMutation.variables?.sessionId === activeSession?.id,
+  );
+  const isRollbackPendingForActive = Boolean(
+    rollbackMutation.isPending &&
+      rollbackMutation.variables?.sessionId === activeSession?.id,
+  );
 
   const latestActiveSendMutation =
     activeSendKey === null
@@ -1564,8 +1896,6 @@ export function AgentChatPanel({
   const lastTranscriptMessage = messages[messages.length - 1];
   const lastTranscriptMessageSeq = lastTranscriptMessage?.seq ?? 0;
 
-  const activeTurn = runtimeState.activeTurn;
-  const hasActiveTurn = activeTurn !== null;
   const isTurnBusy = isClientSendPending || hasActiveTurn;
 
   const hasRecoveredLatestSend = Boolean(
@@ -1589,12 +1919,6 @@ export function AgentChatPanel({
         : "Failed to send message to agent."
       : null;
 
-  const isTranscriptReady = Boolean(
-    activeSession &&
-      !detailQuery.isLoading &&
-      detailQuery.data?.session.id === activeSession.id,
-  );
-
   // Provider readiness & steer capability for the active session's runtime.
   const activeRuntimeProvider = activeSession
     ? providersByRuntime.get(activeSession.agent_runtime_kind)
@@ -1608,6 +1932,21 @@ export function AgentChatPanel({
         activeRuntimeProvider.status !== "connected") ||
         (activeChatProvider && !activeChatProvider.configured)),
   );
+  const disconnectedProviderStatusText = useMemo(() => {
+    if (
+      activeRuntimeProvider &&
+      activeRuntimeProvider.status !== "connected"
+    ) {
+      return formatProviderStatusLabel(
+        activeRuntimeProvider.status,
+      ).toLowerCase();
+    }
+    if (activeChatProvider && !activeChatProvider.configured) {
+      return "not configured for chat";
+    }
+    return "not configured";
+  }, [activeChatProvider, activeRuntimeProvider]);
+
   const supportsSteer = Boolean(
     activeChatProvider?.capabilities.supports_steer ??
       activeRuntimeProvider?.capabilities.supports_steer ??
@@ -1625,7 +1964,12 @@ export function AgentChatPanel({
 
   function handleSendSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!activeSession || !isTranscriptReady || isClientSendPending) {
+    if (
+      !activeSession ||
+      !isTranscriptReady ||
+      isClientSendPending ||
+      isSteerPendingForActive
+    ) {
       return;
     }
     const trimmed = messageDraft.trim();
@@ -1646,6 +1990,7 @@ export function AgentChatPanel({
     }
     inFlightSendRef.current[sendKey] =
       (inFlightSendRef.current[sendKey] ?? 0) + 1;
+    setHasInteractedWithSession(true);
     createTurnMutation.mutate({
       requestOrgId,
       sessionId: activeSession.id,
@@ -1659,7 +2004,7 @@ export function AgentChatPanel({
       return;
     }
     const trimmed = messageDraft.trim();
-    if (!trimmed || steerTurnMutation.isPending) {
+    if (!trimmed || isSteerPendingForActive) {
       return;
     }
     setActionError(null);
@@ -1685,6 +2030,7 @@ export function AgentChatPanel({
   function applySnooze(preset: SnoozePreset) {
     if (!activeSession) return;
     setActionError(null);
+    setCustomSnoozeError(null);
     updateSessionMutation.mutate({
       epoch: interactionEpochRef.current,
       requestOrgId: orgId ?? null,
@@ -1693,9 +2039,28 @@ export function AgentChatPanel({
     });
   }
 
+  function applyCustomSnooze(event: FormEvent) {
+    event.preventDefault();
+    if (!activeSession) return;
+    const parsed = parseCustomSnoozeIso(customSnoozeDraft);
+    if (!parsed.ok) {
+      setCustomSnoozeError(parsed.error);
+      return;
+    }
+    setActionError(null);
+    setCustomSnoozeError(null);
+    updateSessionMutation.mutate({
+      epoch: interactionEpochRef.current,
+      requestOrgId: orgId ?? null,
+      sessionId: activeSession.id,
+      snoozed_until: parsed.iso,
+    });
+  }
+
   function clearSnooze() {
     if (!activeSession) return;
     setActionError(null);
+    setCustomSnoozeError(null);
     updateSessionMutation.mutate({
       epoch: interactionEpochRef.current,
       requestOrgId: orgId ?? null,
@@ -1717,18 +2082,19 @@ export function AgentChatPanel({
 
   const isSessionArchived = activeSession?.status === "archived";
   const isAgentDisabled = activeSession?.agent_status === "disabled";
-  const isSnoozed = activeSession ? isSessionSnoozed(activeSession) : false;
-  // Composer stays enabled during active turns so operator can queue follow-ups or steer!
+  // Composer stays enabled during active turns so operator can queue follow-ups or steer,
+  // but locks briefly while a synchronous send/steer HTTP call is in flight.
   const composerDisabled =
     !activeSession ||
     !isTranscriptReady ||
     isScopeArchived ||
     isSessionArchived ||
     isAgentDisabled ||
-    isClientSendPending;
+    isClientSendPending ||
+    isSteerPendingForActive;
 
-  // Map turns by agent_message_id so per-turn checkpoints attach cleanly to their turn's reply,
-  // plus collect any standalone checkpoints (e.g. from SSE before detail refresh).
+  // Map turns by agent_message_id and owner_message_id so checkpoints, tool calls,
+  // and approval cards anchor chronologically inline with their producing turn.
   const turnByAgentMsgId = useMemo(() => {
     const map = new Map<string, AgentChatTurnItem>();
     for (const t of turns) {
@@ -1739,15 +2105,108 @@ export function AgentChatPanel({
     return map;
   }, [turns]);
 
-  const renderedCheckpointTurnIds = new Set<string>();
+  const turnByOwnerMsgId = useMemo(() => {
+    const map = new Map<string, AgentChatTurnItem>();
+    for (const t of turns) {
+      if (t.owner_message_id) {
+        map.set(t.owner_message_id, t);
+      }
+    }
+    return map;
+  }, [turns]);
 
-  // Streaming text for active running turn (only show if not yet persisted as an agent message).
+  const persistedMessageIds = useMemo(
+    () => new Set(messages.map((m) => m.id)),
+    [messages],
+  );
+
+  // Determine which persisted message ID anchors each turn's tool/approval cards:
+  // prefer the turn's agent reply (rendered directly before the reply), otherwise
+  // anchor directly after the turn's owner prompt while the turn is running/unpersisted.
+  const turnCardAnchorByMsgId = useMemo(() => {
+    const beforeAgent = new Map<string, string[]>();
+    const afterOwner = new Map<string, string[]>();
+    for (const t of turns) {
+      if (t.agent_message_id && persistedMessageIds.has(t.agent_message_id)) {
+        const list = beforeAgent.get(t.agent_message_id) ?? [];
+        list.push(t.id);
+        beforeAgent.set(t.agent_message_id, list);
+      } else if (
+        t.owner_message_id &&
+        persistedMessageIds.has(t.owner_message_id)
+      ) {
+        const list = afterOwner.get(t.owner_message_id) ?? [];
+        list.push(t.id);
+        afterOwner.set(t.owner_message_id, list);
+      }
+    }
+    return { beforeAgent, afterOwner };
+  }, [persistedMessageIds, turns]);
+
+  const toolCallsByTurnId = useMemo(() => {
+    const map = new Map<string, ChatToolCallCardState[]>();
+    for (const card of runtimeState.toolCalls) {
+      if (!card.turnId) continue;
+      const list = map.get(card.turnId) ?? [];
+      list.push(card);
+      map.set(card.turnId, list);
+    }
+    return map;
+  }, [runtimeState.toolCalls]);
+
+  const reconciledTerminalBubbles = useMemo(() => {
+    const turnsById = new Map(turns.map((t) => [t.id, t]));
+    const items: {
+      turnId: string;
+      status: DerivedTurnStatus;
+      text?: string;
+      error?: string;
+    }[] = [];
+
+    for (const [turnId, status] of runtimeState.turnStatuses.entries()) {
+      if (!isTerminalTurnStatus(status)) continue;
+      const turnRecord = turnsById.get(turnId);
+      if (
+        turnRecord?.agent_message_id &&
+        persistedMessageIds.has(turnRecord.agent_message_id)
+      ) {
+        continue;
+      }
+      const text =
+        runtimeState.finalTextByTurn.get(turnId) ??
+        runtimeState.streamingTextByTurn.get(turnId);
+      const error = runtimeState.errorByTurn.get(turnId);
+      if (!text && !error) continue;
+      // Avoid duplicate fallback if a persisted agent message already has the identical final text.
+      if (
+        text &&
+        !error &&
+        messages.some((m) => m.role === "agent" && m.content === text)
+      ) {
+        continue;
+      }
+      items.push({ turnId, status, text, error });
+    }
+    return items;
+  }, [
+    messages,
+    persistedMessageIds,
+    runtimeState.errorByTurn,
+    runtimeState.finalTextByTurn,
+    runtimeState.streamingTextByTurn,
+    runtimeState.turnStatuses,
+    turns,
+  ]);
+
+  const renderedCheckpointTurnIds = new Set<string>();
+  const renderedToolCardKeys = new Set<string>();
+  const renderedApprovalCardKeys = new Set<string>();
+
   const activeStreamingText = useMemo(() => {
     if (!activeTurn) return "";
     return runtimeState.streamingTextByTurn.get(activeTurn.id) ?? "";
   }, [activeTurn, runtimeState.streamingTextByTurn]);
 
-  // Apply optimistic approval resolution overlays on top of SSE/persisted approvals.
   const effectiveApprovals = useMemo(
     () =>
       runtimeState.approvals.map((card) => {
@@ -1765,6 +2224,84 @@ export function AgentChatPanel({
       }),
     [localApprovalOverrides, runtimeState.approvals],
   );
+
+  const approvalsByTurnId = useMemo(() => {
+    const map = new Map<string, ChatApprovalCardState[]>();
+    for (const card of effectiveApprovals) {
+      if (!card.turnId) continue;
+      const list = map.get(card.turnId) ?? [];
+      list.push(card);
+      map.set(card.turnId, list);
+    }
+    return map;
+  }, [effectiveApprovals]);
+
+  function handleManualReconnect() {
+    if (!activeSessionId) return;
+    capturedStreamSinceSeqRef.current = {
+      sessionId: activeSessionId,
+      sinceSeq: Math.max(
+        capturedStreamSinceSeqRef.current?.sessionId === activeSessionId
+          ? capturedStreamSinceSeqRef.current.sinceSeq
+          : 0,
+        runtimeState.latestEventSeq,
+      ),
+    };
+    setStreamReconnectNonce((n) => n + 1);
+  }
+
+  function renderTurnActivityCards(turnIds: readonly string[] | undefined) {
+    if (!turnIds || turnIds.length === 0) return null;
+    const tools: ChatToolCallCardState[] = [];
+    const approvals: ChatApprovalCardState[] = [];
+    for (const tid of turnIds) {
+      for (const tc of toolCallsByTurnId.get(tid) ?? []) {
+        if (!renderedToolCardKeys.has(tc.key)) {
+          renderedToolCardKeys.add(tc.key);
+          tools.push(tc);
+        }
+      }
+      for (const ap of approvalsByTurnId.get(tid) ?? []) {
+        if (!renderedApprovalCardKeys.has(ap.key)) {
+          renderedApprovalCardKeys.add(ap.key);
+          approvals.push(ap);
+        }
+      }
+    }
+    if (tools.length === 0 && approvals.length === 0) return null;
+    return (
+      <>
+        {tools.map((toolCard) => (
+          <ToolCallCard key={toolCard.key} card={toolCard} />
+        ))}
+        {approvals.map((approvalCard) => (
+          <InlineApprovalCard
+            key={approvalCard.key}
+            card={approvalCard}
+            resolving={
+              approvalCard.decisionCardId !== undefined &&
+              resolvingCardIds.has(approvalCard.decisionCardId)
+            }
+            error={
+              approvalCard.decisionCardId
+                ? approvalErrors[approvalCard.decisionCardId]
+                : undefined
+            }
+            onApprove={(cardId) => void handleResolveApproval(cardId, true)}
+            onReject={(cardId, note) =>
+              void handleResolveApproval(cardId, false, note)
+            }
+          />
+        ))}
+      </>
+    );
+  }
+
+  const panelCanAttachWorktree = Boolean(
+    scopeKind && scopeKind !== "workspace" && productId,
+  );
+  // Keep turnByOwnerMsgId referenced for future extension / lint hygiene.
+  void turnByOwnerMsgId;
 
   const panelBody = (
     <div className="agent-chat-shell">
@@ -2010,34 +2547,41 @@ export function AgentChatPanel({
                 />
               </div>
 
-              <div className="form-row-2">
-                <div className="form-field">
-                  <label htmlFor={`${headingId}-chat-repo`}>
-                    Repository worktree (optional)
-                  </label>
-                  <input
-                    id={`${headingId}-chat-repo`}
-                    className="field-input inbox-field-control mono-ref"
-                    value={newRepo}
-                    disabled={isScopeArchived}
-                    onChange={(e) => setNewRepo(e.target.value)}
-                    placeholder="owner/repository"
-                  />
+              {panelCanAttachWorktree ? (
+                <div className="form-row-2">
+                  <div className="form-field">
+                    <label htmlFor={`${headingId}-chat-repo`}>
+                      Repository worktree (optional)
+                    </label>
+                    <input
+                      id={`${headingId}-chat-repo`}
+                      className="field-input inbox-field-control mono-ref"
+                      value={newRepo}
+                      disabled={isScopeArchived}
+                      onChange={(e) => setNewRepo(e.target.value)}
+                      placeholder="owner/repository"
+                    />
+                  </div>
+                  <div className="form-field">
+                    <label htmlFor={`${headingId}-chat-base-ref`}>
+                      Base branch (optional)
+                    </label>
+                    <input
+                      id={`${headingId}-chat-base-ref`}
+                      className="field-input inbox-field-control mono-ref"
+                      value={newBaseRef}
+                      disabled={isScopeArchived || newRepo.trim().length === 0}
+                      onChange={(e) => setNewBaseRef(e.target.value)}
+                      placeholder="main"
+                    />
+                  </div>
                 </div>
-                <div className="form-field">
-                  <label htmlFor={`${headingId}-chat-base-ref`}>
-                    Base branch (optional)
-                  </label>
-                  <input
-                    id={`${headingId}-chat-base-ref`}
-                    className="field-input inbox-field-control mono-ref"
-                    value={newBaseRef}
-                    disabled={isScopeArchived || newRepo.trim().length === 0}
-                    onChange={(e) => setNewBaseRef(e.target.value)}
-                    placeholder="main"
-                  />
-                </div>
-              </div>
+              ) : (
+                <p className="chat-hub-field-hint">
+                  Isolated Git worktrees require a Product, Project, or Ticket
+                  scope.
+                </p>
+              )}
 
               {selectedNewAgent ? (
                 <div className="form-field">
@@ -2122,18 +2666,14 @@ export function AgentChatPanel({
                           className="field-input inbox-field-control agent-chat-rename-input"
                           value={renameDraft}
                           maxLength={160}
-                          disabled={
-                            isScopeArchived || updateSessionMutation.isPending
-                          }
+                          disabled={isScopeArchived || isUpdatePendingForActive}
                           autoFocus
                           onChange={(e) => setRenameDraft(e.target.value)}
                         />
                         <button
                           type="submit"
                           className="inbox-btn inbox-btn-primary roster-btn-sm"
-                          disabled={
-                            isScopeArchived || updateSessionMutation.isPending
-                          }
+                          disabled={isScopeArchived || isUpdatePendingForActive}
                         >
                           Save
                         </button>
@@ -2173,6 +2713,23 @@ export function AgentChatPanel({
                         ) : streamState === "reconnecting" ? (
                           <span className="chat-stream-pill is-reconnecting">
                             Reconnecting
+                          </span>
+                        ) : streamState === "error" ? (
+                          <span className="chat-stream-error-group">
+                            <span
+                              className="pill pill-stopped"
+                              role="status"
+                              title="Live SSE stream disconnected"
+                            >
+                              Disconnected
+                            </span>
+                            <button
+                              type="button"
+                              className="roster-inline-link"
+                              onClick={handleManualReconnect}
+                            >
+                              Reconnect
+                            </button>
                           </span>
                         ) : null}
                       </div>
@@ -2223,9 +2780,7 @@ export function AgentChatPanel({
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"
-                      disabled={
-                        isScopeArchived || updateSessionMutation.isPending
-                      }
+                      disabled={isScopeArchived || isUpdatePendingForActive}
                       onClick={() => {
                         setActionError(null);
                         setRenameDraft(activeSession.title);
@@ -2238,9 +2793,7 @@ export function AgentChatPanel({
                   <button
                     type="button"
                     className="btn btn-sm btn-ghost"
-                    disabled={
-                      isScopeArchived || updateSessionMutation.isPending
-                    }
+                    disabled={isScopeArchived || isUpdatePendingForActive}
                     onClick={() => {
                       setActionError(null);
                       updateSessionMutation.mutate({
@@ -2254,13 +2807,18 @@ export function AgentChatPanel({
                     {activeSession.pinned ? "Unpin" : "Pin"}
                   </button>
                   {activeSession.status === "active" && !isScopeArchived ? (
-                    <div className="chat-snooze-wrap">
+                    <div className="chat-snooze-wrap" ref={snoozeWrapRef}>
                       <button
                         type="button"
                         className="btn btn-sm btn-ghost"
+                        aria-haspopup="menu"
                         aria-expanded={snoozeMenuOpen}
-                        disabled={updateSessionMutation.isPending}
-                        onClick={() => setSnoozeMenuOpen((open) => !open)}
+                        disabled={isUpdatePendingForActive}
+                        onClick={() => {
+                          setCustomSnoozeError(null);
+                          setCustomSnoozeDraft(defaultCustomSnoozeInputValue());
+                          setSnoozeMenuOpen((open) => !open);
+                        }}
                       >
                         {isSnoozed ? "Snoozed" : "Snooze"}
                       </button>
@@ -2294,15 +2852,55 @@ export function AgentChatPanel({
                           >
                             Tomorrow (9:00 AM)
                           </button>
-                          {isSnoozed ? (
-                            <button
-                              type="button"
-                              role="menuitem"
-                              className="chat-snooze-item is-clear"
-                              onClick={clearSnooze}
+                          <div className="chat-menu-divider" role="separator" />
+                          <form
+                            className="chat-snooze-custom-form"
+                            onSubmit={applyCustomSnooze}
+                          >
+                            <label
+                              htmlFor={`${headingId}-custom-snooze`}
+                              className="chat-snooze-custom-label"
                             >
-                              Clear snooze
+                              Custom time
+                            </label>
+                            <input
+                              id={`${headingId}-custom-snooze`}
+                              type="datetime-local"
+                              className="field-input inbox-field-control chat-snooze-custom-input"
+                              value={customSnoozeDraft}
+                              onChange={(e) => {
+                                setCustomSnoozeDraft(e.target.value);
+                                setCustomSnoozeError(null);
+                              }}
+                            />
+                            {customSnoozeError ? (
+                              <div className="form-error" role="alert">
+                                {customSnoozeError}
+                              </div>
+                            ) : null}
+                            <button
+                              type="submit"
+                              className="inbox-btn inbox-btn-primary roster-btn-sm"
+                              disabled={isUpdatePendingForActive}
+                            >
+                              Set Snooze
                             </button>
+                          </form>
+                          {isSnoozed ? (
+                            <>
+                              <div
+                                className="chat-menu-divider"
+                                role="separator"
+                              />
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="chat-snooze-item is-clear"
+                                onClick={clearSnooze}
+                              >
+                                Clear snooze
+                              </button>
+                            </>
                           ) : null}
                         </div>
                       ) : null}
@@ -2312,7 +2910,7 @@ export function AgentChatPanel({
                     type="button"
                     className="btn btn-sm btn-ghost"
                     disabled={
-                      updateSessionMutation.isPending ||
+                      isUpdatePendingForActive ||
                       isTurnBusy ||
                       (isScopeArchived && activeSession.status === "archived")
                     }
@@ -2347,13 +2945,8 @@ export function AgentChatPanel({
                         activeChatProvider?.display_name ??
                         formatRuntimeLabel(activeSession.agent_runtime_kind)}
                     </strong>{" "}
-                    is{" "}
-                    {activeRuntimeProvider
-                      ? formatProviderStatusLabel(
-                          activeRuntimeProvider.status,
-                        ).toLowerCase()
-                      : "not configured"}
-                    . Configure this runtime provider to run live chat turns.
+                    is {disconnectedProviderStatusText}. Configure this runtime
+                    provider to run live chat turns.
                   </span>
                   {onNavigateProviders ? (
                     <button
@@ -2375,7 +2968,10 @@ export function AgentChatPanel({
               ) : null}
 
               {rollbackNotice ? (
-                <div className="success-banner agent-chat-inline-alert" role="status">
+                <div
+                  className="success-banner agent-chat-inline-alert"
+                  role="status"
+                >
                   <span>{rollbackNotice}</span>
                   <button
                     type="button"
@@ -2410,6 +3006,7 @@ export function AgentChatPanel({
                       : "Unable to load chat transcript."}
                   </div>
                 ) : messages.length === 0 &&
+                  reconciledTerminalBubbles.length === 0 &&
                   runtimeState.toolCalls.length === 0 &&
                   effectiveApprovals.length === 0 &&
                   !activeStreamingText ? (
@@ -2438,8 +3035,17 @@ export function AgentChatPanel({
                       if (linkedCheckpoint) {
                         renderedCheckpointTurnIds.add(linkedCheckpoint.turnId);
                       }
+                      const beforeAgentTurnIds =
+                        msg.role === "agent"
+                          ? turnCardAnchorByMsgId.beforeAgent.get(msg.id)
+                          : undefined;
+                      const afterOwnerTurnIds =
+                        msg.role === "owner"
+                          ? turnCardAnchorByMsgId.afterOwner.get(msg.id)
+                          : undefined;
                       return (
                         <div key={msg.id} className="agent-chat-turn-unit">
+                          {renderTurnActivityCards(beforeAgentTurnIds)}
                           <div
                             className={`agent-chat-bubble ${
                               isOwner
@@ -2475,6 +3081,7 @@ export function AgentChatPanel({
                               <SafeMarkdown content={msg.content} />
                             </div>
                           </div>
+                          {renderTurnActivityCards(afterOwnerTurnIds)}
 
                           {linkedCheckpoint && linkedTurn ? (
                             <div
@@ -2494,14 +3101,18 @@ export function AgentChatPanel({
                                   type="button"
                                   className="btn btn-sm btn-ghost"
                                   onClick={() =>
-                                    setDiffTurnId((curr) =>
-                                      curr === linkedTurn.id
+                                    setDiffTarget((curr) =>
+                                      curr?.sessionId === activeSession.id &&
+                                      curr.turnId === linkedTurn.id
                                         ? null
-                                        : linkedTurn.id,
+                                        : {
+                                            sessionId: activeSession.id,
+                                            turnId: linkedTurn.id,
+                                          },
                                     )
                                   }
                                 >
-                                  {diffTurnId === linkedTurn.id
+                                  {activeDiffTurnId === linkedTurn.id
                                     ? "Hide Diff"
                                     : "View Diff"}
                                 </button>
@@ -2512,10 +3123,13 @@ export function AgentChatPanel({
                                     isTurnBusy ||
                                     isScopeArchived ||
                                     isSessionArchived ||
-                                    rollbackMutation.isPending
+                                    isRollbackPendingForActive
                                   }
                                   onClick={() =>
-                                    setRollbackConfirmTurnId(linkedTurn.id)
+                                    setRollbackConfirmTarget({
+                                      sessionId: activeSession.id,
+                                      turnId: linkedTurn.id,
+                                    })
                                   }
                                 >
                                   Rollback
@@ -2527,34 +3141,41 @@ export function AgentChatPanel({
                       );
                     })}
 
-                    {/* Inline collapsible tool-call / tool-result cards */}
-                    {runtimeState.toolCalls.map((toolCard) => (
-                      <ToolCallCard key={toolCard.key} card={toolCard} />
-                    ))}
+                    {/* Unattached / in-flight tool-call & approval cards not anchored to a persisted message yet */}
+                    {runtimeState.toolCalls
+                      .filter((toolCard) => !renderedToolCardKeys.has(toolCard.key))
+                      .map((toolCard) => (
+                        <ToolCallCard key={toolCard.key} card={toolCard} />
+                      ))}
 
-                    {/* Inline live approval cards */}
-                    {effectiveApprovals.map((approvalCard) => (
-                      <InlineApprovalCard
-                        key={approvalCard.key}
-                        card={approvalCard}
-                        resolving={
-                          resolvingCardId === approvalCard.decisionCardId
-                        }
-                        error={
-                          approvalCard.decisionCardId
-                            ? approvalErrors[approvalCard.decisionCardId]
-                            : undefined
-                        }
-                        onApprove={(cardId) =>
-                          void handleResolveApproval(cardId, true)
-                        }
-                        onReject={(cardId, note) =>
-                          void handleResolveApproval(cardId, false, note)
-                        }
-                      />
-                    ))}
+                    {effectiveApprovals
+                      .filter(
+                        (approvalCard) =>
+                          !renderedApprovalCardKeys.has(approvalCard.key),
+                      )
+                      .map((approvalCard) => (
+                        <InlineApprovalCard
+                          key={approvalCard.key}
+                          card={approvalCard}
+                          resolving={
+                            approvalCard.decisionCardId !== undefined &&
+                            resolvingCardIds.has(approvalCard.decisionCardId)
+                          }
+                          error={
+                            approvalCard.decisionCardId
+                              ? approvalErrors[approvalCard.decisionCardId]
+                              : undefined
+                          }
+                          onApprove={(cardId) =>
+                            void handleResolveApproval(cardId, true)
+                          }
+                          onReject={(cardId, note) =>
+                            void handleResolveApproval(cardId, false, note)
+                          }
+                        />
+                      ))}
 
-                    {/* Standalone checkpoints (e.g., from turns without an agent_message_id yet) */}
+                    {/* Standalone checkpoints (from turns without a linked persisted agent_message_id yet) */}
                     {Array.from(runtimeState.checkpointsByTurn.values())
                       .filter((cp) => !renderedCheckpointTurnIds.has(cp.turnId))
                       .map((cp) => {
@@ -2579,12 +3200,18 @@ export function AgentChatPanel({
                                 type="button"
                                 className="btn btn-sm btn-ghost"
                                 onClick={() =>
-                                  setDiffTurnId((curr) =>
-                                    curr === cp.turnId ? null : cp.turnId,
+                                  setDiffTarget((curr) =>
+                                    curr?.sessionId === activeSession.id &&
+                                    curr.turnId === cp.turnId
+                                      ? null
+                                      : {
+                                          sessionId: activeSession.id,
+                                          turnId: cp.turnId,
+                                        },
                                   )
                                 }
                               >
-                                {diffTurnId === cp.turnId
+                                {activeDiffTurnId === cp.turnId
                                   ? "Hide Diff"
                                   : "View Diff"}
                               </button>
@@ -2595,10 +3222,13 @@ export function AgentChatPanel({
                                   isTurnBusy ||
                                   isScopeArchived ||
                                   isSessionArchived ||
-                                  rollbackMutation.isPending
+                                  isRollbackPendingForActive
                                 }
                                 onClick={() =>
-                                  setRollbackConfirmTurnId(cp.turnId)
+                                  setRollbackConfirmTarget({
+                                    sessionId: activeSession.id,
+                                    turnId: cp.turnId,
+                                  })
                                 }
                               >
                                 Rollback
@@ -2607,6 +3237,39 @@ export function AgentChatPanel({
                           </div>
                         );
                       })}
+
+                    {/* Reconciled fallback bubbles for terminal turns before DB message commits */}
+                    {reconciledTerminalBubbles.map((item) => (
+                      <div
+                        key={`reconciled-${item.turnId}`}
+                        className={`agent-chat-bubble is-agent${
+                          item.status === "failed"
+                            ? " is-error"
+                            : item.status === "unavailable"
+                              ? " is-unavailable"
+                              : ""
+                        }`}
+                      >
+                        <div className="agent-chat-bubble-head">
+                          <strong>{activeSession.agent_name}</strong>
+                          {item.status !== "completed" ? (
+                            <span className={turnStatusPillClass(item.status)}>
+                              {formatTurnStatusLabel(item.status)}
+                            </span>
+                          ) : null}
+                        </div>
+                        {item.text ? (
+                          <div className="agent-chat-bubble-body">
+                            <SafeMarkdown content={item.text} />
+                          </div>
+                        ) : null}
+                        {item.error ? (
+                          <div className="form-error" role="alert">
+                            {item.error}
+                          </div>
+                        ) : null}
+                      </div>
+                    ))}
 
                     {/* Live streaming assistant delta bubble */}
                     {activeTurn && activeStreamingText ? (
@@ -2642,7 +3305,7 @@ export function AgentChatPanel({
               </div>
 
               {/* Rollback Confirmation Bar */}
-              {rollbackConfirmTurnId ? (
+              {activeRollbackConfirmTurnId ? (
                 <div
                   className="chat-rollback-confirm"
                   role="alertdialog"
@@ -2660,24 +3323,24 @@ export function AgentChatPanel({
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"
-                      disabled={rollbackMutation.isPending}
-                      onClick={() => setRollbackConfirmTurnId(null)}
+                      disabled={isRollbackPendingForActive}
+                      onClick={() => setRollbackConfirmTarget(null)}
                     >
                       Cancel
                     </button>
                     <button
                       type="button"
                       className="inbox-btn inbox-btn-warning roster-btn-sm"
-                      disabled={rollbackMutation.isPending}
+                      disabled={isRollbackPendingForActive}
                       onClick={() =>
                         rollbackMutation.mutate({
                           requestOrgId: orgId ?? null,
                           sessionId: activeSession.id,
-                          turnId: rollbackConfirmTurnId,
+                          turnId: activeRollbackConfirmTurnId,
                         })
                       }
                     >
-                      {rollbackMutation.isPending
+                      {isRollbackPendingForActive
                         ? "Rolling back..."
                         : "Confirm Rollback"}
                     </button>
@@ -2686,7 +3349,7 @@ export function AgentChatPanel({
               ) : null}
 
               {/* Checkpoint Diff Drawer Panel */}
-              {diffTurnId ? (
+              {activeDiffTurnId ? (
                 <section
                   className="chat-diff-panel"
                   aria-label="Checkpoint diff viewer"
@@ -2716,7 +3379,7 @@ export function AgentChatPanel({
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"
-                      onClick={() => setDiffTurnId(null)}
+                      onClick={() => setDiffTarget(null)}
                     >
                       Close Diff
                     </button>
@@ -2762,7 +3425,7 @@ export function AgentChatPanel({
                     <button
                       type="button"
                       className="inbox-btn inbox-btn-warning roster-btn-sm"
-                      disabled={interruptTurnMutation.isPending}
+                      disabled={isInterruptPendingForActive}
                       onClick={() =>
                         interruptTurnMutation.mutate({
                           requestOrgId: orgId ?? null,
@@ -2771,9 +3434,7 @@ export function AgentChatPanel({
                         })
                       }
                     >
-                      {interruptTurnMutation.isPending
-                        ? "Stopping..."
-                        : "Stop"}
+                      {isInterruptPendingForActive ? "Stopping..." : "Stop"}
                     </button>
                   </div>
                 </div>
@@ -2833,11 +3494,11 @@ export function AgentChatPanel({
                         disabled={
                           composerDisabled ||
                           messageDraft.trim().length === 0 ||
-                          steerTurnMutation.isPending
+                          isSteerPendingForActive
                         }
                         onClick={handleSteerClick}
                       >
-                        {steerTurnMutation.isPending ? "Steering..." : "Steer"}
+                        {isSteerPendingForActive ? "Steering..." : "Steer"}
                       </button>
                     ) : null}
                     <button
@@ -2857,6 +3518,28 @@ export function AgentChatPanel({
                 </form>
               </div>
             </>
+          ) : activeSessionId && detailQuery.isLoading ? (
+            <div className="agent-chat-empty-state" role="status">
+              <p className="agent-chat-empty-sub">Loading chat session...</p>
+            </div>
+          ) : activeSessionId && detailQuery.isError ? (
+            <div className="agent-chat-empty-state">
+              <h3 className="agent-chat-empty-title">
+                Unable to load chat session
+              </h3>
+              <div className="form-error" role="alert">
+                {detailQuery.error instanceof ApiError
+                  ? detailQuery.error.message
+                  : "Failed to load selected chat thread."}
+              </div>
+              <button
+                type="button"
+                className="inbox-btn roster-btn-sm"
+                onClick={() => void detailQuery.refetch()}
+              >
+                Retry
+              </button>
+            </div>
           ) : (
             <div className="agent-chat-empty-state">
               <h3 className="agent-chat-empty-title">
@@ -2887,7 +3570,11 @@ export function AgentChatPanel({
 
   if (variant === "embedded") {
     return (
-      <section className="agent-chat-embedded" aria-labelledby={headingId}>
+      <section
+        className="agent-chat-embedded"
+        aria-labelledby={hideSessionRail ? undefined : headingId}
+        aria-label={hideSessionRail ? "Chat thread panel" : undefined}
+      >
         {panelBody}
       </section>
     );

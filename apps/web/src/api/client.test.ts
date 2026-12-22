@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { ApiError, CSRF_HEADER_NAME, createApiClient } from "./client";
+import {
+  ApiError,
+  CSRF_HEADER_NAME,
+  createApiClient,
+  createSseParser,
+} from "./client";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -789,17 +794,23 @@ describe("createApiClient", () => {
 
     expect(receivedSeqs).toEqual([1, 2]);
     expect(receivedDeltas.join("")).toBe("Hello world");
-    // Second connect included since_seq=1 and Last-Event-ID=1 and same-origin credentials.
+    // Second connect included since_seq=1, same-origin credentials, cache: "no-store",
+    // and strictly CORS-safe headers (no Cache-Control or Last-Event-ID).
     expect(String(fetchImpl.mock.calls[1]?.[0])).toBe(
       "https://dispatch.example.test/api/v1/chat/sessions/chat_sse_1/stream?org_id=org_1",
     );
     expect(fetchImpl.mock.calls[1]?.[1]?.credentials).toBe("same-origin");
+    expect(fetchImpl.mock.calls[1]?.[1]?.cache).toBe("no-store");
+    const firstHeaders = fetchImpl.mock.calls[1]?.[1]?.headers as Headers;
+    expect(firstHeaders.has("Cache-Control")).toBe(false);
+    expect(firstHeaders.has("Last-Event-ID")).toBe(false);
+
     expect(String(fetchImpl.mock.calls[2]?.[0])).toBe(
       "https://dispatch.example.test/api/v1/chat/sessions/chat_sse_1/stream?org_id=org_1&since_seq=1",
     );
-    expect(
-      (fetchImpl.mock.calls[2]?.[1]?.headers as Headers).get("Last-Event-ID"),
-    ).toBe("1");
+    const secondHeaders = fetchImpl.mock.calls[2]?.[1]?.headers as Headers;
+    expect(secondHeaders.has("Cache-Control")).toBe(false);
+    expect(secondHeaders.has("Last-Event-ID")).toBe(false);
     expect(states).toContain("reconnecting");
     expect(states[states.length - 1]).toBe("closed");
 
@@ -816,5 +827,135 @@ describe("createApiClient", () => {
       });
     });
     expect(orgEvents).toEqual([2]);
+  });
+
+  it("handles SSE parser edge cases, 4xx stop-retry, 5xx retry, non-SSE 200 rejection, null JSON ignoring, bearer auth, and AbortSignal", async () => {
+    // 1. Parser: standalone \r, split \r\n across chunks, multiline data, discard unterminated trailing frame on EOF.
+    const frames: { event?: string; id?: string; data: string }[] = [];
+    const parser = createSseParser((f) => frames.push(f));
+    parser.push("event: alpha\rid: 1\rdata: line1\rdata: line2\r\r");
+    parser.push("event: split\r");
+    parser.push("\ndata: ok\r\n\r");
+    parser.push("\ndata: unterminated_at_eof");
+    parser.flush();
+    expect(frames).toEqual([
+      { event: "alpha", id: "1", data: "line1\nline2" },
+      { event: "split", id: undefined, data: "ok" },
+    ]);
+
+    // 2. Deterministic 401 stops retrying immediately without looping.
+    const fetch401 = vi.fn<typeof fetch>(async () =>
+      jsonResponse({ error: "unauthorized", message: "sign in required" }, 401),
+    );
+    const client401 = createApiClient({
+      baseUrl: "https://dispatch.example.test",
+      fetchImpl: fetch401,
+    });
+    const states401: string[] = [];
+    const errors401: unknown[] = [];
+    await new Promise<void>((resolve) => {
+      client401.openChatSessionStream("chat_401", {
+        initialRetryMs: 50,
+        maxRetries: 3,
+        onError: (e) => errors401.push(e),
+        onStateChange: (s) => {
+          states401.push(s);
+          if (s === "error") resolve();
+        },
+        onEvent: () => {},
+      });
+    });
+    expect(fetch401).toHaveBeenCalledTimes(1);
+    expect(errors401[0]).toBeInstanceOf(ApiError);
+    expect(states401[states401.length - 1]).toBe("error");
+
+    // 3. 200 text/html (non-SSE) does NOT reset retryCount and stops cleanly after maxRetries.
+    const fetchHtml = vi.fn<typeof fetch>(
+      async () =>
+        new Response("<html>login</html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html" },
+        }),
+    );
+    const clientHtml = createApiClient({
+      baseUrl: "https://dispatch.example.test",
+      fetchImpl: fetchHtml,
+    });
+    await new Promise<void>((resolve) => {
+      clientHtml.openGlobalChatStream({
+        initialRetryMs: 50,
+        maxRetryMs: 60,
+        maxRetries: 1,
+        onStateChange: (s) => {
+          if (s === "error") resolve();
+        },
+        onEvent: () => {},
+      });
+    });
+    expect(fetchHtml).toHaveBeenCalledTimes(2);
+
+    // 4. 503 retries and succeeds with Bearer token (credentials: "omit"), ignores JSON null/array frames, and honors NaN sinceSeq.
+    const encoder = new TextEncoder();
+    let attempt = 0;
+    const fetch503 = vi.fn<typeof fetch>(async (_input, init) => {
+      attempt += 1;
+      if (attempt === 1) {
+        return jsonResponse({ error: "unavailable", message: "retry" }, 503);
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode("data: null\n\n"));
+          controller.enqueue(encoder.encode("data: [1,2,3]\n\n"));
+          controller.enqueue(
+            encoder.encode(
+              'data: {"org_id":"org_1","session_id":"chat_bearer","seq":5,"event_type":"turn_started","payload":{},"created_at":"2026-12-13T18:00:00Z"}\n\n',
+            ),
+          );
+          init?.signal?.addEventListener("abort", () => {
+            try {
+              controller.close();
+            } catch {
+              // already closed
+            }
+          });
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+      });
+    });
+
+    const clientBearer = createApiClient({
+      baseUrl: "https://dispatch.example.test",
+      fetchImpl: fetch503,
+      credentials: "include",
+      getBearerToken: async () => "dsp_own_stream_token",
+    });
+
+    const received: number[] = [];
+    const ac = new AbortController();
+    await new Promise<void>((resolve) => {
+      clientBearer.openChatSessionStream("chat_bearer", {
+        sinceSeq: Number.NaN,
+        signal: ac.signal,
+        initialRetryMs: 50,
+        maxRetryMs: 60,
+        onEvent: (ev) => {
+          received.push(ev.seq);
+          ac.abort();
+          resolve();
+        },
+      });
+    });
+    expect(received).toEqual([5]);
+    expect(fetch503).toHaveBeenCalledTimes(2);
+    expect(String(fetch503.mock.calls[0]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/sessions/chat_bearer/stream",
+    );
+    expect(fetch503.mock.calls[1]?.[1]?.credentials).toBe("omit");
+    expect(
+      (fetch503.mock.calls[1]?.[1]?.headers as Headers).get("Authorization"),
+    ).toBe("Bearer dsp_own_stream_token");
   });
 });

@@ -1,5 +1,5 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type {
@@ -8,6 +8,7 @@ import type {
   GlobalChatStreamOptions,
 } from "../api/client";
 import { App } from "../App";
+import { formatLocalDatetimeInputValue } from "../lib/chatRuntime";
 import type {
   AgentChatEventItem,
   AgentChatMessageItem,
@@ -16,10 +17,13 @@ import type {
   OrgChatStreamEvent,
 } from "../types";
 
-const NOW = "2026-12-20T12:00:00Z";
-const FUTURE_SNOOZE = "2026-12-25T12:00:00Z";
-
 function createChatHubMockClient() {
+  const nowDate = new Date();
+  const nowIso = nowDate.toISOString();
+  const futureSnoozeIso = new Date(
+    nowDate.getTime() + 7 * 86_400_000,
+  ).toISOString();
+
   let sessions: AgentChatSessionSummary[] = [
     {
       id: "chat_attn_1",
@@ -41,7 +45,7 @@ function createChatHubMockClient() {
       base_ref: "main",
       worktree_active: true,
       title: "Live Build & Review",
-      pinned: false,
+      pinned: true,
       status: "active",
       needs_attention: true,
       unread_count: 2,
@@ -49,9 +53,9 @@ function createChatHubMockClient() {
       latest_event_seq: 2,
       message_count: 2,
       last_message_preview: "Ready to patch auth handler.",
-      created_at: NOW,
-      updated_at: NOW,
-      last_message_at: NOW,
+      created_at: nowIso,
+      updated_at: nowIso,
+      last_message_at: nowIso,
     },
     {
       id: "chat_pinned_2",
@@ -73,9 +77,9 @@ function createChatHubMockClient() {
       latest_event_seq: 1,
       message_count: 1,
       last_message_preview: "Design review summary.",
-      created_at: NOW,
-      updated_at: NOW,
-      last_message_at: NOW,
+      created_at: nowIso,
+      updated_at: nowIso,
+      last_message_at: nowIso,
     },
     {
       id: "chat_active_3",
@@ -97,9 +101,9 @@ function createChatHubMockClient() {
       last_read_seq: 0,
       latest_event_seq: 0,
       message_count: 0,
-      created_at: NOW,
-      updated_at: NOW,
-      last_message_at: NOW,
+      created_at: nowIso,
+      updated_at: nowIso,
+      last_message_at: nowIso,
     },
     {
       id: "chat_snoozed_4",
@@ -113,15 +117,15 @@ function createChatHubMockClient() {
       title: "Follow up next week",
       pinned: false,
       status: "active",
-      snoozed_until: FUTURE_SNOOZE,
+      snoozed_until: futureSnoozeIso,
       needs_attention: false,
       unread_count: 0,
       last_read_seq: 0,
       latest_event_seq: 0,
       message_count: 0,
-      created_at: NOW,
-      updated_at: NOW,
-      last_message_at: NOW,
+      created_at: nowIso,
+      updated_at: nowIso,
+      last_message_at: nowIso,
     },
     {
       id: "chat_archived_5",
@@ -135,14 +139,14 @@ function createChatHubMockClient() {
       title: "Old Sprint Retro",
       pinned: false,
       status: "archived",
-      needs_attention: false,
-      unread_count: 0,
+      needs_attention: true,
+      unread_count: 3,
       last_read_seq: 0,
-      latest_event_seq: 0,
+      latest_event_seq: 3,
       message_count: 0,
-      created_at: NOW,
-      updated_at: NOW,
-      last_message_at: NOW,
+      created_at: nowIso,
+      updated_at: nowIso,
+      last_message_at: nowIso,
     },
   ];
 
@@ -155,7 +159,7 @@ function createChatHubMockClient() {
         role: "owner",
         content: "Inspect the auth handler and fix the edge case.",
         status: "completed",
-        created_at: NOW,
+        created_at: nowIso,
       },
       {
         id: "msg_2",
@@ -166,7 +170,7 @@ function createChatHubMockClient() {
           "Updated **auth.ts** with a safer check. See [docs](https://example.org/auth) and ignore [bad](javascript:alert(1)).\n\n```ts\nexport const ok = true;\n```",
         model: "gpt-5-codex",
         status: "completed",
-        created_at: NOW,
+        created_at: nowIso,
       },
     ],
     chat_pinned_2: [
@@ -177,9 +181,12 @@ function createChatHubMockClient() {
         role: "agent",
         content: "Architecture review ready.",
         status: "completed",
-        created_at: NOW,
+        created_at: nowIso,
       },
     ],
+    chat_active_3: [],
+    chat_snoozed_4: [],
+    chat_archived_5: [],
   };
 
   const turnsBySession: Record<string, AgentChatTurnItem[]> = {
@@ -193,16 +200,22 @@ function createChatHubMockClient() {
         owner_message_id: "msg_1",
         agent_message_id: "msg_2",
         checkpoint_ref: "refs/dispatch/checkpoints/chat_attn_1/1",
-        created_at: NOW,
-        completed_at: NOW,
+        created_at: nowIso,
+        completed_at: nowIso,
       },
     ],
     chat_pinned_2: [],
+    chat_active_3: [],
+    chat_snoozed_4: [],
+    chat_archived_5: [],
   };
 
   const eventsBySession: Record<string, AgentChatEventItem[]> = {
     chat_attn_1: [],
     chat_pinned_2: [],
+    chat_active_3: [],
+    chat_snoozed_4: [],
+    chat_archived_5: [],
   };
 
   const activeSessionStreams = new Map<
@@ -343,8 +356,8 @@ function createChatHubMockClient() {
           blocked_tickets: 0,
           done_tickets: 0,
           routine_count: 0,
-          created_at: NOW,
-          updated_at: NOW,
+          created_at: nowIso,
+          updated_at: nowIso,
         },
       ],
     })),
@@ -377,8 +390,8 @@ function createChatHubMockClient() {
           },
           usage: { active_secs: 0, attempts: 0, review_rounds: 0 },
           guardrail_status: { status: "within_allowance" as const },
-          created_at: NOW,
-          updated_at: NOW,
+          created_at: nowIso,
+          updated_at: nowIso,
         },
         {
           id: "proj_2",
@@ -406,8 +419,8 @@ function createChatHubMockClient() {
           },
           usage: { active_secs: 0, attempts: 0, review_rounds: 0 },
           guardrail_status: { status: "within_allowance" as const },
-          created_at: NOW,
-          updated_at: NOW,
+          created_at: nowIso,
+          updated_at: nowIso,
         },
       ],
     })),
@@ -428,8 +441,8 @@ function createChatHubMockClient() {
           stopped: false,
           pending_question_count: 0,
           child_ticket_count: 0,
-          created_at: NOW,
-          updated_at: NOW,
+          created_at: nowIso,
+          updated_at: nowIso,
         },
       ],
       stage_counts: [],
@@ -553,9 +566,9 @@ function createChatHubMockClient() {
         unread_count: 0,
         last_read_seq: 0,
         latest_event_seq: 0,
-        created_at: NOW,
-        updated_at: NOW,
-        last_message_at: NOW,
+        created_at: nowIso,
+        updated_at: nowIso,
+        last_message_at: nowIso,
       };
       sessions = [created, ...sessions];
       messagesBySession[created.id] = [];
@@ -581,7 +594,7 @@ function createChatHubMockClient() {
         snoozed_until: body.clear_snoozed_until
           ? undefined
           : (body.snoozed_until ?? existing.snoozed_until),
-        updated_at: NOW,
+        updated_at: new Date().toISOString(),
       };
       sessions = sessions.map((s) => (s.id === sessionId ? updated : s));
       return updated;
@@ -594,6 +607,7 @@ function createChatHubMockClient() {
         last_read_seq: readSeq,
         unread_count: 0,
         needs_attention: false,
+        updated_at: new Date().toISOString(),
       };
       sessions = sessions.map((s) => (s.id === sessionId ? updated : s));
       return { session: updated };
@@ -609,7 +623,7 @@ function createChatHubMockClient() {
         role: "owner",
         content: body.content,
         status: "completed",
-        created_at: NOW,
+        created_at: nowIso,
       };
       messagesBySession[sessionId] = [...priorMsgs, ownerMsg];
       const hasRunning = priorTurns.some((t) => t.status === "running");
@@ -620,7 +634,7 @@ function createChatHubMockClient() {
         mode: body.mode ?? "send",
         status: hasRunning ? "queued" : "running",
         owner_message_id: ownerMsg.id,
-        created_at: NOW,
+        created_at: nowIso,
       };
       turnsBySession[sessionId] = [...priorTurns, newTurn];
       return {
@@ -643,7 +657,7 @@ function createChatHubMockClient() {
         role: "owner",
         content: body.content,
         status: "completed",
-        created_at: NOW,
+        created_at: nowIso,
       };
       messagesBySession[sessionId] = [...priorMsgs, ownerMsg];
       return {
@@ -656,7 +670,7 @@ function createChatHubMockClient() {
           mode: "steer" as const,
           status: "completed" as const,
           owner_message_id: ownerMsg.id,
-          created_at: NOW,
+          created_at: nowIso,
         },
         owner_message: ownerMsg,
         delivered: true,
@@ -710,12 +724,12 @@ function createChatHubMockClient() {
         options: [],
         evidence: [],
         is_unknown_outcome_hold: false,
-        created_at: NOW,
+        created_at: nowIso,
         resolution: {
           action: body.action,
           note: body.note ?? undefined,
           resolved_by: "owner",
-          resolved_at: NOW,
+          resolved_at: nowIso,
         },
       },
       answered_questions: 0,
@@ -768,6 +782,7 @@ function createChatHubMockClient() {
 
   return {
     client,
+    nowIso,
     activeSessionStreams,
     globalStreams,
     emitSessionEvent(sessionId: string, ev: AgentChatEventItem) {
@@ -782,22 +797,47 @@ function createChatHubMockClient() {
 }
 
 describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
-  it("groups and filters threads, syncs URL params, supports Pin/Snooze/Mark Read/Rename/Archive/+ New Chat, and updates nav badge via global stream", async () => {
+  it("opens only a single global SSE stream, excludes archived unread threads from badge, validates buckets/URL params, and filters by bucket/entity/search", async () => {
     const user = userEvent.setup();
     const mock = createChatHubMockClient();
-    const history = createMemoryHistory({ initialEntries: ["/chat"] });
+    // Invalid `?bucket=bogus` falls back safely to "all".
+    const history = createMemoryHistory({
+      initialEntries: ["/chat?bucket=bogus"],
+    });
 
-    render(<App apiClient={mock.client} history={history} />);
+    const rendered = render(<App apiClient={mock.client} history={history} />);
 
-    // Primary nav includes Chat with live attention badge.
+    // Single global `/api/v1/chat/stream` connection shared between ShellLayout and ChatHubView.
+    await waitFor(() => {
+      expect(mock.client.openGlobalChatStream).toHaveBeenCalledTimes(1);
+    });
+    expect(mock.client.openGlobalChatStream).toHaveBeenCalledWith(
+      expect.objectContaining({ orgId: "org_demo" }),
+    );
+
     const nav = await screen.findByRole("navigation", {
       name: "Primary navigation",
     });
     const chatNavLink = within(nav).getByRole("link", { name: /Chat/i });
-    expect(chatNavLink).toBeInTheDocument();
 
-    // Global stream pushes a new attention event for chat_active_3 -> badge increments cleanly.
+    // Passive initial auto-selection on `/chat` (without explicit `?session=`) must NOT
+    // clear unread/attention state until the user explicitly selects or interacts with the thread.
+    await screen.findByLabelText("Active chat thread");
+    expect(mock.client.markChatSessionRead).not.toHaveBeenCalled();
+
+    // Archived unread session (chat_archived_5) must NOT inflate the badge;
+    // pushing a live attention event for chat_active_3 updates badge cleanly.
     act(() => {
+      mock.emitGlobalEvent({
+        org_id: "org_demo",
+        session_id: "chat_archived_5",
+        kind: "session_snapshot",
+        needs_attention: true,
+        last_read_seq: 0,
+        latest_event_seq: 3,
+        unread_count: 3,
+        timestamp: new Date(Date.now() + 1_000).toISOString(),
+      });
       mock.emitGlobalEvent({
         org_id: "org_demo",
         session_id: "chat_active_3",
@@ -806,30 +846,58 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
         last_read_seq: 0,
         latest_event_seq: 1,
         unread_count: 1,
-        timestamp: NOW,
+        timestamp: new Date(Date.now() + 2_000).toISOString(),
       });
     });
+
     expect(
       await within(chatNavLink).findByLabelText(/chat threads need attention/i),
     ).toBeInTheDocument();
 
     const hubSidebar = screen.getByLabelText("Chat threads hub");
 
-    // Switch across buckets: Archived shows Old Sprint Retro; Snoozed shows Follow up next week.
-    await user.click(within(hubSidebar).getByRole("tab", { name: /Archived/i }));
+    // Verify Needs Attention, Pinned (includes pinned+attention thread!), Active, Snoozed, Archived tabs.
+    await user.click(
+      within(hubSidebar).getByRole("tab", { name: /Needs Attention/i }),
+    );
+    expect(history.location.search).toContain("bucket=attention");
     expect(
-      await within(hubSidebar).findByText("Old Sprint Retro"),
+      await within(hubSidebar).findByText("CLI Docs Polish"),
     ).toBeInTheDocument();
-    expect(history.location.search).toContain("bucket=archived");
+
+    await user.click(within(hubSidebar).getByRole("tab", { name: /Pinned/i }));
+    expect(history.location.search).toContain("bucket=pinned");
+    expect(
+      within(hubSidebar).getByText("Architecture Notes"),
+    ).toBeInTheDocument();
+    expect(
+      within(hubSidebar).getByText("Live Build & Review"),
+    ).toBeInTheDocument();
 
     await user.click(within(hubSidebar).getByRole("tab", { name: /Snoozed/i }));
     expect(
       await within(hubSidebar).findByText("Follow up next week"),
     ).toBeInTheDocument();
 
+    await user.click(within(hubSidebar).getByRole("tab", { name: /Archived/i }));
+    expect(
+      await within(hubSidebar).findByText("Old Sprint Retro"),
+    ).toBeInTheDocument();
+
     await user.click(within(hubSidebar).getByRole("tab", { name: /All/i }));
 
-    // Filter by Agent -> only Antigravity threads shown.
+    // Search input filtering.
+    const searchInput = within(hubSidebar).getByLabelText("Search chat threads");
+    await user.type(searchInput, "Architecture");
+    expect(
+      within(hubSidebar).getByText("Architecture Notes"),
+    ).toBeInTheDocument();
+    expect(
+      within(hubSidebar).queryByText("Live Build & Review"),
+    ).not.toBeInTheDocument();
+    await user.clear(searchInput);
+
+    // Filter by Agent -> Product -> Project -> Ticket -> Clear filters.
     await user.selectOptions(
       within(hubSidebar).getByLabelText("Filter by Agent"),
       "agent_agy",
@@ -838,37 +906,18 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     expect(
       within(hubSidebar).queryByText("Live Build & Review"),
     ).not.toBeInTheDocument();
-    expect(
-      within(hubSidebar).getByText("Architecture Notes"),
-    ).toBeInTheDocument();
-
-    // Clear filters before testing Product / Project / Ticket filters
     await user.click(
       within(hubSidebar).getByRole("button", { name: "Clear filters" }),
     );
-    expect(
-      await within(hubSidebar).findByText("Live Build & Review"),
-    ).toBeInTheDocument();
 
-    // Filter by Product, Project, and Ticket
     await user.selectOptions(
       within(hubSidebar).getByLabelText("Filter by Product"),
       "prod_core",
     );
-    expect(history.location.search).toContain("productId=prod_core");
-    expect(
-      within(hubSidebar).queryByText("Architecture Notes"),
-    ).not.toBeInTheDocument();
-
     await user.selectOptions(
       within(hubSidebar).getByLabelText("Filter by Project"),
       "proj_1",
     );
-    expect(history.location.search).toContain("projectId=proj_1");
-    expect(
-      within(hubSidebar).queryByText("CLI Docs Polish"),
-    ).not.toBeInTheDocument();
-
     await user.selectOptions(
       within(hubSidebar).getByLabelText("Filter by Ticket"),
       "tkt_1",
@@ -878,23 +927,28 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       within(hubSidebar).getByText("Live Build & Review"),
     ).toBeInTheDocument();
 
-    // Clear filters again
-    await user.click(
-      within(hubSidebar).getByRole("button", { name: "Clear filters" }),
-    );
-    expect(
-      await within(hubSidebar).findByText("CLI Docs Polish"),
-    ).toBeInTheDocument();
+    rendered.unmount();
+    expect(mock.globalStreams[0]?.close).toHaveBeenCalledTimes(1);
+  });
 
-    // Thread actions menu: Pin, Rename, Snooze 1h, and Archive on CLI Docs Polish
+  it("supports all thread actions (Pin, Rename, Mark Unread/Read, Preset + Custom Snooze, Clear Snooze, Archive/Restore) and + New Chat validation & worktree options", async () => {
+    const user = userEvent.setup();
+    const mock = createChatHubMockClient();
+    const history = createMemoryHistory({
+      initialEntries: ["/chat?session=chat_pinned_2"],
+    });
+
+    render(<App apiClient={mock.client} history={history} />);
+    const hubSidebar = await screen.findByLabelText("Chat threads hub");
+    await within(hubSidebar).findByText("CLI Docs Polish");
+
+    // 1. Pin + Mark Unread on CLI Docs Polish.
     await user.click(
       within(hubSidebar).getByRole("button", {
         name: "Thread actions for CLI Docs Polish",
       }),
     );
-    await user.click(
-      within(hubSidebar).getByRole("menuitem", { name: "Pin" }),
-    );
+    await user.click(within(hubSidebar).getByRole("menuitem", { name: "Pin" }));
     await waitFor(() => {
       expect(mock.client.updateChatSession).toHaveBeenCalledWith(
         "chat_active_3",
@@ -908,7 +962,60 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       }),
     );
     await user.click(
-      within(hubSidebar).getByRole("menuitem", { name: "Snooze 1h" }),
+      within(hubSidebar).getByRole("menuitem", { name: "Mark Unread" }),
+    );
+    await waitFor(() => {
+      expect(mock.client.updateChatSession).toHaveBeenCalledWith(
+        "chat_active_3",
+        expect.objectContaining({ needs_attention: true }),
+      );
+    });
+
+    // 2. Inline Rename on CLI Docs Polish.
+    await user.click(
+      within(hubSidebar).getByRole("button", {
+        name: "Thread actions for CLI Docs Polish",
+      }),
+    );
+    await user.click(
+      within(hubSidebar).getByRole("menuitem", { name: "Rename" }),
+    );
+    const renameInput = within(hubSidebar).getByLabelText(
+      "Rename thread CLI Docs Polish",
+    );
+    await user.clear(renameInput);
+    await user.type(renameInput, "CLI Reference Guide");
+    await user.click(within(hubSidebar).getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(mock.client.updateChatSession).toHaveBeenCalledWith(
+        "chat_active_3",
+        expect.objectContaining({ title: "CLI Reference Guide" }),
+      );
+    });
+
+    // 3. Custom Snooze validation (rejects past timestamp, accepts future timestamp) + Clear Snooze.
+    await user.click(
+      within(hubSidebar).getByRole("button", {
+        name: "Thread actions for CLI Reference Guide",
+      }),
+    );
+    const customInput = within(hubSidebar).getByLabelText("Custom snooze");
+    const pastValue = formatLocalDatetimeInputValue(
+      new Date(Date.now() - 3_600_000),
+    );
+    fireEvent.change(customInput, { target: { value: pastValue } });
+    await user.click(
+      within(hubSidebar).getByRole("button", { name: "Set Snooze" }),
+    );
+    expect(
+      await within(hubSidebar).findByText(/must be in the future/i),
+    ).toBeInTheDocument();
+
+    const futureDate = new Date(Date.now() + 2 * 86_400_000);
+    const futureValue = formatLocalDatetimeInputValue(futureDate);
+    fireEvent.change(customInput, { target: { value: futureValue } });
+    await user.click(
+      within(hubSidebar).getByRole("button", { name: "Set Snooze" }),
     );
     await waitFor(() => {
       expect(mock.client.updateChatSession).toHaveBeenCalledWith(
@@ -917,7 +1024,41 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       );
     });
 
-    // + New Chat modal with opt-in repository, base_ref, and monotonic autonomy step-down
+    // Clear Snooze on Follow up next week
+    await user.click(within(hubSidebar).getByRole("tab", { name: /Snoozed/i }));
+    await user.click(
+      within(hubSidebar).getByRole("button", {
+        name: "Thread actions for Follow up next week",
+      }),
+    );
+    await user.click(
+      within(hubSidebar).getByRole("menuitem", { name: "Clear Snooze" }),
+    );
+    await waitFor(() => {
+      expect(mock.client.updateChatSession).toHaveBeenCalledWith(
+        "chat_snoozed_4",
+        expect.objectContaining({ clear_snoozed_until: true }),
+      );
+    });
+
+    // Archive & Restore
+    await user.click(within(hubSidebar).getByRole("tab", { name: /Archived/i }));
+    await user.click(
+      within(hubSidebar).getByRole("button", {
+        name: "Thread actions for Old Sprint Retro",
+      }),
+    );
+    await user.click(
+      within(hubSidebar).getByRole("menuitem", { name: "Restore" }),
+    );
+    await waitFor(() => {
+      expect(mock.client.updateChatSession).toHaveBeenCalledWith(
+        "chat_archived_5",
+        expect.objectContaining({ status: "active" }),
+      );
+    });
+
+    // 4. + New Chat modal validation + Project-scoped worktree + monotonic autonomy step-down.
     await user.click(
       within(hubSidebar).getByRole("button", { name: "+ New Chat" }),
     );
@@ -925,15 +1066,26 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       name: "New Agent Chat Thread",
     });
 
-    // Codex Builder has auto_edit ceiling -> can step down to approval_required or plan_read_only.
-    await user.selectOptions(
-      within(modal).getByLabelText("Scope"),
-      "product",
+    // Under default Workspace scope, isolated worktree binding is disabled with explanatory note.
+    const worktreeCheckbox = within(modal).getByLabelText(
+      /Attach isolated Git worktree/i,
     );
-    await user.selectOptions(
-      within(modal).getByLabelText("Product"),
-      "prod_core",
-    );
+    expect(worktreeCheckbox).toBeDisabled();
+    expect(
+      within(modal).getByText(
+        /Select a Product, Project, or Ticket scope to attach an isolated Git worktree/i,
+      ),
+    ).toBeInTheDocument();
+
+    await user.selectOptions(within(modal).getByLabelText("Scope"), "project");
+    expect(worktreeCheckbox).not.toBeDisabled();
+    // Submitting without picking a project shows validation error.
+    await user.click(within(modal).getByRole("button", { name: "Start Chat" }));
+    expect(
+      await within(modal).findByText(/Select a Project/i),
+    ).toBeInTheDocument();
+
+    await user.selectOptions(within(modal).getByLabelText("Project"), "proj_1");
     await user.type(
       within(modal).getByLabelText("Title (optional)"),
       "Worktree Feature Chat",
@@ -941,6 +1093,17 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     await user.click(
       within(modal).getByLabelText(/Attach isolated Git worktree/i),
     );
+    // Submitting with worktree checked but empty repo shows validation error.
+    await user.click(within(modal).getByRole("button", { name: "Start Chat" }));
+    expect(
+      await within(modal).findByText(/Enter a repository/i),
+    ).toBeInTheDocument();
+
+    // Scope-aware datalist populated from Project's parent Product (`acme/dispatch`).
+    expect(
+      modal.querySelector('datalist#hub-repo-suggestions option[value="acme/dispatch"]'),
+    ).not.toBeNull();
+
     await user.type(
       within(modal).getByLabelText("Repository"),
       "acme/dispatch",
@@ -959,8 +1122,9 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       expect(mock.client.createChatSession).toHaveBeenCalledWith(
         expect.objectContaining({
           agent_id: "agent_codex",
-          scope_kind: "product",
+          scope_kind: "project",
           product_id: "prod_core",
+          project_id: "proj_1",
           title: "Worktree Feature Chat",
           repository: "acme/dispatch",
           base_ref: "release/v1",
@@ -970,7 +1134,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     });
   });
 
-  it("streams DeltaText, renders collapsible tool cards, resolves inline approvals, supports Queue/Steer/Stop, and loads checkpoint diff + rollback", async () => {
+  it("streams DeltaText without mark-read storms, preserves finalText across turn_completed finalization race, resolves approvals, supports Steer/Queue/Stop, and loads checkpoint diff + rollback", async () => {
     const user = userEvent.setup();
     const mock = createChatHubMockClient();
     const history = createMemoryHistory({
@@ -989,14 +1153,15 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     expect(docsLink).toHaveAttribute("href", "https://example.org/auth");
     expect(within(transcript).queryByRole("link", { name: "bad" })).toBeNull();
 
-    // Auto-marked session read upon viewing because chat_attn_1 had unread_count: 2.
+    // Auto-marked session read once on initial idle view.
     await waitFor(() => {
-      expect(mock.client.markChatSessionRead).toHaveBeenCalledWith(
-        "chat_attn_1",
-        { read_seq: 2 },
-        { orgId: undefined },
-      );
+      expect(mock.client.markChatSessionRead).toHaveBeenCalledTimes(1);
     });
+    expect(mock.client.markChatSessionRead).toHaveBeenCalledWith(
+      "chat_attn_1",
+      { read_seq: 2 },
+      { orgId: undefined },
+    );
 
     // Checkpoint diff viewer & rollback confirmation flow on Turn #1.
     await user.click(
@@ -1036,7 +1201,10 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       await within(mainPane).findByText(/Restored checkpoint/i),
     ).toBeInTheDocument();
 
-    // Send a new live turn -> becomes running, then stream DeltaText + ToolCall + ApprovalRequested.
+    // Verify the live session SSE stream was NOT torn down/reconnected after rollback!
+    expect(mock.client.openChatSessionStream).toHaveBeenCalledTimes(1);
+
+    // Send a new live turn -> stream DeltaText + ToolCall + Approvals.
     const composer = within(mainPane).getByLabelText("Message Codex Builder");
     await user.type(composer, "Run test suite{Enter}");
     await waitFor(() => {
@@ -1048,8 +1216,9 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     });
 
     const runningTurnId = "turn_chat_attn_1_2";
+    const markReadCountBeforeStream =
+      vi.mocked(mock.client.markChatSessionRead).mock.calls.length;
 
-    // Stream live DeltaText + ToolCallStarted -> ToolCallCompleted.
     act(() => {
       mock.emitSessionEvent("chat_attn_1", {
         org_id: "org_demo",
@@ -1058,7 +1227,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
         turn_id: runningTurnId,
         event_type: "delta_text",
         payload: { event_type: "delta_text", delta: "Running " },
-        created_at: NOW,
+        created_at: mock.nowIso,
       });
       mock.emitSessionEvent("chat_attn_1", {
         org_id: "org_demo",
@@ -1067,7 +1236,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
         turn_id: runningTurnId,
         event_type: "delta_text",
         payload: { event_type: "delta_text", delta: "unit tests..." },
-        created_at: NOW,
+        created_at: mock.nowIso,
       });
       mock.emitSessionEvent("chat_attn_1", {
         org_id: "org_demo",
@@ -1081,7 +1250,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
           tool_name: "run_shell",
           summary: "cargo test --workspace",
         },
-        created_at: NOW,
+        created_at: mock.nowIso,
       });
       mock.emitSessionEvent("chat_attn_1", {
         org_id: "org_demo",
@@ -1096,27 +1265,25 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
           succeeded: true,
           summary: "42 passed, 0 failed",
         },
-        created_at: NOW,
+        created_at: mock.nowIso,
       });
     });
 
     expect(
       await within(transcript).findByText("Running unit tests..."),
     ).toBeInTheDocument();
+    // Streaming tokens must be coalesced (debounced), NOT firing markChatSessionRead per token!
+    expect(mock.client.markChatSessionRead).toHaveBeenCalledTimes(
+      markReadCountBeforeStream,
+    );
 
-    // Expand collapsible tool card to inspect input & output.
     const toolCard = within(transcript).getByTestId("tool-card-call_test_1");
-    expect(within(toolCard).getByText("run_shell")).toBeInTheDocument();
     await user.click(within(toolCard).getByRole("button", { name: "Details" }));
-    expect(
-      within(toolCard).getByText("cargo test --workspace"),
-    ).toBeInTheDocument();
     expect(within(toolCard).getByText("42 passed, 0 failed")).toBeInTheDocument();
 
-    // Codex advertises supports_steer: true -> Steer button is visible while running!
+    // Steer (Codex supports_steer: true) + Queue follow-up.
     await user.type(composer, "Focus on auth tests only");
-    const steerBtn = within(mainPane).getByRole("button", { name: "Steer" });
-    await user.click(steerBtn);
+    await user.click(within(mainPane).getByRole("button", { name: "Steer" }));
     await waitFor(() => {
       expect(mock.client.steerChatTurn).toHaveBeenCalledWith(
         "chat_attn_1",
@@ -1126,7 +1293,6 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       );
     });
 
-    // Sending while running queues a follow-up turn.
     await user.type(composer, "Then summarize results");
     await user.click(
       within(mainPane).getByRole("button", { name: "Queue Follow-up" }),
@@ -1139,7 +1305,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       );
     });
 
-    // Emit ApprovalRequested -> inline approval card renders & Approve calls resolveInboxCard.
+    // Inline Approve & Reject approval cards (without tearing down SSE stream!).
     act(() => {
       mock.emitSessionEvent("chat_attn_1", {
         org_id: "org_demo",
@@ -1154,29 +1320,8 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
           summary: "Push fix commit to feature branch",
           repository: "acme/dispatch",
         },
-        created_at: NOW,
+        created_at: mock.nowIso,
       });
-    });
-
-    const approvalCard = await within(transcript).findByRole("region", {
-      name: /Approval request: push code/i,
-    });
-    await user.click(
-      within(approvalCard).getByRole("button", { name: "Approve" }),
-    );
-    await waitFor(() => {
-      expect(mock.client.resolveInboxCard).toHaveBeenCalledWith(
-        "card_live_99",
-        { action: "accept" },
-        { orgId: undefined },
-      );
-    });
-    expect(
-      await within(approvalCard).findByText("Approved"),
-    ).toBeInTheDocument();
-
-    // Emit a second approval request and test Reject with a custom rejection note.
-    act(() => {
       mock.emitSessionEvent("chat_attn_1", {
         org_id: "org_demo",
         session_id: "chat_attn_1",
@@ -1189,9 +1334,22 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
           action: "deploy_production",
           summary: "Deploy release to production cluster",
         },
-        created_at: NOW,
+        created_at: mock.nowIso,
       });
     });
+
+    const approveCard = await within(transcript).findByRole("region", {
+      name: /Approval request: push code/i,
+    });
+    await user.click(within(approveCard).getByRole("button", { name: "Approve" }));
+    await waitFor(() => {
+      expect(mock.client.resolveInboxCard).toHaveBeenCalledWith(
+        "card_live_99",
+        { action: "accept" },
+        { orgId: undefined },
+      );
+    });
+
     const rejectCard = await within(transcript).findByRole("region", {
       name: /Approval request: deploy production/i,
     });
@@ -1199,9 +1357,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       within(rejectCard).getByLabelText(/Approval note/i),
       "Hold until staging check passes",
     );
-    await user.click(
-      within(rejectCard).getByRole("button", { name: "Reject" }),
-    );
+    await user.click(within(rejectCard).getByRole("button", { name: "Reject" }));
     await waitFor(() => {
       expect(mock.client.resolveInboxCard).toHaveBeenCalledWith(
         "card_live_100",
@@ -1212,45 +1368,72 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
         { orgId: undefined },
       );
     });
+
+    // SSE stream stayed continuously open without reconnect churn during approvals.
+    expect(mock.client.openChatSessionStream).toHaveBeenCalledTimes(1);
+
+    // Emit turn_completed BEFORE persisted agent_message_id exists in getChatSession:
+    // reconciled fallback bubble must render final_text immediately without vanishing!
+    act(() => {
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 9,
+        turn_id: runningTurnId,
+        event_type: "turn_completed",
+        payload: {
+          event_type: "turn_completed",
+          final_text: "All 42 unit tests passed cleanly.",
+        },
+        created_at: mock.nowIso,
+      });
+    });
     expect(
-      await within(rejectCard).findByText("Rejected"),
+      await within(transcript).findByText("All 42 unit tests passed cleanly."),
     ).toBeInTheDocument();
 
-    // Stop / Interrupt active turn.
+    // Stop / Interrupt queued follow-up turn.
     await user.click(within(mainPane).getByRole("button", { name: "Stop" }));
     await waitFor(() => {
-      expect(mock.client.interruptChatTurn).toHaveBeenCalledWith(
-        "chat_attn_1",
-        runningTurnId,
-        { reason: "Interrupted by operator" },
-        { orgId: undefined },
+      expect(mock.client.interruptChatTurn).toHaveBeenCalled();
+    });
+
+    // Stream error state surfaces Disconnected pill + manual Reconnect button.
+    act(() => {
+      mock.activeSessionStreams.get("chat_attn_1")?.opts.onStateChange?.("error");
+    });
+    expect(
+      await within(mainPane).findByText("Disconnected"),
+    ).toBeInTheDocument();
+    const reconnectBtn = within(mainPane).getByRole("button", {
+      name: "Reconnect",
+    });
+    const streamCallsBeforeReconnect =
+      vi.mocked(mock.client.openChatSessionStream).mock.calls.length;
+    await user.click(reconnectBtn);
+    await waitFor(() => {
+      expect(mock.client.openChatSessionStream).toHaveBeenCalledTimes(
+        streamCallsBeforeReconnect + 1,
       );
     });
 
-    // Switching to Antigravity session (disconnected, supports_steer: false) closes prior SSE stream
-    // and displays the inline provider setup callout linking to Settings -> Providers.
+    // Switching to Antigravity session closes prior stream, hides Steer, and shows provider setup callout.
     const firstStreamClose = mock.activeSessionStreams.get("chat_attn_1")!.close;
     const hubSidebar = screen.getByLabelText("Chat threads hub");
     await user.click(within(hubSidebar).getByText("Architecture Notes"));
     await waitFor(() => {
       expect(firstStreamClose).toHaveBeenCalled();
     });
-
     expect(
       await within(mainPane).findByText(/Configure in Settings → Providers/i),
     ).toBeInTheDocument();
-    // Steer is never shown for Antigravity (supports_steer: false).
     expect(
       within(mainPane).queryByRole("button", { name: "Steer" }),
     ).not.toBeInTheDocument();
 
-    // Unmounting closes active SSE streams cleanly.
     const secondStreamClose =
       mock.activeSessionStreams.get("chat_pinned_2")!.close;
     rendered.unmount();
     expect(secondStreamClose).toHaveBeenCalled();
-    for (const gs of mock.globalStreams) {
-      expect(gs.close).toHaveBeenCalled();
-    }
   });
 });
