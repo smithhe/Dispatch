@@ -438,7 +438,8 @@ export function AgentChatPanel({
 }: AgentChatPanelProps) {
   const api = useWorkspaceApi();
   const queryClient = useQueryClient();
-  const { clearSessionEvent, setSessionRunning } = useGlobalChatStream();
+  const { runningSessionIds, clearSessionEvent, setSessionRunning } =
+    useGlobalChatStream();
   const headingId = useId();
   const isControlled = controlledSessionId !== undefined;
 
@@ -468,6 +469,29 @@ export function AgentChatPanel({
     ChatAutonomyMode | ""
   >("");
   const [createError, setCreateError] = useState<string | null>(null);
+
+  // Sticky-bottom transcript scroll state & refs
+  const transcriptRef = useRef<HTMLDivElement | null>(null);
+  const isPinnedToBottomRef = useRef<boolean>(true);
+  const lastScrolledSessionRef = useRef<string | null>(null);
+  const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+
+  const scrollTranscriptToBottom = useCallback(() => {
+    const el = transcriptRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    isPinnedToBottomRef.current = true;
+    setShowJumpToBottom(false);
+  }, []);
+
+  function handleTranscriptScroll() {
+    const el = transcriptRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const pinned = distanceFromBottom <= 80;
+    isPinnedToBottomRef.current = pinned;
+    setShowJumpToBottom(!pinned);
+  }
 
   // Inline rename & snooze popover state
   const [renaming, setRenaming] = useState(false);
@@ -598,9 +622,7 @@ export function AgentChatPanel({
             prev
               ? {
                   ...prev,
-                  session: mergeSessionSummary(prev.session, res.session, {
-                    preferIncomingAttention: true,
-                  }),
+                  session: mergeSessionSummary(prev.session, res.session),
                 }
               : prev,
         );
@@ -613,9 +635,7 @@ export function AgentChatPanel({
                   ...prev,
                   sessions: prev.sessions.map((s) =>
                     s.id === res.session.id
-                      ? mergeSessionSummary(s, res.session, {
-                          preferIncomingAttention: true,
-                        })
+                      ? mergeSessionSummary(s, res.session)
                       : s,
                   ),
                 }
@@ -1456,16 +1476,13 @@ export function AgentChatPanel({
         lastReadSeq: updated.last_read_seq ?? 0,
         updatedAt: updated.updated_at,
       });
-      const mergeOpts = {
-        preferIncomingAttention: variables.needs_attention !== undefined,
-      };
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
         ["chat-session-detail", updated.id, variables.requestOrgId],
         (prev) =>
           prev
             ? {
                 ...prev,
-                session: mergeSessionSummary(prev.session, updated, mergeOpts),
+                session: mergeSessionSummary(prev.session, updated),
               }
             : prev,
       );
@@ -1476,9 +1493,7 @@ export function AgentChatPanel({
             ? {
                 ...prev,
                 sessions: prev.sessions.map((s) =>
-                  s.id === updated.id
-                    ? mergeSessionSummary(s, updated, mergeOpts)
-                    : s,
+                  s.id === updated.id ? mergeSessionSummary(s, updated) : s,
                 ),
               }
             : prev,
@@ -1573,6 +1588,22 @@ export function AgentChatPanel({
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
     },
     onError: (_err, variables) => {
+      const sendKey = sendFlightKey(variables.requestOrgId, variables.sessionId);
+      const otherSendsInFlight = (inFlightSendRef.current[sendKey] ?? 0) > 1;
+      const cachedTurns = queryClient.getQueryData<ChatTurnListResponse>([
+        "chat-turns",
+        variables.sessionId,
+        variables.requestOrgId,
+      ]);
+      const hasCachedActiveTurn = Boolean(
+        cachedTurns?.turns.some(
+          (t) => t.status === "queued" || t.status === "running",
+        ),
+      );
+      if (!otherSendsInFlight && !hasCachedActiveTurn) {
+        setSessionRunning(variables.sessionId, false);
+        onSessionRunningChange?.(variables.sessionId, false);
+      }
       void queryClient.invalidateQueries({
         queryKey: [
           "chat-session-detail",
@@ -2001,44 +2032,51 @@ export function AgentChatPanel({
         )),
   );
 
-  // Sync active session running state immediately to GlobalChatStreamContext (and optional parent callback)
-  // so sidebar rows show the spinning in-progress icon as soon as Send is clicked or a turn runs,
-  // without clearing another running session before its turns finish loading.
-  const lastReportedRunningRef = useRef<{
-    sessionId: string;
-    running: boolean;
-  } | null>(null);
+  // Reconcile active session running state directly against GlobalChatStreamContext
+  // (and optional parent callback). Only clear `running === false` once both turns and events
+  // have finished fetching for the exact active session so switching onto a running thread
+  // never prematurely clears its global SSE spinner.
+  const contextSessionRunning = Boolean(
+    activeSessionId && runningSessionIds[activeSessionId],
+  );
   useEffect(() => {
     if (!activeSessionId) {
       return;
     }
-    const turnsLoadedForActive =
-      turnsQuery.isSuccess && detailSessionId === activeSessionId;
-    if (!isSessionActivelyRunning && !turnsLoadedForActive) {
+    if (isSessionActivelyRunning) {
+      if (!contextSessionRunning) {
+        setSessionRunning(activeSessionId, true);
+        onSessionRunningChange?.(activeSessionId, true);
+      }
       return;
     }
-    const prev = lastReportedRunningRef.current;
-    if (
-      prev &&
-      prev.sessionId === activeSessionId &&
-      prev.running === isSessionActivelyRunning
-    ) {
-      return;
+    const authoritativeIdleForActive =
+      turnsQuery.isSuccess &&
+      !turnsQuery.isFetching &&
+      !eventsQuery.isFetching &&
+      turnsQuery.data?.session_id === activeSessionId;
+    if (authoritativeIdleForActive && contextSessionRunning) {
+      setSessionRunning(activeSessionId, false);
+      onSessionRunningChange?.(activeSessionId, false);
     }
-    lastReportedRunningRef.current = {
-      sessionId: activeSessionId,
-      running: isSessionActivelyRunning,
-    };
-    setSessionRunning(activeSessionId, isSessionActivelyRunning);
-    onSessionRunningChange?.(activeSessionId, isSessionActivelyRunning);
   }, [
     activeSessionId,
-    detailSessionId,
+    contextSessionRunning,
+    eventsQuery.isFetching,
     isSessionActivelyRunning,
     onSessionRunningChange,
     setSessionRunning,
+    turnsQuery.data?.session_id,
+    turnsQuery.isFetching,
     turnsQuery.isSuccess,
   ]);
+
+  // Reset sticky-bottom scroll pinning whenever activeSessionId changes.
+  useEffect(() => {
+    isPinnedToBottomRef.current = true;
+    lastScrolledSessionRef.current = null;
+    setShowJumpToBottom(false);
+  }, [activeSessionId]);
 
   const hasRecoveredLatestSend = Boolean(
     latestActiveSendMutation &&
@@ -2133,6 +2171,7 @@ export function AgentChatPanel({
     inFlightSendRef.current[sendKey] =
       (inFlightSendRef.current[sendKey] ?? 0) + 1;
     setHasInteractedWithSession(true);
+    scrollTranscriptToBottom();
     createTurnMutation.mutate({
       requestOrgId,
       sessionId: activeSession.id,
@@ -2378,6 +2417,38 @@ export function AgentChatPanel({
     }
     return map;
   }, [effectiveApprovals]);
+
+  // Jump to bottom on initial session load/switch and stay pinned during live updates
+  // unless the operator manually scrolled up (> 80px from bottom).
+  const transcriptToolCount = runtimeState.toolCalls.length;
+  const transcriptApprovalCount = effectiveApprovals.length;
+  const transcriptReconciledCount = reconciledTerminalBubbles.length;
+  useEffect(() => {
+    if (!activeSessionId || detailSessionId !== activeSessionId) {
+      return;
+    }
+    const el = transcriptRef.current;
+    if (!el) return;
+    if (lastScrolledSessionRef.current !== activeSessionId) {
+      el.scrollTop = el.scrollHeight;
+      isPinnedToBottomRef.current = true;
+      lastScrolledSessionRef.current = activeSessionId;
+      setShowJumpToBottom(false);
+      return;
+    }
+    if (isPinnedToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [
+    activeSessionId,
+    activeStreamingText,
+    detailSessionId,
+    lastTranscriptMessageSeq,
+    messages.length,
+    transcriptApprovalCount,
+    transcriptReconciledCount,
+    transcriptToolCount,
+  ]);
 
   function handleManualReconnect() {
     if (!activeSessionId) return;
@@ -3135,11 +3206,14 @@ export function AgentChatPanel({
               ) : null}
 
               {/* Transcript log */}
-              <div
-                className="agent-chat-transcript"
-                role="log"
-                aria-label={`Transcript for ${activeSession.title}`}
-              >
+              <div className="agent-chat-transcript-wrap">
+                <div
+                  ref={transcriptRef}
+                  className="agent-chat-transcript"
+                  role="log"
+                  aria-label={`Transcript for ${activeSession.title}`}
+                  onScroll={handleTranscriptScroll}
+                >
                 {detailQuery.isLoading && !detailQuery.data ? (
                   <div className="agent-chat-empty-thread">
                     Loading transcript...
@@ -3432,7 +3506,10 @@ export function AgentChatPanel({
                           </span>
                         </div>
                         <div className="agent-chat-bubble-body">
-                          <SafeMarkdown content={activeStreamingText} />
+                          <SafeMarkdown
+                            content={activeStreamingText}
+                            isStreaming
+                          />
                         </div>
                       </div>
                     ) : null}
@@ -3449,6 +3526,17 @@ export function AgentChatPanel({
                           : `Waiting for ${activeSession.agent_name} to reply...`}
                     </span>
                   </div>
+                ) : null}
+                </div>
+
+                {showJumpToBottom ? (
+                  <button
+                    type="button"
+                    className="chat-jump-bottom-btn"
+                    onClick={scrollTranscriptToBottom}
+                  >
+                    ↓ Jump to bottom
+                  </button>
                 ) : null}
               </div>
 

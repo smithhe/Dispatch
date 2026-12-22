@@ -369,14 +369,12 @@ describe("chatRuntime state machine & helpers", () => {
     const mergedMarkUnread = mergeSessionSummary(
       prevCleanNewerSeq,
       newerMarkUnreadPatch,
-      { preferIncomingAttention: true },
     );
     expect(mergedMarkUnread.needs_attention).toBe(true);
     expect(mergedMarkUnread.latest_event_seq).toBe(12);
     expect(mergedMarkUnread.last_read_seq).toBe(12);
 
-    // (e) Explicit mark-read (`preferIncomingAttention: true`) clears `needs_attention` when
-    //     incoming is timestamp-fresher and caught up.
+    // (e) Explicit mark-read clears `needs_attention` when incoming is timestamp-fresher and caught up.
     const prevUnread: AgentChatSessionSummary = {
       ...base,
       latest_event_seq: 10,
@@ -396,14 +394,12 @@ describe("chatRuntime state machine & helpers", () => {
     const mergedExplicitRead = mergeSessionSummary(
       prevUnread,
       explicitMarkReadRes,
-      { preferIncomingAttention: true },
     );
     expect(mergedExplicitRead.needs_attention).toBe(false);
     expect(mergedExplicitRead.unread_count).toBe(0);
 
-    // (f) Metadata-only PATCH (no `preferIncomingAttention`) preserves `needs_attention: true`
-    //     symmetrically when `incoming` has a strictly higher `latest_event_seq` with `needs_attention: true`
-    //     even if `prev` had a slightly newer `updated_at` (reverse skew).
+    // (f) Reverse skew (`prevIsFresher && incLatest > prevLatest`) preserves `incoming.needs_attention: true`
+    //     symmetrically while keeping `prev`'s fresher metadata.
     const prevFresherMetaLowerSeq: AgentChatSessionSummary = {
       ...base,
       latest_event_seq: 10,

@@ -46,6 +46,12 @@ const NAV_ITEMS: readonly {
 function deriveRunningStateFromOrgEvent(
   event: OrgChatStreamEvent,
 ): boolean | null {
+  if (event.kind === "turn_steered") {
+    return true;
+  }
+  if (event.kind === "approval_requested") {
+    return false;
+  }
   switch (event.turn_status) {
     case "queued":
     case "running":
@@ -61,11 +67,13 @@ function deriveRunningStateFromOrgEvent(
   switch (event.kind) {
     case "turn_queued":
     case "turn_started":
-    case "turn_steered":
+    case "turn_running":
       return true;
     case "turn_completed":
     case "turn_interrupted":
     case "turn_failed":
+      return false;
+    case "session_snapshot":
       return false;
     default:
       return null;
@@ -128,17 +136,33 @@ export function ShellLayout() {
 
   const knownSessionIdsRef = useRef<Set<string>>(new Set());
   const latestRunningSeqRef = useRef<Record<string, number>>({});
+  const activeTurnIdsBySessionRef = useRef<Record<string, Set<string>>>({});
+  const prevScopeRef = useRef<{ api: typeof api; orgId: string | undefined }>({
+    api,
+    orgId: resolvedOrgId,
+  });
   useEffect(() => {
     knownSessionIdsRef.current = new Set(
       (chatSessionsBadgeQuery.data?.sessions ?? []).map((s) => s.id),
     );
   }, [chatSessionsBadgeQuery.data?.sessions]);
 
-  // Clear live SSE overlays & active turn running state whenever the API client or org changes.
+  // Clear live SSE overlays & active turn running state only on genuine API/org switches
+  // (NOT on the initial boot transition `undefined -> orgId`).
   useEffect(() => {
-    latestRunningSeqRef.current = {};
-    setLiveChatBadgeEvents({});
-    setRunningSessionIds({});
+    const prev = prevScopeRef.current;
+    const apiChanged = prev.api !== api;
+    const orgSwitched =
+      prev.orgId !== undefined &&
+      resolvedOrgId !== undefined &&
+      prev.orgId !== resolvedOrgId;
+    prevScopeRef.current = { api, orgId: resolvedOrgId };
+    if (apiChanged || orgSwitched) {
+      latestRunningSeqRef.current = {};
+      activeTurnIdsBySessionRef.current = {};
+      setLiveChatBadgeEvents({});
+      setRunningSessionIds({});
+    }
   }, [api, resolvedOrgId]);
 
   const isGlobalStreamReady = chatSessionsBadgeQuery.isSuccess;
@@ -149,6 +173,7 @@ export function ShellLayout() {
       return;
     }
     let invalidateTimer: number | null = null;
+    let sawDisconnect = false;
     const scheduleSessionsRefresh = () => {
       if (invalidateTimer !== null) return;
       invalidateTimer = window.setTimeout(() => {
@@ -159,6 +184,19 @@ export function ShellLayout() {
 
     const subscription = api.openGlobalChatStream({
       orgId: resolvedOrgId,
+      onStateChange: (state) => {
+        if (state === "reconnecting" || state === "error") {
+          sawDisconnect = true;
+        } else if (state === "open" && sawDisconnect) {
+          sawDisconnect = false;
+          // Clear potentially stale running spinners after an SSE disconnect and refresh queries.
+          activeTurnIdsBySessionRef.current = {};
+          latestRunningSeqRef.current = {};
+          setRunningSessionIds({});
+          scheduleSessionsRefresh();
+          void queryClient.invalidateQueries({ queryKey: ["chat-turns"] });
+        }
+      },
       onEvent: (event) => {
         setLiveChatBadgeEvents((prev) => ({
           ...prev,
@@ -170,19 +208,66 @@ export function ShellLayout() {
         const nextRunning = deriveRunningStateFromOrgEvent(event);
         const prevRunningSeq =
           latestRunningSeqRef.current[event.session_id] ?? -1;
-        if (nextRunning !== null && event.latest_event_seq >= prevRunningSeq) {
-          latestRunningSeqRef.current[event.session_id] =
-            event.latest_event_seq;
+        if (
+          nextRunning !== null &&
+          (event.kind === "session_snapshot" ||
+            event.latest_event_seq >= prevRunningSeq)
+        ) {
+          latestRunningSeqRef.current[event.session_id] = Math.max(
+            prevRunningSeq,
+            event.latest_event_seq,
+          );
+          let effectiveRunning = nextRunning;
+          const sid = event.session_id;
+          if (event.kind === "session_snapshot") {
+            if (nextRunning && event.turn_id) {
+              activeTurnIdsBySessionRef.current[sid] = new Set([event.turn_id]);
+            } else {
+              delete activeTurnIdsBySessionRef.current[sid];
+            }
+          } else if (nextRunning) {
+            if (event.turn_id) {
+              const set =
+                activeTurnIdsBySessionRef.current[sid] ?? new Set<string>();
+              set.add(event.turn_id);
+              activeTurnIdsBySessionRef.current[sid] = set;
+            }
+          } else {
+            const set = activeTurnIdsBySessionRef.current[sid];
+            if (set && event.turn_id) {
+              set.delete(event.turn_id);
+              if (set.size > 0) {
+                effectiveRunning = true;
+              } else {
+                delete activeTurnIdsBySessionRef.current[sid];
+              }
+            } else {
+              delete activeTurnIdsBySessionRef.current[sid];
+            }
+          }
+
           setRunningSessionIds((prev) => {
-            if (Boolean(prev[event.session_id]) === nextRunning) {
+            if (Boolean(prev[sid]) === effectiveRunning) {
               return prev;
             }
-            if (!nextRunning) {
+            if (!effectiveRunning) {
               const next = { ...prev };
-              delete next[event.session_id];
+              delete next[sid];
               return next;
             }
-            return { ...prev, [event.session_id]: true };
+            return { ...prev, [sid]: true };
+          });
+        }
+        if (
+          event.kind === "turn_queued" ||
+          event.kind === "turn_started" ||
+          event.kind === "turn_running" ||
+          event.kind === "turn_steered" ||
+          event.turn_status === "queued" ||
+          event.turn_status === "running"
+        ) {
+          void queryClient.invalidateQueries({
+            queryKey: ["chat-turns", event.session_id],
           });
         }
         if (
@@ -245,6 +330,9 @@ export function ShellLayout() {
 
   const setSessionRunning = useCallback(
     (sessionId: string, running: boolean) => {
+      if (!running) {
+        delete activeTurnIdsBySessionRef.current[sessionId];
+      }
       setRunningSessionIds((prev) => {
         if (Boolean(prev[sessionId]) === running) {
           return prev;

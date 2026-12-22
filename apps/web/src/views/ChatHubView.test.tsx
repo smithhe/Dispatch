@@ -886,6 +886,25 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     expect(within(hubSidebar).getByText("Done")).toBeInTheDocument();
     expect(within(hubSidebar).getAllByText("now").length).toBeGreaterThan(0);
 
+    // No separate "Needs Attention" section group in default All view; attention threads stay in Pinned/Active with warm-amber highlight.
+    expect(
+      within(hubSidebar).queryByRole("heading", { name: /Needs Attention/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(hubSidebar).getByRole("heading", { name: /Pinned/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(hubSidebar).getByRole("heading", { name: /Active/i }),
+    ).toBeInTheDocument();
+    const liveRowEl = within(hubSidebar)
+      .getByText("Live Build & Review")
+      .closest(".chat-hub-row")!;
+    expect(liveRowEl.classList.contains("is-attention")).toBe(true);
+    const cliRowEl = within(hubSidebar)
+      .getByText("CLI Docs Polish")
+      .closest(".chat-hub-row")!;
+    expect(cliRowEl.classList.contains("is-attention")).toBe(true);
+
     // Snoozed threads live in a minimized collapsible footer at the bottom in `All` view (collapsed by default).
     const snoozedFooter = within(hubSidebar).getByLabelText("Snoozed threads");
     const snoozedToggle = within(snoozedFooter).getByRole("button", {
@@ -933,6 +952,19 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
         unread_count: 0,
         timestamp: new Date(Date.now() + 3_000).toISOString(),
       });
+      // Queue a second turn so completing the first turn keeps the spinner active.
+      mock.emitGlobalEvent({
+        org_id: "org_demo",
+        session_id: "chat_pinned_2",
+        kind: "turn_queued",
+        turn_id: "turn_live_arch_2",
+        turn_status: "queued",
+        needs_attention: false,
+        last_read_seq: 1,
+        latest_event_seq: 2,
+        unread_count: 0,
+        timestamp: new Date(Date.now() + 3_500).toISOString(),
+      });
     });
 
     expect(
@@ -941,6 +973,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     expect(within(archRowBtn).queryByText("Done")).not.toBeInTheDocument();
     expect(within(archRowBtn).queryByText("now")).not.toBeInTheDocument();
 
+    // Completing turn 1 while turn 2 is still queued keeps the spinner spinning.
     act(() => {
       mock.emitGlobalEvent({
         org_id: "org_demo",
@@ -949,10 +982,27 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
         turn_id: "turn_live_arch",
         turn_status: "completed",
         needs_attention: false,
-        last_read_seq: 2,
-        latest_event_seq: 2,
+        last_read_seq: 3,
+        latest_event_seq: 3,
         unread_count: 0,
         timestamp: new Date(Date.now() + 4_000).toISOString(),
+      });
+    });
+    expect(within(archRowBtn).getByLabelText("In progress")).toBeInTheDocument();
+
+    // Completing turn 2 clears the spinner and restores "Done" + elapsed time.
+    act(() => {
+      mock.emitGlobalEvent({
+        org_id: "org_demo",
+        session_id: "chat_pinned_2",
+        kind: "turn_completed",
+        turn_id: "turn_live_arch_2",
+        turn_status: "completed",
+        needs_attention: false,
+        last_read_seq: 4,
+        latest_event_seq: 4,
+        unread_count: 0,
+        timestamp: new Date(Date.now() + 4_500).toISOString(),
       });
     });
 
@@ -1064,11 +1114,12 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       within(hubSidebar).getByText("Live Build & Review"),
     ).toBeInTheDocument();
 
-    // Escape closes the Filter popover cleanly.
+    // Escape closes the Filter popover cleanly and restores focus to the filter toggle button.
     await user.keyboard("{Escape}");
     expect(
       within(hubSidebar).queryByRole("dialog", { name: "Thread filters" }),
     ).not.toBeInTheDocument();
+    expect(filterToggle).toHaveFocus();
 
     rendered.unmount();
     expect(mock.globalStreams[0]?.close).toHaveBeenCalledTimes(1);
@@ -1085,13 +1136,17 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     const hubSidebar = await screen.findByLabelText("Chat threads hub");
     await within(hubSidebar).findByText("CLI Docs Polish");
 
-    // 1. Pin + Mark Unread on CLI Docs Polish.
+    // 1. Pin + Mark Unread on CLI Docs Polish via portaled row menu (mounted directly in document.body).
     await user.click(
       within(hubSidebar).getByRole("button", {
         name: "Thread actions for CLI Docs Polish",
       }),
     );
-    await user.click(within(hubSidebar).getByRole("menuitem", { name: "Pin" }));
+    const firstMenu = screen.getByRole("menu", {
+      name: "Actions for CLI Docs Polish",
+    });
+    expect(firstMenu.parentElement).toBe(document.body);
+    await user.click(within(firstMenu).getByRole("menuitem", { name: "Pin" }));
     await waitFor(() => {
       expect(mock.client.updateChatSession).toHaveBeenCalledWith(
         "chat_active_3",
@@ -1104,9 +1159,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
         name: "Thread actions for CLI Docs Polish",
       }),
     );
-    await user.click(
-      within(hubSidebar).getByRole("menuitem", { name: "Mark Unread" }),
-    );
+    await user.click(screen.getByRole("menuitem", { name: "Mark Unread" }));
     await waitFor(() => {
       expect(mock.client.updateChatSession).toHaveBeenCalledWith(
         "chat_active_3",
@@ -1120,9 +1173,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
         name: "Thread actions for CLI Docs Polish",
       }),
     );
-    await user.click(
-      within(hubSidebar).getByRole("menuitem", { name: "Rename" }),
-    );
+    await user.click(screen.getByRole("menuitem", { name: "Rename" }));
     const renameInput = within(hubSidebar).getByLabelText(
       "Rename thread CLI Docs Polish",
     );
@@ -1142,23 +1193,26 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
         name: "Thread actions for CLI Reference Guide",
       }),
     );
-    const customInput = within(hubSidebar).getByLabelText("Custom snooze");
+    const snoozeMenu = screen.getByRole("menu", {
+      name: "Actions for CLI Reference Guide",
+    });
+    const customInput = within(snoozeMenu).getByLabelText("Custom snooze");
     const pastValue = formatLocalDatetimeInputValue(
       new Date(Date.now() - 3_600_000),
     );
     fireEvent.change(customInput, { target: { value: pastValue } });
     await user.click(
-      within(hubSidebar).getByRole("button", { name: "Set Snooze" }),
+      within(snoozeMenu).getByRole("button", { name: "Set Snooze" }),
     );
     expect(
-      await within(hubSidebar).findByText(/must be in the future/i),
+      await within(snoozeMenu).findByText(/must be in the future/i),
     ).toBeInTheDocument();
 
     const futureDate = new Date(Date.now() + 2 * 86_400_000);
     const futureValue = formatLocalDatetimeInputValue(futureDate);
     fireEvent.change(customInput, { target: { value: futureValue } });
     await user.click(
-      within(hubSidebar).getByRole("button", { name: "Set Snooze" }),
+      within(snoozeMenu).getByRole("button", { name: "Set Snooze" }),
     );
     await waitFor(() => {
       expect(mock.client.updateChatSession).toHaveBeenCalledWith(
@@ -1183,9 +1237,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
         name: "Thread actions for Follow up next week",
       }),
     );
-    await user.click(
-      within(hubSidebar).getByRole("menuitem", { name: "Clear Snooze" }),
-    );
+    await user.click(screen.getByRole("menuitem", { name: "Clear Snooze" }));
     await waitFor(() => {
       expect(mock.client.updateChatSession).toHaveBeenCalledWith(
         "chat_snoozed_4",
@@ -1209,9 +1261,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
         name: "Thread actions for Old Sprint Retro",
       }),
     );
-    await user.click(
-      within(hubSidebar).getByRole("menuitem", { name: "Restore" }),
-    );
+    await user.click(screen.getByRole("menuitem", { name: "Restore" }));
     await waitFor(() => {
       expect(mock.client.updateChatSession).toHaveBeenCalledWith(
         "chat_archived_5",
@@ -1592,6 +1642,26 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     expect(
       await within(transcript).findByText("All 42 unit tests passed cleanly."),
     ).toBeInTheDocument();
+
+    // Sticky-bottom scroll: scrolling up shows floating "Jump to bottom" button; clicking snaps back to bottom.
+    Object.defineProperty(transcript, "scrollHeight", {
+      configurable: true,
+      value: 1200,
+    });
+    Object.defineProperty(transcript, "clientHeight", {
+      configurable: true,
+      value: 400,
+    });
+    transcript.scrollTop = 100;
+    fireEvent.scroll(transcript);
+    const jumpBtn = await within(mainPane).findByRole("button", {
+      name: /Jump to bottom/i,
+    });
+    await user.click(jumpBtn);
+    expect(transcript.scrollTop).toBe(1200);
+    expect(
+      within(mainPane).queryByRole("button", { name: /Jump to bottom/i }),
+    ).not.toBeInTheDocument();
 
     // Stop / Interrupt queued follow-up turn -> active spinner clears once no running/queued turns remain.
     await user.click(within(mainPane).getByRole("button", { name: "Stop" }));

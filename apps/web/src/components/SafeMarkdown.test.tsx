@@ -161,4 +161,101 @@ describe("SafeMarkdown", () => {
       screen.getByText("Following paragraph stays outside code block.").tagName,
     ).toBe("P");
   });
+
+  it("renders full GFM tables, task lists, strikethrough, autolinks, and blocks unsafe image schemes", () => {
+    const md = [
+      "| Service | Status |",
+      "| --- | --- |",
+      "| API | **Healthy** |",
+      "| Worker | ~~Degraded~~ |",
+      "",
+      "- [x] Deploy build",
+      "- [ ] Run smoke tests",
+      "",
+      "Docs: https://example.org/docs",
+      "",
+      "![Bad img](javascript:alert(1))",
+    ].join("\n");
+
+    const { container } = render(<SafeMarkdown content={md} />);
+
+    expect(container.querySelector("table.md-table")).toBeInTheDocument();
+    expect(screen.getByText("Service").tagName).toBe("TH");
+    expect(screen.getByText("Healthy").tagName).toBe("STRONG");
+    expect(screen.getByText("Degraded").tagName).toBe("DEL");
+
+    const checkboxes = container.querySelectorAll('input[type="checkbox"]');
+    expect(checkboxes).toHaveLength(2);
+    expect((checkboxes[0] as HTMLInputElement).checked).toBe(true);
+    expect((checkboxes[1] as HTMLInputElement).checked).toBe(false);
+
+    const autolink = screen.getByRole("link", {
+      name: "https://example.org/docs",
+    });
+    expect(autolink).toHaveAttribute("href", "https://example.org/docs");
+    expect(autolink).toHaveAttribute("rel", "noopener noreferrer");
+
+    expect(container.querySelector("img")).toBeNull();
+    expect(screen.getByText("Bad img")).toBeInTheDocument();
+  });
+
+  it("renders HTML/SVG visual blocks in an opaque-origin sandboxed iframe with strict CSP and Preview/Code toggle", async () => {
+    const user = userEvent.setup();
+    const htmlVisual = [
+      "```html-preview",
+      "<style>body { color: var(--foreground); }</style>",
+      '<svg width="100" height="40"><rect width="100" height="40" /></svg>',
+      "```",
+    ].join("\n");
+
+    const { rerender } = render(<SafeMarkdown content={htmlVisual} />);
+
+    // Defaults to Preview when not streaming.
+    const iframe = screen.getByTitle(
+      "Sandboxed HTML visualization",
+    ) as HTMLIFrameElement;
+    expect(iframe.tagName).toBe("IFRAME");
+    expect(iframe.getAttribute("sandbox")).toBe("allow-scripts");
+    expect(iframe.getAttribute("sandbox")).not.toContain("allow-same-origin");
+    expect(iframe.getAttribute("sandbox")).not.toContain("allow-top-navigation");
+    expect(iframe.getAttribute("sandbox")).not.toContain("allow-forms");
+    expect(iframe.getAttribute("sandbox")).not.toContain("allow-popups");
+    expect(iframe.getAttribute("referrerpolicy")).toBe("no-referrer");
+
+    const srcDoc = iframe.getAttribute("srcdoc") ?? "";
+    expect(srcDoc).toContain(
+      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: https:; font-src data:;",
+    );
+    expect(srcDoc).toContain("--background:");
+    expect(srcDoc).toContain("--chart-1:");
+
+    // Toggle Preview -> Code -> Preview.
+    await user.click(screen.getByRole("button", { name: "Code" }));
+    expect(
+      screen.queryByTitle("Sandboxed HTML visualization"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(/<svg width="100"/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Preview" }));
+    expect(
+      screen.getByTitle("Sandboxed HTML visualization"),
+    ).toBeInTheDocument();
+
+    // Streaming HTML visual defaults to Code until streaming completes.
+    rerender(
+      <SafeMarkdown
+        content={"```html\n<!doctype html><html><body>Hi</body></html>\n```"}
+        isStreaming
+      />,
+    );
+    // Cleanly mount fresh streaming instance to verify default mode.
+    const { unmount } = render(
+      <SafeMarkdown
+        content={"```html\n<!doctype html><html><body>Streamed</body></html>\n```"}
+        isStreaming
+      />,
+    );
+    expect(screen.getByText(/Streamed/)).toBeInTheDocument();
+    unmount();
+  });
 });

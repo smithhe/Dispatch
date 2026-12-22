@@ -1,11 +1,14 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type FormEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
@@ -39,6 +42,7 @@ import type {
   ChatAutonomyMode,
   ChatScopeKind,
   ChatSessionListResponse,
+  OrgChatStreamEvent,
 } from "../types";
 
 export interface ChatHubSearchParams {
@@ -73,7 +77,7 @@ const GROUP_SECTIONS: readonly {
   { id: "archived", label: "Archived" },
 ];
 
-type RowStatusTone = "attention" | "unread" | "done" | "muted";
+type RowStatusTone = "attention" | "unread" | "done" | "muted" | "error";
 
 function getRowStatusIndicator(
   session: AgentChatSessionSummary,
@@ -81,15 +85,26 @@ function getRowStatusIndicator(
   snoozed: boolean,
   nowMs: number,
   isRunning: boolean,
+  liveEvent?: OrgChatStreamEvent,
 ): { label: string; tone: RowStatusTone } | null {
   const snoozeTs = session.snoozed_until
     ? Date.parse(session.snoozed_until)
     : Number.NaN;
-  const snoozeExpired = !Number.isNaN(snoozeTs) && snoozeTs <= nowMs;
+  const updatedTs = Date.parse(session.updated_at);
+  const lastMessageTs = session.last_message_at
+    ? Date.parse(session.last_message_at)
+    : Number.NaN;
+  const snoozeExpiredUnsuperseded =
+    !Number.isNaN(snoozeTs) &&
+    snoozeTs <= nowMs &&
+    !Number.isNaN(updatedTs) &&
+    updatedTs <= snoozeTs &&
+    (!session.last_message_at ||
+      (!Number.isNaN(lastMessageTs) && lastMessageTs <= snoozeTs));
 
   if (
     session.status === "active" &&
-    snoozeExpired &&
+    snoozeExpiredUnsuperseded &&
     (Boolean(session.needs_attention) || unreadCount > 0)
   ) {
     return { label: "Woke up", tone: "attention" };
@@ -106,10 +121,64 @@ function getRowStatusIndicator(
   if (session.status === "archived") {
     return { label: "Archived", tone: "muted" };
   }
-  if (!isRunning && session.message_count > 0) {
+  if (isRunning) {
+    return null;
+  }
+  const latestTurnStatus = liveEvent?.turn_status;
+  if (
+    latestTurnStatus === "failed" ||
+    latestTurnStatus === "unavailable" ||
+    liveEvent?.kind === "turn_failed"
+  ) {
+    return { label: "Failed", tone: "error" };
+  }
+  if (
+    latestTurnStatus === "interrupted" ||
+    liveEvent?.kind === "turn_interrupted"
+  ) {
+    return { label: "Stopped", tone: "muted" };
+  }
+  if (
+    latestTurnStatus === "completed" ||
+    liveEvent?.kind === "turn_completed" ||
+    (!latestTurnStatus && session.message_count > 0)
+  ) {
     return { label: "Done", tone: "done" };
   }
   return null;
+}
+
+interface PortalMenuPosition {
+  left: number;
+  top?: number;
+  bottom?: number;
+  maxHeight: number;
+}
+
+function computePortalMenuPosition(triggerRect: DOMRect): PortalMenuPosition {
+  const menuWidth = 228;
+  const viewportW =
+    typeof window !== "undefined" ? window.innerWidth : 1280;
+  const viewportH =
+    typeof window !== "undefined" ? window.innerHeight : 800;
+  const left = Math.max(
+    8,
+    Math.min(triggerRect.right - menuWidth, viewportW - menuWidth - 8),
+  );
+  const spaceBelow = viewportH - triggerRect.bottom - 8;
+  const spaceAbove = triggerRect.top - 8;
+  if (spaceBelow >= 280 || spaceBelow >= spaceAbove) {
+    return {
+      left,
+      top: Math.max(8, triggerRect.bottom + 4),
+      maxHeight: Math.max(140, spaceBelow - 4),
+    };
+  }
+  return {
+    left,
+    bottom: Math.max(8, viewportH - triggerRect.top + 4),
+    maxHeight: Math.max(140, spaceAbove - 4),
+  };
 }
 
 export function ChatHubView({
@@ -160,9 +229,13 @@ export function ChatHubView({
   // Compact toolbar filter popover state
   const [filtersOpen, setFiltersOpen] = useState(false);
   const filterPopoverContainerRef = useRef<HTMLDivElement | null>(null);
+  const filterToggleRef = useRef<HTMLButtonElement | null>(null);
 
-  // Quick row actions menu / rename / custom snooze state
+  // Quick row actions menu (portaled to document.body) / rename / custom snooze state
   const [openMenuSessionId, setOpenMenuSessionId] = useState<string | null>(
+    null,
+  );
+  const [menuPosition, setMenuPosition] = useState<PortalMenuPosition | null>(
     null,
   );
   const [rowCustomSnoozeDraft, setRowCustomSnoozeDraft] = useState(() =>
@@ -176,7 +249,17 @@ export function ChatHubView({
   );
   const [renameDraft, setRenameDraft] = useState("");
   const [hubActionError, setHubActionError] = useState<string | null>(null);
-  const openMenuContainerRef = useRef<HTMLDivElement | null>(null);
+  const portalMenuRef = useRef<HTMLDivElement | null>(null);
+  const menuTriggerElRef = useRef<HTMLButtonElement | null>(null);
+
+  const closeRowMenu = useCallback((restoreFocus = false) => {
+    setOpenMenuSessionId(null);
+    setMenuPosition(null);
+    setRowCustomSnoozeError(null);
+    if (restoreFocus) {
+      menuTriggerElRef.current?.focus();
+    }
+  }, []);
 
   // + New Chat modal state & focus management refs
   const [newChatOpen, setNewChatOpen] = useState(false);
@@ -226,21 +309,38 @@ export function ChatHubView({
     return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [filtersOpen]);
 
-  // Dismiss row action menu on outside pointerdown.
+  // Dismiss portaled row action menu on outside pointerdown, viewport resize, or external scroll.
   useEffect(() => {
     if (!openMenuSessionId) return;
     function onPointerDown(event: PointerEvent) {
+      const target = event.target as Node | null;
       if (
-        openMenuContainerRef.current &&
-        !openMenuContainerRef.current.contains(event.target as Node)
+        (portalMenuRef.current && portalMenuRef.current.contains(target)) ||
+        (menuTriggerElRef.current && menuTriggerElRef.current.contains(target))
       ) {
-        setOpenMenuSessionId(null);
-        setRowCustomSnoozeError(null);
+        return;
       }
+      closeRowMenu(false);
+    }
+    function onResize() {
+      closeRowMenu(false);
+    }
+    function onScroll(event: Event) {
+      const target = event.target as Node | null;
+      if (portalMenuRef.current && portalMenuRef.current.contains(target)) {
+        return;
+      }
+      closeRowMenu(false);
     }
     document.addEventListener("pointerdown", onPointerDown);
-    return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, [openMenuSessionId]);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onScroll, true);
+    };
+  }, [closeRowMenu, openMenuSessionId]);
 
   // Sync state when URL search params change externally (e.g. back/forward or deep link).
   useEffect(() => {
@@ -486,7 +586,16 @@ export function ChatHubView({
     );
   }, [bucket, entityFilteredSessions, nowMs]);
 
-  // Auto-select strictly from visibleSessions (preferring non-snoozed main threads in `All` view)
+  const pinnedMainSessions = useMemo(
+    () => mainAllSessions.filter((s) => s.pinned),
+    [mainAllSessions],
+  );
+  const activeMainSessions = useMemo(
+    () => mainAllSessions.filter((s) => !s.pinned),
+    [mainAllSessions],
+  );
+
+  // Auto-select strictly from visibleSessions (preferring Pinned -> Active in `All` view)
   // so an empty bucket never selects an out-of-bucket thread.
   // Passive initial selection keeps `explicitSelection === false` so unread/attention state is preserved
   // until the operator explicitly clicks a thread or interacts with it.
@@ -495,20 +604,23 @@ export function ChatHubView({
     if (sessionsQuery.isFetching) return;
     const first =
       bucket === "all"
-        ? (mainAllSessions[0] ?? visibleSessions[0])
+        ? (pinnedMainSessions[0] ??
+            activeMainSessions[0] ??
+            visibleSessions[0])
         : visibleSessions[0];
     if (first) {
       setSelectedSessionId(first.id);
     }
   }, [
+    activeMainSessions,
     bucket,
-    mainAllSessions,
+    pinnedMainSessions,
     selectedSessionId,
     sessionsQuery.isFetching,
     visibleSessions,
   ]);
 
-  // Escape closes New Chat modal, inline rename, row action menu, or filter popover.
+  // Escape closes New Chat modal, inline rename, portaled row action menu, or filter popover.
   useEffect(() => {
     if (
       !newChatOpen &&
@@ -527,15 +639,21 @@ export function ChatHubView({
         setRenamingSessionId(null);
         setRenameDraft("");
       } else if (openMenuSessionId) {
-        setOpenMenuSessionId(null);
-        setRowCustomSnoozeError(null);
+        closeRowMenu(true);
       } else if (filtersOpen) {
         setFiltersOpen(false);
+        filterToggleRef.current?.focus();
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [filtersOpen, newChatOpen, openMenuSessionId, renamingSessionId]);
+  }, [
+    closeRowMenu,
+    filtersOpen,
+    newChatOpen,
+    openMenuSessionId,
+    renamingSessionId,
+  ]);
 
   const updateSessionMutation = useMutation({
     mutationFn: (payload: {
@@ -555,15 +673,12 @@ export function ChatHubView({
         clear_snoozed_until: payload.clear_snoozed_until,
         needs_attention: payload.needs_attention,
       }),
-    onSuccess: (updated, variables) => {
+    onSuccess: (updated) => {
       clearSessionEvent(updated.id, {
         latestEventSeq: updated.latest_event_seq ?? 0,
         lastReadSeq: updated.last_read_seq ?? 0,
         updatedAt: updated.updated_at,
       });
-      const mergeOpts = {
-        preferIncomingAttention: variables.needs_attention !== undefined,
-      };
       queryClient.setQueriesData<ChatSessionListResponse>(
         { queryKey: ["chat-sessions"] },
         (prev) =>
@@ -571,9 +686,7 @@ export function ChatHubView({
             ? {
                 ...prev,
                 sessions: prev.sessions.map((s) =>
-                  s.id === updated.id
-                    ? mergeSessionSummary(s, updated, mergeOpts)
-                    : s,
+                  s.id === updated.id ? mergeSessionSummary(s, updated) : s,
                 ),
               }
             : prev,
@@ -584,12 +697,11 @@ export function ChatHubView({
           prev
             ? {
                 ...prev,
-                session: mergeSessionSummary(prev.session, updated, mergeOpts),
+                session: mergeSessionSummary(prev.session, updated),
               }
             : prev,
       );
-      setOpenMenuSessionId(null);
-      setRowCustomSnoozeError(null);
+      closeRowMenu(false);
       setRenamingSessionId(null);
       setRenameDraft("");
       setHubActionError(null);
@@ -615,7 +727,7 @@ export function ChatHubView({
         lastReadSeq: res.session.last_read_seq ?? 0,
         updatedAt: res.session.updated_at,
       });
-      setOpenMenuSessionId(null);
+      closeRowMenu(false);
       setHubActionError(null);
       queryClient.setQueriesData<ChatSessionListResponse>(
         { queryKey: ["chat-sessions"] },
@@ -625,9 +737,7 @@ export function ChatHubView({
                 ...prev,
                 sessions: prev.sessions.map((s) =>
                   s.id === res.session.id
-                    ? mergeSessionSummary(s, res.session, {
-                        preferIncomingAttention: true,
-                      })
+                    ? mergeSessionSummary(s, res.session)
                     : s,
                 ),
               }
@@ -639,9 +749,7 @@ export function ChatHubView({
           prev
             ? {
                 ...prev,
-                session: mergeSessionSummary(prev.session, res.session, {
-                  preferIncomingAttention: true,
-                }),
+                session: mergeSessionSummary(prev.session, res.session),
               }
             : prev,
       );
@@ -690,6 +798,8 @@ export function ChatHubView({
   });
 
   function openNewChatModal() {
+    setFiltersOpen(false);
+    closeRowMenu(false);
     setNewChatError(null);
     setNewTitle("");
     setNewPinned(false);
@@ -732,8 +842,7 @@ export function ChatHubView({
   function handleSelectSession(sessionId: string | null) {
     setExplicitSelection(Boolean(sessionId));
     setSelectedSessionId(sessionId);
-    setOpenMenuSessionId(null);
-    setRowCustomSnoozeError(null);
+    closeRowMenu(false);
     syncUrlSearch({ session: sessionId ?? undefined });
   }
 
@@ -876,6 +985,7 @@ export function ChatHubView({
       snoozed,
       nowMs,
       isRunning,
+      eventsBySession[session.id],
     );
     const elapsed = formatCompactElapsed(
       session.last_message_at || session.updated_at,
@@ -1000,186 +1110,59 @@ export function ChatHubView({
               </div>
             </button>
 
-            <div
-              className="chat-hub-row-menu-wrap"
-              ref={menuOpen ? openMenuContainerRef : undefined}
-            >
+            <div className="chat-hub-row-menu-wrap">
               <button
                 type="button"
                 className="btn btn-sm btn-ghost chat-hub-row-menu-btn"
                 aria-label={`Thread actions for ${session.title}`}
                 aria-haspopup="menu"
                 aria-expanded={menuOpen}
-                onClick={() => {
+                onClick={(e) => {
+                  const trigger = e.currentTarget;
+                  if (openMenuSessionId === session.id) {
+                    closeRowMenu(false);
+                    return;
+                  }
+                  menuTriggerElRef.current = trigger;
                   setRowCustomSnoozeError(null);
                   setRowCustomSnoozeDraft(defaultCustomSnoozeInputValue());
-                  setOpenMenuSessionId((curr) =>
-                    curr === session.id ? null : session.id,
+                  setMenuPosition(
+                    computePortalMenuPosition(trigger.getBoundingClientRect()),
                   );
+                  setOpenMenuSessionId(session.id);
                 }}
               >
                 ···
               </button>
-              {menuOpen ? (
-                <div
-                  className="chat-hub-row-menu"
-                  role="menu"
-                  aria-label={`Actions for ${session.title}`}
-                >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="chat-snooze-item"
-                    onClick={() =>
-                      updateSessionMutation.mutate({
-                        sessionId: session.id,
-                        pinned: !session.pinned,
-                      })
-                    }
-                  >
-                    {session.pinned ? "Unpin" : "Pin"}
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="chat-snooze-item"
-                    onClick={() => {
-                      setOpenMenuSessionId(null);
-                      setRenameDraft(session.title);
-                      setRenamingSessionId(session.id);
-                    }}
-                  >
-                    Rename
-                  </button>
-                  {needsAttention ? (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="chat-snooze-item"
-                      onClick={() =>
-                        markReadMutation.mutate({
-                          sessionId: session.id,
-                          readSeq: session.latest_event_seq,
-                        })
-                      }
-                    >
-                      Mark Read
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="chat-snooze-item"
-                      onClick={() =>
-                        updateSessionMutation.mutate({
-                          sessionId: session.id,
-                          needs_attention: true,
-                        })
-                      }
-                    >
-                      Mark Unread
-                    </button>
-                  )}
-                  {session.status === "active" ? (
-                    <>
-                      <div className="chat-menu-divider" role="separator" />
-                      {(
-                        [
-                          ["1h", "Snooze 1h"],
-                          ["4h", "Snooze 4h"],
-                          ["tomorrow", "Snooze Tomorrow"],
-                        ] as [SnoozePreset, string][]
-                      ).map(([preset, label]) => (
-                        <button
-                          key={preset}
-                          type="button"
-                          role="menuitem"
-                          className="chat-snooze-item"
-                          onClick={() =>
-                            updateSessionMutation.mutate({
-                              sessionId: session.id,
-                              snoozed_until: computeSnoozeUntilIso(preset),
-                            })
-                          }
-                        >
-                          {label}
-                        </button>
-                      ))}
-                      <form
-                        className="chat-snooze-custom-form"
-                        onSubmit={(e) =>
-                          handleRowCustomSnoozeSubmit(e, session.id)
-                        }
-                      >
-                        <label
-                          htmlFor={`row-custom-snooze-${session.id}`}
-                          className="chat-snooze-custom-label"
-                        >
-                          Custom snooze
-                        </label>
-                        <input
-                          id={`row-custom-snooze-${session.id}`}
-                          type="datetime-local"
-                          className="field-input inbox-field-control chat-snooze-custom-input"
-                          value={rowCustomSnoozeDraft}
-                          onChange={(e) => {
-                            setRowCustomSnoozeDraft(e.target.value);
-                            setRowCustomSnoozeError(null);
-                          }}
-                        />
-                        {rowCustomSnoozeError ? (
-                          <div className="form-error" role="alert">
-                            {rowCustomSnoozeError}
-                          </div>
-                        ) : null}
-                        <button
-                          type="submit"
-                          className="inbox-btn inbox-btn-primary roster-btn-sm"
-                          disabled={updateSessionMutation.isPending}
-                        >
-                          Set Snooze
-                        </button>
-                      </form>
-                      {snoozed ? (
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="chat-snooze-item is-clear"
-                          onClick={() =>
-                            updateSessionMutation.mutate({
-                              sessionId: session.id,
-                              clear_snoozed_until: true,
-                            })
-                          }
-                        >
-                          Clear Snooze
-                        </button>
-                      ) : null}
-                    </>
-                  ) : null}
-                  <div className="chat-menu-divider" role="separator" />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="chat-snooze-item"
-                    onClick={() =>
-                      updateSessionMutation.mutate({
-                        sessionId: session.id,
-                        status:
-                          session.status === "archived" ? "active" : "archived",
-                      })
-                    }
-                  >
-                    {session.status === "archived" ? "Restore" : "Archive"}
-                  </button>
-                </div>
-              ) : null}
             </div>
           </div>
         )}
       </div>
     );
   }
+
+  const openMenuSession = openMenuSessionId
+    ? sessions.find((s) => s.id === openMenuSessionId) ?? null
+    : null;
+  const openMenuSnoozed = openMenuSession
+    ? isSessionSnoozed(openMenuSession, nowMs)
+    : false;
+  const openMenuNeedsAttention = openMenuSession
+    ? isSessionAttentionOrUnread(openMenuSession, nowMs)
+    : false;
+  const openMenuPortalStyle: CSSProperties | undefined = menuPosition
+    ? {
+        position: "fixed",
+        left: `${menuPosition.left}px`,
+        top:
+          menuPosition.top !== undefined ? `${menuPosition.top}px` : undefined,
+        bottom:
+          menuPosition.bottom !== undefined
+            ? `${menuPosition.bottom}px`
+            : undefined,
+        maxHeight: `${menuPosition.maxHeight}px`,
+      }
+    : undefined;
 
   return (
     <div className="chat-hub-page">
@@ -1200,6 +1183,7 @@ export function ChatHubView({
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
               <button
+                ref={filterToggleRef}
                 type="button"
                 className={`chat-hub-icon-btn${filtersOpen || activeFilterCount > 0 ? " is-active" : ""}`}
                 aria-label="Filter threads"
@@ -1421,27 +1405,26 @@ export function ChatHubView({
                     : "No threads match this filter."}
                 </div>
               ) : (
-                GROUP_SECTIONS.filter(
-                  (g) => g.id !== "archived" && g.id !== "snoozed",
-                ).map((group) => {
-                  const groupItems = mainAllSessions.filter(
-                    (s) => classifySessionBucket(s, nowMs) === group.id,
-                  );
-                  if (groupItems.length === 0) return null;
-                  return (
-                    <section
-                      key={group.id}
-                      className="chat-hub-group"
-                      aria-label={group.label}
-                    >
+                <>
+                  {pinnedMainSessions.length > 0 ? (
+                    <section className="chat-hub-group" aria-label="Pinned">
                       <h2 className="chat-hub-group-label">
-                        <span>{group.label}</span>
-                        <span>{groupItems.length}</span>
+                        <span>Pinned</span>
+                        <span>{pinnedMainSessions.length}</span>
                       </h2>
-                      {groupItems.map(renderSessionRow)}
+                      {pinnedMainSessions.map(renderSessionRow)}
                     </section>
-                  );
-                })
+                  ) : null}
+                  {activeMainSessions.length > 0 ? (
+                    <section className="chat-hub-group" aria-label="Active">
+                      <h2 className="chat-hub-group-label">
+                        <span>Active</span>
+                        <span>{activeMainSessions.length}</span>
+                      </h2>
+                      {activeMainSessions.map(renderSessionRow)}
+                    </section>
+                  ) : null}
+                </>
               )
             ) : (
               <section
@@ -1525,6 +1508,169 @@ export function ChatHubView({
           />
         </section>
       </div>
+
+      {/* Portaled Row Action Menu (never clipped inside scrollable lists or snoozed footer) */}
+      {openMenuSession && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={portalMenuRef}
+              className="chat-hub-row-menu is-portal"
+              role="menu"
+              aria-label={`Actions for ${openMenuSession.title}`}
+              style={openMenuPortalStyle}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="chat-snooze-item"
+                onClick={() =>
+                  updateSessionMutation.mutate({
+                    sessionId: openMenuSession.id,
+                    pinned: !openMenuSession.pinned,
+                  })
+                }
+              >
+                {openMenuSession.pinned ? "Unpin" : "Pin"}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="chat-snooze-item"
+                onClick={() => {
+                  closeRowMenu(false);
+                  setRenameDraft(openMenuSession.title);
+                  setRenamingSessionId(openMenuSession.id);
+                }}
+              >
+                Rename
+              </button>
+              {openMenuNeedsAttention ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="chat-snooze-item"
+                  onClick={() =>
+                    markReadMutation.mutate({
+                      sessionId: openMenuSession.id,
+                      readSeq: openMenuSession.latest_event_seq,
+                    })
+                  }
+                >
+                  Mark Read
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="chat-snooze-item"
+                  onClick={() =>
+                    updateSessionMutation.mutate({
+                      sessionId: openMenuSession.id,
+                      needs_attention: true,
+                    })
+                  }
+                >
+                  Mark Unread
+                </button>
+              )}
+              {openMenuSession.status === "active" ? (
+                <>
+                  <div className="chat-menu-divider" role="separator" />
+                  {(
+                    [
+                      ["1h", "Snooze 1h"],
+                      ["4h", "Snooze 4h"],
+                      ["tomorrow", "Snooze Tomorrow"],
+                    ] as [SnoozePreset, string][]
+                  ).map(([preset, label]) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      role="menuitem"
+                      className="chat-snooze-item"
+                      onClick={() =>
+                        updateSessionMutation.mutate({
+                          sessionId: openMenuSession.id,
+                          snoozed_until: computeSnoozeUntilIso(preset),
+                        })
+                      }
+                    >
+                      {label}
+                    </button>
+                  ))}
+                  <form
+                    className="chat-snooze-custom-form"
+                    onSubmit={(e) =>
+                      handleRowCustomSnoozeSubmit(e, openMenuSession.id)
+                    }
+                  >
+                    <label
+                      htmlFor={`row-custom-snooze-${openMenuSession.id}`}
+                      className="chat-snooze-custom-label"
+                    >
+                      Custom snooze
+                    </label>
+                    <input
+                      id={`row-custom-snooze-${openMenuSession.id}`}
+                      type="datetime-local"
+                      className="field-input inbox-field-control chat-snooze-custom-input"
+                      value={rowCustomSnoozeDraft}
+                      onChange={(e) => {
+                        setRowCustomSnoozeDraft(e.target.value);
+                        setRowCustomSnoozeError(null);
+                      }}
+                    />
+                    {rowCustomSnoozeError ? (
+                      <div className="form-error" role="alert">
+                        {rowCustomSnoozeError}
+                      </div>
+                    ) : null}
+                    <button
+                      type="submit"
+                      className="inbox-btn inbox-btn-primary roster-btn-sm"
+                      disabled={updateSessionMutation.isPending}
+                    >
+                      Set Snooze
+                    </button>
+                  </form>
+                  {openMenuSnoozed ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="chat-snooze-item is-clear"
+                      onClick={() =>
+                        updateSessionMutation.mutate({
+                          sessionId: openMenuSession.id,
+                          clear_snoozed_until: true,
+                        })
+                      }
+                    >
+                      Clear Snooze
+                    </button>
+                  ) : null}
+                </>
+              ) : null}
+              <div className="chat-menu-divider" role="separator" />
+              <button
+                type="button"
+                role="menuitem"
+                className="chat-snooze-item"
+                onClick={() =>
+                  updateSessionMutation.mutate({
+                    sessionId: openMenuSession.id,
+                    status:
+                      openMenuSession.status === "archived"
+                        ? "active"
+                        : "archived",
+                  })
+                }
+              >
+                {openMenuSession.status === "archived" ? "Restore" : "Archive"}
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
 
       {/* + New Chat Modal */}
       {newChatOpen ? (

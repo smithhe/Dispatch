@@ -317,25 +317,15 @@ export function reconcileOrgChatEvent(
   return session;
 }
 
-export interface MergeSessionSummaryOptions {
-  /**
-   * Set `true` for explicit mark-read or explicit `needs_attention` PATCH responses
-   * so a timestamp-fresher incoming response can cleanly clear or set `needs_attention`.
-   * Metadata-only PATCHes (pin/rename/snooze/archive) omit this flag so `needs_attention: true`
-   * is preserved symmetrically whenever either snapshot has a strictly higher `latest_event_seq`.
-   */
-  preferIncomingAttention?: boolean;
-}
-
 /**
  * Monotonically merges an HTTP session mutation/read response onto a cached
  * `AgentChatSessionSummary`, preserving higher `latest_event_seq` / `last_read_seq`
- * cursors, fresher metadata (`updated_at` / sequence tie-break), and `needs_attention`.
+ * cursors, fresher metadata (`updated_at` / sequence tie-break), and `needs_attention`
+ * symmetrically across sequence/timestamp skew.
  */
 export function mergeSessionSummary(
   prev: AgentChatSessionSummary,
   incoming: AgentChatSessionSummary,
-  options?: MergeSessionSummaryOptions,
 ): AgentChatSessionSummary {
   const prevLatest = prev.latest_event_seq ?? 0;
   const incLatest = incoming.latest_event_seq ?? 0;
@@ -355,29 +345,15 @@ export function mergeSessionSummary(
   const prevSeqAhead = prevLatest > incLatest || prevRead > incRead;
   const prevIsFresher = prevMetaIsNewer || (!incMetaIsNewer && prevSeqAhead);
   const base = prevIsFresher ? prev : incoming;
-
   const isSkewed =
     (prevIsFresher && incLatest > prevLatest) ||
     (!prevIsFresher && prevLatest > incLatest);
 
-  let nextAttention: boolean | undefined;
-  if (options?.preferIncomingAttention) {
-    if (prevIsFresher) {
-      nextAttention = prev.needs_attention;
-    } else if (prevLatest > incLatest) {
-      nextAttention =
-        Boolean(prev.needs_attention) || Boolean(incoming.needs_attention);
-    } else {
-      nextAttention = incoming.needs_attention;
-    }
-  } else if (isSkewed) {
-    nextAttention =
-      Boolean(prev.needs_attention) || Boolean(incoming.needs_attention);
-  } else {
-    nextAttention = prevIsFresher
+  const nextAttention = isSkewed
+    ? Boolean(prev.needs_attention) || Boolean(incoming.needs_attention)
+    : prevIsFresher
       ? prev.needs_attention
       : incoming.needs_attention;
-  }
 
   return {
     ...base,
