@@ -1,9 +1,18 @@
 import { createContext, useContext } from "react";
 import type { OrgChatStreamEvent } from "../types";
 
+export interface SessionEventClearWatermark {
+  latestEventSeq: number;
+  lastReadSeq: number;
+  updatedAt?: string;
+}
+
 export interface GlobalChatStreamContextValue {
   eventsBySession: Record<string, OrgChatStreamEvent>;
-  clearSessionEvent: (sessionId: string) => void;
+  clearSessionEvent: (
+    sessionId: string,
+    watermark?: SessionEventClearWatermark,
+  ) => void;
 }
 
 const DEFAULT_VALUE: GlobalChatStreamContextValue = {

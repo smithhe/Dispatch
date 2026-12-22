@@ -155,6 +155,8 @@ export function createSseParser(onFrame: (frame: ParsedSseFrame) => void) {
   let dataLines: string[] = [];
   let dataChars = 0;
   let droppingOversizedFrame = false;
+  let droppingOversizedLine = false;
+  let pendingTrailingCr = false;
 
   function resetFrame() {
     currentEvent = undefined;
@@ -215,24 +217,48 @@ export function createSseParser(onFrame: (frame: ParsedSseFrame) => void) {
       if (!chunk) return;
       let start = 0;
 
-      // Handle a carry-over trailing `\r` from the previous chunk before scanning new lines.
-      if (buffer.endsWith("\r")) {
-        if (chunk[0] === "\n") {
-          const line = buffer.slice(0, -1);
-          buffer = "";
-          processLine(line);
-          start = 1;
+      // Resolve a carry-over trailing `\r` from the previous chunk before scanning new lines.
+      if (pendingTrailingCr) {
+        pendingTrailingCr = false;
+        if (droppingOversizedLine) {
+          droppingOversizedLine = false;
+          if (chunk[0] === "\n") {
+            start = 1;
+          }
         } else {
-          const line = buffer.slice(0, -1);
+          const line = buffer;
           buffer = "";
           processLine(line);
+          if (chunk[0] === "\n") {
+            start = 1;
+          }
         }
       }
 
       // Scan and drain complete lines directly from `chunk` so large multi-frame catch-up
-      // chunks never trip the single-line buffer cap.
+      // chunks never trip the single-line buffer cap, while chunk-split oversized lines
+      // discard through their true newline without prematurely emitting a blank-line reset.
       for (let i = start; i < chunk.length; i += 1) {
         const ch = chunk[i];
+        if (droppingOversizedLine) {
+          if (ch === "\n") {
+            droppingOversizedLine = false;
+            start = i + 1;
+          } else if (ch === "\r") {
+            if (i === chunk.length - 1) {
+              pendingTrailingCr = true;
+              start = chunk.length;
+              break;
+            }
+            droppingOversizedLine = false;
+            if (chunk[i + 1] === "\n") {
+              i += 1;
+            }
+            start = i + 1;
+          }
+          continue;
+        }
+
         if (ch === "\n") {
           const seg = chunk.slice(start, i);
           if (buffer.length + seg.length > MAX_SSE_BUFFER_CHARS) {
@@ -245,9 +271,17 @@ export function createSseParser(onFrame: (frame: ParsedSseFrame) => void) {
           }
           start = i + 1;
         } else if (ch === "\r") {
-          // If `\r` is the very last char of the chunk, carry it over so a leading `\n`
-          // in the next chunk is treated as a single `\r\n` delimiter.
           if (i === chunk.length - 1) {
+            const seg = chunk.slice(start, i);
+            if (buffer.length + seg.length > MAX_SSE_BUFFER_CHARS) {
+              buffer = "";
+              droppingOversizedFrame = true;
+              droppingOversizedLine = true;
+            } else {
+              buffer = buffer ? buffer + seg : seg;
+            }
+            pendingTrailingCr = true;
+            start = chunk.length;
             break;
           }
           const seg = chunk.slice(start, i);
@@ -267,10 +301,11 @@ export function createSseParser(onFrame: (frame: ParsedSseFrame) => void) {
       }
 
       const remainder = chunk.slice(start);
-      if (remainder.length > 0) {
+      if (!droppingOversizedLine && remainder.length > 0) {
         if (buffer.length + remainder.length > MAX_SSE_BUFFER_CHARS) {
           buffer = "";
           droppingOversizedFrame = true;
+          droppingOversizedLine = true;
         } else {
           buffer += remainder;
         }
@@ -281,10 +316,12 @@ export function createSseParser(onFrame: (frame: ParsedSseFrame) => void) {
      * blank-line delimiter, process it; discard any unterminated partial frame.
      */
     flush() {
-      if (buffer === "\r") {
+      if (pendingTrailingCr && !droppingOversizedLine && buffer === "") {
         processLine("");
       }
       buffer = "";
+      pendingTrailingCr = false;
+      droppingOversizedLine = false;
       resetFrame();
     },
   };

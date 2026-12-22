@@ -216,16 +216,18 @@ function mergeSessionReadResponse(
   const prevMetaIsNewer =
     !Number.isNaN(prevUpdatedMs) &&
     (Number.isNaN(incUpdatedMs) || prevUpdatedMs > incUpdatedMs);
+  const prevIsFresher =
+    prevMetaIsNewer ||
+    (prev.latest_event_seq ?? 0) > (incoming.latest_event_seq ?? 0);
   const base = prevMetaIsNewer ? prev : incoming;
   return {
     ...base,
     latest_event_seq: nextLatest,
     last_read_seq: nextRead,
     unread_count: nextUnread,
-    needs_attention:
-      nextRead >= nextLatest
-        ? false
-        : (prev.needs_attention ?? incoming.needs_attention),
+    needs_attention: prevIsFresher
+      ? prev.needs_attention
+      : incoming.needs_attention,
   };
 }
 
@@ -612,7 +614,11 @@ export function AgentChatPanel({
         { orgId: pending.orgId },
       )
       .then((res) => {
-        clearSessionEvent(res.session.id);
+        clearSessionEvent(res.session.id, {
+          latestEventSeq: res.session.latest_event_seq ?? 0,
+          lastReadSeq: res.session.last_read_seq ?? 0,
+          updatedAt: res.session.updated_at,
+        });
         queryClient.setQueryData<AgentChatSessionDetailResponse>(
           ["chat-session-detail", pending.sessionId, pending.orgId ?? null],
           (prev) =>
@@ -1468,7 +1474,11 @@ export function AgentChatPanel({
         { orgId: payload.requestOrgId ?? undefined },
       ),
     onSuccess: (updated, variables) => {
-      clearSessionEvent(updated.id);
+      clearSessionEvent(updated.id, {
+        latestEventSeq: updated.latest_event_seq ?? 0,
+        lastReadSeq: updated.last_read_seq ?? 0,
+        updatedAt: updated.updated_at,
+      });
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
         ["chat-session-detail", updated.id, variables.requestOrgId],
         (prev) => (prev ? { ...prev, session: updated } : prev),
@@ -3418,13 +3428,14 @@ export function AgentChatPanel({
                       type="button"
                       className="inbox-btn inbox-btn-warning roster-btn-sm"
                       disabled={isRollbackPendingForActive}
-                      onClick={() =>
+                      onClick={() => {
+                        setHasInteractedWithSession(true);
                         rollbackMutation.mutate({
                           requestOrgId: orgId ?? null,
                           sessionId: activeSession.id,
                           turnId: activeRollbackConfirmTurnId,
-                        })
-                      }
+                        });
+                      }}
                     >
                       {isRollbackPendingForActive
                         ? "Rolling back..."
@@ -3512,13 +3523,14 @@ export function AgentChatPanel({
                       type="button"
                       className="inbox-btn inbox-btn-warning roster-btn-sm"
                       disabled={isInterruptPendingForActive}
-                      onClick={() =>
+                      onClick={() => {
+                        setHasInteractedWithSession(true);
                         interruptTurnMutation.mutate({
                           requestOrgId: orgId ?? null,
                           sessionId: activeSession.id,
                           turnId: activeTurn.id,
-                        })
-                      }
+                        });
+                      }}
                     >
                       {isInterruptPendingForActive ? "Stopping..." : "Stop"}
                     </button>

@@ -451,7 +451,11 @@ export function ChatHubView({
         needs_attention: payload.needs_attention,
       }),
     onSuccess: (updated) => {
-      clearSessionEvent(updated.id);
+      clearSessionEvent(updated.id, {
+        latestEventSeq: updated.latest_event_seq ?? 0,
+        lastReadSeq: updated.last_read_seq ?? 0,
+        updatedAt: updated.updated_at,
+      });
       queryClient.setQueryData<ChatSessionListResponse>(
         sessionsQueryKey,
         (prev) =>
@@ -490,7 +494,11 @@ export function ChatHubView({
         read_seq: payload.readSeq,
       }),
     onSuccess: (res) => {
-      clearSessionEvent(res.session.id);
+      clearSessionEvent(res.session.id, {
+        latestEventSeq: res.session.latest_event_seq ?? 0,
+        lastReadSeq: res.session.last_read_seq ?? 0,
+        updatedAt: res.session.updated_at,
+      });
       setOpenMenuSessionId(null);
       setHubActionError(null);
       queryClient.setQueriesData<ChatSessionListResponse>(

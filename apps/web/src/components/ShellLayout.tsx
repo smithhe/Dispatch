@@ -7,7 +7,10 @@ import {
   mergeOrgStreamEvent,
   reconcileOrgChatEvent,
 } from "../lib/chatRuntime";
-import { GlobalChatStreamContext } from "../lib/globalChatStream";
+import {
+  GlobalChatStreamContext,
+  type SessionEventClearWatermark,
+} from "../lib/globalChatStream";
 import { initialAiDrawerOpen } from "../lib/layout";
 import { isServerMeta } from "../lib/meta";
 import type { NavSection, OrgChatStreamEvent } from "../types";
@@ -133,6 +136,9 @@ export function ShellLayout() {
           !knownSessionIdsRef.current.has(event.session_id) ||
           event.kind === "session_updated" ||
           event.kind === "turn_completed" ||
+          event.kind === "turn_failed" ||
+          event.kind === "turn_interrupted" ||
+          event.kind === "approval_requested" ||
           event.kind === "message_completed"
         ) {
           scheduleSessionsRefresh();
@@ -148,14 +154,41 @@ export function ShellLayout() {
     };
   }, [api, isGlobalStreamReady, queryClient, resolvedOrgId]);
 
-  const clearSessionEvent = useCallback((sessionId: string) => {
-    setLiveChatBadgeEvents((prev) => {
-      if (!(sessionId in prev)) return prev;
-      const next = { ...prev };
-      delete next[sessionId];
-      return next;
-    });
-  }, []);
+  const clearSessionEvent = useCallback(
+    (sessionId: string, watermark?: SessionEventClearWatermark) => {
+      setLiveChatBadgeEvents((prev) => {
+        const cached = prev[sessionId];
+        if (!cached) return prev;
+        if (watermark) {
+          if (
+            cached.latest_event_seq > watermark.latestEventSeq ||
+            cached.last_read_seq > watermark.lastReadSeq
+          ) {
+            return prev;
+          }
+          if (
+            cached.latest_event_seq === watermark.latestEventSeq &&
+            cached.last_read_seq === watermark.lastReadSeq &&
+            watermark.updatedAt
+          ) {
+            const cachedTs = Date.parse(cached.timestamp);
+            const watermarkTs = Date.parse(watermark.updatedAt);
+            if (
+              !Number.isNaN(cachedTs) &&
+              !Number.isNaN(watermarkTs) &&
+              cachedTs > watermarkTs
+            ) {
+              return prev;
+            }
+          }
+        }
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+    },
+    [],
+  );
 
   const globalChatStreamValue = useMemo(
     () => ({

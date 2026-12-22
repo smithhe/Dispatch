@@ -857,6 +857,18 @@ describe("createApiClient", () => {
     oversizedParser.push(`data: ${"y".repeat(2_200_000)}\n\ndata: after_ok\n\n`);
     expect(oversizedFrames).toEqual([{ event: undefined, id: undefined, data: "after_ok" }]);
 
+    // 1c. Chunk-split oversized line (>2 MiB ending right before \n) discards the rest of its
+    //     frame (`same_frame`) and recovers cleanly on `next_frame`.
+    const splitOversizedFrames: { data: string }[] = [];
+    const splitOversizedParser = createSseParser((f) =>
+      splitOversizedFrames.push(f),
+    );
+    splitOversizedParser.push(`data: ${"z".repeat(2_200_000)}`);
+    splitOversizedParser.push("\ndata: same_frame\n\ndata: next_frame\n\n");
+    expect(splitOversizedFrames).toEqual([
+      { event: undefined, id: undefined, data: "next_frame" },
+    ]);
+
     // 2. Deterministic 401 stops retrying immediately without looping.
     const fetch401 = vi.fn<typeof fetch>(async () =>
       jsonResponse({ error: "unauthorized", message: "sign in required" }, 401),
