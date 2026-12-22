@@ -347,5 +347,31 @@ describe("chatRuntime state machine & helpers", () => {
     expect(mergedPatch.last_read_seq).toBe(10);
     expect(mergedPatch.unread_count).toBe(2);
     expect(mergedPatch.needs_attention).toBe(true);
+
+    // (d) Newer manual Mark Unread (`needs_attention: true`) under skewed `prevLatest > incLatest`
+    //     when `prev.needs_attention` is false keeps `needs_attention: true`.
+    const prevCleanNewerSeq: AgentChatSessionSummary = {
+      ...base,
+      latest_event_seq: 12,
+      last_read_seq: 12,
+      unread_count: 0,
+      needs_attention: false,
+      updated_at: "2026-12-20T12:10:00.000Z",
+    };
+    const newerMarkUnreadPatch: AgentChatSessionSummary = {
+      ...base,
+      latest_event_seq: 10,
+      last_read_seq: 10,
+      unread_count: 0,
+      needs_attention: true,
+      updated_at: "2026-12-20T12:12:00.000Z",
+    };
+    const mergedMarkUnread = mergeSessionSummary(
+      prevCleanNewerSeq,
+      newerMarkUnreadPatch,
+    );
+    expect(mergedMarkUnread.needs_attention).toBe(true);
+    expect(mergedMarkUnread.latest_event_seq).toBe(12);
+    expect(mergedMarkUnread.last_read_seq).toBe(12);
   });
 });

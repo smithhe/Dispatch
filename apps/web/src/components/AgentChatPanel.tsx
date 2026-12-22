@@ -1533,7 +1533,9 @@ export function AgentChatPanel({
             (a, b) => a.seq - b.seq,
           );
           return {
-            session: res.session,
+            session: prev
+              ? mergeSessionSummary(prev.session, res.session)
+              : res.session,
             messages: merged,
           };
         },
@@ -1650,7 +1652,7 @@ export function AgentChatPanel({
           const byId = new Map(prev.messages.map((m) => [m.id, m]));
           byId.set(res.owner_message.id, res.owner_message);
           return {
-            session: res.session,
+            session: mergeSessionSummary(prev.session, res.session),
             messages: Array.from(byId.values()).sort((a, b) => a.seq - b.seq),
           };
         },

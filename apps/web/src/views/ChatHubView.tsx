@@ -457,8 +457,8 @@ export function ChatHubView({
         lastReadSeq: updated.last_read_seq ?? 0,
         updatedAt: updated.updated_at,
       });
-      queryClient.setQueryData<ChatSessionListResponse>(
-        sessionsQueryKey,
+      queryClient.setQueriesData<ChatSessionListResponse>(
+        { queryKey: ["chat-sessions"] },
         (prev) =>
           prev
             ? {

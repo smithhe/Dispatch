@@ -349,9 +349,10 @@ export function mergeSessionSummary(
     latest_event_seq: nextLatest,
     last_read_seq: nextRead,
     unread_count: nextUnread,
-    needs_attention:
-      prevIsFresher || prevLatest > incLatest
-        ? prev.needs_attention
+    needs_attention: prevIsFresher
+      ? prev.needs_attention
+      : prevLatest > incLatest
+        ? Boolean(prev.needs_attention) || Boolean(incoming.needs_attention)
         : incoming.needs_attention,
   };
 }
