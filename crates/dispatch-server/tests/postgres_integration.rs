@@ -7700,3 +7700,211 @@ async fn postgres_runtime_provider_configs_persist_encrypted_secrets_and_enforce
 
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn postgres_mutate_agent_config_team_reassignment_enforces_org_and_active_lock() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+
+    use dispatch_server::owner::backend::{AgentConfigMutation, OwnerBackend as _};
+    use dispatch_server::owner::{OwnerError, PostgresOwnerBackend};
+
+    let repos = db.repos();
+    let backend = PostgresOwnerBackend::new(repos.clone());
+    let now = Utc::now();
+
+    let org_a = OrgId::new("org_pg_team_a").unwrap();
+    let org_b = OrgId::new("org_pg_team_b").unwrap();
+    let team_core = TeamId::new("team_pg_core").unwrap();
+    let team_platform = TeamId::new("team_pg_platform").unwrap();
+    let team_other_org = TeamId::new("team_pg_other_org").unwrap();
+    let agent_a = AgentId::new("agt_pg_team_a").unwrap();
+    let prod_a = ProductId::new("prod_pg_team_a").unwrap();
+    let proj_a = ProjectId::new("proj_pg_team_a").unwrap();
+    let ticket_a = TicketId::new("tkt_pg_team_a").unwrap();
+
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_a.clone(), "Team Org A", "team-a").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_b.clone(), "Team Org B", "team-b").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_core.clone(), org_a.clone(), "Core", "COR").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_platform.clone(), org_a.clone(), "Platform", "PLT").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_other_org.clone(), org_b.clone(), "Other", "OTH").unwrap())
+        .await
+        .unwrap();
+    backend
+        .create_agent(
+            &Agent::new(
+                agent_a.clone(),
+                org_a.clone(),
+                team_core.clone(),
+                "Reassignable Agent",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+            None,
+            None,
+        )
+        .await
+        .expect("create agent_a");
+
+    // 1. Same-org team reassignment succeeds and persists in Postgres.
+    assert!(
+        backend
+            .mutate_agent_config(
+                &org_a,
+                &agent_a,
+                &AgentConfigMutation {
+                    team_id: Some(team_platform.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("same-org team reassignment should succeed")
+    );
+    let reassigned = backend
+        .get_agent(&org_a, &agent_a)
+        .await
+        .unwrap()
+        .expect("agent exists");
+    assert_eq!(reassigned.team_id(), &team_platform);
+
+    // 2. Cross-org and nonexistent team_id return OwnerError::NotFound.
+    assert!(matches!(
+        backend
+            .mutate_agent_config(
+                &org_a,
+                &agent_a,
+                &AgentConfigMutation {
+                    team_id: Some(team_other_org),
+                    ..Default::default()
+                },
+            )
+            .await,
+        Err(OwnerError::NotFound(_))
+    ));
+    assert!(matches!(
+        backend
+            .mutate_agent_config(
+                &org_a,
+                &agent_a,
+                &AgentConfigMutation {
+                    team_id: Some(TeamId::new("team_pg_missing").unwrap()),
+                    ..Default::default()
+                },
+            )
+            .await,
+        Err(OwnerError::NotFound(_))
+    ));
+
+    // 3. Active execution locks team_id reassignment with OwnerError::Conflict, while rename works.
+    repos
+        .policy()
+        .upsert_product(&sample_product(&org_a, &prod_a))
+        .await
+        .unwrap();
+    repos
+        .policy()
+        .upsert_product_policy(&sample_product_policy(&org_a, &prod_a))
+        .await
+        .unwrap();
+    repos
+        .work()
+        .create_project(&ProjectRecord {
+            id: proj_a.clone(),
+            org_id: org_a.clone(),
+            product_id: prod_a.clone(),
+            title: "Team Lock Project".to_string(),
+            description: String::new(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    repos
+        .work()
+        .create_ticket(&TicketRecord {
+            id: ticket_a.clone(),
+            org_id: org_a.clone(),
+            product_id: prod_a.clone(),
+            project_id: proj_a.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(agent_a.clone()),
+            linear_issue_id: None,
+            title: "Active Team Lock Ticket".to_string(),
+            description: String::new(),
+            workflow: TicketWorkflow::new(TicketStage::InProgress).unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    let active_run = ExecutionRecord::from_persisted(
+        ExecutionId::new("run_pg_team_lock").unwrap(),
+        org_a.clone(),
+        proj_a,
+        ticket_a,
+        vec![],
+        agent_a.clone(),
+        None,
+        ExecutionOutcome::Running,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    repos
+        .work()
+        .insert_execution_run(&active_run)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        backend
+            .mutate_agent_config(
+                &org_a,
+                &agent_a,
+                &AgentConfigMutation {
+                    team_id: Some(team_core),
+                    ..Default::default()
+                },
+            )
+            .await,
+        Err(OwnerError::Conflict(_))
+    ));
+    assert!(
+        backend
+            .mutate_agent_config(
+                &org_a,
+                &agent_a,
+                &AgentConfigMutation {
+                    name: Some("Renamed While Active".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("renaming while active should still succeed")
+    );
+
+    db.cleanup().await;
+}

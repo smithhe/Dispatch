@@ -5333,6 +5333,39 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       within(emptyDialog).getByRole("button", { name: "Hire Agent" }),
     ).toBeDisabled();
     emptyRender.unmount();
+
+    // When roster data fails to load (!data), Hire Agent modal shows the load-error notice
+    // (NOT "Create a team before hiring an agent.") and keeps submit disabled.
+    vi.mocked(client.listAgentsAndTeams).mockRejectedValue(
+      new ApiError(500, "internal_error", "roster load failed"),
+    );
+    const errorHistory = createMemoryHistory({ initialEntries: ["/agents"] });
+    const errorRender = render(
+      <App apiClient={client} history={errorHistory} />,
+    );
+    await within(errorRender.container).findByText(
+      /Unable to load agent roster from dispatch-server/i,
+    );
+    await user.click(
+      within(errorRender.container).getByRole("button", {
+        name: /^Hire Agent$/i,
+      }),
+    );
+    const errorDialog = await screen.findByRole("dialog", {
+      name: "Hire Agent",
+    });
+    expect(
+      within(errorDialog).getByText(
+        "Unable to load workspace teams. Close and refresh to try again.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(errorDialog).queryByText("Create a team before hiring an agent."),
+    ).not.toBeInTheDocument();
+    expect(
+      within(errorDialog).getByRole("button", { name: "Hire Agent" }),
+    ).toBeDisabled();
+    errorRender.unmount();
   });
 
   it("covers Test Connection, Disconnect, Codex device-code modal Cancel, StrictMode single start, and non-HTTPS URL blocking", async () => {

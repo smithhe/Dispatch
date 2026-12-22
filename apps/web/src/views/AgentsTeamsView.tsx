@@ -1484,7 +1484,13 @@ export function AgentsTeamsView() {
                 </div>
               </div>
 
-              {!agentsQuery.isLoading && teams.length === 0 ? (
+              {!data ? (
+                <div className="form-error" role="status">
+                  {agentsQuery.isLoading
+                    ? "Loading workspace teams..."
+                    : "Unable to load workspace teams. Close and refresh to try again."}
+                </div>
+              ) : teams.length === 0 ? (
                 <div className="form-error" role="status">
                   Create a team before hiring an agent.
                 </div>
@@ -1507,10 +1513,7 @@ export function AgentsTeamsView() {
               <button
                 type="submit"
                 className="inbox-btn inbox-btn-primary"
-                disabled={
-                  hireMutation.isPending ||
-                  (!agentsQuery.isLoading && teams.length === 0)
-                }
+                disabled={hireMutation.isPending || !data || teams.length === 0}
               >
                 {hireMutation.isPending ? "Hiring..." : "Hire Agent"}
               </button>
