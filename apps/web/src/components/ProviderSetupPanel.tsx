@@ -259,7 +259,7 @@ function ProviderCard({
       } else {
         setFeedback({
           kind: "success",
-          text: `Disconnected ${provider.display_name}.`,
+          text: `Signed out of ${provider.display_name}.`,
         });
       }
       onMutated();
@@ -270,7 +270,7 @@ function ProviderCard({
         text:
           err instanceof ApiError
             ? err.message
-            : `Unable to disconnect ${provider.display_name}.`,
+            : `Unable to sign out of ${provider.display_name}.`,
       });
     },
   });
@@ -415,7 +415,7 @@ function ProviderCard({
               disconnectMutation.mutate();
             }}
           >
-            Disconnect
+            {disconnectMutation.isPending ? "Signing Out..." : "Sign Out"}
           </button>
         ) : null}
       </div>

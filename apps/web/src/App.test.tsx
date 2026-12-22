@@ -5298,9 +5298,9 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       ).not.toBeInTheDocument();
     });
 
-    // 3. Disconnect calls DELETE /credentials.
+    // 3. Sign Out calls DELETE /credentials.
     await user.click(
-      within(codexCard).getByRole("button", { name: "Disconnect" }),
+      within(codexCard).getByRole("button", { name: "Sign Out" }),
     );
     expect(client.deleteProviderCredentials).toHaveBeenCalledWith("codex");
 
