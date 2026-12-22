@@ -224,5 +224,37 @@ describe("chatRuntime state machine & helpers", () => {
 
     // Merging older event onto newer cached stream event keeps the newer one.
     expect(mergeOrgStreamEvent(newerEvent, staleEvent)).toEqual(newerEvent);
+
+    // Same-second equal-sequence event must NOT overwrite fetched session state (requires strict >).
+    const sameSecondEvent: OrgChatStreamEvent = {
+      org_id: "org_demo",
+      session_id: "chat_1",
+      kind: "session_updated",
+      needs_attention: true,
+      last_read_seq: 5,
+      latest_event_seq: 5,
+      unread_count: 0,
+      snoozed_until: "2026-12-25T00:00:00Z",
+      timestamp: "2026-12-20T12:05:00Z",
+    };
+    expect(reconcileOrgChatEvent(baseSession, sameSecondEvent)).toEqual(
+      baseSession,
+    );
+
+    // Out-of-order event with newer timestamp but older seq must NOT overwrite needs_attention or snoozed_until.
+    const olderSeqNewerTs: OrgChatStreamEvent = {
+      org_id: "org_demo",
+      session_id: "chat_1",
+      kind: "session_updated",
+      needs_attention: false,
+      last_read_seq: 5,
+      latest_event_seq: 6,
+      unread_count: 1,
+      snoozed_until: "2026-12-26T00:00:00Z",
+      timestamp: "2026-12-20T12:07:00Z",
+    };
+    expect(mergeOrgStreamEvent(newerEvent, olderSeqNewerTs)).toEqual(
+      newerEvent,
+    );
   });
 });

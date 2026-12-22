@@ -213,33 +213,66 @@ export function createSseParser(onFrame: (frame: ParsedSseFrame) => void) {
   return {
     push(chunk: string) {
       if (!chunk) return;
-      if (buffer.length + chunk.length > MAX_SSE_BUFFER_CHARS) {
-        // Bound buffer memory on malformed streams lacking line delimiters.
-        buffer = "";
-        droppingOversizedFrame = true;
-        return;
-      }
-      buffer += chunk;
+      let start = 0;
 
-      let idx = 0;
-      while (idx < buffer.length) {
-        const ch = buffer[idx];
+      // Handle a carry-over trailing `\r` from the previous chunk before scanning new lines.
+      if (buffer.endsWith("\r")) {
+        if (chunk[0] === "\n") {
+          const line = buffer.slice(0, -1);
+          buffer = "";
+          processLine(line);
+          start = 1;
+        } else {
+          const line = buffer.slice(0, -1);
+          buffer = "";
+          processLine(line);
+        }
+      }
+
+      // Scan and drain complete lines directly from `chunk` so large multi-frame catch-up
+      // chunks never trip the single-line buffer cap.
+      for (let i = start; i < chunk.length; i += 1) {
+        const ch = chunk[i];
         if (ch === "\n") {
-          processLine(buffer.slice(0, idx));
-          buffer = buffer.slice(idx + 1);
-          idx = 0;
+          const seg = chunk.slice(start, i);
+          if (buffer.length + seg.length > MAX_SSE_BUFFER_CHARS) {
+            buffer = "";
+            droppingOversizedFrame = true;
+          } else {
+            const line = buffer ? buffer + seg : seg;
+            buffer = "";
+            processLine(line);
+          }
+          start = i + 1;
         } else if (ch === "\r") {
-          // If `\r` is the very last char of the chunk, wait for the next chunk
-          // to distinguish `\r\n` from standalone `\r`.
-          if (idx === buffer.length - 1) {
+          // If `\r` is the very last char of the chunk, carry it over so a leading `\n`
+          // in the next chunk is treated as a single `\r\n` delimiter.
+          if (i === chunk.length - 1) {
             break;
           }
-          processLine(buffer.slice(0, idx));
-          const skip = buffer[idx + 1] === "\n" ? 2 : 1;
-          buffer = buffer.slice(idx + skip);
-          idx = 0;
+          const seg = chunk.slice(start, i);
+          if (buffer.length + seg.length > MAX_SSE_BUFFER_CHARS) {
+            buffer = "";
+            droppingOversizedFrame = true;
+          } else {
+            const line = buffer ? buffer + seg : seg;
+            buffer = "";
+            processLine(line);
+          }
+          if (chunk[i + 1] === "\n") {
+            i += 1;
+          }
+          start = i + 1;
+        }
+      }
+
+      const remainder = chunk.slice(start);
+      if (remainder.length > 0) {
+        if (buffer.length + remainder.length > MAX_SSE_BUFFER_CHARS) {
+          buffer = "";
+          droppingOversizedFrame = true;
         } else {
-          idx += 1;
+          buffer += remainder;
         }
       }
     },

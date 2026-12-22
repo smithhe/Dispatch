@@ -77,23 +77,19 @@ export function ShellLayout() {
   });
 
   const dashboard = dashboardQuery.data;
-  const activeOrgId = dashboard?.org_id;
 
-  // Include archived sessions so archived IDs stay in `seenIds` and never inflate
-  // the Chat attention badge via global SSE updates.
+  // Stable query key avoids boot double-fetch when dashboardQuery resolves,
+  // and `include_archived: true` ensures archived sessions never inflate the badge.
   const chatSessionsBadgeQuery = useQuery({
-    queryKey: [
-      "chat-sessions",
-      { navBadge: true, includeArchived: true, orgId: activeOrgId ?? null },
-    ],
+    queryKey: ["chat-sessions", "shell-badge"],
     queryFn: ({ signal }) =>
-      api.listChatSessions(
-        { org_id: activeOrgId, include_archived: true },
-        signal,
-      ),
+      api.listChatSessions({ include_archived: true }, signal),
     staleTime: 15_000,
     retry: false,
   });
+
+  const resolvedOrgId =
+    dashboard?.org_id ?? chatSessionsBadgeQuery.data?.org_id;
 
   const knownSessionIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
@@ -105,10 +101,9 @@ export function ShellLayout() {
   // Clear live SSE overlays whenever the API client or active organization changes.
   useEffect(() => {
     setLiveChatBadgeEvents({});
-  }, [api, activeOrgId]);
+  }, [api, resolvedOrgId]);
 
-  const isGlobalStreamReady =
-    Boolean(activeOrgId) && chatSessionsBadgeQuery.isSuccess;
+  const isGlobalStreamReady = chatSessionsBadgeQuery.isSuccess;
 
   // Single org-wide `/api/v1/chat/stream` connection shared by ShellLayout and ChatHubView.
   useEffect(() => {
@@ -125,7 +120,7 @@ export function ShellLayout() {
     };
 
     const subscription = api.openGlobalChatStream({
-      orgId: activeOrgId,
+      orgId: resolvedOrgId,
       onEvent: (event) => {
         setLiveChatBadgeEvents((prev) => ({
           ...prev,
@@ -151,7 +146,7 @@ export function ShellLayout() {
       }
       subscription.close();
     };
-  }, [activeOrgId, api, isGlobalStreamReady, queryClient]);
+  }, [api, isGlobalStreamReady, queryClient, resolvedOrgId]);
 
   const clearSessionEvent = useCallback((sessionId: string) => {
     setLiveChatBadgeEvents((prev) => {

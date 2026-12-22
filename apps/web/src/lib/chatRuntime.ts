@@ -190,7 +190,8 @@ export function classifySessionBucket(
 
 /**
  * Monotonically merges an incoming `OrgChatStreamEvent` with a prior cached stream event
- * for the same session using server sequence numbers and timestamps (no local wall clock).
+ * for the same session using strict sequence ordering and strict timestamp tie-breaking.
+ * An older-seq event can never overwrite `needs_attention` or `snoozed_until`.
  */
 export function mergeOrgStreamEvent(
   prev: OrgChatStreamEvent | undefined,
@@ -203,32 +204,49 @@ export function mergeOrgStreamEvent(
   const nextTs = Date.parse(next.timestamp);
   const nextSeq = Math.max(prev.latest_event_seq, next.latest_event_seq);
   const nextRead = Math.max(prev.last_read_seq, next.last_read_seq);
-  const nextIsNewer =
-    next.latest_event_seq > prev.latest_event_seq ||
-    next.last_read_seq > prev.last_read_seq ||
-    (!Number.isNaN(nextTs) && (Number.isNaN(prevTs) || nextTs >= prevTs));
+  const nextRegressesSeq =
+    next.latest_event_seq < prev.latest_event_seq ||
+    next.last_read_seq < prev.last_read_seq;
+  const nextAdvancesSeq =
+    !nextRegressesSeq &&
+    (next.latest_event_seq > prev.latest_event_seq ||
+      next.last_read_seq > prev.last_read_seq);
+  const equalSeq =
+    next.latest_event_seq === prev.latest_event_seq &&
+    next.last_read_seq === prev.last_read_seq;
+  const nextStrictlyNewerTs =
+    !Number.isNaN(nextTs) && (Number.isNaN(prevTs) || nextTs > prevTs);
 
-  if (!nextIsNewer) {
-    return prev;
+  if (nextAdvancesSeq || (equalSeq && nextStrictlyNewerTs)) {
+    const unread = Math.max(0, nextSeq - nextRead);
+    return {
+      ...next,
+      latest_event_seq: nextSeq,
+      last_read_seq: nextRead,
+      unread_count: unread,
+    };
   }
 
-  const unread = Math.max(0, nextSeq - nextRead);
-  return {
-    ...next,
-    latest_event_seq: nextSeq,
-    last_read_seq: nextRead,
-    unread_count:
-      next.latest_event_seq >= prev.latest_event_seq &&
-      next.last_read_seq >= prev.last_read_seq &&
-      typeof next.unread_count === "number"
-        ? next.unread_count
-        : unread,
-  };
+  // If `next` advances one sequence while regressing the other (out-of-order mix),
+  // preserve `prev`'s metadata while monotonically advancing both cursors.
+  if (
+    next.latest_event_seq > prev.latest_event_seq ||
+    next.last_read_seq > prev.last_read_seq
+  ) {
+    return {
+      ...prev,
+      latest_event_seq: nextSeq,
+      last_read_seq: nextRead,
+      unread_count: Math.max(0, nextSeq - nextRead),
+    };
+  }
+
+  return prev;
 }
 
 /**
  * Monotonically reconciles a live `OrgChatStreamEvent` onto a fetched `AgentChatSessionSummary`
- * using server `latest_event_seq`, `last_read_seq`, and `timestamp` (never local wall clock).
+ * using strict sequence ordering and timestamp guards (never local wall clock).
  */
 export function reconcileOrgChatEvent(
   session: AgentChatSessionSummary,
@@ -242,31 +260,61 @@ export function reconcileOrgChatEvent(
   const baseUpdatedMs = Date.parse(session.updated_at);
   const eventTsMs = Date.parse(event.timestamp);
 
-  // Ignore events that are strictly behind the freshly fetched server record.
-  const eventHasNewerSeq =
-    event.latest_event_seq > baseLatest || event.last_read_seq > baseRead;
-  const eventIsAtLeastAsFresh =
-    event.latest_event_seq >= baseLatest &&
-    event.last_read_seq >= baseRead &&
+  const eventRegressesSeq =
+    event.latest_event_seq < baseLatest || event.last_read_seq < baseRead;
+  const eventAdvancesSeq =
+    !eventRegressesSeq &&
+    (event.latest_event_seq > baseLatest || event.last_read_seq > baseRead);
+  const equalSeq =
+    event.latest_event_seq === baseLatest && event.last_read_seq === baseRead;
+  const tsAtLeastAsFresh =
     !Number.isNaN(eventTsMs) &&
     (Number.isNaN(baseUpdatedMs) || eventTsMs >= baseUpdatedMs);
-
-  if (!eventHasNewerSeq && !eventIsAtLeastAsFresh) {
-    return session;
-  }
+  const tsStrictlyNewer =
+    !Number.isNaN(eventTsMs) &&
+    (Number.isNaN(baseUpdatedMs) || eventTsMs > baseUpdatedMs);
 
   const mergedLatest = Math.max(baseLatest, event.latest_event_seq);
   const mergedRead = Math.max(baseRead, event.last_read_seq);
   const unreadCount = Math.max(0, mergedLatest - mergedRead);
 
-  return {
-    ...session,
-    latest_event_seq: mergedLatest,
-    last_read_seq: mergedRead,
-    unread_count: unreadCount,
-    needs_attention: event.needs_attention,
-    snoozed_until: event.snoozed_until,
-  };
+  if (eventAdvancesSeq) {
+    return {
+      ...session,
+      latest_event_seq: mergedLatest,
+      last_read_seq: mergedRead,
+      unread_count: unreadCount,
+      needs_attention: tsAtLeastAsFresh
+        ? event.needs_attention
+        : session.needs_attention,
+      snoozed_until: tsAtLeastAsFresh
+        ? event.snoozed_until
+        : session.snoozed_until,
+    };
+  }
+
+  if (equalSeq && tsStrictlyNewer) {
+    return {
+      ...session,
+      latest_event_seq: mergedLatest,
+      last_read_seq: mergedRead,
+      unread_count: unreadCount,
+      needs_attention: event.needs_attention,
+      snoozed_until: event.snoozed_until,
+    };
+  }
+
+  // Split sequence advancement (one cursor newer, other regressed): monotonically advance cursors only.
+  if (event.latest_event_seq > baseLatest || event.last_read_seq > baseRead) {
+    return {
+      ...session,
+      latest_event_seq: mergedLatest,
+      last_read_seq: mergedRead,
+      unread_count: unreadCount,
+    };
+  }
+
+  return session;
 }
 
 export type DerivedTurnStatus = ChatTurnStatus | "awaiting_approval";

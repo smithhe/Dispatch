@@ -175,9 +175,7 @@ export function ChatHubView({
   // Sync state when URL search params change externally (e.g. back/forward or deep link).
   useEffect(() => {
     setSelectedSessionId(initialSearch.session ?? null);
-    if (initialSearch.session) {
-      setExplicitSelection(true);
-    }
+    setExplicitSelection(Boolean(initialSearch.session));
     setBucket(initialSearch.bucket ?? "all");
     setAgentFilter(initialSearch.agentId ?? "");
     setProductFilter(initialSearch.productId ?? "");
@@ -196,7 +194,9 @@ export function ChatHubView({
     const nextSession =
       "session" in overrides
         ? overrides.session
-        : (selectedSessionId ?? undefined);
+        : explicitSelection
+          ? (selectedSessionId ?? undefined)
+          : undefined;
     const nextBucket =
       "bucket" in overrides
         ? overrides.bucket

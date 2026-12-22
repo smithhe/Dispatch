@@ -867,6 +867,10 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
 
     await user.click(within(hubSidebar).getByRole("tab", { name: /Pinned/i }));
     expect(history.location.search).toContain("bucket=pinned");
+    // Switching buckets or filters after passive initial auto-selection must NOT promote
+    // `?session=` into the URL or trigger markChatSessionRead!
+    expect(history.location.search).not.toContain("session=");
+    expect(mock.client.markChatSessionRead).not.toHaveBeenCalled();
     expect(
       within(hubSidebar).getByText("Architecture Notes"),
     ).toBeInTheDocument();

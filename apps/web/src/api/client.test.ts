@@ -843,6 +843,20 @@ describe("createApiClient", () => {
       { event: "split", id: undefined, data: "ok" },
     ]);
 
+    // 1b. Large multi-frame catch-up chunk (>2 MiB total of small frames) drains cleanly without dropping frames;
+    //     a single >2 MiB unterminated line is dropped safely.
+    const bulkFrames: { data: string }[] = [];
+    const bulkParser = createSseParser((f) => bulkFrames.push(f));
+    const singleFrame = `data: ${"x".repeat(200)}\n\n`;
+    const frameCount = 11_000; // ~2.29 MiB in a single chunk
+    bulkParser.push(singleFrame.repeat(frameCount));
+    expect(bulkFrames).toHaveLength(frameCount);
+
+    const oversizedFrames: { data: string }[] = [];
+    const oversizedParser = createSseParser((f) => oversizedFrames.push(f));
+    oversizedParser.push(`data: ${"y".repeat(2_200_000)}\n\ndata: after_ok\n\n`);
+    expect(oversizedFrames).toEqual([{ event: undefined, id: undefined, data: "after_ok" }]);
+
     // 2. Deterministic 401 stops retrying immediately without looping.
     const fetch401 = vi.fn<typeof fetch>(async () =>
       jsonResponse({ error: "unauthorized", message: "sign in required" }, 401),

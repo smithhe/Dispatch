@@ -44,6 +44,7 @@ import type {
   AgentChatSessionSummary,
   AgentChatTurnItem,
   ChatAutonomyMode,
+  ChatEventsListResponse,
   ChatScopeKind,
   ChatSessionListResponse,
   ChatTurnListResponse,
@@ -195,6 +196,37 @@ const TERMINAL_REFETCH_RETRY_DELAYS_MS = [250, 750] as const;
 
 function sendFlightKey(requestOrgId: string | null, sessionId: string): string {
   return `${requestOrgId ?? ""}:${sessionId}`;
+}
+
+function mergeSessionReadResponse(
+  prev: AgentChatSessionSummary,
+  incoming: AgentChatSessionSummary,
+): AgentChatSessionSummary {
+  const nextLatest = Math.max(
+    prev.latest_event_seq ?? 0,
+    incoming.latest_event_seq ?? 0,
+  );
+  const nextRead = Math.max(
+    prev.last_read_seq ?? 0,
+    incoming.last_read_seq ?? 0,
+  );
+  const nextUnread = Math.max(0, nextLatest - nextRead);
+  const prevUpdatedMs = Date.parse(prev.updated_at);
+  const incUpdatedMs = Date.parse(incoming.updated_at);
+  const prevMetaIsNewer =
+    !Number.isNaN(prevUpdatedMs) &&
+    (Number.isNaN(incUpdatedMs) || prevUpdatedMs > incUpdatedMs);
+  const base = prevMetaIsNewer ? prev : incoming;
+  return {
+    ...base,
+    latest_event_seq: nextLatest,
+    last_read_seq: nextRead,
+    unread_count: nextUnread,
+    needs_attention:
+      nextRead >= nextLatest
+        ? false
+        : (prev.needs_attention ?? incoming.needs_attention),
+  };
 }
 
 function isPotentiallyDetachedSendError(error: unknown): boolean {
@@ -534,8 +566,14 @@ export function AgentChatPanel({
     orgId?: string;
   } | null>(null);
   const terminalRetryTimersRef = useRef<number[]>([]);
-  const capturedStreamSinceSeqRef = useRef<{
+  const fetchedEventsCursorRef = useRef<{
     sessionId: string;
+    orgId: string | null;
+    latestSeq: number;
+  } | null>(null);
+  const manualReconnectSinceSeqRef = useRef<{
+    sessionId: string;
+    orgId: string | null;
     sinceSeq: number;
   } | null>(null);
 
@@ -544,6 +582,14 @@ export function AgentChatPanel({
       window.clearTimeout(id);
     }
     terminalRetryTimersRef.current = [];
+  }, []);
+
+  const cancelPendingMarkRead = useCallback(() => {
+    if (pendingReadTimerRef.current !== null) {
+      window.clearTimeout(pendingReadTimerRef.current);
+      pendingReadTimerRef.current = null;
+    }
+    pendingReadTargetRef.current = null;
   }, []);
 
   const flushPendingMarkRead = useCallback(() => {
@@ -569,9 +615,15 @@ export function AgentChatPanel({
         clearSessionEvent(res.session.id);
         queryClient.setQueryData<AgentChatSessionDetailResponse>(
           ["chat-session-detail", pending.sessionId, pending.orgId ?? null],
-          (prev) => (prev ? { ...prev, session: res.session } : prev),
+          (prev) =>
+            prev
+              ? {
+                  ...prev,
+                  session: mergeSessionReadResponse(prev.session, res.session),
+                }
+              : prev,
         );
-        // Patch cached session lists in-place even after unmount so ShellLayout's nav badge stays fresh.
+        // Monotonically patch cached session lists even after unmount so ShellLayout's nav badge stays fresh.
         queryClient.setQueriesData<ChatSessionListResponse>(
           { queryKey: ["chat-sessions"] },
           (prev) =>
@@ -579,7 +631,9 @@ export function AgentChatPanel({
               ? {
                   ...prev,
                   sessions: prev.sessions.map((s) =>
-                    s.id === res.session.id ? res.session : s,
+                    s.id === res.session.id
+                      ? mergeSessionReadResponse(s, res.session)
+                      : s,
                   ),
                 }
               : prev,
@@ -958,37 +1012,22 @@ export function AgentChatPanel({
     return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
   }, [activeSessionId, eventsQuery.data, liveEvents]);
 
-  const latestEventsForSessionRef = useRef<{
-    sessionId: string;
-    latestSeq: number;
-  } | null>(null);
-  if (
-    activeSessionId &&
-    eventsQuery.data?.session_id === activeSessionId
-  ) {
-    latestEventsForSessionRef.current = {
-      sessionId: activeSessionId,
-      latestSeq: eventsQuery.data.latest_seq,
-    };
-  }
+  // Keep the latest fetched event cursor synced in an effect (never mutating refs during render).
+  useEffect(() => {
+    if (activeSessionId && eventsQuery.data?.session_id === activeSessionId) {
+      fetchedEventsCursorRef.current = {
+        sessionId: activeSessionId,
+        orgId: orgId ?? null,
+        latestSeq: eventsQuery.data.latest_seq,
+      };
+    }
+  }, [activeSessionId, eventsQuery.data, orgId]);
 
-  // Capture initial `sinceSeq` ONCE per activeSessionId so `eventsQuery` refetches
-  // never tear down and reconnect an active live SSE stream mid-turn.
   const eventsReadyForSession = Boolean(
     activeSessionId &&
       eventsQuery.isFetched &&
       (eventsQuery.isError || eventsQuery.data?.session_id === activeSessionId),
   );
-  if (
-    eventsReadyForSession &&
-    activeSessionId &&
-    capturedStreamSinceSeqRef.current?.sessionId !== activeSessionId
-  ) {
-    capturedStreamSinceSeqRef.current = {
-      sessionId: activeSessionId,
-      sinceSeq: eventsQuery.data?.latest_seq ?? 0,
-    };
-  }
 
   // Live SSE subscription for active session with clean abort & reconnect replay.
   useEffect(() => {
@@ -997,12 +1036,33 @@ export function AgentChatPanel({
       return;
     }
     const targetSessionId = activeSessionId;
-    const initialSinceSeq =
-      capturedStreamSinceSeqRef.current?.sessionId === targetSessionId
-        ? capturedStreamSinceSeqRef.current.sinceSeq
-        : latestEventsForSessionRef.current?.sessionId === targetSessionId
-          ? latestEventsForSessionRef.current.latestSeq
-          : 0;
+    const targetOrgKey = orgId ?? null;
+
+    let initialSinceSeq = 0;
+    const manualCursor = manualReconnectSinceSeqRef.current;
+    if (
+      manualCursor &&
+      manualCursor.sessionId === targetSessionId &&
+      manualCursor.orgId === targetOrgKey
+    ) {
+      initialSinceSeq = manualCursor.sinceSeq;
+      manualReconnectSinceSeqRef.current = null;
+    } else if (
+      fetchedEventsCursorRef.current &&
+      fetchedEventsCursorRef.current.sessionId === targetSessionId &&
+      fetchedEventsCursorRef.current.orgId === targetOrgKey
+    ) {
+      initialSinceSeq = fetchedEventsCursorRef.current.latestSeq;
+    } else {
+      const cachedEvents = queryClient.getQueryData<ChatEventsListResponse>([
+        "chat-events",
+        targetSessionId,
+        targetOrgKey,
+      ]);
+      if (cachedEvents?.session_id === targetSessionId) {
+        initialSinceSeq = cachedEvents.latest_seq;
+      }
+    }
 
     const subscription = api.openChatSessionStream(targetSessionId, {
       orgId,
@@ -1153,6 +1213,7 @@ export function AgentChatPanel({
       activeSession.status !== "active" ||
       isSnoozed
     ) {
+      cancelPendingMarkRead();
       return;
     }
     const targetSeq = Math.max(activeSessionLatestSeq, 0);
@@ -1189,6 +1250,7 @@ export function AgentChatPanel({
     activeSessionLatestSeq,
     activeSessionUnread,
     autoMarkRead,
+    cancelPendingMarkRead,
     creatingNew,
     flushPendingMarkRead,
     hasActiveTurn,
@@ -1660,7 +1722,10 @@ export function AgentChatPanel({
       void queryClient.invalidateQueries({
         queryKey: ["chat-turns", variables.sessionId, variables.requestOrgId],
       });
-      if (streamStateRef.current !== "open") {
+      if (
+        activeSessionIdRef.current !== variables.sessionId ||
+        streamStateRef.current !== "open"
+      ) {
         void queryClient.invalidateQueries({
           queryKey: ["chat-events", variables.sessionId, variables.requestOrgId],
         });
@@ -1839,7 +1904,10 @@ export function AgentChatPanel({
       void queryClient.invalidateQueries({ queryKey: ["inbox"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
-      if (streamStateRef.current !== "open") {
+      if (
+        activeSessionIdRef.current !== targetSessionId ||
+        streamStateRef.current !== "open"
+      ) {
         void queryClient.invalidateQueries({
           queryKey: ["chat-events", targetSessionId, orgId ?? null],
         });
@@ -2254,14 +2322,16 @@ export function AgentChatPanel({
 
   function handleManualReconnect() {
     if (!activeSessionId) return;
-    capturedStreamSinceSeqRef.current = {
+    const targetOrgKey = orgId ?? null;
+    const baseSeq =
+      fetchedEventsCursorRef.current?.sessionId === activeSessionId &&
+      fetchedEventsCursorRef.current.orgId === targetOrgKey
+        ? fetchedEventsCursorRef.current.latestSeq
+        : 0;
+    manualReconnectSinceSeqRef.current = {
       sessionId: activeSessionId,
-      sinceSeq: Math.max(
-        capturedStreamSinceSeqRef.current?.sessionId === activeSessionId
-          ? capturedStreamSinceSeqRef.current.sinceSeq
-          : 0,
-        runtimeState.latestEventSeq,
-      ),
+      orgId: targetOrgKey,
+      sinceSeq: Math.max(baseSeq, runtimeState.latestEventSeq),
     };
     setStreamReconnectNonce((n) => n + 1);
   }
