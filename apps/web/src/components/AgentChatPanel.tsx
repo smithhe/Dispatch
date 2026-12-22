@@ -25,6 +25,7 @@ import {
   getSessionUnreadCount,
   isSessionSnoozed,
   isTerminalTurnStatus,
+  mergeSessionSummary,
   parseCustomSnoozeIso,
   type ChatApprovalCardState,
   type ChatToolCallCardState,
@@ -196,39 +197,6 @@ const TERMINAL_REFETCH_RETRY_DELAYS_MS = [250, 750] as const;
 
 function sendFlightKey(requestOrgId: string | null, sessionId: string): string {
   return `${requestOrgId ?? ""}:${sessionId}`;
-}
-
-function mergeSessionReadResponse(
-  prev: AgentChatSessionSummary,
-  incoming: AgentChatSessionSummary,
-): AgentChatSessionSummary {
-  const nextLatest = Math.max(
-    prev.latest_event_seq ?? 0,
-    incoming.latest_event_seq ?? 0,
-  );
-  const nextRead = Math.max(
-    prev.last_read_seq ?? 0,
-    incoming.last_read_seq ?? 0,
-  );
-  const nextUnread = Math.max(0, nextLatest - nextRead);
-  const prevUpdatedMs = Date.parse(prev.updated_at);
-  const incUpdatedMs = Date.parse(incoming.updated_at);
-  const prevMetaIsNewer =
-    !Number.isNaN(prevUpdatedMs) &&
-    (Number.isNaN(incUpdatedMs) || prevUpdatedMs > incUpdatedMs);
-  const prevIsFresher =
-    prevMetaIsNewer ||
-    (prev.latest_event_seq ?? 0) > (incoming.latest_event_seq ?? 0);
-  const base = prevMetaIsNewer ? prev : incoming;
-  return {
-    ...base,
-    latest_event_seq: nextLatest,
-    last_read_seq: nextRead,
-    unread_count: nextUnread,
-    needs_attention: prevIsFresher
-      ? prev.needs_attention
-      : incoming.needs_attention,
-  };
 }
 
 function isPotentiallyDetachedSendError(error: unknown): boolean {
@@ -625,7 +593,7 @@ export function AgentChatPanel({
             prev
               ? {
                   ...prev,
-                  session: mergeSessionReadResponse(prev.session, res.session),
+                  session: mergeSessionSummary(prev.session, res.session),
                 }
               : prev,
         );
@@ -638,7 +606,7 @@ export function AgentChatPanel({
                   ...prev,
                   sessions: prev.sessions.map((s) =>
                     s.id === res.session.id
-                      ? mergeSessionReadResponse(s, res.session)
+                      ? mergeSessionSummary(s, res.session)
                       : s,
                   ),
                 }
@@ -1481,7 +1449,22 @@ export function AgentChatPanel({
       });
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
         ["chat-session-detail", updated.id, variables.requestOrgId],
-        (prev) => (prev ? { ...prev, session: updated } : prev),
+        (prev) =>
+          prev
+            ? { ...prev, session: mergeSessionSummary(prev.session, updated) }
+            : prev,
+      );
+      queryClient.setQueriesData<ChatSessionListResponse>(
+        { queryKey: ["chat-sessions"] },
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                sessions: prev.sessions.map((s) =>
+                  s.id === updated.id ? mergeSessionSummary(s, updated) : s,
+                ),
+              }
+            : prev,
       );
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       if (

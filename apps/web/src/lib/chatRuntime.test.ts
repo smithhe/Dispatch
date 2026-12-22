@@ -8,6 +8,7 @@ import type {
 import {
   deriveChatRuntimeState,
   mergeOrgStreamEvent,
+  mergeSessionSummary,
   parseCustomSnoozeIso,
   reconcileOrgChatEvent,
 } from "./chatRuntime";
@@ -256,5 +257,95 @@ describe("chatRuntime state machine & helpers", () => {
     expect(mergeOrgStreamEvent(newerEvent, olderSeqNewerTs)).toEqual(
       newerEvent,
     );
+  });
+
+  it("merges session mutation/read responses monotonically via mergeSessionSummary", () => {
+    const base: AgentChatSessionSummary = {
+      id: "chat_1",
+      org_id: "org_demo",
+      agent_id: "agent_1",
+      agent_name: "Codex",
+      agent_role: "Engineer",
+      agent_runtime_kind: "codex",
+      agent_status: "active",
+      scope_kind: "workspace",
+      title: "Session",
+      pinned: false,
+      status: "active",
+      needs_attention: false,
+      last_read_seq: 10,
+      latest_event_seq: 10,
+      unread_count: 0,
+      message_count: 4,
+      created_at: TS,
+      updated_at: "2026-12-20T12:10:00.000Z",
+      last_message_at: TS,
+    };
+
+    // (a) Same-ms partial read (last_read_seq: 5) resolving after caught-up read (last_read_seq: 10)
+    //     keeps last_read_seq: 10, unread_count: 0, and needs_attention: false.
+    const sameMsPartialRead: AgentChatSessionSummary = {
+      ...base,
+      last_read_seq: 5,
+      latest_event_seq: 10,
+      unread_count: 5,
+      needs_attention: true,
+      updated_at: "2026-12-20T12:10:00.000Z",
+    };
+    const mergedPartial = mergeSessionSummary(base, sameMsPartialRead);
+    expect(mergedPartial.last_read_seq).toBe(10);
+    expect(mergedPartial.latest_event_seq).toBe(10);
+    expect(mergedPartial.unread_count).toBe(0);
+    expect(mergedPartial.needs_attention).toBe(false);
+
+    // (b) Stale read resolving after manual Mark Unread (newer updated_at) preserves needs_attention: true.
+    const afterManualUnread: AgentChatSessionSummary = {
+      ...base,
+      needs_attention: true,
+      updated_at: "2026-12-20T12:11:00.000Z",
+    };
+    const staleReadRes: AgentChatSessionSummary = {
+      ...base,
+      needs_attention: false,
+      updated_at: "2026-12-20T12:10:00.000Z",
+    };
+    const mergedAfterUnread = mergeSessionSummary(
+      afterManualUnread,
+      staleReadRes,
+    );
+    expect(mergedAfterUnread.needs_attention).toBe(true);
+    expect(mergedAfterUnread.updated_at).toBe("2026-12-20T12:11:00.000Z");
+
+    // (c) Newer Pin/Snooze PATCH resolving while prev has a newer latest_event_seq with needs_attention: true
+    //     keeps the new pin/snooze metadata AND preserves prev's newer latest_event_seq, unread_count, and needs_attention.
+    const prevWithNewerEvent: AgentChatSessionSummary = {
+      ...base,
+      latest_event_seq: 12,
+      last_read_seq: 10,
+      unread_count: 2,
+      needs_attention: true,
+      pinned: false,
+      updated_at: "2026-12-20T12:10:00.000Z",
+    };
+    const newerPinSnoozePatch: AgentChatSessionSummary = {
+      ...base,
+      latest_event_seq: 10,
+      last_read_seq: 10,
+      unread_count: 0,
+      needs_attention: false,
+      pinned: true,
+      snoozed_until: "2026-12-21T09:00:00.000Z",
+      updated_at: "2026-12-20T12:12:00.000Z",
+    };
+    const mergedPatch = mergeSessionSummary(
+      prevWithNewerEvent,
+      newerPinSnoozePatch,
+    );
+    expect(mergedPatch.pinned).toBe(true);
+    expect(mergedPatch.snoozed_until).toBe("2026-12-21T09:00:00.000Z");
+    expect(mergedPatch.latest_event_seq).toBe(12);
+    expect(mergedPatch.last_read_seq).toBe(10);
+    expect(mergedPatch.unread_count).toBe(2);
+    expect(mergedPatch.needs_attention).toBe(true);
   });
 });

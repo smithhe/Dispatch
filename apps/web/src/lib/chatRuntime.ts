@@ -317,6 +317,45 @@ export function reconcileOrgChatEvent(
   return session;
 }
 
+/**
+ * Monotonically merges an HTTP session mutation/read response onto a cached
+ * `AgentChatSessionSummary`, preserving higher `latest_event_seq` / `last_read_seq`
+ * cursors, fresher metadata (`updated_at` / sequence tie-break), and `needs_attention`.
+ */
+export function mergeSessionSummary(
+  prev: AgentChatSessionSummary,
+  incoming: AgentChatSessionSummary,
+): AgentChatSessionSummary {
+  const prevLatest = prev.latest_event_seq ?? 0;
+  const incLatest = incoming.latest_event_seq ?? 0;
+  const prevRead = prev.last_read_seq ?? 0;
+  const incRead = incoming.last_read_seq ?? 0;
+  const nextLatest = Math.max(prevLatest, incLatest);
+  const nextRead = Math.max(prevRead, incRead);
+  const nextUnread = Math.max(0, nextLatest - nextRead);
+  const prevUpdatedMs = Date.parse(prev.updated_at);
+  const incUpdatedMs = Date.parse(incoming.updated_at);
+  const prevMetaIsNewer =
+    !Number.isNaN(prevUpdatedMs) &&
+    (Number.isNaN(incUpdatedMs) || prevUpdatedMs > incUpdatedMs);
+  const incMetaIsNewer =
+    !Number.isNaN(incUpdatedMs) &&
+    (Number.isNaN(prevUpdatedMs) || incUpdatedMs > prevUpdatedMs);
+  const prevSeqAhead = prevLatest > incLatest || prevRead > incRead;
+  const prevIsFresher = prevMetaIsNewer || (!incMetaIsNewer && prevSeqAhead);
+  const base = prevIsFresher ? prev : incoming;
+  return {
+    ...base,
+    latest_event_seq: nextLatest,
+    last_read_seq: nextRead,
+    unread_count: nextUnread,
+    needs_attention:
+      prevIsFresher || prevLatest > incLatest
+        ? prev.needs_attention
+        : incoming.needs_attention,
+  };
+}
+
 export type DerivedTurnStatus = ChatTurnStatus | "awaiting_approval";
 
 export function isTerminalTurnStatus(status: DerivedTurnStatus | undefined): boolean {

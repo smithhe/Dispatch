@@ -17,6 +17,7 @@ import {
   getSessionUnreadCount,
   isSessionAttentionOrUnread,
   isSessionSnoozed,
+  mergeSessionSummary,
   parseCustomSnoozeIso,
   reconcileOrgChatEvent,
   type ChatHubBucket,
@@ -463,14 +464,17 @@ export function ChatHubView({
             ? {
                 ...prev,
                 sessions: prev.sessions.map((s) =>
-                  s.id === updated.id ? updated : s,
+                  s.id === updated.id ? mergeSessionSummary(s, updated) : s,
                 ),
               }
             : prev,
       );
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
         ["chat-session-detail", updated.id, null],
-        (prev) => (prev ? { ...prev, session: updated } : prev),
+        (prev) =>
+          prev
+            ? { ...prev, session: mergeSessionSummary(prev.session, updated) }
+            : prev,
       );
       setOpenMenuSessionId(null);
       setRowCustomSnoozeError(null);
@@ -508,14 +512,22 @@ export function ChatHubView({
             ? {
                 ...prev,
                 sessions: prev.sessions.map((s) =>
-                  s.id === res.session.id ? res.session : s,
+                  s.id === res.session.id
+                    ? mergeSessionSummary(s, res.session)
+                    : s,
                 ),
               }
             : prev,
       );
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
         ["chat-session-detail", res.session.id, null],
-        (prev) => (prev ? { ...prev, session: res.session } : prev),
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                session: mergeSessionSummary(prev.session, res.session),
+              }
+            : prev,
       );
     },
     onError: (err) => {
