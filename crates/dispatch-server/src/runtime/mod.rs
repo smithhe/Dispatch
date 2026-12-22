@@ -51,7 +51,7 @@ pub use provider_auth::{
     ProviderAuthSessionState, ProviderCliTransport, StdProviderCliTransport,
     build_official_login_spec, build_official_logout_spec, build_official_status_spec,
     extract_account_hint, extract_device_code, extract_official_auth_url, is_cli_authenticated,
-    resolve_binary_exists,
+    is_cli_explicitly_signed_out, resolve_binary_exists,
 };
 pub use store::{
     ExecutionRuntimeStore, InMemoryExecutionRuntimeStore, PersistedRuntimeSession,

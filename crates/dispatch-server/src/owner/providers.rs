@@ -34,9 +34,9 @@ use crate::runtime::{
     ProviderAuthError, ProviderAuthManager, ProviderAuthSessionSnapshot, ProviderCliTransport,
     RuntimeSecret, StdManagedCodexTransport, build_official_login_spec, build_official_logout_spec,
     build_official_status_spec, connect_pinned_ws, ensure_persistent_restricted_dir_under,
-    extract_account_hint, is_cli_authenticated, is_forbidden_always_ip, is_local_or_private_ip,
-    is_loopback_ip, read_redacted_error_snippet, validate_http_endpoint_url,
-    validate_ws_endpoint_url,
+    extract_account_hint, is_cli_authenticated, is_cli_explicitly_signed_out,
+    is_forbidden_always_ip, is_local_or_private_ip, is_loopback_ip, read_redacted_error_snippet,
+    validate_http_endpoint_url, validate_ws_endpoint_url,
 };
 use crate::storage::Redactor;
 use crate::writing::config::{AcpHarnessConfig, DEFAULT_ACP_ARGS, DEFAULT_ACP_BINARY};
@@ -1592,7 +1592,7 @@ impl ProviderSetupService {
                             );
                             let confirmed_signed_out = matches!(
                                 self.cli_transport().run_command(status_spec).await,
-                                Ok(status_out) if !is_cli_authenticated(runtime_kind, &status_out)
+                                Ok(status_out) if is_cli_explicitly_signed_out(runtime_kind, &status_out)
                             );
                             if confirmed_signed_out {
                                 tracing::debug!(

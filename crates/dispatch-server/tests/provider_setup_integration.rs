@@ -1981,6 +1981,48 @@ async fn council_fixes_cover_cursor_json_unauthed_supervisor_reuse_logout_safety
         agy_del_body["last_error"]
     );
 
+    // Fail-closed post-logout verification: if both `logout` AND follow-up `status` fail with an
+    // unrelated keyring/D-Bus error (no explicit negated auth phrase), `delete_credentials` MUST
+    // NOT treat the probe as confirmed sign-out — it must surface `status: "error"` and retain
+    // `last_error`.
+    cli_transport.set_status_output(
+        "agy",
+        CliCommandOutput {
+            exit_code: Some(1),
+            stdout: String::new(),
+            stderr: "Error: failed to read keyring: org.freedesktop.secrets unavailable"
+                .to_string(),
+        },
+    );
+    cli_transport.set_logout_output(CliCommandOutput {
+        exit_code: Some(1),
+        stdout: String::new(),
+        stderr: "Error: failed to remove saved credentials: org.freedesktop.secrets unavailable"
+            .to_string(),
+    });
+    let (agy_inconclusive_st, agy_inconclusive_body) = send_json_request(
+        &app,
+        Method::DELETE,
+        "/api/v1/providers/antigravity/credentials?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(agy_inconclusive_st, StatusCode::OK);
+    assert_eq!(
+        agy_inconclusive_body["status"], "error",
+        "inconclusive follow-up status probe must fail closed to error"
+    );
+    assert!(
+        agy_inconclusive_body["last_error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("CLI logout failed"),
+        "inconclusive follow-up status probe must preserve logout error, got: {}",
+        agy_inconclusive_body["last_error"]
+    );
+
     // Inherited-home mode: DELETE /credentials MUST NOT invoke host CLI `logout`!
     let inherit_cli = Arc::new(MockCliTransport::new());
     let inherit_svc = ProviderSetupService::in_memory_default()

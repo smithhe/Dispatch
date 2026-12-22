@@ -1504,6 +1504,7 @@ fn contains_negated_auth_phrase(text: &str) -> bool {
         || lower.contains("not signed in")
         || lower.contains("unauthenticated")
         || lower.contains("logged_out")
+        || lower.contains("logged out")
 }
 
 /// Extracts the JSON object payload from `cursor-agent status --format json` output, tolerating
@@ -1569,6 +1570,33 @@ pub fn is_cli_authenticated(runtime_kind: RuntimeKind, output: &CliCommandOutput
     }
     let combined = format!("{}\n{}", output.stdout, output.stderr);
     !contains_negated_auth_phrase(&combined)
+}
+
+/// Fail-closed check determining whether a CLI status probe output explicitly confirms that no
+/// active credentials remain, never treating crashed, signal-terminated, or unrelated-error probes
+/// as confirmed sign-out.
+pub fn is_cli_explicitly_signed_out(runtime_kind: RuntimeKind, output: &CliCommandOutput) -> bool {
+    if output.exit_code.is_none() {
+        return false;
+    }
+    if runtime_kind == RuntimeKind::CursorCloud
+        && let Some(val) = parse_cursor_status_json(&output.stdout)
+    {
+        if let Some(status) = val.get("status").and_then(Value::as_str)
+            && contains_negated_auth_phrase(status)
+        {
+            return true;
+        }
+        for key in ["isAuthenticated", "loggedIn", "logged_in", "authenticated"] {
+            if val.get(key).and_then(Value::as_bool) == Some(false) {
+                return true;
+            }
+        }
+        return false;
+    }
+    let combined = format!("{}\n{}", output.stdout, output.stderr);
+    let clean = strip_ansi_codes(&combined);
+    contains_negated_auth_phrase(&clean)
 }
 
 /// Extracts a safe, non-secret account/auth hint from a successful status CLI output.
