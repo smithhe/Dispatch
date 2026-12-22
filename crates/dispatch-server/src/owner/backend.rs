@@ -806,6 +806,7 @@ pub struct AgentMetadata {
 pub struct AgentConfigMutation {
     pub name: Option<String>,
     pub role: Option<String>,
+    pub team_id: Option<TeamId>,
     pub runtime_kind: Option<RuntimeKind>,
     /// `None` leaves `host_id` unchanged; `Some(None)` clears; `Some(Some(id))` sets.
     pub host_id: Option<Option<HostId>>,

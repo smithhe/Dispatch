@@ -886,8 +886,16 @@ function createMockClient() {
     updateAgentConfig: vi.fn<DispatchApiClient["updateAgentConfig"]>(
       async (agentId, body) => {
         const existing = agentsState.agents.find((a) => a.id === agentId)!;
+        const nextTeamId = body.team_id ?? existing.team_id;
+        const nextTeamName =
+          agentsState.teams.find((t) => t.id === nextTeamId)?.name ??
+          existing.team_name;
         const updated = {
           ...existing,
+          name: body.name ?? existing.name,
+          role: body.role ?? existing.role,
+          team_id: nextTeamId,
+          team_name: nextTeamName,
           runtime: body.runtime_kind ?? existing.runtime,
           status: body.availability ?? existing.status,
           host_id: body.clear_host_id
@@ -5254,6 +5262,77 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(
       await screen.findByLabelText("Antigravity provider"),
     ).toBeInTheDocument();
+
+    // Verify inline Team reassignment via agent's own Edit Runtime Config panel calls
+    // updateAgentConfig with team_id.
+    const baseAgents = await client.listAgentsAndTeams();
+    vi.mocked(client.listAgentsAndTeams).mockResolvedValue({
+      ...baseAgents,
+      teams: [
+        ...baseAgents.teams,
+        {
+          id: "team_platform",
+          org_id: "org_demo",
+          name: "Platform",
+          key: "PLAT",
+          agent_count: 0,
+        },
+      ],
+    });
+    const reassignHistory = createMemoryHistory({
+      initialEntries: ["/agents"],
+    });
+    const reassignRender = render(
+      <App apiClient={client} history={reassignHistory} />,
+    );
+    const agyCardAfter = await within(reassignRender.container).findByLabelText(
+      "Agent Antigravity Planner",
+    );
+    await user.click(
+      within(agyCardAfter).getByRole("button", { name: "Edit Runtime Config" }),
+    );
+    await user.selectOptions(
+      within(agyCardAfter).getByLabelText("Team"),
+      "team_platform",
+    );
+    await user.click(
+      within(agyCardAfter).getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_antigravity",
+        expect.objectContaining({
+          team_id: "team_platform",
+        }),
+      );
+    });
+    reassignRender.unmount();
+
+    // When no teams exist, Hire Agent modal shows an upfront notice and disables submit.
+    vi.mocked(client.listAgentsAndTeams).mockResolvedValue({
+      org_id: "org_demo",
+      teams: [],
+      agents: [],
+    });
+    const emptyHistory = createMemoryHistory({ initialEntries: ["/agents"] });
+    const emptyRender = render(
+      <App apiClient={client} history={emptyHistory} />,
+    );
+    await user.click(
+      await within(emptyRender.container).findByRole("button", {
+        name: /^Hire Agent$/i,
+      }),
+    );
+    const emptyDialog = await screen.findByRole("dialog", {
+      name: "Hire Agent",
+    });
+    expect(
+      within(emptyDialog).getByText("Create a team before hiring an agent."),
+    ).toBeInTheDocument();
+    expect(
+      within(emptyDialog).getByRole("button", { name: "Hire Agent" }),
+    ).toBeDisabled();
+    emptyRender.unmount();
   });
 
   it("covers Test Connection, Disconnect, Codex device-code modal Cancel, StrictMode single start, and non-HTTPS URL blocking", async () => {

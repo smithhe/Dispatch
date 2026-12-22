@@ -1046,14 +1046,26 @@ impl OwnerBackend for InMemoryOwnerBackend {
             return Ok(false);
         };
 
+        let next_team = mutation
+            .team_id
+            .clone()
+            .unwrap_or_else(|| existing.team_id().clone());
+        if let Some(ref requested_team) = mutation.team_id
+            && !guard
+                .teams
+                .contains_key(&(org_id.clone(), requested_team.clone()))
+        {
+            return Err(OwnerError::NotFound("team not found in organization"));
+        }
         let next_runtime = mutation.runtime_kind.unwrap_or_else(|| existing.runtime());
         let next_host = match &mutation.host_id {
             Some(opt) => opt.clone(),
             None => existing.host_id().cloned(),
         };
+        let team_changes = &next_team != existing.team_id();
         let host_changes = next_host.as_ref() != existing.host_id();
         let runtime_changes = next_runtime != existing.runtime();
-        if host_changes || runtime_changes {
+        if team_changes || host_changes || runtime_changes {
             let has_active = guard.executions.values().any(|run| {
                 run.record.org_id() == org_id
                     && run.record.agent_id() == agent_id
@@ -1061,7 +1073,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             });
             if has_active {
                 return Err(OwnerError::Conflict(
-                    "cannot change runtime or host binding while agent holds an active execution",
+                    "cannot change team, runtime, or host binding while agent holds an active execution",
                 ));
             }
         }
@@ -1077,7 +1089,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             Some(host) => Agent::new_with_host(
                 existing.id().clone(),
                 existing.org_id().clone(),
-                existing.team_id().clone(),
+                next_team,
                 next_name,
                 next_role,
                 next_runtime,
@@ -1086,7 +1098,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             None => Agent::new(
                 existing.id().clone(),
                 existing.org_id().clone(),
-                existing.team_id().clone(),
+                next_team,
                 next_name,
                 next_role,
                 next_runtime,

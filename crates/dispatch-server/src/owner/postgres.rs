@@ -934,7 +934,7 @@ impl OwnerBackend for PostgresOwnerBackend {
 
         let existing = sqlx::query(
             r#"
-            SELECT name, role, runtime_kind, host_id, status, model, profile, chat_autonomy_mode
+            SELECT team_id, name, role, runtime_kind, host_id, status, model, profile, chat_autonomy_mode
             FROM agents
             WHERE org_id = $1 AND id = $2
             FOR NO KEY UPDATE
@@ -950,6 +950,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             return Ok(false);
         };
 
+        let current_team: String = existing
+            .try_get("team_id")
+            .map_err(|e| map_db_err(e.into()))?;
         let current_name: String = existing.try_get("name").map_err(|e| map_db_err(e.into()))?;
         let current_role: String = existing.try_get("role").map_err(|e| map_db_err(e.into()))?;
         let current_runtime: String = existing
@@ -971,6 +974,24 @@ impl OwnerBackend for PostgresOwnerBackend {
             .try_get("chat_autonomy_mode")
             .map_err(|e| map_db_err(e.into()))?;
 
+        if let Some(ref requested_team) = mutation.team_id {
+            let team_exists =
+                sqlx::query("SELECT 1 FROM teams WHERE org_id = $1 AND id = $2 FOR SHARE")
+                    .bind(org_id.as_str())
+                    .bind(requested_team.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err(e.into()))?;
+            if team_exists.is_none() {
+                return Err(OwnerError::NotFound("team not found in organization"));
+            }
+        }
+
+        let next_team_str: &str = mutation
+            .team_id
+            .as_ref()
+            .map(TeamId::as_str)
+            .unwrap_or(current_team.as_str());
         let next_runtime_str = mutation
             .runtime_kind
             .map(runtime_kind_to_str)
@@ -979,10 +1000,11 @@ impl OwnerBackend for PostgresOwnerBackend {
             Some(opt) => opt.as_ref().map(HostId::as_str),
             None => current_host.as_deref(),
         };
+        let team_changes = next_team_str != current_team.as_str();
         let host_changes = next_host != current_host.as_deref();
         let runtime_changes = next_runtime_str != current_runtime.as_str();
 
-        if host_changes || runtime_changes {
+        if team_changes || host_changes || runtime_changes {
             let has_active_run = sqlx::query(
                 r#"
                 SELECT 1
@@ -1000,7 +1022,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?;
             if has_active_run.is_some() {
                 return Err(OwnerError::Conflict(
-                    "cannot change runtime or host binding while agent holds an active execution",
+                    "cannot change team, runtime, or host binding while agent holds an active execution",
                 ));
             }
         }
@@ -1028,20 +1050,22 @@ impl OwnerBackend for PostgresOwnerBackend {
             r#"
             UPDATE agents
             SET
-                name = $3,
-                role = $4,
-                runtime_kind = $5,
-                host_id = $6,
-                status = $7,
-                model = $8,
-                profile = $9,
-                chat_autonomy_mode = $10,
+                team_id = $3,
+                name = $4,
+                role = $5,
+                runtime_kind = $6,
+                host_id = $7,
+                status = $8,
+                model = $9,
+                profile = $10,
+                chat_autonomy_mode = $11,
                 updated_at = NOW()
             WHERE org_id = $1 AND id = $2
             "#,
         )
         .bind(org_id.as_str())
         .bind(agent_id.as_str())
+        .bind(next_team_str)
         .bind(next_name)
         .bind(next_role)
         .bind(next_runtime_str)

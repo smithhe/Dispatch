@@ -111,6 +111,7 @@ export function AgentsTeamsView() {
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
   const [editName, setEditName] = useState<string>("");
   const [editRole, setEditRole] = useState<string>("");
+  const [editTeamId, setEditTeamId] = useState<string>("");
   const [editRuntime, setEditRuntime] = useState<RuntimeKind>("codex");
   const [editHostId, setEditHostId] = useState<string>("");
   const [editAvailability, setEditAvailability] =
@@ -196,6 +197,7 @@ export function AgentsTeamsView() {
     setEditingAgentId(agent.id);
     setEditName(agent.name);
     setEditRole(resolveInitialRole(agent.role));
+    setEditTeamId(agent.team_id);
     setEditRuntime(agent.runtime);
     setEditHostId(agent.host_id ?? "");
     setEditAvailability(agent.status);
@@ -217,6 +219,7 @@ export function AgentsTeamsView() {
       sessionId: number;
       name?: string;
       role?: string;
+      team_id?: string;
       runtime_kind?: RuntimeKind;
       host_id?: string;
       clear_host_id: boolean;
@@ -229,6 +232,7 @@ export function AgentsTeamsView() {
       api.updateAgentConfig(payload.agent.id, {
         name: payload.name,
         role: payload.role,
+        team_id: payload.team_id,
         runtime_kind: payload.runtime_kind,
         host_id: payload.host_id,
         clear_host_id: payload.clear_host_id,
@@ -962,25 +966,49 @@ export function AgentsTeamsView() {
                                 </div>
                               </div>
 
-                              <div className="form-field">
-                                <label htmlFor={`host-${agent.id}`}>
-                                  Host ID (optional)
-                                </label>
-                                <input
-                                  id={`host-${agent.id}`}
-                                  className="field-input inbox-field-control"
-                                  value={editHostId}
-                                  disabled={Boolean(agent.active_execution)}
-                                  onChange={(e) =>
-                                    setEditHostId(e.target.value)
-                                  }
-                                  placeholder="worker-host-01"
-                                />
+                              <div className="form-row-2">
+                                {teams.length > 0 ? (
+                                  <div className="form-field">
+                                    <label htmlFor={`team-${agent.id}`}>
+                                      Team
+                                    </label>
+                                    <select
+                                      id={`team-${agent.id}`}
+                                      className="field-select inbox-field-control"
+                                      value={editTeamId}
+                                      disabled={Boolean(agent.active_execution)}
+                                      onChange={(e) =>
+                                        setEditTeamId(e.target.value)
+                                      }
+                                    >
+                                      {teams.map((t) => (
+                                        <option key={t.id} value={t.id}>
+                                          {t.name} ({t.key})
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                ) : null}
+                                <div className="form-field">
+                                  <label htmlFor={`host-${agent.id}`}>
+                                    Host ID (optional)
+                                  </label>
+                                  <input
+                                    id={`host-${agent.id}`}
+                                    className="field-input inbox-field-control"
+                                    value={editHostId}
+                                    disabled={Boolean(agent.active_execution)}
+                                    onChange={(e) =>
+                                      setEditHostId(e.target.value)
+                                    }
+                                    placeholder="worker-host-01"
+                                  />
+                                </div>
                               </div>
 
                               {agent.active_execution ? (
                                 <p className="roster-lock-hint">
-                                  Runtime and Host ID are locked while an
+                                  Team, runtime, and Host ID are locked while an
                                   execution is active or on hold. Name,
                                   availability, model, and profile can still be
                                   updated.
@@ -1054,6 +1082,12 @@ export function AgentsTeamsView() {
                                         trimmedRole &&
                                         trimmedRole !== agent.role.trim()
                                           ? trimmedRole
+                                          : undefined,
+                                      team_id:
+                                        !hasActiveExec &&
+                                        editTeamId &&
+                                        editTeamId !== agent.team_id
+                                          ? editTeamId
                                           : undefined,
                                       runtime_kind: hasActiveExec
                                         ? undefined
@@ -1327,7 +1361,7 @@ export function AgentsTeamsView() {
                     <select
                       id="hire-team"
                       className="field-select inbox-field-control"
-                      value={hireTeamId}
+                      value={hireTeamId || teams[0]?.id || ""}
                       onChange={(e) => setHireTeamId(e.target.value)}
                     >
                       {teams.map((t) => (
@@ -1450,6 +1484,12 @@ export function AgentsTeamsView() {
                 </div>
               </div>
 
+              {!agentsQuery.isLoading && teams.length === 0 ? (
+                <div className="form-error" role="status">
+                  Create a team before hiring an agent.
+                </div>
+              ) : null}
+
               {hireError ? (
                 <div className="form-error" role="alert">
                   {hireError}
@@ -1467,7 +1507,10 @@ export function AgentsTeamsView() {
               <button
                 type="submit"
                 className="inbox-btn inbox-btn-primary"
-                disabled={hireMutation.isPending}
+                disabled={
+                  hireMutation.isPending ||
+                  (!agentsQuery.isLoading && teams.length === 0)
+                }
               >
                 {hireMutation.isPending ? "Hiring..." : "Hire Agent"}
               </button>

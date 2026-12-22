@@ -2857,6 +2857,7 @@ export interface components {
             /** @description Optional updated agent role label. */
             role?: string | null;
             runtime_kind?: components["schemas"]["RuntimeKind"] | null;
+            team_id?: components["schemas"]["TeamId"] | null;
         };
         /** @description Request body for `PATCH /api/v1/chat/sessions/{session_id}`. */
         UpdateChatSessionRequest: {

@@ -5007,6 +5007,17 @@
                 "type": "null"
               }
             ]
+          },
+          "team_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TeamId",
+                "description": "Optional updated team assignment within the same organization."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object"

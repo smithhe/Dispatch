@@ -960,6 +960,9 @@ pub struct UpdateAgentConfigRequest {
     /// Optional updated agent role label.
     #[serde(default)]
     pub role: Option<String>,
+    /// Optional updated team assignment within the same organization.
+    #[serde(default)]
+    pub team_id: Option<TeamId>,
     /// Updated execution runtime (`codex`, `cursor_cloud`, or `antigravity`).
     #[serde(default)]
     pub runtime_kind: Option<RuntimeKind>,
