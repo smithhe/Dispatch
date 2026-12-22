@@ -13,25 +13,53 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { ApiError } from "../api/client";
+import { ApiError, type ChatStreamState } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
+import {
+  allowedAutonomyStepDownOptions,
+  computeSnoozeUntilIso,
+  deriveChatRuntimeState,
+  formatAutonomyModeLabel,
+  getSessionUnreadCount,
+  isSessionSnoozed,
+  type ChatApprovalCardState,
+  type ChatToolCallCardState,
+  type DerivedTurnStatus,
+  type SnoozePreset,
+} from "../lib/chatRuntime";
 import {
   formatAgentInitials,
   formatRelativeTime,
   formatRuntimeLabel,
 } from "../lib/format";
 import type {
+  AgentChatEventItem,
   AgentChatMessageItem,
   AgentChatSessionDetailResponse,
   AgentChatSessionSummary,
+  AgentChatTurnItem,
+  ChatAutonomyMode,
   ChatScopeKind,
   ChatSessionListResponse,
+  ChatTurnListResponse,
   OwnerAgentDetail,
 } from "../types";
+import { formatProviderStatusLabel } from "./ProviderSetupPanel";
+import { SafeMarkdown } from "./SafeMarkdown";
 
 export interface AgentChatPanelProps {
   /** Render inside a slide-over drawer overlay or embedded directly within a page layout. */
   variant?: "drawer" | "embedded";
+  /** Hide the built-in session list rail (used by ChatHubView which renders its own rich hub sidebar). */
+  hideSessionRail?: boolean;
+  /** Controlled active session ID (used by ChatHubView to sync selection with URL search params). */
+  controlledSessionId?: string | null;
+  /** Callback invoked when the active session changes. */
+  onSessionSelect?: (sessionId: string | null) => void;
+  /** Optional override to open an external New Chat dialog (e.g. from ChatHubView). */
+  onOpenNewChat?: () => void;
+  /** Optional callback to navigate to `/settings?tab=providers` via router. */
+  onNavigateProviders?: () => void;
   /** Optional organization scope override. */
   orgId?: string;
   /** Optional fixed scope kind; defaults to "workspace" when creating sessions. */
@@ -100,6 +128,41 @@ function formatMessageStatusLabel(
   }
 }
 
+function formatTurnStatusLabel(status: DerivedTurnStatus): string {
+  switch (status) {
+    case "queued":
+      return "Queued";
+    case "running":
+      return "Running";
+    case "awaiting_approval":
+      return "Awaiting Approval";
+    case "completed":
+      return "Completed";
+    case "interrupted":
+      return "Interrupted";
+    case "failed":
+      return "Failed";
+    case "unavailable":
+      return "Unavailable";
+  }
+}
+
+function turnStatusPillClass(status: DerivedTurnStatus): string {
+  switch (status) {
+    case "running":
+      return "pill pill-running";
+    case "awaiting_approval":
+    case "queued":
+      return "pill pill-blocked";
+    case "completed":
+      return "pill pill-done";
+    case "interrupted":
+    case "failed":
+    case "unavailable":
+      return "pill pill-stopped";
+  }
+}
+
 function compareChatSessions(
   a: AgentChatSessionSummary,
   b: AgentChatSessionSummary,
@@ -119,8 +182,7 @@ function compareChatSessions(
   return b.id.localeCompare(a.id);
 }
 
-const SEND_CHAT_MESSAGE_MUTATION_KEY = ["chat-send-message"] as const;
-const SERVER_TURN_PENDING_WINDOW_MS = 120_000;
+const SEND_CHAT_TURN_MUTATION_KEY = ["chat-create-turn"] as const;
 
 function sendFlightKey(requestOrgId: string | null, sessionId: string): string {
   return `${requestOrgId ?? ""}:${sessionId}`;
@@ -135,22 +197,212 @@ function isPotentiallyDetachedSendError(error: unknown): boolean {
   );
 }
 
-function isRecentUnpairedOwnerMessage(
-  msg: AgentChatMessageItem | undefined,
-): boolean {
-  if (!msg || msg.role !== "owner") {
-    return false;
+function truncatePreview(text: string | undefined, maxLen = 120): string {
+  if (!text) return "";
+  const compact = text.replace(/\s+/g, " ").trim();
+  if (compact.length <= maxLen) return compact;
+  return `${compact.slice(0, maxLen - 1)}…`;
+}
+
+function formatActionName(action: string): string {
+  return action.replace(/_/g, " ");
+}
+
+function ToolCallCard({ card }: { card: ChatToolCallCardState }) {
+  const [expanded, setExpanded] = useState(false);
+  const hasDetails = Boolean(card.startedSummary || card.completedSummary);
+  const preview = truncatePreview(card.completedSummary ?? card.startedSummary);
+
+  return (
+    <div
+      className={`chat-tool-card is-${card.status}`}
+      data-testid={`tool-card-${card.callId}`}
+    >
+      <div className="chat-tool-card-head">
+        <span
+          className={`pill ${
+            card.status === "running"
+              ? "pill-running"
+              : card.status === "succeeded"
+                ? "pill-done"
+                : "pill-stopped"
+          }`}
+        >
+          {card.status === "running"
+            ? "Running"
+            : card.status === "succeeded"
+              ? "Tool Done"
+              : "Tool Failed"}
+        </span>
+        <code className="chat-tool-name">{card.toolName}</code>
+        {preview && !expanded ? (
+          <span className="chat-tool-preview">{preview}</span>
+        ) : null}
+        {hasDetails ? (
+          <button
+            type="button"
+            className="chat-tool-toggle"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {expanded ? "Hide details" : "Details"}
+          </button>
+        ) : null}
+      </div>
+      {expanded && hasDetails ? (
+        <div className="chat-tool-body">
+          {card.startedSummary ? (
+            <div className="chat-tool-section">
+              <span className="chat-tool-section-label">Input / Summary</span>
+              <pre className="chat-tool-pre">{card.startedSummary}</pre>
+            </div>
+          ) : null}
+          {card.completedSummary &&
+          card.completedSummary !== card.startedSummary ? (
+            <div className="chat-tool-section">
+              <span className="chat-tool-section-label">Output</span>
+              <pre className="chat-tool-pre">{card.completedSummary}</pre>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function InlineApprovalCard({
+  card,
+  resolving,
+  error,
+  onApprove,
+  onReject,
+}: {
+  card: ChatApprovalCardState;
+  resolving: boolean;
+  error?: string | null;
+  onApprove: (cardId: string) => void;
+  onReject: (cardId: string, note: string) => void;
+}) {
+  const [rejectNote, setRejectNote] = useState("");
+  const canAct = card.status === "pending" && Boolean(card.decisionCardId);
+
+  return (
+    <div
+      className={`chat-approval-card is-${card.status}`}
+      role="region"
+      aria-label={`Approval request: ${formatActionName(card.action)}`}
+    >
+      <div className="chat-approval-head">
+        <span
+          className={`pill ${
+            card.status === "pending"
+              ? "pill-blocked"
+              : card.status === "approved"
+                ? "pill-done"
+                : "pill-stopped"
+          }`}
+        >
+          {card.status === "pending"
+            ? "Approval Required"
+            : card.status === "approved"
+              ? "Approved"
+              : "Rejected"}
+        </span>
+        <strong className="chat-approval-action">
+          {formatActionName(card.action)}
+        </strong>
+        {card.repository ? (
+          <code className="mono-ref">{card.repository}</code>
+        ) : null}
+      </div>
+
+      <p className="chat-approval-summary">{card.summary}</p>
+
+      {card.status !== "pending" && card.reason ? (
+        <p className="chat-approval-reason">Reason: {card.reason}</p>
+      ) : null}
+
+      {error ? (
+        <div className="form-error" role="alert">
+          {error}
+        </div>
+      ) : null}
+
+      {canAct ? (
+        <div className="chat-approval-controls">
+          <input
+            type="text"
+            className="field-input inbox-field-control chat-approval-note"
+            aria-label={`Approval note for ${formatActionName(card.action)}`}
+            placeholder="Optional note (used if rejecting)"
+            value={rejectNote}
+            disabled={resolving}
+            onChange={(e) => setRejectNote(e.target.value)}
+          />
+          <div className="chat-approval-buttons">
+            <button
+              type="button"
+              className="inbox-btn inbox-btn-primary roster-btn-sm"
+              disabled={resolving}
+              onClick={() => onApprove(card.decisionCardId!)}
+            >
+              {resolving ? "Resolving..." : "Approve"}
+            </button>
+            <button
+              type="button"
+              className="inbox-btn inbox-btn-warning roster-btn-sm"
+              disabled={resolving}
+              onClick={() =>
+                onReject(
+                  card.decisionCardId!,
+                  rejectNote.trim() || "Rejected from chat",
+                )
+              }
+            >
+              Reject
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function UnifiedDiffViewer({ diff }: { diff: string }) {
+  if (!diff.trim()) {
+    return (
+      <div className="chat-diff-empty">No file changes recorded in this turn.</div>
+    );
   }
-  const createdMs = Date.parse(msg.created_at);
-  if (Number.isNaN(createdMs)) {
-    return false;
-  }
-  const ageMs = Date.now() - createdMs;
-  return ageMs >= -60_000 && ageMs < SERVER_TURN_PENDING_WINDOW_MS;
+  const lines = diff.replace(/\r\n/g, "\n").split("\n");
+  return (
+    <div className="chat-diff-code" role="region" aria-label="Unified diff">
+      {lines.map((line, idx) => {
+        let cls = "chat-diff-line";
+        if (line.startsWith("+") && !line.startsWith("+++")) {
+          cls += " is-add";
+        } else if (line.startsWith("-") && !line.startsWith("---")) {
+          cls += " is-del";
+        } else if (line.startsWith("@@")) {
+          cls += " is-hunk";
+        }
+        return (
+          <div key={idx} className={cls}>
+            {line || " "}
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 export function AgentChatPanel({
   variant = "drawer",
+  hideSessionRail = false,
+  controlledSessionId,
+  onSessionSelect,
+  onOpenNewChat,
+  onNavigateProviders,
   orgId,
   scopeKind,
   productId,
@@ -168,27 +420,65 @@ export function AgentChatPanel({
   const api = useWorkspaceApi();
   const queryClient = useQueryClient();
   const headingId = useId();
+  const isControlled = controlledSessionId !== undefined;
 
   const [includeArchived, setIncludeArchived] = useState(false);
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [internalSessionId, setInternalSessionId] = useState<string | null>(
+    null,
+  );
+  const activeSessionId = isControlled
+    ? controlledSessionId
+    : internalSessionId;
+
+  function setActiveSessionId(nextId: string | null) {
+    if (!isControlled) {
+      setInternalSessionId(nextId);
+    }
+    onSessionSelect?.(nextId);
+  }
 
   // + New Chat inline creator state
   const [creatingNew, setCreatingNew] = useState(false);
   const [newAgentId, setNewAgentId] = useState<string>(defaultAgentId ?? "");
   const [newTitle, setNewTitle] = useState("");
   const [newPinned, setNewPinned] = useState(defaultPinned);
+  const [newRepo, setNewRepo] = useState("");
+  const [newBaseRef, setNewBaseRef] = useState("");
+  const [newAutonomyOverride, setNewAutonomyOverride] = useState<
+    ChatAutonomyMode | ""
+  >("");
   const [createError, setCreateError] = useState<string | null>(null);
 
-  // Inline rename state
+  // Inline rename & snooze popover state
   const [renaming, setRenaming] = useState(false);
   const [renameDraft, setRenameDraft] = useState("");
+  const [snoozeMenuOpen, setSnoozeMenuOpen] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   // Composer state
   const [messageDraft, setMessageDraft] = useState("");
-  const [serverTurnExpiryTick, setServerTurnExpiryTick] = useState(0);
 
-  // Refs for mount lifecycle, active scope/session targeting, and synchronous double-submit guarding.
+  // Live SSE streaming state per active session
+  const [streamState, setStreamState] = useState<ChatStreamState>("closed");
+  const [liveEvents, setLiveEvents] = useState<AgentChatEventItem[]>([]);
+
+  // Inline approval local overrides (optimistic feedback before SSE/refetch settles)
+  const [localApprovalOverrides, setLocalApprovalOverrides] = useState<
+    Record<string, { status: "approved" | "rejected"; reason?: string }>
+  >({});
+  const [resolvingCardId, setResolvingCardId] = useState<string | null>(null);
+  const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
+    {},
+  );
+
+  // Checkpoint diff & rollback state
+  const [diffTurnId, setDiffTurnId] = useState<string | null>(null);
+  const [rollbackConfirmTurnId, setRollbackConfirmTurnId] = useState<
+    string | null
+  >(null);
+  const [rollbackNotice, setRollbackNotice] = useState<string | null>(null);
+
+  // Refs for mount lifecycle, active scope/session targeting, and double-submit guarding
   const isMountedRef = useRef(true);
   const interactionEpochRef = useRef(0);
   const activeOrgIdRef = useRef<string | null>(orgId ?? null);
@@ -197,6 +487,7 @@ export function AgentChatPanel({
   activeSessionIdRef.current = activeSessionId;
   const inFlightSendRef = useRef<Record<string, number>>({});
   const didMountScopeEffectRef = useRef(false);
+  const lastMarkedReadSeqRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -209,28 +500,41 @@ export function AgentChatPanel({
   function resetSessionTransientState() {
     setRenaming(false);
     setRenameDraft("");
+    setSnoozeMenuOpen(false);
     setActionError(null);
     setMessageDraft("");
+    setLiveEvents([]);
+    setLocalApprovalOverrides({});
+    setApprovalErrors({});
+    setDiffTurnId(null);
+    setRollbackConfirmTurnId(null);
+    setRollbackNotice(null);
   }
 
   const listFilterAgentId =
     filterByDefaultAgent && defaultAgentId ? defaultAgentId : undefined;
 
-  // Reset transient state whenever the panel's scope props change (crucial for embedded reuse).
+  // Reset transient state whenever the panel's scope props change.
   useEffect(() => {
     if (!didMountScopeEffectRef.current) {
       didMountScopeEffectRef.current = true;
       return;
     }
     interactionEpochRef.current += 1;
-    setActiveSessionId(null);
+    if (!isControlled) {
+      setInternalSessionId(null);
+    }
     setCreatingNew(false);
     setCreateError(null);
     setNewTitle("");
     setNewPinned(defaultPinned);
+    setNewRepo("");
+    setNewBaseRef("");
+    setNewAutonomyOverride("");
     setNewAgentId(defaultAgentId ?? "");
     resetSessionTransientState();
   }, [
+    isControlled,
     orgId,
     scopeKind,
     productId,
@@ -240,6 +544,15 @@ export function AgentChatPanel({
     defaultAgentId,
     defaultPinned,
   ]);
+
+  // Reset per-session transient view state when controlled session ID changes externally.
+  const prevSessionIdRef = useRef<string | null>(activeSessionId);
+  useEffect(() => {
+    if (prevSessionIdRef.current !== activeSessionId) {
+      prevSessionIdRef.current = activeSessionId;
+      resetSessionTransientState();
+    }
+  }, [activeSessionId]);
 
   const sessionsQueryKey = useMemo(
     () =>
@@ -281,12 +594,14 @@ export function AgentChatPanel({
         },
         signal,
       ),
+    enabled: !hideSessionRail,
     staleTime: 10_000,
     retry: false,
   });
 
   const agentsQueryKey = useMemo(
-    () => (orgId ? (["agents-teams", orgId] as const) : (["agents-teams"] as const)),
+    () =>
+      orgId ? (["agents-teams", orgId] as const) : (["agents-teams"] as const),
     [orgId],
   );
 
@@ -294,6 +609,20 @@ export function AgentChatPanel({
     queryKey: agentsQueryKey,
     queryFn: ({ signal }) => api.listAgentsAndTeams(orgId, signal),
     staleTime: 15_000,
+    retry: false,
+  });
+
+  const providersQuery = useQuery({
+    queryKey: orgId ? ["providers", orgId] : ["providers"],
+    queryFn: ({ signal }) => api.listProviders(orgId, signal),
+    staleTime: 10_000,
+    retry: false,
+  });
+
+  const chatProvidersQuery = useQuery({
+    queryKey: orgId ? ["chat-providers", orgId] : ["chat-providers"],
+    queryFn: ({ signal }) => api.listChatProviders(orgId, signal),
+    staleTime: 10_000,
     retry: false,
   });
 
@@ -317,7 +646,25 @@ export function AgentChatPanel({
     [scopedAgents],
   );
 
-  // Keep default agent selection synchronized as agents load; clear when none are selectable.
+  const providersByRuntime = useMemo(
+    () =>
+      new Map(
+        (providersQuery.data?.providers ?? []).map((p) => [p.runtime_kind, p]),
+      ),
+    [providersQuery.data?.providers],
+  );
+  const chatProvidersByRuntime = useMemo(
+    () =>
+      new Map(
+        (chatProvidersQuery.data?.providers ?? []).map((p) => [
+          p.runtime_kind,
+          p,
+        ]),
+      ),
+    [chatProvidersQuery.data?.providers],
+  );
+
+  // Keep default agent selection synchronized as agents load.
   useEffect(() => {
     if (selectableAgents.length === 0) {
       if (newAgentId !== "") {
@@ -344,10 +691,9 @@ export function AgentChatPanel({
     }
   }, [defaultAgentId, newAgentId, selectableAgents]);
 
-  // Auto-select the top session when sessions load or the active session disappears from view.
-  // Skip resetting while a refetch is in flight so a newly created session is never bounced.
+  // Auto-select the top session when uncontrolled and sessions load.
   useEffect(() => {
-    if (creatingNew) {
+    if (isControlled || hideSessionRail || creatingNew) {
       return;
     }
     if (
@@ -363,15 +709,17 @@ export function AgentChatPanel({
     if (firstSession) {
       if (activeSessionId !== firstSession.id) {
         resetSessionTransientState();
-        setActiveSessionId(firstSession.id);
+        setInternalSessionId(firstSession.id);
       }
     } else if (activeSessionId !== null && !sessionsQuery.isLoading) {
       resetSessionTransientState();
-      setActiveSessionId(null);
+      setInternalSessionId(null);
     }
   }, [
     activeSessionId,
     creatingNew,
+    hideSessionRail,
+    isControlled,
     sessions,
     sessionsQuery.isFetching,
     sessionsQuery.isLoading,
@@ -389,33 +737,48 @@ export function AgentChatPanel({
     enabled: Boolean(activeSessionId),
     staleTime: 5_000,
     retry: false,
-    refetchInterval: (query) => {
-      const data = query.state.data;
-      if (!data || data.session.status === "archived" || isScopeArchived) {
-        return false;
-      }
-      const targetKey = sendFlightKey(orgId ?? null, data.session.id);
-      const hasPendingClientSend = queryClient
-        .getMutationCache()
-        .findAll({
-          mutationKey: SEND_CHAT_MESSAGE_MUTATION_KEY,
-          status: "pending",
-        })
-        .some((mutation) => {
-          const vars = mutation.state.variables as
-            | { requestOrgId: string | null; sessionId: string }
-            | undefined;
-          return (
-            vars !== undefined &&
-            sendFlightKey(vars.requestOrgId, vars.sessionId) === targetKey
-          );
-        });
-      if (hasPendingClientSend) {
-        return false;
-      }
-      const lastMsg = data.messages[data.messages.length - 1];
-      return isRecentUnpairedOwnerMessage(lastMsg) ? 1_500 : false;
-    },
+  });
+
+  const turnsQueryKey = useMemo(
+    () => ["chat-turns", activeSessionId, orgId ?? null] as const,
+    [activeSessionId, orgId],
+  );
+
+  const turnsQuery = useQuery({
+    queryKey: turnsQueryKey,
+    queryFn: ({ signal }) =>
+      api.listChatTurns(activeSessionId!, orgId, signal),
+    enabled: Boolean(activeSessionId),
+    staleTime: 5_000,
+    retry: false,
+  });
+
+  const eventsQueryKey = useMemo(
+    () => ["chat-events", activeSessionId, orgId ?? null] as const,
+    [activeSessionId, orgId],
+  );
+
+  const eventsQuery = useQuery({
+    queryKey: eventsQueryKey,
+    queryFn: ({ signal }) =>
+      api.listChatEvents(activeSessionId!, { orgId }, signal),
+    enabled: Boolean(activeSessionId),
+    staleTime: 5_000,
+    retry: false,
+  });
+
+  const diffQuery = useQuery({
+    queryKey: [
+      "chat-turn-diff",
+      activeSessionId,
+      diffTurnId,
+      orgId ?? null,
+    ] as const,
+    queryFn: ({ signal }) =>
+      api.getChatTurnDiff(activeSessionId!, diffTurnId!, orgId, signal),
+    enabled: Boolean(activeSessionId && diffTurnId),
+    staleTime: 30_000,
+    retry: false,
   });
 
   const activeSession: AgentChatSessionSummary | null =
@@ -423,9 +786,141 @@ export function AgentChatPanel({
     sessions.find((s) => s.id === activeSessionId) ??
     null;
   const messages: AgentChatMessageItem[] = detailQuery.data?.messages ?? [];
+  const turns: AgentChatTurnItem[] = turnsQuery.data?.turns ?? [];
 
-  // Escape-key handling for rename -> new chat -> drawer close.
-  // In embedded mode, defer Escape when any modal dialog is open above the page.
+  // Merge persisted initial events with live SSE events, deduplicated by seq.
+  const mergedEvents = useMemo(() => {
+    const bySeq = new Map<number, AgentChatEventItem>();
+    for (const ev of eventsQuery.data?.events ?? []) {
+      bySeq.set(ev.seq, ev);
+    }
+    for (const ev of liveEvents) {
+      if (ev.session_id === activeSessionId) {
+        bySeq.set(ev.seq, ev);
+      }
+    }
+    return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+  }, [activeSessionId, eventsQuery.data?.events, liveEvents]);
+
+  const initialEventsMaxSeq = eventsQuery.data?.latest_seq ?? 0;
+
+  // Live SSE subscription for active session with clean abort & reconnect replay.
+  useEffect(() => {
+    if (!activeSessionId || !eventsQuery.isFetched) {
+      setStreamState("closed");
+      return;
+    }
+    const targetSessionId = activeSessionId;
+    const subscription = api.openChatSessionStream(targetSessionId, {
+      orgId,
+      sinceSeq: initialEventsMaxSeq,
+      onStateChange: (nextState) => {
+        if (isMountedRef.current && activeSessionIdRef.current === targetSessionId) {
+          setStreamState(nextState);
+        }
+      },
+      onEvent: (event) => {
+        if (!isMountedRef.current || activeSessionIdRef.current !== targetSessionId) {
+          return;
+        }
+        setLiveEvents((prev) => {
+          if (prev.some((existing) => existing.seq === event.seq)) {
+            return prev;
+          }
+          return [...prev, event];
+        });
+
+        const kind = event.event_type;
+        if (
+          kind === "turn_completed" ||
+          kind === "turn_interrupted" ||
+          kind === "turn_failed" ||
+          kind === "checkpoint_created"
+        ) {
+          void queryClient.invalidateQueries({
+            queryKey: ["chat-session-detail", targetSessionId, orgId ?? null],
+          });
+          void queryClient.invalidateQueries({
+            queryKey: ["chat-turns", targetSessionId, orgId ?? null],
+          });
+          void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+        } else if (
+          kind === "approval_requested" ||
+          kind === "approval_resolved"
+        ) {
+          void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+          void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+          void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+        }
+      },
+    });
+
+    return () => {
+      subscription.close();
+    };
+  }, [activeSessionId, api, eventsQuery.isFetched, initialEventsMaxSeq, orgId, queryClient]);
+
+  const runtimeState = useMemo(
+    () => deriveChatRuntimeState(turns, mergedEvents),
+    [turns, mergedEvents],
+  );
+
+  // Automatically mark the active session read when viewed and unread events exist.
+  const activeSessionLatestSeq = Math.max(
+    activeSession?.latest_event_seq ?? 0,
+    runtimeState.latestEventSeq,
+  );
+  const activeSessionUnread = activeSession
+    ? getSessionUnreadCount(activeSession)
+    : 0;
+  const activeSessionLastReadSeq = activeSession?.last_read_seq ?? 0;
+
+  useEffect(() => {
+    if (!activeSession || activeSession.status === "archived") {
+      return;
+    }
+    const targetSeq = Math.max(activeSessionLatestSeq, 0);
+    const hasUnread =
+      activeSessionUnread > 0 || targetSeq > activeSessionLastReadSeq;
+    if (!hasUnread || targetSeq <= 0) {
+      return;
+    }
+    const alreadyMarked = lastMarkedReadSeqRef.current[activeSession.id] ?? 0;
+    if (alreadyMarked >= targetSeq) {
+      return;
+    }
+    lastMarkedReadSeqRef.current[activeSession.id] = targetSeq;
+    void api
+      .markChatSessionRead(
+        activeSession.id,
+        { read_seq: targetSeq },
+        { orgId },
+      )
+      .then((res) => {
+        if (!isMountedRef.current) return;
+        queryClient.setQueryData<AgentChatSessionDetailResponse>(
+          ["chat-session-detail", activeSession.id, orgId ?? null],
+          (prev) => (prev ? { ...prev, session: res.session } : prev),
+        );
+        void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+      })
+      .catch(() => {
+        // Allow retry on next state update if transient failure occurred.
+        if (lastMarkedReadSeqRef.current[activeSession.id] === targetSeq) {
+          lastMarkedReadSeqRef.current[activeSession.id] = alreadyMarked;
+        }
+      });
+  }, [
+    activeSession,
+    activeSessionLastReadSeq,
+    activeSessionLatestSeq,
+    activeSessionUnread,
+    api,
+    orgId,
+    queryClient,
+  ]);
+
+  // Escape-key handling for diff drawer -> rename -> new chat -> drawer close.
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented) {
@@ -435,6 +930,21 @@ export function AgentChatPanel({
         variant === "embedded" &&
         document.querySelector('[role="dialog"][aria-modal="true"]')
       ) {
+        return;
+      }
+      if (diffTurnId) {
+        event.preventDefault();
+        setDiffTurnId(null);
+        return;
+      }
+      if (rollbackConfirmTurnId) {
+        event.preventDefault();
+        setRollbackConfirmTurnId(null);
+        return;
+      }
+      if (snoozeMenuOpen) {
+        event.preventDefault();
+        setSnoozeMenuOpen(false);
         return;
       }
       if (renaming) {
@@ -457,7 +967,15 @@ export function AgentChatPanel({
     }
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [creatingNew, onClose, renaming, variant]);
+  }, [
+    creatingNew,
+    diffTurnId,
+    onClose,
+    renaming,
+    rollbackConfirmTurnId,
+    snoozeMenuOpen,
+    variant,
+  ]);
 
   function selectSession(sessionId: string) {
     interactionEpochRef.current += 1;
@@ -467,12 +985,19 @@ export function AgentChatPanel({
   }
 
   function openNewChatForm() {
+    if (onOpenNewChat) {
+      onOpenNewChat();
+      return;
+    }
     interactionEpochRef.current += 1;
     setRenaming(false);
     setCreateError(null);
     setActionError(null);
     setNewTitle("");
     setNewPinned(defaultPinned);
+    setNewRepo("");
+    setNewBaseRef("");
+    setNewAutonomyOverride("");
     if (
       defaultAgentId &&
       selectableAgents.some((a) => a.id === defaultAgentId)
@@ -496,6 +1021,9 @@ export function AgentChatPanel({
       agent_id: string;
       title?: string;
       pinned: boolean;
+      repository?: string;
+      base_ref?: string;
+      autonomy_override?: ChatAutonomyMode;
     }) =>
       api.createChatSession({
         org_id:
@@ -504,7 +1032,8 @@ export function AgentChatPanel({
           agentsQuery.data?.org_id,
         agent_id: payload.agent_id,
         scope_kind: scopeKind ?? "workspace",
-        product_id: scopeKind && scopeKind !== "workspace" ? productId : undefined,
+        product_id:
+          scopeKind && scopeKind !== "workspace" ? productId : undefined,
         project_id:
           scopeKind === "project" || scopeKind === "ticket"
             ? projectId
@@ -512,10 +1041,11 @@ export function AgentChatPanel({
         ticket_id: scopeKind === "ticket" ? ticketId : undefined,
         title: payload.title,
         pinned: payload.pinned,
+        repository: payload.repository,
+        base_ref: payload.base_ref,
+        autonomy_override: payload.autonomy_override,
       }),
     onSuccess: (created, variables) => {
-      // Seed detail cache and synchronously insert into the active list cache BEFORE selecting
-      // so the auto-select effect never bounces off the newly created session on slow networks.
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
         ["chat-session-detail", created.session.id, variables.requestOrgId],
         created,
@@ -523,13 +1053,14 @@ export function AgentChatPanel({
       const matchesCurrentList =
         interactionEpochRef.current === variables.epoch &&
         (!orgId || created.session.org_id === orgId) &&
-        (!listFilterAgentId || created.session.agent_id === listFilterAgentId) &&
+        (!listFilterAgentId ||
+          created.session.agent_id === listFilterAgentId) &&
         (!scopeKind || created.session.scope_kind === scopeKind) &&
         (!productId || created.session.product_id === productId) &&
         (!projectId || created.session.project_id === projectId) &&
         (!ticketId || created.session.ticket_id === ticketId) &&
         (includeArchived || created.session.status === "active");
-      if (matchesCurrentList) {
+      if (matchesCurrentList && !hideSessionRail) {
         queryClient.setQueryData<ChatSessionListResponse>(
           sessionsQueryKey,
           (prev) => {
@@ -552,6 +1083,9 @@ export function AgentChatPanel({
       setCreateError(null);
       setCreatingNew(false);
       setNewTitle("");
+      setNewRepo("");
+      setNewBaseRef("");
+      setNewAutonomyOverride("");
       resetSessionTransientState();
       setActiveSessionId(created.session.id);
     },
@@ -575,6 +1109,9 @@ export function AgentChatPanel({
       title?: string;
       pinned?: boolean;
       status?: "active" | "archived";
+      snoozed_until?: string;
+      clear_snoozed_until?: boolean;
+      needs_attention?: boolean;
     }) =>
       api.updateChatSession(
         payload.sessionId,
@@ -582,6 +1119,9 @@ export function AgentChatPanel({
           title: payload.title,
           pinned: payload.pinned,
           status: payload.status,
+          snoozed_until: payload.snoozed_until,
+          clear_snoozed_until: payload.clear_snoozed_until,
+          needs_attention: payload.needs_attention,
         },
         { orgId: payload.requestOrgId ?? undefined },
       ),
@@ -598,6 +1138,7 @@ export function AgentChatPanel({
         return;
       }
       setActionError(null);
+      setSnoozeMenuOpen(false);
       if (variables.title !== undefined) {
         setRenaming(false);
         setRenameDraft("");
@@ -618,17 +1159,17 @@ export function AgentChatPanel({
     },
   });
 
-  const sendMessageMutation = useMutation({
-    mutationKey: SEND_CHAT_MESSAGE_MUTATION_KEY,
+  const createTurnMutation = useMutation({
+    mutationKey: SEND_CHAT_TURN_MUTATION_KEY,
     mutationFn: (payload: {
       requestOrgId: string | null;
       sessionId: string;
       content: string;
       baselineSeq: number;
     }) =>
-      api.postChatMessage(
+      api.createChatTurn(
         payload.sessionId,
-        { content: payload.content },
+        { content: payload.content, mode: "send" },
         { orgId: payload.requestOrgId ?? undefined },
       ),
     onSuccess: async (res, variables) => {
@@ -637,47 +1178,52 @@ export function AgentChatPanel({
         variables.sessionId,
         variables.requestOrgId,
       ] as const;
-      // Cancel any in-flight detail GET before writing the owner+agent pair so a stale
-      // pre-reply poll cannot overwrite the completed transcript.
+      const turnsKey = [
+        "chat-turns",
+        variables.sessionId,
+        variables.requestOrgId,
+      ] as const;
       await queryClient.cancelQueries({ queryKey: detailKey });
-      let needsDetailRefetch = false;
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
         detailKey,
         (prev) => {
-          if (!prev) {
-            needsDetailRefetch = true;
-          }
           const existing = prev?.messages ?? [];
           const byId = new Map(existing.map((m) => [m.id, m]));
           byId.set(res.owner_message.id, res.owner_message);
-          byId.set(res.agent_message.id, res.agent_message);
-          const merged = Array.from(byId.values()).sort((a, b) => a.seq - b.seq);
-          if (
-            merged.length < res.agent_message.seq ||
-            merged.some((m, idx) => m.seq !== idx + 1)
-          ) {
-            needsDetailRefetch = true;
-          }
+          const merged = Array.from(byId.values()).sort(
+            (a, b) => a.seq - b.seq,
+          );
           return {
             session: res.session,
             messages: merged,
           };
         },
       );
-      if (needsDetailRefetch) {
-        void queryClient.invalidateQueries({ queryKey: detailKey });
-      }
+      queryClient.setQueryData<ChatTurnListResponse>(turnsKey, (prev) => {
+        const existing = prev?.turns ?? [];
+        const byId = new Map(existing.map((t) => [t.id, t]));
+        byId.set(res.turn.id, res.turn);
+        return {
+          session_id: variables.sessionId,
+          turns: Array.from(byId.values()).sort(
+            (a, b) => a.turn_seq - b.turn_seq,
+          ),
+        };
+      });
+      void queryClient.invalidateQueries({ queryKey: detailKey });
+      void queryClient.invalidateQueries({ queryKey: turnsKey });
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
     },
     onError: (_err, variables) => {
-      // Owner message (or a detached agent reply) may have been persisted before failure;
-      // resync both detail and list caches so the UI reflects durable server state.
       void queryClient.invalidateQueries({
         queryKey: [
           "chat-session-detail",
           variables.sessionId,
           variables.requestOrgId,
         ],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["chat-turns", variables.sessionId, variables.requestOrgId],
       });
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
     },
@@ -692,8 +1238,145 @@ export function AgentChatPanel({
     },
   });
 
-  // Observe send success transitions from MutationCache so sent drafts clear even after
-  // `+ New Chat -> Cancel` bumps `interactionEpochRef`, without clobbering unrelated text.
+  const interruptTurnMutation = useMutation({
+    mutationFn: (payload: {
+      requestOrgId: string | null;
+      sessionId: string;
+      turnId: string;
+    }) =>
+      api.interruptChatTurn(
+        payload.sessionId,
+        payload.turnId,
+        { reason: "Interrupted by operator" },
+        { orgId: payload.requestOrgId ?? undefined },
+      ),
+    onSuccess: (res, variables) => {
+      queryClient.setQueryData<ChatTurnListResponse>(
+        ["chat-turns", variables.sessionId, variables.requestOrgId],
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                turns: prev.turns.map((t) =>
+                  t.id === res.turn.id ? res.turn : t,
+                ),
+              }
+            : prev,
+      );
+      void queryClient.invalidateQueries({
+        queryKey: ["chat-turns", variables.sessionId, variables.requestOrgId],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: [
+          "chat-session-detail",
+          variables.sessionId,
+          variables.requestOrgId,
+        ],
+      });
+      void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+    },
+    onError: (err) => {
+      setActionError(
+        err instanceof ApiError
+          ? err.message
+          : "Unable to interrupt active turn.",
+      );
+    },
+  });
+
+  const steerTurnMutation = useMutation({
+    mutationFn: (payload: {
+      requestOrgId: string | null;
+      sessionId: string;
+      turnId: string;
+      content: string;
+    }) =>
+      api.steerChatTurn(
+        payload.sessionId,
+        payload.turnId,
+        { content: payload.content },
+        { orgId: payload.requestOrgId ?? undefined },
+      ),
+    onSuccess: (res, variables) => {
+      queryClient.setQueryData<AgentChatSessionDetailResponse>(
+        ["chat-session-detail", variables.sessionId, variables.requestOrgId],
+        (prev) => {
+          if (!prev) return prev;
+          const byId = new Map(prev.messages.map((m) => [m.id, m]));
+          byId.set(res.owner_message.id, res.owner_message);
+          return {
+            session: res.session,
+            messages: Array.from(byId.values()).sort((a, b) => a.seq - b.seq),
+          };
+        },
+      );
+      if (
+        isMountedRef.current &&
+        activeSessionIdRef.current === variables.sessionId
+      ) {
+        setMessageDraft((prev) => (prev.trim() === variables.content ? "" : prev));
+        setActionError(null);
+      }
+      void queryClient.invalidateQueries({
+        queryKey: ["chat-turns", variables.sessionId, variables.requestOrgId],
+      });
+      void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+    },
+    onError: (err) => {
+      setActionError(
+        err instanceof ApiError
+          ? err.message
+          : "Unable to deliver steer instruction.",
+      );
+    },
+  });
+
+  const rollbackMutation = useMutation({
+    mutationFn: (payload: {
+      requestOrgId: string | null;
+      sessionId: string;
+      turnId: string;
+    }) =>
+      api.rollbackChatCheckpoint(payload.sessionId, payload.turnId, {
+        orgId: payload.requestOrgId ?? undefined,
+      }),
+    onSuccess: (res, variables) => {
+      if (
+        isMountedRef.current &&
+        activeSessionIdRef.current === variables.sessionId
+      ) {
+        setRollbackConfirmTurnId(null);
+        setDiffTurnId(null);
+        setActionError(null);
+        setRollbackNotice(
+          `Restored checkpoint ${res.checkpoint_ref} (${res.restored_commit_sha.slice(0, 8)}).`,
+        );
+      }
+      void queryClient.invalidateQueries({
+        queryKey: [
+          "chat-session-detail",
+          variables.sessionId,
+          variables.requestOrgId,
+        ],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["chat-turns", variables.sessionId, variables.requestOrgId],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["chat-events", variables.sessionId, variables.requestOrgId],
+      });
+      void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+    },
+    onError: (err) => {
+      setActionError(
+        err instanceof ApiError
+          ? err.message
+          : "Failed to roll back checkpoint.",
+      );
+    },
+  });
+
+  // Clear sent draft on mutation success via MutationCache subscription.
   useEffect(() => {
     const cache = queryClient.getMutationCache();
     return cache.subscribe((event) => {
@@ -706,7 +1389,7 @@ export function AgentChatPanel({
       }
       const mutation = event.mutation;
       if (
-        mutation.options.mutationKey?.[0] !== SEND_CHAT_MESSAGE_MUTATION_KEY[0]
+        mutation.options.mutationKey?.[0] !== SEND_CHAT_TURN_MUTATION_KEY[0]
       ) {
         return;
       }
@@ -724,11 +1407,9 @@ export function AgentChatPanel({
     });
   }, [queryClient]);
 
-  // Read send mutations reactively from TanStack Query's MutationCache as the single
-  // source of truth for both pending state and unrecovered send errors across remounts.
   const sendMutations = useMutationState({
     filters: {
-      mutationKey: SEND_CHAT_MESSAGE_MUTATION_KEY,
+      mutationKey: SEND_CHAT_TURN_MUTATION_KEY,
     },
     select: (mutation) => {
       const vars = mutation.state.variables as
@@ -748,8 +1429,14 @@ export function AgentChatPanel({
     },
   });
 
-  const selectedAgentIsEligible = selectableAgents.some(
-    (agent) => agent.id === newAgentId,
+  const selectedNewAgent = useMemo(
+    () => selectableAgents.find((agent) => agent.id === newAgentId) ?? null,
+    [newAgentId, selectableAgents],
+  );
+  const selectedAgentIsEligible = selectedNewAgent !== null;
+  const allowedStepDownOptions = useMemo(
+    () => allowedAutonomyStepDownOptions(selectedNewAgent?.chat_autonomy_mode),
+    [selectedNewAgent?.chat_autonomy_mode],
   );
 
   function handleCreateSubmit(event: FormEvent) {
@@ -768,6 +1455,9 @@ export function AgentChatPanel({
       agent_id: newAgentId,
       title: newTitle.trim() || undefined,
       pinned: newPinned,
+      repository: newRepo.trim() || undefined,
+      base_ref: newRepo.trim() && newBaseRef.trim() ? newBaseRef.trim() : undefined,
+      autonomy_override: newAutonomyOverride || undefined,
     });
   }
 
@@ -790,6 +1480,65 @@ export function AgentChatPanel({
     });
   }
 
+  async function handleResolveApproval(
+    decisionCardId: string,
+    approve: boolean,
+    note?: string,
+  ) {
+    setResolvingCardId(decisionCardId);
+    setApprovalErrors((prev) => {
+      const next = { ...prev };
+      delete next[decisionCardId];
+      return next;
+    });
+    try {
+      await api.resolveInboxCard(
+        decisionCardId,
+        approve
+          ? { action: "accept" }
+          : {
+              action: "request_changes",
+              note: note?.trim() || "Rejected from chat",
+            },
+        { orgId },
+      );
+      if (isMountedRef.current) {
+        setLocalApprovalOverrides((prev) => ({
+          ...prev,
+          [decisionCardId]: {
+            status: approve ? "approved" : "rejected",
+            reason: approve ? undefined : note?.trim() || "Rejected from chat",
+          },
+        }));
+      }
+      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+      if (activeSessionId) {
+        void queryClient.invalidateQueries({
+          queryKey: ["chat-events", activeSessionId, orgId ?? null],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["chat-turns", activeSessionId, orgId ?? null],
+        });
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        setApprovalErrors((prev) => ({
+          ...prev,
+          [decisionCardId]:
+            err instanceof ApiError
+              ? err.message
+              : "Failed to resolve approval decision.",
+        }));
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setResolvingCardId((curr) => (curr === decisionCardId ? null : curr));
+      }
+    }
+  }
+
   const activeSendKey = activeSession
     ? sendFlightKey(orgId ?? null, activeSession.id)
     : null;
@@ -798,6 +1547,7 @@ export function AgentChatPanel({
     sendMutations.some(
       (m) => m.status === "pending" && m.flightKey === activeSendKey,
     );
+
   const latestActiveSendMutation =
     activeSendKey === null
       ? null
@@ -813,40 +1563,11 @@ export function AgentChatPanel({
   const detailSessionId = detailQuery.data?.session.id ?? null;
   const lastTranscriptMessage = messages[messages.length - 1];
   const lastTranscriptMessageSeq = lastTranscriptMessage?.seq ?? 0;
-  const isActiveScopeForServerTurn = Boolean(
-    activeSession &&
-      activeSession.status === "active" &&
-      !isScopeArchived,
-  );
-  const serverTurnCreatedMs =
-    isActiveScopeForServerTurn && lastTranscriptMessage?.role === "owner"
-      ? Date.parse(lastTranscriptMessage.created_at)
-      : Number.NaN;
-  const isServerTurnPending =
-    !Number.isNaN(serverTurnCreatedMs) &&
-    isRecentUnpairedOwnerMessage(lastTranscriptMessage);
-  const isSendingCurrentSession = isClientSendPending || isServerTurnPending;
 
-  // Deterministically re-render when the 120s unpaired-owner window expires so the
-  // composer and Archive button always unlock even if polls return an identical payload,
-  // render-to-effect crosses the boundary, or setTimeout fires ~1ms early.
-  useEffect(() => {
-    if (!isServerTurnPending || Number.isNaN(serverTurnCreatedMs)) {
-      return;
-    }
-    const remainingMs =
-      serverTurnCreatedMs + SERVER_TURN_PENDING_WINDOW_MS - Date.now();
-    const timerId = window.setTimeout(() => {
-      setServerTurnExpiryTick((tick) => tick + 1);
-    }, Math.max(0, remainingMs));
-    return () => window.clearTimeout(timerId);
-  }, [isServerTurnPending, serverTurnCreatedMs, serverTurnExpiryTick]);
+  const activeTurn = runtimeState.activeTurn;
+  const hasActiveTurn = activeTurn !== null;
+  const isTurnBusy = isClientSendPending || hasActiveTurn;
 
-  // Derive sendError purely from the latest send mutation for the active session and the
-  // loaded transcript. Only transport/5xx/408 errors can correspond to a detached persisted
-  // turn (all other 4xx errors fail before the server commits an owner row); for those,
-  // scanning `messages` for any agent message with `seq >= baselineSeq + 2` handles
-  // reject-after-refetch races and subsequent turns from other tabs cleanly.
   const hasRecoveredLatestSend = Boolean(
     latestActiveSendMutation &&
       latestActiveSendMutation.status === "error" &&
@@ -874,9 +1595,37 @@ export function AgentChatPanel({
       detailQuery.data?.session.id === activeSession.id,
   );
 
+  // Provider readiness & steer capability for the active session's runtime.
+  const activeRuntimeProvider = activeSession
+    ? providersByRuntime.get(activeSession.agent_runtime_kind)
+    : undefined;
+  const activeChatProvider = activeSession
+    ? chatProvidersByRuntime.get(activeSession.agent_runtime_kind)
+    : undefined;
+  const isProviderDisconnected = Boolean(
+    activeSession &&
+      ((activeRuntimeProvider &&
+        activeRuntimeProvider.status !== "connected") ||
+        (activeChatProvider && !activeChatProvider.configured)),
+  );
+  const supportsSteer = Boolean(
+    activeChatProvider?.capabilities.supports_steer ??
+      activeRuntimeProvider?.capabilities.supports_steer ??
+      false,
+  );
+  const canSteerNow = Boolean(
+    activeSession &&
+      activeTurn &&
+      activeTurn.status === "running" &&
+      supportsSteer &&
+      !isScopeArchived &&
+      activeSession.status === "active" &&
+      activeSession.agent_status !== "disabled",
+  );
+
   function handleSendSubmit(event: FormEvent) {
     event.preventDefault();
-    if (!activeSession || !isTranscriptReady || isSendingCurrentSession) {
+    if (!activeSession || !isTranscriptReady || isClientSendPending) {
       return;
     }
     const trimmed = messageDraft.trim();
@@ -897,11 +1646,28 @@ export function AgentChatPanel({
     }
     inFlightSendRef.current[sendKey] =
       (inFlightSendRef.current[sendKey] ?? 0) + 1;
-    sendMessageMutation.mutate({
+    createTurnMutation.mutate({
       requestOrgId,
       sessionId: activeSession.id,
       content: trimmed,
       baselineSeq: lastTranscriptMessageSeq,
+    });
+  }
+
+  function handleSteerClick() {
+    if (!activeSession || !activeTurn || !canSteerNow) {
+      return;
+    }
+    const trimmed = messageDraft.trim();
+    if (!trimmed || steerTurnMutation.isPending) {
+      return;
+    }
+    setActionError(null);
+    steerTurnMutation.mutate({
+      requestOrgId: orgId ?? null,
+      sessionId: activeSession.id,
+      turnId: activeTurn.id,
+      content: trimmed,
     });
   }
 
@@ -914,6 +1680,28 @@ export function AgentChatPanel({
       event.preventDefault();
       handleSendSubmit(event);
     }
+  }
+
+  function applySnooze(preset: SnoozePreset) {
+    if (!activeSession) return;
+    setActionError(null);
+    updateSessionMutation.mutate({
+      epoch: interactionEpochRef.current,
+      requestOrgId: orgId ?? null,
+      sessionId: activeSession.id,
+      snoozed_until: computeSnoozeUntilIso(preset),
+    });
+  }
+
+  function clearSnooze() {
+    if (!activeSession) return;
+    setActionError(null);
+    updateSessionMutation.mutate({
+      epoch: interactionEpochRef.current,
+      requestOrgId: orgId ?? null,
+      sessionId: activeSession.id,
+      clear_snoozed_until: true,
+    });
   }
 
   const resolvedHeading =
@@ -929,44 +1717,87 @@ export function AgentChatPanel({
 
   const isSessionArchived = activeSession?.status === "archived";
   const isAgentDisabled = activeSession?.agent_status === "disabled";
+  const isSnoozed = activeSession ? isSessionSnoozed(activeSession) : false;
+  // Composer stays enabled during active turns so operator can queue follow-ups or steer!
   const composerDisabled =
     !activeSession ||
     !isTranscriptReady ||
     isScopeArchived ||
     isSessionArchived ||
     isAgentDisabled ||
-    isSendingCurrentSession;
+    isClientSendPending;
+
+  // Map turns by agent_message_id so per-turn checkpoints attach cleanly to their turn's reply,
+  // plus collect any standalone checkpoints (e.g. from SSE before detail refresh).
+  const turnByAgentMsgId = useMemo(() => {
+    const map = new Map<string, AgentChatTurnItem>();
+    for (const t of turns) {
+      if (t.agent_message_id) {
+        map.set(t.agent_message_id, t);
+      }
+    }
+    return map;
+  }, [turns]);
+
+  const renderedCheckpointTurnIds = new Set<string>();
+
+  // Streaming text for active running turn (only show if not yet persisted as an agent message).
+  const activeStreamingText = useMemo(() => {
+    if (!activeTurn) return "";
+    return runtimeState.streamingTextByTurn.get(activeTurn.id) ?? "";
+  }, [activeTurn, runtimeState.streamingTextByTurn]);
+
+  // Apply optimistic approval resolution overlays on top of SSE/persisted approvals.
+  const effectiveApprovals = useMemo(
+    () =>
+      runtimeState.approvals.map((card) => {
+        const override = card.decisionCardId
+          ? localApprovalOverrides[card.decisionCardId]
+          : undefined;
+        if (override && card.status === "pending") {
+          return {
+            ...card,
+            status: override.status,
+            reason: override.reason ?? card.reason,
+          };
+        }
+        return card;
+      }),
+    [localApprovalOverrides, runtimeState.approvals],
+  );
 
   const panelBody = (
     <div className="agent-chat-shell">
-      <header className="agent-chat-head">
-        <div className="agent-chat-head-copy">
-          <div className="agent-chat-head-eyebrow-row">
-            <span className="dash-eyebrow">Interactive Agent Chat</span>
-            {scopeKind ? (
-              <span className="pill">
-                {formatScopeLabel(scopeKind, productName, productId)}
-              </span>
-            ) : null}
-            {isScopeArchived ? (
-              <span className="pill pill-stopped">Archived Product</span>
-            ) : null}
+      {!hideSessionRail ? (
+        <header className="agent-chat-head">
+          <div className="agent-chat-head-copy">
+            <div className="agent-chat-head-eyebrow-row">
+              <span className="dash-eyebrow">Interactive Agent Chat</span>
+              {scopeKind ? (
+                <span className="pill">
+                  {formatScopeLabel(scopeKind, productName, productId)}
+                </span>
+              ) : null}
+              {isScopeArchived ? (
+                <span className="pill pill-stopped">Archived Product</span>
+              ) : null}
+            </div>
+            <h2 id={headingId} className="agent-chat-title">
+              {resolvedHeading}
+            </h2>
+            <p className="agent-chat-sub">{resolvedSubheading}</p>
           </div>
-          <h2 id={headingId} className="agent-chat-title">
-            {resolvedHeading}
-          </h2>
-          <p className="agent-chat-sub">{resolvedSubheading}</p>
-        </div>
-        {onClose ? (
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            onClick={onClose}
-          >
-            Close
-          </button>
-        ) : null}
-      </header>
+          {onClose ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={onClose}
+            >
+              Close
+            </button>
+          ) : null}
+        </header>
+      ) : null}
 
       {isScopeArchived ? (
         <div className="offline-banner agent-chat-banner" role="status">
@@ -978,96 +1809,106 @@ export function AgentChatPanel({
         </div>
       ) : null}
 
-      <div className="agent-chat-workspace">
-        {/* Session list rail */}
-        <aside
-          className="agent-chat-rail"
-          aria-label="Agent chat sessions list"
-        >
-          <div className="agent-chat-rail-head">
-            <button
-              type="button"
-              className="inbox-btn inbox-btn-primary roster-btn-sm"
-              disabled={isScopeArchived || selectableAgents.length === 0}
-              onClick={openNewChatForm}
-            >
-              + New Chat
-            </button>
-            <label className="agent-chat-archived-toggle">
-              <input
-                type="checkbox"
-                checked={includeArchived}
-                onChange={(e) => setIncludeArchived(e.target.checked)}
-              />
-              <span>Archived</span>
-            </label>
-          </div>
+      <div
+        className={`agent-chat-workspace${hideSessionRail ? " is-single-pane" : ""}`}
+      >
+        {/* Built-in session list rail (hidden when ChatHubView supplies the hub sidebar) */}
+        {!hideSessionRail ? (
+          <aside
+            className="agent-chat-rail"
+            aria-label="Agent chat sessions list"
+          >
+            <div className="agent-chat-rail-head">
+              <button
+                type="button"
+                className="inbox-btn inbox-btn-primary roster-btn-sm"
+                disabled={isScopeArchived || selectableAgents.length === 0}
+                onClick={openNewChatForm}
+              >
+                + New Chat
+              </button>
+              <label className="agent-chat-archived-toggle">
+                <input
+                  type="checkbox"
+                  checked={includeArchived}
+                  onChange={(e) => setIncludeArchived(e.target.checked)}
+                />
+                <span>Archived</span>
+              </label>
+            </div>
 
-          <div className="agent-chat-session-list">
-            {sessionsQuery.isLoading ? (
-              <div className="agent-chat-rail-empty">Loading chats...</div>
-            ) : sessionsQuery.isError ? (
-              <div className="agent-chat-rail-empty" role="alert">
-                {sessionsQuery.error instanceof ApiError
-                  ? sessionsQuery.error.message
-                  : "Unable to load chat sessions."}
-              </div>
-            ) : sessions.length === 0 ? (
-              <div className="agent-chat-rail-empty">
-                No {includeArchived ? "" : "active "}chats yet.
-                {!isScopeArchived && selectableAgents.length > 0
-                  ? " Start a new chat with an agent."
-                  : ""}
-              </div>
-            ) : (
-              sessions.map((session) => {
-                const isSelected =
-                  !creatingNew && activeSessionId === session.id;
-                return (
-                  <button
-                    key={session.id}
-                    type="button"
-                    className={`agent-chat-session-item${isSelected ? " is-active" : ""}${session.status === "archived" ? " is-archived" : ""}`}
-                    aria-current={isSelected ? "true" : undefined}
-                    onClick={() => selectSession(session.id)}
-                  >
-                    <div className="agent-chat-session-top">
-                      <span className="agent-chat-session-title">
-                        {session.title}
+            <div className="agent-chat-session-list">
+              {sessionsQuery.isLoading ? (
+                <div className="agent-chat-rail-empty">Loading chats...</div>
+              ) : sessionsQuery.isError ? (
+                <div className="agent-chat-rail-empty" role="alert">
+                  {sessionsQuery.error instanceof ApiError
+                    ? sessionsQuery.error.message
+                    : "Unable to load chat sessions."}
+                </div>
+              ) : sessions.length === 0 ? (
+                <div className="agent-chat-rail-empty">
+                  No {includeArchived ? "" : "active "}chats yet.
+                  {!isScopeArchived && selectableAgents.length > 0
+                    ? " Start a new chat with an agent."
+                    : ""}
+                </div>
+              ) : (
+                sessions.map((session) => {
+                  const isSelected =
+                    !creatingNew && activeSessionId === session.id;
+                  const unreadCount = getSessionUnreadCount(session);
+                  return (
+                    <button
+                      key={session.id}
+                      type="button"
+                      className={`agent-chat-session-item${isSelected ? " is-active" : ""}${session.status === "archived" ? " is-archived" : ""}`}
+                      aria-current={isSelected ? "true" : undefined}
+                      onClick={() => selectSession(session.id)}
+                    >
+                      <div className="agent-chat-session-top">
+                        <span className="agent-chat-session-title">
+                          {session.title}
+                        </span>
+                        <span className="agent-chat-session-badges">
+                          {unreadCount > 0 ? (
+                            <span className="nav-badge">{unreadCount}</span>
+                          ) : null}
+                          {session.pinned ? (
+                            <span className="agent-chat-pin-badge">Pinned</span>
+                          ) : null}
+                          {session.status === "archived" ? (
+                            <span className="pill">Archived</span>
+                          ) : null}
+                        </span>
+                      </div>
+                      <div className="agent-chat-session-meta">
+                        <span>{session.agent_name}</span>
+                        <span>·</span>
+                        <span>
+                          {formatRuntimeLabel(session.agent_runtime_kind)}
+                        </span>
+                        <span>·</span>
+                        <span>
+                          {session.message_count}{" "}
+                          {session.message_count === 1 ? "msg" : "msgs"}
+                        </span>
+                      </div>
+                      {session.last_message_preview ? (
+                        <p className="agent-chat-session-preview">
+                          {session.last_message_preview}
+                        </p>
+                      ) : null}
+                      <span className="agent-chat-session-time">
+                        {formatRelativeTime(session.last_message_at)}
                       </span>
-                      <span className="agent-chat-session-badges">
-                        {session.pinned ? (
-                          <span className="agent-chat-pin-badge">Pinned</span>
-                        ) : null}
-                        {session.status === "archived" ? (
-                          <span className="pill">Archived</span>
-                        ) : null}
-                      </span>
-                    </div>
-                    <div className="agent-chat-session-meta">
-                      <span>{session.agent_name}</span>
-                      <span>·</span>
-                      <span>{formatRuntimeLabel(session.agent_runtime_kind)}</span>
-                      <span>·</span>
-                      <span>
-                        {session.message_count}{" "}
-                        {session.message_count === 1 ? "msg" : "msgs"}
-                      </span>
-                    </div>
-                    {session.last_message_preview ? (
-                      <p className="agent-chat-session-preview">
-                        {session.last_message_preview}
-                      </p>
-                    ) : null}
-                    <span className="agent-chat-session-time">
-                      {formatRelativeTime(session.last_message_at)}
-                    </span>
-                  </button>
-                );
-              })
-            )}
-          </div>
-        </aside>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </aside>
+        ) : null}
 
         {/* Main transcript / new-chat column */}
         <div className="agent-chat-main">
@@ -1102,7 +1943,10 @@ export function AgentChatPanel({
                     isScopeArchived ||
                     selectableAgents.length === 0
                   }
-                  onChange={(e) => setNewAgentId(e.target.value)}
+                  onChange={(e) => {
+                    setNewAgentId(e.target.value);
+                    setNewAutonomyOverride("");
+                  }}
                 >
                   {scopedAgents.length === 0 ? (
                     <option value="">No agents available</option>
@@ -1120,6 +1964,37 @@ export function AgentChatPanel({
                 </select>
               </div>
 
+              {selectedNewAgent ? (
+                (() => {
+                  const prov = providersByRuntime.get(selectedNewAgent.runtime);
+                  if (!prov || prov.status === "connected") return null;
+                  return (
+                    <div className="provider-readiness-callout" role="status">
+                      <span>
+                        <strong>{prov.display_name}</strong> is{" "}
+                        {formatProviderStatusLabel(prov.status).toLowerCase()}.
+                      </span>
+                      {onNavigateProviders ? (
+                        <button
+                          type="button"
+                          className="roster-inline-link"
+                          onClick={onNavigateProviders}
+                        >
+                          Settings → Providers
+                        </button>
+                      ) : (
+                        <a
+                          href="/settings?tab=providers"
+                          className="roster-inline-link"
+                        >
+                          Settings → Providers
+                        </a>
+                      )}
+                    </div>
+                  );
+                })()
+              ) : null}
+
               <div className="form-field">
                 <label htmlFor={`${headingId}-chat-title`}>
                   Title (optional)
@@ -1134,6 +2009,67 @@ export function AgentChatPanel({
                   placeholder="Auto-generated from agent and scope if omitted"
                 />
               </div>
+
+              <div className="form-row-2">
+                <div className="form-field">
+                  <label htmlFor={`${headingId}-chat-repo`}>
+                    Repository worktree (optional)
+                  </label>
+                  <input
+                    id={`${headingId}-chat-repo`}
+                    className="field-input inbox-field-control mono-ref"
+                    value={newRepo}
+                    disabled={isScopeArchived}
+                    onChange={(e) => setNewRepo(e.target.value)}
+                    placeholder="owner/repository"
+                  />
+                </div>
+                <div className="form-field">
+                  <label htmlFor={`${headingId}-chat-base-ref`}>
+                    Base branch (optional)
+                  </label>
+                  <input
+                    id={`${headingId}-chat-base-ref`}
+                    className="field-input inbox-field-control mono-ref"
+                    value={newBaseRef}
+                    disabled={isScopeArchived || newRepo.trim().length === 0}
+                    onChange={(e) => setNewBaseRef(e.target.value)}
+                    placeholder="main"
+                  />
+                </div>
+              </div>
+
+              {selectedNewAgent ? (
+                <div className="form-field">
+                  <label htmlFor={`${headingId}-chat-autonomy`}>
+                    Session Autonomy Override (step-down only)
+                  </label>
+                  <select
+                    id={`${headingId}-chat-autonomy`}
+                    className="field-select inbox-field-control"
+                    value={newAutonomyOverride}
+                    disabled={isScopeArchived}
+                    onChange={(e) =>
+                      setNewAutonomyOverride(
+                        e.target.value as ChatAutonomyMode | "",
+                      )
+                    }
+                  >
+                    <option value="">
+                      Inherit agent default (
+                      {formatAutonomyModeLabel(
+                        selectedNewAgent.chat_autonomy_mode,
+                      )}
+                      )
+                    </option>
+                    {allowedStepDownOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : null}
 
               <label className="agent-chat-pin-check">
                 <input
@@ -1186,14 +2122,18 @@ export function AgentChatPanel({
                           className="field-input inbox-field-control agent-chat-rename-input"
                           value={renameDraft}
                           maxLength={160}
-                          disabled={isScopeArchived || updateSessionMutation.isPending}
+                          disabled={
+                            isScopeArchived || updateSessionMutation.isPending
+                          }
                           autoFocus
                           onChange={(e) => setRenameDraft(e.target.value)}
                         />
                         <button
                           type="submit"
                           className="inbox-btn inbox-btn-primary roster-btn-sm"
-                          disabled={isScopeArchived || updateSessionMutation.isPending}
+                          disabled={
+                            isScopeArchived || updateSessionMutation.isPending
+                          }
                         >
                           Save
                         </button>
@@ -1217,8 +2157,23 @@ export function AgentChatPanel({
                         {activeSession.pinned ? (
                           <span className="agent-chat-pin-badge">Pinned</span>
                         ) : null}
+                        {isSnoozed ? (
+                          <span className="pill pill-blocked">Snoozed</span>
+                        ) : null}
                         {activeSession.status === "archived" ? (
                           <span className="pill">Archived</span>
+                        ) : null}
+                        {streamState === "open" ? (
+                          <span
+                            className="chat-stream-pill is-live"
+                            title="Live SSE stream connected"
+                          >
+                            Live
+                          </span>
+                        ) : streamState === "reconnecting" ? (
+                          <span className="chat-stream-pill is-reconnecting">
+                            Reconnecting
+                          </span>
                         ) : null}
                       </div>
                     )}
@@ -1238,6 +2193,27 @@ export function AgentChatPanel({
                           </span>
                         </>
                       ) : null}
+                      {activeSession.effective_autonomy_mode ? (
+                        <>
+                          <span>·</span>
+                          <span className="pill">
+                            {formatAutonomyModeLabel(
+                              activeSession.effective_autonomy_mode,
+                            )}
+                          </span>
+                        </>
+                      ) : null}
+                      {activeSession.repository ? (
+                        <>
+                          <span>·</span>
+                          <code className="mono-ref">
+                            {activeSession.repository}
+                            {activeSession.base_ref
+                              ? `@${activeSession.base_ref}`
+                              : ""}
+                          </code>
+                        </>
+                      ) : null}
                     </div>
                   </div>
                 </div>
@@ -1247,7 +2223,9 @@ export function AgentChatPanel({
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"
-                      disabled={isScopeArchived || updateSessionMutation.isPending}
+                      disabled={
+                        isScopeArchived || updateSessionMutation.isPending
+                      }
                       onClick={() => {
                         setActionError(null);
                         setRenameDraft(activeSession.title);
@@ -1260,7 +2238,9 @@ export function AgentChatPanel({
                   <button
                     type="button"
                     className="btn btn-sm btn-ghost"
-                    disabled={isScopeArchived || updateSessionMutation.isPending}
+                    disabled={
+                      isScopeArchived || updateSessionMutation.isPending
+                    }
                     onClick={() => {
                       setActionError(null);
                       updateSessionMutation.mutate({
@@ -1273,12 +2253,67 @@ export function AgentChatPanel({
                   >
                     {activeSession.pinned ? "Unpin" : "Pin"}
                   </button>
+                  {activeSession.status === "active" && !isScopeArchived ? (
+                    <div className="chat-snooze-wrap">
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        aria-expanded={snoozeMenuOpen}
+                        disabled={updateSessionMutation.isPending}
+                        onClick={() => setSnoozeMenuOpen((open) => !open)}
+                      >
+                        {isSnoozed ? "Snoozed" : "Snooze"}
+                      </button>
+                      {snoozeMenuOpen ? (
+                        <div
+                          className="chat-snooze-menu"
+                          role="menu"
+                          aria-label="Snooze thread"
+                        >
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="chat-snooze-item"
+                            onClick={() => applySnooze("1h")}
+                          >
+                            1 hour
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="chat-snooze-item"
+                            onClick={() => applySnooze("4h")}
+                          >
+                            4 hours
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="chat-snooze-item"
+                            onClick={() => applySnooze("tomorrow")}
+                          >
+                            Tomorrow (9:00 AM)
+                          </button>
+                          {isSnoozed ? (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="chat-snooze-item is-clear"
+                              onClick={clearSnooze}
+                            >
+                              Clear snooze
+                            </button>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
                   <button
                     type="button"
                     className="btn btn-sm btn-ghost"
                     disabled={
                       updateSessionMutation.isPending ||
-                      isSendingCurrentSession ||
+                      isTurnBusy ||
                       (isScopeArchived && activeSession.status === "archived")
                     }
                     onClick={() => {
@@ -1300,6 +2335,57 @@ export function AgentChatPanel({
                   </button>
                 </div>
               </div>
+
+              {isProviderDisconnected ? (
+                <div
+                  className="provider-readiness-callout agent-chat-provider-callout"
+                  role="status"
+                >
+                  <span>
+                    <strong>
+                      {activeRuntimeProvider?.display_name ??
+                        activeChatProvider?.display_name ??
+                        formatRuntimeLabel(activeSession.agent_runtime_kind)}
+                    </strong>{" "}
+                    is{" "}
+                    {activeRuntimeProvider
+                      ? formatProviderStatusLabel(
+                          activeRuntimeProvider.status,
+                        ).toLowerCase()
+                      : "not configured"}
+                    . Configure this runtime provider to run live chat turns.
+                  </span>
+                  {onNavigateProviders ? (
+                    <button
+                      type="button"
+                      className="roster-inline-link"
+                      onClick={onNavigateProviders}
+                    >
+                      Configure in Settings → Providers
+                    </button>
+                  ) : (
+                    <a
+                      href="/settings?tab=providers"
+                      className="roster-inline-link"
+                    >
+                      Configure in Settings → Providers
+                    </a>
+                  )}
+                </div>
+              ) : null}
+
+              {rollbackNotice ? (
+                <div className="success-banner agent-chat-inline-alert" role="status">
+                  <span>{rollbackNotice}</span>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => setRollbackNotice(null)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              ) : null}
 
               {actionError ? (
                 <div className="form-error agent-chat-inline-alert" role="alert">
@@ -1323,67 +2409,375 @@ export function AgentChatPanel({
                       ? detailQuery.error.message
                       : "Unable to load chat transcript."}
                   </div>
-                ) : messages.length === 0 ? (
+                ) : messages.length === 0 &&
+                  runtimeState.toolCalls.length === 0 &&
+                  effectiveApprovals.length === 0 &&
+                  !activeStreamingText ? (
                   <div className="agent-chat-empty-thread">
                     <strong>Start talking with {activeSession.agent_name}</strong>
                     <span>
                       Ask about architecture, current work, blockers, or
-                      planning decisions. Messages are persisted in this session.
+                      planning decisions. Turns stream live and persist in this
+                      thread.
                     </span>
                   </div>
                 ) : (
-                  messages.map((msg) => {
-                    const statusLabel = formatMessageStatusLabel(msg.status);
-                    const isOwner = msg.role === "owner";
-                    const isHonestDegraded =
-                      msg.status === "unavailable" || msg.status === "error";
-                    return (
+                  <>
+                    {messages.map((msg) => {
+                      const statusLabel = formatMessageStatusLabel(msg.status);
+                      const isOwner = msg.role === "owner";
+                      const isHonestDegraded =
+                        msg.status === "unavailable" || msg.status === "error";
+                      const linkedTurn =
+                        msg.role === "agent"
+                          ? turnByAgentMsgId.get(msg.id)
+                          : undefined;
+                      const linkedCheckpoint = linkedTurn
+                        ? runtimeState.checkpointsByTurn.get(linkedTurn.id)
+                        : undefined;
+                      if (linkedCheckpoint) {
+                        renderedCheckpointTurnIds.add(linkedCheckpoint.turnId);
+                      }
+                      return (
+                        <div key={msg.id} className="agent-chat-turn-unit">
+                          <div
+                            className={`agent-chat-bubble ${
+                              isOwner
+                                ? "is-owner"
+                                : msg.role === "system"
+                                  ? "is-system"
+                                  : "is-agent"
+                            }${isHonestDegraded ? ` is-${msg.status}` : ""}`}
+                          >
+                            <div className="agent-chat-bubble-head">
+                              <strong>
+                                {isOwner
+                                  ? "You"
+                                  : msg.role === "system"
+                                    ? "System"
+                                    : activeSession.agent_name}
+                              </strong>
+                              {statusLabel ? (
+                                <span
+                                  className={`pill ${msg.status === "error" ? "pill-stopped" : "pill-blocked"}`}
+                                >
+                                  {statusLabel}
+                                </span>
+                              ) : null}
+                              {msg.model ? (
+                                <span className="ticket-id">{msg.model}</span>
+                              ) : null}
+                              <span className="agent-chat-bubble-time">
+                                {formatRelativeTime(msg.created_at)}
+                              </span>
+                            </div>
+                            <div className="agent-chat-bubble-body">
+                              <SafeMarkdown content={msg.content} />
+                            </div>
+                          </div>
+
+                          {linkedCheckpoint && linkedTurn ? (
+                            <div
+                              className="chat-checkpoint-bar"
+                              aria-label={`Checkpoint for turn ${linkedTurn.turn_seq}`}
+                            >
+                              <div className="chat-checkpoint-meta">
+                                <span className="pill pill-done">
+                                  Checkpoint · Turn #{linkedTurn.turn_seq}
+                                </span>
+                                <code className="mono-ref">
+                                  {linkedCheckpoint.checkpointRef}
+                                </code>
+                              </div>
+                              <div className="chat-checkpoint-actions">
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  onClick={() =>
+                                    setDiffTurnId((curr) =>
+                                      curr === linkedTurn.id
+                                        ? null
+                                        : linkedTurn.id,
+                                    )
+                                  }
+                                >
+                                  {diffTurnId === linkedTurn.id
+                                    ? "Hide Diff"
+                                    : "View Diff"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  disabled={
+                                    isTurnBusy ||
+                                    isScopeArchived ||
+                                    isSessionArchived ||
+                                    rollbackMutation.isPending
+                                  }
+                                  onClick={() =>
+                                    setRollbackConfirmTurnId(linkedTurn.id)
+                                  }
+                                >
+                                  Rollback
+                                </button>
+                              </div>
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+
+                    {/* Inline collapsible tool-call / tool-result cards */}
+                    {runtimeState.toolCalls.map((toolCard) => (
+                      <ToolCallCard key={toolCard.key} card={toolCard} />
+                    ))}
+
+                    {/* Inline live approval cards */}
+                    {effectiveApprovals.map((approvalCard) => (
+                      <InlineApprovalCard
+                        key={approvalCard.key}
+                        card={approvalCard}
+                        resolving={
+                          resolvingCardId === approvalCard.decisionCardId
+                        }
+                        error={
+                          approvalCard.decisionCardId
+                            ? approvalErrors[approvalCard.decisionCardId]
+                            : undefined
+                        }
+                        onApprove={(cardId) =>
+                          void handleResolveApproval(cardId, true)
+                        }
+                        onReject={(cardId, note) =>
+                          void handleResolveApproval(cardId, false, note)
+                        }
+                      />
+                    ))}
+
+                    {/* Standalone checkpoints (e.g., from turns without an agent_message_id yet) */}
+                    {Array.from(runtimeState.checkpointsByTurn.values())
+                      .filter((cp) => !renderedCheckpointTurnIds.has(cp.turnId))
+                      .map((cp) => {
+                        const turnItem = turns.find((t) => t.id === cp.turnId);
+                        const seqLabel = turnItem?.turn_seq ?? "?";
+                        return (
+                          <div
+                            key={cp.turnId}
+                            className="chat-checkpoint-bar"
+                            aria-label={`Checkpoint for turn ${seqLabel}`}
+                          >
+                            <div className="chat-checkpoint-meta">
+                              <span className="pill pill-done">
+                                Checkpoint · Turn #{seqLabel}
+                              </span>
+                              <code className="mono-ref">
+                                {cp.checkpointRef}
+                              </code>
+                            </div>
+                            <div className="chat-checkpoint-actions">
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                onClick={() =>
+                                  setDiffTurnId((curr) =>
+                                    curr === cp.turnId ? null : cp.turnId,
+                                  )
+                                }
+                              >
+                                {diffTurnId === cp.turnId
+                                  ? "Hide Diff"
+                                  : "View Diff"}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                disabled={
+                                  isTurnBusy ||
+                                  isScopeArchived ||
+                                  isSessionArchived ||
+                                  rollbackMutation.isPending
+                                }
+                                onClick={() =>
+                                  setRollbackConfirmTurnId(cp.turnId)
+                                }
+                              >
+                                Rollback
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                    {/* Live streaming assistant delta bubble */}
+                    {activeTurn && activeStreamingText ? (
                       <div
-                        key={msg.id}
-                        className={`agent-chat-bubble ${
-                          isOwner
-                            ? "is-owner"
-                            : msg.role === "system"
-                              ? "is-system"
-                              : "is-agent"
-                        }${isHonestDegraded ? ` is-${msg.status}` : ""}`}
+                        className="agent-chat-bubble is-agent is-streaming"
+                        aria-live="polite"
                       >
                         <div className="agent-chat-bubble-head">
-                          <strong>
-                            {isOwner
-                              ? "You"
-                              : msg.role === "system"
-                                ? "System"
-                                : activeSession.agent_name}
-                          </strong>
-                          {statusLabel ? (
-                            <span
-                              className={`pill ${msg.status === "error" ? "pill-stopped" : "pill-blocked"}`}
-                            >
-                              {statusLabel}
-                            </span>
-                          ) : null}
-                          {msg.model ? (
-                            <span className="ticket-id">{msg.model}</span>
-                          ) : null}
-                          <span className="agent-chat-bubble-time">
-                            {formatRelativeTime(msg.created_at)}
+                          <strong>{activeSession.agent_name}</strong>
+                          <span className={turnStatusPillClass(activeTurn.status)}>
+                            {formatTurnStatusLabel(activeTurn.status)}
                           </span>
                         </div>
-                        <p className="agent-chat-bubble-body">{msg.content}</p>
+                        <div className="agent-chat-bubble-body">
+                          <SafeMarkdown content={activeStreamingText} />
+                        </div>
                       </div>
-                    );
-                  })
+                    ) : null}
+                  </>
                 )}
 
-                {isSendingCurrentSession ? (
+                {isTurnBusy && !activeStreamingText ? (
                   <div className="ai-note" role="status">
                     <span>
-                      Waiting for {activeSession.agent_name} to reply...
+                      {activeTurn?.status === "awaiting_approval"
+                        ? `${activeSession.agent_name} is paused waiting for approval...`
+                        : activeTurn?.status === "queued"
+                          ? `Queued turn for ${activeSession.agent_name}...`
+                          : `Waiting for ${activeSession.agent_name} to reply...`}
                     </span>
                   </div>
                 ) : null}
               </div>
+
+              {/* Rollback Confirmation Bar */}
+              {rollbackConfirmTurnId ? (
+                <div
+                  className="chat-rollback-confirm"
+                  role="alertdialog"
+                  aria-label="Confirm checkpoint rollback"
+                >
+                  <div className="chat-rollback-copy">
+                    <strong>Roll back session worktree to checkpoint?</strong>
+                    <span>
+                      This restores files in the session worktree to the
+                      selected turn checkpoint. Subsequent edits in the worktree
+                      will be reverted.
+                    </span>
+                  </div>
+                  <div className="chat-rollback-actions">
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      disabled={rollbackMutation.isPending}
+                      onClick={() => setRollbackConfirmTurnId(null)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="inbox-btn inbox-btn-warning roster-btn-sm"
+                      disabled={rollbackMutation.isPending}
+                      onClick={() =>
+                        rollbackMutation.mutate({
+                          requestOrgId: orgId ?? null,
+                          sessionId: activeSession.id,
+                          turnId: rollbackConfirmTurnId,
+                        })
+                      }
+                    >
+                      {rollbackMutation.isPending
+                        ? "Rolling back..."
+                        : "Confirm Rollback"}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Checkpoint Diff Drawer Panel */}
+              {diffTurnId ? (
+                <section
+                  className="chat-diff-panel"
+                  aria-label="Checkpoint diff viewer"
+                >
+                  <div className="chat-diff-head">
+                    <div className="chat-diff-title-group">
+                      <strong>Checkpoint Diff</strong>
+                      {diffQuery.data ? (
+                        <>
+                          <code className="mono-ref">
+                            {diffQuery.data.checkpoint_ref}
+                          </code>
+                          {diffQuery.data.stat ? (
+                            <span className="chat-diff-stat">
+                              {diffQuery.data.stat}
+                            </span>
+                          ) : null}
+                          {diffQuery.data.redaction_applied ? (
+                            <span className="pill">Redacted</span>
+                          ) : null}
+                          {diffQuery.data.truncated ? (
+                            <span className="pill pill-blocked">Truncated</span>
+                          ) : null}
+                        </>
+                      ) : null}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => setDiffTurnId(null)}
+                    >
+                      Close Diff
+                    </button>
+                  </div>
+                  <div className="chat-diff-body">
+                    {diffQuery.isLoading ? (
+                      <div className="chat-diff-empty">Loading diff...</div>
+                    ) : diffQuery.isError ? (
+                      <div className="form-error" role="alert">
+                        {diffQuery.error instanceof ApiError
+                          ? diffQuery.error.message
+                          : "Failed to load checkpoint diff."}
+                      </div>
+                    ) : diffQuery.data ? (
+                      <UnifiedDiffViewer diff={diffQuery.data.unified_diff} />
+                    ) : null}
+                  </div>
+                </section>
+              ) : null}
+
+              {/* Active Turn Controls Bar */}
+              {activeTurn ? (
+                <div
+                  className="chat-turn-controls-bar"
+                  role="status"
+                  aria-label="Active turn controls"
+                >
+                  <div className="chat-turn-controls-status">
+                    <span className={turnStatusPillClass(activeTurn.status)}>
+                      {formatTurnStatusLabel(activeTurn.status)}
+                    </span>
+                    <span className="chat-turn-controls-hint">
+                      {runtimeState.queuedTurns.length > 0
+                        ? `${runtimeState.queuedTurns.length} follow-up ${
+                            runtimeState.queuedTurns.length === 1
+                              ? "turn"
+                              : "turns"
+                          } queued`
+                        : "Sending while active queues a follow-up turn."}
+                    </span>
+                  </div>
+                  <div className="chat-turn-controls-actions">
+                    <button
+                      type="button"
+                      className="inbox-btn inbox-btn-warning roster-btn-sm"
+                      disabled={interruptTurnMutation.isPending}
+                      onClick={() =>
+                        interruptTurnMutation.mutate({
+                          requestOrgId: orgId ?? null,
+                          sessionId: activeSession.id,
+                          turnId: activeTurn.id,
+                        })
+                      }
+                    >
+                      {interruptTurnMutation.isPending
+                        ? "Stopping..."
+                        : "Stop"}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
 
               {/* Composer */}
               <div className="agent-chat-composer-wrap">
@@ -1420,22 +2814,46 @@ export function AgentChatPanel({
                           ? "Session is archived — restore to reply"
                           : isAgentDisabled
                             ? "Agent is disabled — messaging disabled"
-                            : `Message ${activeSession.agent_name}... (Enter to send, Shift+Enter for newline)`
+                            : hasActiveTurn
+                              ? canSteerNow
+                                ? `Queue a follow-up or Steer ${activeSession.agent_name} mid-turn...`
+                                : `Queue a follow-up for ${activeSession.agent_name}...`
+                              : `Message ${activeSession.agent_name}... (Enter to send, Shift+Enter for newline)`
                     }
                     value={messageDraft}
                     disabled={composerDisabled}
                     onChange={(e) => setMessageDraft(e.target.value)}
                     onKeyDown={handleComposerKeyDown}
                   />
-                  <button
-                    type="submit"
-                    className="inbox-btn inbox-btn-primary roster-btn-sm"
-                    disabled={
-                      composerDisabled || messageDraft.trim().length === 0
-                    }
-                  >
-                    {isSendingCurrentSession ? "Sending..." : "Send"}
-                  </button>
+                  <div className="agent-chat-composer-btns">
+                    {canSteerNow ? (
+                      <button
+                        type="button"
+                        className="inbox-btn roster-btn-sm"
+                        disabled={
+                          composerDisabled ||
+                          messageDraft.trim().length === 0 ||
+                          steerTurnMutation.isPending
+                        }
+                        onClick={handleSteerClick}
+                      >
+                        {steerTurnMutation.isPending ? "Steering..." : "Steer"}
+                      </button>
+                    ) : null}
+                    <button
+                      type="submit"
+                      className="inbox-btn inbox-btn-primary roster-btn-sm"
+                      disabled={
+                        composerDisabled || messageDraft.trim().length === 0
+                      }
+                    >
+                      {isClientSendPending
+                        ? "Sending..."
+                        : hasActiveTurn
+                          ? "Queue Follow-up"
+                          : "Send"}
+                    </button>
+                  </div>
                 </form>
               </div>
             </>

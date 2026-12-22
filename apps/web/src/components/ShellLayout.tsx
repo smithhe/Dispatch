@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, Outlet, useRouterState } from "@tanstack/react-router";
 import { useWorkspaceApi } from "../api/workspace";
+import { isSessionAttentionOrUnread } from "../lib/chatRuntime";
 import { initialAiDrawerOpen } from "../lib/layout";
 import { isServerMeta } from "../lib/meta";
-import type { NavSection } from "../types";
+import type { NavSection, OrgChatStreamEvent } from "../types";
 import { AiDrawer } from "./AiDrawer";
 import { GlobalSearch } from "./GlobalSearch";
 import { QuickAddModal } from "./QuickAddModal";
@@ -15,6 +16,7 @@ const NAV_ITEMS: readonly {
   to:
     | "/dashboard"
     | "/board"
+    | "/chat"
     | "/inbox"
     | "/agents"
     | "/routines"
@@ -24,6 +26,7 @@ const NAV_ITEMS: readonly {
 }[] = [
   { id: "dashboard", label: "Dashboard", to: "/dashboard" },
   { id: "board", label: "Board", to: "/board" },
+  { id: "chat", label: "Chat", to: "/chat" },
   { id: "inbox", label: "Inbox", to: "/inbox" },
   { id: "agents", label: "Agents & Teams", to: "/agents" },
   { id: "routines", label: "Routines", to: "/routines" },
@@ -47,6 +50,9 @@ export function ShellLayout() {
     ),
   );
   const [quickAddOpen, setQuickAddOpen] = useState(false);
+  const [liveChatBadgeEvents, setLiveChatBadgeEvents] = useState<
+    Record<string, { event: OrgChatStreamEvent; receivedAt: number }>
+  >({});
 
   const metaQuery = useQuery({
     queryKey: ["server-meta"],
@@ -63,6 +69,78 @@ export function ShellLayout() {
     refetchIntervalInBackground: false,
     retry: false,
   });
+
+  const chatSessionsBadgeQuery = useQuery({
+    queryKey: ["chat-sessions", { navBadge: true, includeArchived: false }],
+    queryFn: ({ signal }) =>
+      api.listChatSessions({ include_archived: false }, signal),
+    staleTime: 15_000,
+    retry: false,
+  });
+
+  useEffect(() => {
+    const subscription = api.openGlobalChatStream({
+      onEvent: (event) => {
+        setLiveChatBadgeEvents((prev) => ({
+          ...prev,
+          [event.session_id]: { event, receivedAt: Date.now() },
+        }));
+      },
+    });
+    return () => {
+      subscription.close();
+    };
+  }, [api]);
+
+  const chatAttentionCount = useMemo(() => {
+    const sessions = chatSessionsBadgeQuery.data?.sessions ?? [];
+    const fetchedAt = chatSessionsBadgeQuery.dataUpdatedAt;
+    const seenIds = new Set<string>();
+    const nowMs = Date.now();
+    let count = 0;
+
+    for (const session of sessions) {
+      seenIds.add(session.id);
+      const liveEntry = liveChatBadgeEvents[session.id];
+      const live =
+        liveEntry && liveEntry.receivedAt >= fetchedAt
+          ? liveEntry.event
+          : undefined;
+      const merged = live
+        ? {
+            ...session,
+            needs_attention: live.needs_attention,
+            last_read_seq: live.last_read_seq,
+            latest_event_seq: live.latest_event_seq,
+            unread_count:
+              live.unread_count ??
+              Math.max(0, live.latest_event_seq - live.last_read_seq),
+            snoozed_until: live.snoozed_until,
+          }
+        : session;
+      if (isSessionAttentionOrUnread(merged, nowMs)) {
+        count += 1;
+      }
+    }
+
+    for (const [sessionId, liveEntry] of Object.entries(liveChatBadgeEvents)) {
+      if (seenIds.has(sessionId) || liveEntry.receivedAt < fetchedAt) continue;
+      const live = liveEntry.event;
+      const snoozed =
+        Boolean(live.snoozed_until) && Date.parse(live.snoozed_until!) > nowMs;
+      const unread =
+        live.unread_count ??
+        Math.max(0, live.latest_event_seq - live.last_read_seq);
+      if (!snoozed && (live.needs_attention || unread > 0)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [
+    chatSessionsBadgeQuery.data?.sessions,
+    chatSessionsBadgeQuery.dataUpdatedAt,
+    liveChatBadgeEvents,
+  ]);
 
   const serverMeta =
     metaQuery.data && isServerMeta(metaQuery.data) ? metaQuery.data : null;
@@ -155,6 +233,14 @@ export function ShellLayout() {
                   aria-current={isActive ? "page" : undefined}
                 >
                   <span>{item.label}</span>
+                  {item.id === "chat" && chatAttentionCount > 0 ? (
+                    <span
+                      className="nav-badge"
+                      aria-label={`${chatAttentionCount} chat threads need attention`}
+                    >
+                      {chatAttentionCount}
+                    </span>
+                  ) : null}
                   {item.id === "inbox" && attentionCount > 0 ? (
                     <span className="nav-badge">{attentionCount}</span>
                   ) : null}

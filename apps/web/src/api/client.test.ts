@@ -670,4 +670,151 @@ describe("createApiClient", () => {
     ).rejects.toBeInstanceOf(TypeError);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
+
+  it("passes org_id to listChatProviders and streams SSE events with since_seq reconnect replay and clean teardown", async () => {
+    const encoder = new TextEncoder();
+    let callCount = 0;
+
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/v1/chat/providers")) {
+        return jsonResponse({ providers: [] });
+      }
+      if (url.includes("/api/v1/chat/sessions/chat_sse_1/stream")) {
+        callCount += 1;
+        if (callCount === 1) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode(": keepalive\n\n"));
+              controller.enqueue(
+                encoder.encode(
+                  'id: 1\nevent: delta_text\ndata: {"org_id":"org_1","session_id":"chat_sse_1","seq":1,"turn_id":"turn_1","event_type":"delta_text","payload":{"event_type":"delta_text","delta":"Hello "},"created_at":"2026-12-13T18:00:00Z"}\n\n',
+                ),
+              );
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            // Replay duplicate seq 1 (must be ignored) followed by seq 2.
+            controller.enqueue(
+              encoder.encode(
+                'id: 1\nevent: delta_text\ndata: {"org_id":"org_1","session_id":"chat_sse_1","seq":1,"turn_id":"turn_1","event_type":"delta_text","payload":{"event_type":"delta_text","delta":"Hello "},"created_at":"2026-12-13T18:00:00Z"}\n\n',
+              ),
+            );
+            controller.enqueue(
+              encoder.encode(
+                'id: 2\nevent: delta_text\ndata: {"org_id":"org_1","session_id":"chat_sse_1","seq":2,"turn_id":"turn_1","event_type":"delta_text","payload":{"event_type":"delta_text","delta":"world"},"created_at":"2026-12-13T18:00:01Z"}\n\n',
+              ),
+            );
+            init?.signal?.addEventListener("abort", () => {
+              try {
+                controller.close();
+              } catch {
+                // already closed
+              }
+            });
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      // Global org stream
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              'event: session_snapshot\ndata: {"org_id":"org_1","session_id":"chat_sse_1","kind":"session_snapshot","needs_attention":true,"last_read_seq":0,"latest_event_seq":2,"unread_count":2,"timestamp":"2026-12-13T18:00:01Z"}\n\n',
+            ),
+          );
+          init?.signal?.addEventListener("abort", () => {
+            try {
+              controller.close();
+            } catch {
+              // already closed
+            }
+          });
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    });
+
+    const client = createApiClient({
+      baseUrl: "https://dispatch.example.test",
+      fetchImpl,
+      credentials: "same-origin",
+    });
+
+    await client.listChatProviders("org_1");
+    expect(String(fetchImpl.mock.calls[0]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/providers?org_id=org_1",
+    );
+
+    // Invalid sessionId rejected synchronously before calling fetch.
+    expect(() =>
+      client.openChatSessionStream("../bad", { onEvent: () => {} }),
+    ).toThrow(TypeError);
+
+    const receivedSeqs: number[] = [];
+    const receivedDeltas: string[] = [];
+    const states: string[] = [];
+
+    await new Promise<void>((resolve) => {
+      const sub = client.openChatSessionStream("chat_sse_1", {
+        orgId: "org_1",
+        initialRetryMs: 50,
+        maxRetryMs: 100,
+        onStateChange: (s) => states.push(s),
+        onEvent: (ev) => {
+          receivedSeqs.push(ev.seq);
+          const payload = ev.payload as { delta?: string };
+          if (payload.delta) receivedDeltas.push(payload.delta);
+          if (ev.seq === 2) {
+            sub.close();
+            resolve();
+          }
+        },
+      });
+    });
+
+    expect(receivedSeqs).toEqual([1, 2]);
+    expect(receivedDeltas.join("")).toBe("Hello world");
+    // Second connect included since_seq=1 and Last-Event-ID=1 and same-origin credentials.
+    expect(String(fetchImpl.mock.calls[1]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/sessions/chat_sse_1/stream?org_id=org_1",
+    );
+    expect(fetchImpl.mock.calls[1]?.[1]?.credentials).toBe("same-origin");
+    expect(String(fetchImpl.mock.calls[2]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/sessions/chat_sse_1/stream?org_id=org_1&since_seq=1",
+    );
+    expect(
+      (fetchImpl.mock.calls[2]?.[1]?.headers as Headers).get("Last-Event-ID"),
+    ).toBe("1");
+    expect(states).toContain("reconnecting");
+    expect(states[states.length - 1]).toBe("closed");
+
+    // Global org chat stream test.
+    const orgEvents: number[] = [];
+    await new Promise<void>((resolve) => {
+      const sub = client.openGlobalChatStream({
+        orgId: "org_1",
+        onEvent: (ev) => {
+          orgEvents.push(ev.unread_count ?? 0);
+          sub.close();
+          resolve();
+        },
+      });
+    });
+    expect(orgEvents).toEqual([2]);
+  });
 });

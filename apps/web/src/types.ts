@@ -238,6 +238,7 @@ export type ServerMeta = Omit<
 export type NavSection =
   | "dashboard"
   | "board"
+  | "chat"
   | "inbox"
   | "agents"
   | "routines"

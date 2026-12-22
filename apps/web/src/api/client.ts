@@ -93,6 +93,120 @@ export interface ProjectListParams {
   status?: components["schemas"]["OwnerProjectStatus"];
 }
 
+export type ChatStreamState =
+  | "connecting"
+  | "open"
+  | "reconnecting"
+  | "closed"
+  | "error";
+
+export interface ChatStreamSubscription {
+  close(): void;
+}
+
+export interface ChatSessionStreamOptions {
+  orgId?: string;
+  sinceSeq?: number;
+  signal?: AbortSignal;
+  initialRetryMs?: number;
+  maxRetryMs?: number;
+  maxRetries?: number;
+  onEvent: (event: components["schemas"]["AgentChatEventItem"]) => void;
+  onOpen?: () => void;
+  onError?: (error: unknown) => void;
+  onStateChange?: (state: ChatStreamState) => void;
+}
+
+export interface GlobalChatStreamOptions {
+  orgId?: string;
+  signal?: AbortSignal;
+  initialRetryMs?: number;
+  maxRetryMs?: number;
+  maxRetries?: number;
+  onEvent: (event: components["schemas"]["OrgChatStreamEvent"]) => void;
+  onOpen?: () => void;
+  onError?: (error: unknown) => void;
+  onStateChange?: (state: ChatStreamState) => void;
+}
+
+export interface ParsedSseFrame {
+  event?: string;
+  id?: string;
+  data: string;
+}
+
+/**
+ * Incremental Server-Sent Events (SSE) frame parser supporting chunked UTF-8 streams,
+ * `\r\n` and `\n` line endings, multi-line `data:` fields, and `:` keepalive comments.
+ */
+export function createSseParser(onFrame: (frame: ParsedSseFrame) => void) {
+  let buffer = "";
+  let currentEvent: string | undefined;
+  let currentId: string | undefined;
+  let dataLines: string[] = [];
+
+  function dispatchFrame() {
+    if (dataLines.length === 0) {
+      currentEvent = undefined;
+      currentId = undefined;
+      return;
+    }
+    const frame: ParsedSseFrame = {
+      event: currentEvent,
+      id: currentId,
+      data: dataLines.join("\n"),
+    };
+    currentEvent = undefined;
+    currentId = undefined;
+    dataLines = [];
+    onFrame(frame);
+  }
+
+  function processLine(rawLine: string) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line === "") {
+      dispatchFrame();
+      return;
+    }
+    if (line.startsWith(":")) {
+      return;
+    }
+    const colonIdx = line.indexOf(":");
+    const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+    let value = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
+    if (value.startsWith(" ")) {
+      value = value.slice(1);
+    }
+    if (field === "data") {
+      dataLines.push(value);
+    } else if (field === "event") {
+      currentEvent = value;
+    } else if (field === "id") {
+      currentId = value;
+    }
+  }
+
+  return {
+    push(chunk: string) {
+      buffer += chunk;
+      let newlineIdx = buffer.indexOf("\n");
+      while (newlineIdx !== -1) {
+        const line = buffer.slice(0, newlineIdx);
+        buffer = buffer.slice(newlineIdx + 1);
+        processLine(line);
+        newlineIdx = buffer.indexOf("\n");
+      }
+    },
+    flush() {
+      if (buffer.length > 0) {
+        processLine(buffer);
+        buffer = "";
+      }
+      dispatchFrame();
+    },
+  };
+}
+
 export interface ChatSessionListParams {
   org_id?: string;
   agent_id?: string;
@@ -473,6 +587,7 @@ export interface DispatchApiClient {
     JsonResponse<"/api/v1/chat/sessions/{session_id}/messages", "post">
   >;
   listChatProviders(
+    orgId?: string,
     signal?: AbortSignal,
   ): Promise<JsonResponse<"/api/v1/chat/providers", "get">>;
   createChatTurn(
@@ -552,6 +667,13 @@ export interface DispatchApiClient {
     params?: { orgId?: string; sinceSeq?: number },
   ): string;
   orgChatStreamUrl(orgId?: string): string;
+  openChatSessionStream(
+    sessionId: components["schemas"]["ChatSessionId"],
+    options: ChatSessionStreamOptions,
+  ): ChatStreamSubscription;
+  openGlobalChatStream(
+    options: GlobalChatStreamOptions,
+  ): ChatStreamSubscription;
 }
 
 export function createApiClient(
@@ -685,6 +807,208 @@ export function createApiClient(
     }
 
     return parsed as T;
+  }
+
+  function openSseStream<T>(config: {
+    buildUrl: () => string;
+    getLastEventId?: () => string | undefined;
+    signal?: AbortSignal;
+    initialRetryMs?: number;
+    maxRetryMs?: number;
+    maxRetries?: number;
+    onFrame: (payload: T, frame: ParsedSseFrame) => void;
+    onOpen?: () => void;
+    onError?: (error: unknown) => void;
+    onStateChange?: (state: ChatStreamState) => void;
+  }): ChatStreamSubscription {
+    let closed = false;
+    let activeController: AbortController | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryCount = 0;
+
+    const initialRetryMs = Math.max(50, config.initialRetryMs ?? 1_000);
+    const maxRetryMs = Math.max(initialRetryMs, config.maxRetryMs ?? 15_000);
+    const maxRetries = config.maxRetries ?? 12;
+
+    const setState = (state: ChatStreamState) => {
+      if (!closed || state === "closed") {
+        config.onStateChange?.(state);
+      }
+    };
+
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      activeController?.abort();
+      activeController = null;
+      config.signal?.removeEventListener("abort", close);
+      setState("closed");
+    };
+
+    if (config.signal?.aborted) {
+      close();
+      return { close };
+    }
+    config.signal?.addEventListener("abort", close, { once: true });
+
+    const scheduleReconnect = (err: unknown) => {
+      if (closed) return;
+      config.onError?.(err);
+      if (retryCount >= maxRetries) {
+        setState("error");
+        return;
+      }
+      const delayMs = Math.min(
+        maxRetryMs,
+        initialRetryMs * Math.pow(2, retryCount),
+      );
+      retryCount += 1;
+      setState("reconnecting");
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (!closed) {
+          void connect();
+        }
+      }, delayMs);
+    };
+
+    const connect = async () => {
+      if (closed) return;
+      const controller = new AbortController();
+      activeController = controller;
+      setState(retryCount === 0 ? "connecting" : "reconnecting");
+
+      try {
+        const headers = new Headers({
+          Accept: "text/event-stream",
+          "Cache-Control": "no-cache",
+        });
+        const bearer = await resolveOptionalToken(options.getBearerToken);
+        if (bearer !== undefined) {
+          headers.set(
+            "Authorization",
+            `Bearer ${assertValidHeaderToken(bearer, "bearer")}`,
+          );
+        }
+        const lastEventId = config.getLastEventId?.();
+        if (lastEventId) {
+          headers.set("Last-Event-ID", lastEventId);
+        }
+        const isCookieAuth = bearer === undefined;
+        const credentials: RequestCredentials = isCookieAuth
+          ? (options.credentials ?? "include")
+          : "omit";
+
+        const url = config.buildUrl();
+        const response = await fetchFn(url, {
+          method: "GET",
+          headers,
+          credentials,
+          signal: controller.signal,
+        });
+
+        if (closed || controller.signal.aborted) {
+          return;
+        }
+
+        if (!response.ok) {
+          let parsedError: unknown = null;
+          try {
+            parsedError = await response.json();
+          } catch {
+            // Non-JSON error body
+          }
+          const apiErr = isErrorResponse(parsedError)
+            ? new ApiError(
+                response.status,
+                parsedError.error,
+                parsedError.message,
+              )
+            : new ApiError(
+                response.status,
+                "http_error",
+                `Stream request to ${url} failed with HTTP ${response.status}.`,
+              );
+          // Do not spin-retry deterministic 4xx client/auth errors (except 408/429).
+          if (
+            response.status >= 400 &&
+            response.status < 500 &&
+            response.status !== 408 &&
+            response.status !== 429
+          ) {
+            config.onError?.(apiErr);
+            setState("error");
+            return;
+          }
+          scheduleReconnect(apiErr);
+          return;
+        }
+
+        retryCount = 0;
+        setState("open");
+        config.onOpen?.();
+
+        const parser = createSseParser((frame) => {
+          if (closed || !frame.data) return;
+          try {
+            const payload = JSON.parse(frame.data) as T;
+            config.onFrame(payload, frame);
+          } catch {
+            // Ignore malformed SSE JSON frames rather than tearing down the stream.
+          }
+        });
+
+        if (!response.body) {
+          const text = await response.text();
+          if (!closed) {
+            parser.push(text);
+            parser.flush();
+          }
+        } else {
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          try {
+            while (!closed) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) {
+                parser.push(decoder.decode(value, { stream: true }));
+              }
+            }
+            if (!closed) {
+              parser.push(decoder.decode());
+              parser.flush();
+            }
+          } finally {
+            try {
+              reader.releaseLock();
+            } catch {
+              // ignore lock release errors after cancellation
+            }
+          }
+        }
+
+        if (!closed && !controller.signal.aborted) {
+          scheduleReconnect(new Error("SSE stream closed by server."));
+        }
+      } catch (err) {
+        if (closed || isAbortError(err, controller.signal)) {
+          return;
+        }
+        scheduleReconnect(err);
+      } finally {
+        if (activeController === controller) {
+          activeController = null;
+        }
+      }
+    };
+
+    void connect();
+    return { close };
   }
 
   return {
@@ -1320,8 +1644,9 @@ export function createApiClient(
         },
       );
     },
-    listChatProviders(signal) {
-      return requestJson("/api/v1/chat/providers", {
+    listChatProviders(orgId, signal) {
+      const qs = buildQueryString({ org_id: orgId });
+      return requestJson(`/api/v1/chat/providers${qs}`, {
         method: "GET",
         auth: "owner",
         signal,
@@ -1480,6 +1805,62 @@ export function createApiClient(
     orgChatStreamUrl(orgId) {
       const qs = buildQueryString({ org_id: orgId });
       return `${baseUrl}/api/v1/chat/stream${qs}`;
+    },
+    openChatSessionStream(sessionId, streamOpts) {
+      assertValidDomainId(sessionId, "sessionId");
+      let lastSeenSeq = Math.max(0, streamOpts.sinceSeq ?? 0);
+      return openSseStream<components["schemas"]["AgentChatEventItem"]>({
+        buildUrl: () => {
+          const qs = buildQueryString({
+            org_id: streamOpts.orgId,
+            since_seq: lastSeenSeq > 0 ? lastSeenSeq : undefined,
+          });
+          return `${baseUrl}/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/stream${qs}`;
+        },
+        getLastEventId: () =>
+          lastSeenSeq > 0 ? String(lastSeenSeq) : undefined,
+        signal: streamOpts.signal,
+        initialRetryMs: streamOpts.initialRetryMs,
+        maxRetryMs: streamOpts.maxRetryMs,
+        maxRetries: streamOpts.maxRetries,
+        onOpen: streamOpts.onOpen,
+        onError: streamOpts.onError,
+        onStateChange: streamOpts.onStateChange,
+        onFrame: (payload, frame) => {
+          const parsedId = frame.id ? Number(frame.id) : Number.NaN;
+          const eventSeq =
+            typeof payload?.seq === "number" && Number.isFinite(payload.seq)
+              ? payload.seq
+              : Number.isFinite(parsedId)
+                ? parsedId
+                : 0;
+          if (eventSeq > 0 && eventSeq <= lastSeenSeq) {
+            return;
+          }
+          if (eventSeq > lastSeenSeq) {
+            lastSeenSeq = eventSeq;
+          }
+          streamOpts.onEvent(payload);
+        },
+      });
+    },
+    openGlobalChatStream(streamOpts) {
+      return openSseStream<components["schemas"]["OrgChatStreamEvent"]>({
+        buildUrl: () => {
+          const qs = buildQueryString({ org_id: streamOpts.orgId });
+          return `${baseUrl}/api/v1/chat/stream${qs}`;
+        },
+        signal: streamOpts.signal,
+        initialRetryMs: streamOpts.initialRetryMs,
+        maxRetryMs: streamOpts.maxRetryMs,
+        maxRetries: streamOpts.maxRetries,
+        onOpen: streamOpts.onOpen,
+        onError: streamOpts.onError,
+        onStateChange: streamOpts.onStateChange,
+        onFrame: (payload) => {
+          streamOpts.onEvent(payload);
+        },
+      });
     },
   };
 }
