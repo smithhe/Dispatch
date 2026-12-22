@@ -374,6 +374,20 @@ pub(crate) fn process_group_is_empty(_pgid: u32) -> bool {
     true
 }
 
+/// Returns a sanitized `PATH` environment value containing only non-empty, absolute directories
+/// so child-process `execvp` resolution matches bare-binary validation and never searches `.` or
+/// relative working directories.
+pub(crate) fn sanitized_absolute_path_env() -> Option<std::ffi::OsString> {
+    let raw = std::env::var_os("PATH")?;
+    let filtered: Vec<std::path::PathBuf> = std::env::split_paths(&raw)
+        .filter(|dir| !dir.as_os_str().is_empty() && dir.is_absolute())
+        .collect();
+    if filtered.is_empty() {
+        return None;
+    }
+    std::env::join_paths(filtered).ok()
+}
+
 /// Default HTTP/WS user-agent header sent by Dispatch runtime adapters.
 pub const DEFAULT_RUNTIME_USER_AGENT: &str = concat!("dispatch-server/", env!("CARGO_PKG_VERSION"));
 /// Default bounded response body limit (2 MiB) for runtime adapter HTTP responses.

@@ -38,7 +38,10 @@ use crate::auth::SecretToken;
 use crate::auth::crypto::generate_public_id;
 use crate::storage::Redactor;
 
-use super::{ensure_persistent_restricted_dir, process_group_is_empty, signal_process_group};
+use super::{
+    ensure_persistent_restricted_dir, process_group_is_empty, sanitized_absolute_path_env,
+    signal_process_group,
+};
 
 /// Default bounded TTL for an active browser-OAuth CLI login session (5 minutes).
 pub const DEFAULT_AUTH_SESSION_TTL: Duration = Duration::from_secs(300);
@@ -223,7 +226,11 @@ fn configure_cli_env(
 ) -> Result<(), ProviderAuthError> {
     cmd.env_clear();
     for key in SAFE_CLI_INHERITED_ENV {
-        if let Some(val) = std::env::var_os(key) {
+        if *key == "PATH" {
+            if let Some(val) = sanitized_absolute_path_env() {
+                cmd.env(key, val);
+            }
+        } else if let Some(val) = std::env::var_os(key) {
             cmd.env(key, val);
         }
     }
@@ -308,6 +315,9 @@ pub fn resolve_binary_exists(binary: &str) -> bool {
         return false;
     };
     for dir in std::env::split_paths(&path_env) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
         if is_executable_file(&dir.join(trimmed)) {
             return true;
         }
@@ -1496,16 +1506,46 @@ fn contains_negated_auth_phrase(text: &str) -> bool {
         || lower.contains("logged_out")
 }
 
+/// Extracts the JSON object payload from `cursor-agent status --format json` output, tolerating
+/// leading non-JSON lines such as `Tip: You can start the Cursor CLI with ...`.
+fn parse_cursor_status_json(stdout: &str) -> Option<Value> {
+    let clean = strip_ansi_codes(stdout);
+    let trimmed = clean.trim();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && val.is_object()
+    {
+        return Some(val);
+    }
+    for (idx, ch) in trimmed.char_indices() {
+        if ch == '{' && (idx == 0 || trimmed.as_bytes()[idx - 1] == b'\n') {
+            let slice = &trimmed[idx..];
+            if let Ok(val) = serde_json::from_str::<Value>(slice)
+                && val.is_object()
+            {
+                return Some(val);
+            }
+            let mut de = serde_json::Deserializer::from_str(slice).into_iter::<Value>();
+            if let Some(Ok(val)) = de.next()
+                && val.is_object()
+            {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
 /// Determines whether the official CLI status probe output indicates an authenticated session.
 ///
 /// Empirically handles `cursor-agent status --format json`, which exits `0` even when
-/// unauthenticated (`{"status":"unauthenticated","isAuthenticated":false,...}`).
+/// unauthenticated (`{"status":"unauthenticated","isAuthenticated":false,...}`) and may prepend a
+/// non-JSON `Tip:` line before the JSON object.
 pub fn is_cli_authenticated(runtime_kind: RuntimeKind, output: &CliCommandOutput) -> bool {
     if !output.success() {
         return false;
     }
     if runtime_kind == RuntimeKind::CursorCloud
-        && let Ok(val) = serde_json::from_str::<Value>(output.stdout.trim())
+        && let Some(val) = parse_cursor_status_json(&output.stdout)
     {
         if let Some(status) = val.get("status").and_then(Value::as_str)
             && contains_negated_auth_phrase(status)
@@ -1542,10 +1582,20 @@ pub fn extract_account_hint(
     let redactor = Redactor::new();
 
     if runtime_kind == RuntimeKind::CursorCloud
-        && let Ok(val) = serde_json::from_str::<Value>(output.stdout.trim())
+        && let Some(val) = parse_cursor_status_json(&output.stdout)
     {
-        for key in ["email", "username", "user", "account"] {
-            if let Some(s) = val.get(key).and_then(Value::as_str).map(str::trim)
+        let user_info = val.get("userInfo");
+        let candidates = [
+            val.get("email"),
+            user_info.and_then(|u| u.get("email")),
+            val.get("username"),
+            user_info.and_then(|u| u.get("username")),
+            val.get("user"),
+            val.get("account"),
+            user_info.and_then(|u| u.get("name")),
+        ];
+        for candidate in candidates.into_iter().flatten() {
+            if let Some(s) = candidate.as_str().map(str::trim)
                 && !s.is_empty()
             {
                 let safe = redactor
@@ -1636,5 +1686,30 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn cursor_status_parses_leading_tip_and_nested_user_info_email() {
+        let auth_out = CliCommandOutput {
+            exit_code: Some(0),
+            stdout: "Tip: You can start the Cursor CLI with `cursor-agent`.\n{\"status\":\"authenticated\",\"isAuthenticated\":true,\"userInfo\":{\"email\":\"dev@example.com\",\"username\":\"dev\"}}\n".to_string(),
+            stderr: String::new(),
+        };
+        assert!(is_cli_authenticated(RuntimeKind::CursorCloud, &auth_out));
+        assert_eq!(
+            extract_account_hint(RuntimeKind::CursorCloud, &auth_out).as_deref(),
+            Some("dev@example.com")
+        );
+
+        let unauth_out = CliCommandOutput {
+            exit_code: Some(0),
+            stdout: "Tip: You can start the Cursor CLI with `cursor-agent`.\n{\"status\":\"unauthenticated\",\"isAuthenticated\":false,\"userInfo\":{\"email\":\"dev@example.com\"}}\n".to_string(),
+            stderr: String::new(),
+        };
+        assert!(!is_cli_authenticated(RuntimeKind::CursorCloud, &unauth_out));
+        assert_eq!(
+            extract_account_hint(RuntimeKind::CursorCloud, &unauth_out),
+            None
+        );
     }
 }

@@ -71,9 +71,9 @@ pub struct CodexAdapterConfig {
     /// (enforced for operator-configured `external_ws` providers unless local external WS is
     /// explicitly enabled by server policy).
     pub enforce_public_ws_ip: bool,
-    /// Optional live set of loopback ports currently owned by Dispatch-managed local Codex
-    /// supervisors, dynamically excluded when dialing `external_ws` endpoints.
-    pub forbidden_loopback_ports: Option<Arc<StdMutex<HashSet<u16>>>>,
+    /// Optional live refcounted map of loopback ports currently owned by Dispatch-managed local
+    /// Codex supervisors, dynamically excluded when dialing `external_ws` endpoints.
+    pub forbidden_loopback_ports: Option<Arc<StdMutex<HashMap<u16, usize>>>>,
 }
 
 impl CodexAdapterConfig {
@@ -111,9 +111,12 @@ impl CodexAdapterConfig {
         self
     }
 
-    /// Attaches a live set of managed local Codex loopback ports to exclude when dialing
-    /// `external_ws` endpoints.
-    pub fn with_forbidden_loopback_ports(mut self, ports: Arc<StdMutex<HashSet<u16>>>) -> Self {
+    /// Attaches a live refcounted map of managed local Codex loopback ports to exclude when
+    /// dialing `external_ws` endpoints.
+    pub fn with_forbidden_loopback_ports(
+        mut self,
+        ports: Arc<StdMutex<HashMap<u16, usize>>>,
+    ) -> Self {
         self.forbidden_loopback_ports = Some(ports);
         self
     }

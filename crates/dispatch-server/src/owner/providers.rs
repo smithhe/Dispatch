@@ -434,7 +434,7 @@ pub struct ProviderSetupService {
     policy: ProviderSecurityPolicy,
     env_defaults: EnvProviderDefaults,
     managed_codex: Arc<StdMutex<HashMap<OrgId, Arc<ManagedCodexSupervisor>>>>,
-    active_managed_ports: Arc<StdMutex<HashSet<u16>>>,
+    active_managed_ports: Arc<StdMutex<HashMap<u16, usize>>>,
     op_locks: ProviderOpLockMap,
 }
 
@@ -517,7 +517,7 @@ impl ProviderSetupService {
             policy: ProviderSecurityPolicy::default(),
             env_defaults: EnvProviderDefaults::default(),
             managed_codex: Arc::new(StdMutex::new(HashMap::new())),
-            active_managed_ports: Arc::new(StdMutex::new(HashSet::new())),
+            active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
             op_locks: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
@@ -654,7 +654,7 @@ impl ProviderSetupService {
             .active_managed_ports
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
+            .keys()
             .copied()
             .collect();
         let map = self.managed_codex.lock().unwrap_or_else(|e| e.into_inner());
@@ -2758,7 +2758,7 @@ fn validate_confined_app_data_dir(
                 || walk == canon_data_dir
                 || std::fs::canonicalize(&walk)
                     .ok()
-                    .is_some_and(|canon_w| canon_w == canon_data_dir)
+                    .is_some_and(|canon_w| canon_w.starts_with(&canon_data_dir))
             {
                 if let Ok(meta) = std::fs::symlink_metadata(&walk)
                     && meta.file_type().is_symlink()

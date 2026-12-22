@@ -2648,7 +2648,11 @@ impl AcpChatTransport for StdAcpChatTransport {
                     .stderr(Stdio::piped());
 
                 for allowed in ACP_CHAT_SAFE_INHERITED_ENV {
-                    if let Some(val) = std::env::var_os(allowed) {
+                    if *allowed == "PATH" {
+                        if let Some(val) = super::sanitized_absolute_path_env() {
+                            cmd.env(allowed, val);
+                        }
+                    } else if let Some(val) = std::env::var_os(allowed) {
                         cmd.env(allowed, val);
                     }
                 }
@@ -4999,10 +5003,10 @@ impl HarnessProvider for CodexChatProvider {
         let forbidden_ports: Vec<u16> = cfg
             .forbidden_loopback_ports
             .as_ref()
-            .map(|set| {
-                set.lock()
+            .map(|map| {
+                map.lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .iter()
+                    .keys()
                     .copied()
                     .collect()
             })

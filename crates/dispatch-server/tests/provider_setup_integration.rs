@@ -2772,7 +2772,7 @@ async fn round2_final_polish_covers_confined_symlinks_logout_policy_hydration_ti
 
     // (e) `CodexChatProvider` dynamically rejects dialing a loopback port tracked in
     //     `forbidden_loopback_ports` even when `enforce_public_ws_ip = false`.
-    let managed_ports = Arc::new(Mutex::new(std::collections::HashSet::from([45998u16])));
+    let managed_ports = Arc::new(Mutex::new(HashMap::from([(45998u16, 1usize)])));
     let managed_port_cfg =
         dispatch_server::runtime::CodexAdapterConfig::new("ws://127.0.0.1:45998")
             .with_enforce_public_ws_ip(false)

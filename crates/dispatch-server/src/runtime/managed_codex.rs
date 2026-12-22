@@ -7,7 +7,7 @@
 //! [`CodexChatProvider`] with the per-spawn CSPRNG capability token, and tears it down cleanly on
 //! config switch, disconnect, or [`Drop`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::Read as _;
 use std::path::PathBuf;
@@ -37,7 +37,8 @@ use super::chat_provider::{
 use super::codex::CodexAdapterConfig;
 use super::types::RuntimeSecret;
 use super::{
-    ensure_persistent_restricted_dir, process_group_is_empty, redact_secrets, signal_process_group,
+    ensure_persistent_restricted_dir, process_group_is_empty, redact_secrets,
+    sanitized_absolute_path_env, signal_process_group,
 };
 
 /// Default Codex CLI binary name.
@@ -414,7 +415,11 @@ impl ManagedCodexTransport for StdManagedCodexTransport {
                     .stderr(Stdio::piped());
 
                     for key in SAFE_CODEX_INHERITED_ENV {
-                        if let Some(val) = std::env::var_os(key) {
+                        if *key == "PATH" {
+                            if let Some(val) = sanitized_absolute_path_env() {
+                                cmd.env(key, val);
+                            }
+                        } else if let Some(val) = std::env::var_os(key) {
                             cmd.env(key, val);
                         }
                     }
@@ -645,7 +650,7 @@ pub struct ManagedCodexSupervisor {
     transport: Arc<dyn ManagedCodexTransport>,
     active: AsyncMutex<Option<ActiveManagedInstance>>,
     active_port: StdMutex<Option<u16>>,
-    tracked_ports: Option<Arc<StdMutex<HashSet<u16>>>>,
+    tracked_ports: Option<Arc<StdMutex<HashMap<u16, usize>>>>,
 }
 
 impl fmt::Debug for ManagedCodexSupervisor {
@@ -677,10 +682,10 @@ impl ManagedCodexSupervisor {
         }
     }
 
-    /// Registers a shared port tracker updated whenever this supervisor starts or stops a managed
-    /// loopback `codex app-server` process, allowing `external_ws` providers to dynamically exclude
-    /// active managed Codex loopback ports at runtime.
-    pub fn with_tracked_ports(mut self, tracked_ports: Arc<StdMutex<HashSet<u16>>>) -> Self {
+    /// Registers a shared refcounted port tracker updated whenever this supervisor starts or stops
+    /// a managed loopback `codex app-server` process, allowing `external_ws` providers to
+    /// dynamically exclude active managed Codex loopback ports at runtime.
+    pub fn with_tracked_ports(mut self, tracked_ports: Arc<StdMutex<HashMap<u16, usize>>>) -> Self {
         self.tracked_ports = Some(tracked_ports);
         self
     }
@@ -688,22 +693,24 @@ impl ManagedCodexSupervisor {
     fn track_active_port(&self, next: Option<u16>) {
         *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = next;
         if let (Some(tracker), Some(new_port)) = (&self.tracked_ports, next) {
-            tracker
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(new_port);
+            let mut map = tracker.lock().unwrap_or_else(|e| e.into_inner());
+            *map.entry(new_port).or_insert(0) += 1;
         }
     }
 
     fn release_tracked_port(
-        tracked_ports: &Option<Arc<StdMutex<HashSet<u16>>>>,
+        tracked_ports: &Option<Arc<StdMutex<HashMap<u16, usize>>>>,
         port: Option<u16>,
     ) {
         if let (Some(tracker), Some(old_port)) = (tracked_ports, port) {
-            tracker
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&old_port);
+            let mut map = tracker.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = map.get_mut(&old_port) {
+                if *count <= 1 {
+                    map.remove(&old_port);
+                } else {
+                    *count -= 1;
+                }
+            }
         }
     }
 
@@ -720,30 +727,31 @@ impl ManagedCodexSupervisor {
     /// Returns a live [`CodexChatProvider`] connected to the supervised loopback `codex app-server`,
     /// lazily spawning or restarting the managed process if needed.
     pub async fn ensure_provider(&self) -> Result<Arc<CodexChatProvider>, ChatProviderError> {
-        let mut stale_to_reap: Option<(Box<dyn ManagedCodexProcess>, Option<u16>)> = None;
-        let mut guard = self.active.lock().await;
-        if let Some(ref inst) = *guard {
-            if inst.process.is_alive() {
-                return Ok(Arc::clone(&inst.provider));
+        // Loop until `self.active` is empty (or live), reaping any dead instance outside the mutex
+        // and releasing its tracked port inside the `spawn_blocking` closure so cancelling
+        // `ensure_provider()` never leaks a tracked port.
+        let mut guard = loop {
+            let mut guard = self.active.lock().await;
+            if let Some(ref inst) = *guard {
+                if inst.process.is_alive() {
+                    return Ok(Arc::clone(&inst.provider));
+                }
+                if let Some(dead) = guard.take() {
+                    *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    drop(guard);
+                    let tracker = self.tracked_ports.clone();
+                    let dead_port = dead.port;
+                    let dead_proc = dead.process;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        dead_proc.terminate();
+                        Self::release_tracked_port(&tracker, dead_port);
+                    })
+                    .await;
+                    continue;
+                }
             }
-            if let Some(dead) = guard.take() {
-                stale_to_reap = Some((dead.process, dead.port));
-            }
-            *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        }
-        drop(guard);
-
-        if let Some((stale, dead_port)) = stale_to_reap {
-            let _ = tokio::task::spawn_blocking(move || stale.terminate()).await;
-            Self::release_tracked_port(&self.tracked_ports, dead_port);
-        }
-
-        let mut guard = self.active.lock().await;
-        if let Some(ref inst) = *guard
-            && inst.process.is_alive()
-        {
-            return Ok(Arc::clone(&inst.provider));
-        }
+            break guard;
+        };
 
         let process = self.transport.spawn(&self.config).await?;
         let ws_url = process.ws_url().to_string();
@@ -798,11 +806,12 @@ impl ManagedCodexSupervisor {
         };
         if let Some(inst) = taken {
             let port = inst.port;
+            let tracker = self.tracked_ports.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 inst.process.terminate();
+                Self::release_tracked_port(&tracker, port);
             })
             .await;
-            Self::release_tracked_port(&self.tracked_ports, port);
         }
     }
 }

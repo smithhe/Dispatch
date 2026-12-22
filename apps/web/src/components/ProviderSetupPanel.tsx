@@ -683,10 +683,23 @@ function BrowserAuthModal({
 }: BrowserAuthModalProps) {
   const api = useWorkspaceApi();
   const [codeInput, setCodeInput] = useState("");
+  const [codeSubmitted, setCodeSubmitted] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setCodeSubmitted(false);
+    setCodeInput("");
+    setSubmitError(null);
+  }, [session?.session_id]);
+
+  useEffect(() => {
+    if (session?.status === "failed") {
+      setCodeSubmitted(false);
+    }
+  }, [session?.status]);
 
   const sessionRef = useRef(session);
   sessionRef.current = session;
@@ -717,12 +730,14 @@ function BrowserAuthModal({
     onSuccess: (snap) => {
       setCodeInput("");
       setSubmitError(null);
+      setCodeSubmitted(snap.status !== "failed");
       onSessionUpdateRef.current(snap);
       if (snap.status === "completed") {
         onCompletedRef.current();
       }
     },
     onError: (err) => {
+      setCodeSubmitted(false);
       setSubmitError(
         err instanceof ApiError
           ? err.message
@@ -874,6 +889,11 @@ function BrowserAuthModal({
       ? session.auth_url
       : null;
   const unsafeAuthUrlPresent = Boolean(session?.auth_url) && !safeAuthUrl;
+  const verifyingCode =
+    Boolean(session?.needs_code_input) &&
+    (submitCodeMutation.isPending ||
+      codeSubmitted ||
+      session?.status === "awaiting_browser");
 
   return (
     <div className="modal-backdrop" role="presentation">
@@ -934,9 +954,6 @@ function BrowserAuthModal({
 
                   {safeAuthUrl ? (
                     <div className="provider-auth-url-box">
-                      <code className="provider-auth-url-text">
-                        {safeAuthUrl}
-                      </code>
                       <div className="provider-auth-url-actions">
                         <a
                           href={safeAuthUrl}
@@ -995,39 +1012,54 @@ function BrowserAuthModal({
                   ) : null}
 
                   {session.needs_code_input ? (
-                    <form
-                      className="provider-code-form"
-                      onSubmit={handleSubmitCode}
-                    >
-                      <div className="form-field">
-                        <label htmlFor="provider-oauth-code-input">
-                          Paste Authorization Code
-                        </label>
-                        <input
-                          id="provider-oauth-code-input"
-                          type="password"
-                          autoComplete="off"
-                          className="field-input inbox-field-control mono-ref"
-                          value={codeInput}
-                          onChange={(e) => setCodeInput(e.target.value)}
-                          placeholder="Paste authorization code from browser..."
-                        />
-                      </div>
-                      {submitError ? (
-                        <div className="form-error" role="alert">
-                          {submitError}
-                        </div>
-                      ) : null}
-                      <button
-                        type="submit"
-                        className="inbox-btn inbox-btn-primary roster-btn-sm"
-                        disabled={submitCodeMutation.isPending}
+                    verifyingCode ? (
+                      <div
+                        className="provider-auth-loading"
+                        role="status"
+                        aria-live="polite"
                       >
-                        {submitCodeMutation.isPending
-                          ? "Submitting..."
-                          : "Submit Code"}
-                      </button>
-                    </form>
+                        <span
+                          className="provider-auth-spinner"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          Verifying authorization code &amp; completing
+                          sign-in...
+                        </span>
+                      </div>
+                    ) : (
+                      <form
+                        className="provider-code-form"
+                        onSubmit={handleSubmitCode}
+                      >
+                        <div className="form-field">
+                          <label htmlFor="provider-oauth-code-input">
+                            Paste Authorization Code
+                          </label>
+                          <input
+                            id="provider-oauth-code-input"
+                            type="password"
+                            autoComplete="off"
+                            className="field-input inbox-field-control mono-ref"
+                            value={codeInput}
+                            onChange={(e) => setCodeInput(e.target.value)}
+                            placeholder="Paste authorization code from browser..."
+                          />
+                        </div>
+                        {submitError ? (
+                          <div className="form-error" role="alert">
+                            {submitError}
+                          </div>
+                        ) : null}
+                        <button
+                          type="submit"
+                          className="inbox-btn inbox-btn-primary roster-btn-sm"
+                          disabled={submitCodeMutation.isPending}
+                        >
+                          Submit Code
+                        </button>
+                      </form>
+                    )
                   ) : (
                     <p className="pref-toggle-hint">
                       Waiting for browser confirmation... this dialog updates
