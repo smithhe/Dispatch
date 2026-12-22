@@ -175,6 +175,7 @@ function renderInline(
 type BlockNode =
   | { type: "code"; language: string; code: string }
   | { type: "heading"; level: number; text: string }
+  | { type: "hr" }
   | { type: "blockquote"; lines: string[] }
   | { type: "ul"; items: string[] }
   | { type: "ol"; items: string[] }
@@ -205,6 +206,10 @@ function matchHeading(line: string): { level: number; text: string } | null {
   return { level: m[1]!.length, text };
 }
 
+function isHorizontalRuleLine(line: string): boolean {
+  return /^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line);
+}
+
 function isBlockquoteLine(line: string): boolean {
   return /^>\s?/.test(line);
 }
@@ -222,6 +227,7 @@ function isSpecialBlockStart(line: string): boolean {
     line.trim() === "" ||
     matchFenceOpen(line) !== null ||
     matchHeading(line) !== null ||
+    isHorizontalRuleLine(line) ||
     isBlockquoteLine(line) ||
     isUnorderedListLine(line) ||
     isOrderedListLine(line)
@@ -271,6 +277,13 @@ function parseMarkdownBlocks(content: string): BlockNode[] {
         level: heading.level,
         text: heading.text,
       });
+      i += 1;
+      continue;
+    }
+
+    // Horizontal rule (---, ***, ___)
+    if (isHorizontalRuleLine(line)) {
+      blocks.push({ type: "hr" });
       i += 1;
       continue;
     }
@@ -385,6 +398,8 @@ export const SafeMarkdown = memo(function SafeMarkdown({
               </h4>
             );
           }
+          case "hr":
+            return <hr key={key} className="md-hr" />;
           case "blockquote":
             return (
               <blockquote key={key} className="md-blockquote">

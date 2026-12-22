@@ -9,15 +9,19 @@ export interface SessionEventClearWatermark {
 
 export interface GlobalChatStreamContextValue {
   eventsBySession: Record<string, OrgChatStreamEvent>;
+  runningSessionIds: Record<string, boolean>;
   clearSessionEvent: (
     sessionId: string,
     watermark?: SessionEventClearWatermark,
   ) => void;
+  setSessionRunning: (sessionId: string, running: boolean) => void;
 }
 
 const DEFAULT_VALUE: GlobalChatStreamContextValue = {
   eventsBySession: {},
+  runningSessionIds: {},
   clearSessionEvent: () => {},
+  setSessionRunning: () => {},
 };
 
 export const GlobalChatStreamContext =

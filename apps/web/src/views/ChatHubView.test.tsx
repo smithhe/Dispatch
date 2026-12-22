@@ -884,10 +884,85 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       within(hubSidebar).getAllByText("Input needed").length,
     ).toBeGreaterThanOrEqual(2);
     expect(within(hubSidebar).getByText("Done")).toBeInTheDocument();
-    expect(
-      within(hubSidebar).getAllByText("Snoozed").length,
-    ).toBeGreaterThanOrEqual(2);
     expect(within(hubSidebar).getAllByText("now").length).toBeGreaterThan(0);
+
+    // Snoozed threads live in a minimized collapsible footer at the bottom in `All` view (collapsed by default).
+    const snoozedFooter = within(hubSidebar).getByLabelText("Snoozed threads");
+    const snoozedToggle = within(snoozedFooter).getByRole("button", {
+      name: /Snoozed/i,
+    });
+    expect(snoozedToggle).toHaveAttribute("aria-expanded", "false");
+    expect(
+      within(hubSidebar).queryByText("Follow up next week"),
+    ).not.toBeInTheDocument();
+
+    await user.click(snoozedToggle);
+    expect(snoozedToggle).toHaveAttribute("aria-expanded", "true");
+    const snoozedRowBtn = within(snoozedFooter)
+      .getByText("Follow up next week")
+      .closest("button")!;
+    expect(within(snoozedRowBtn).getByText("Snoozed")).toBeInTheDocument();
+
+    // Collapse footer again cleanly.
+    await user.click(snoozedToggle);
+    expect(snoozedToggle).toHaveAttribute("aria-expanded", "false");
+    expect(
+      within(hubSidebar).queryByText("Follow up next week"),
+    ).not.toBeInTheDocument();
+
+    // Blue spinning in-progress icon replaces elapsed time & "Done" while a session turn is running.
+    const archRowBtn = within(hubSidebar)
+      .getByText("Architecture Notes")
+      .closest("button")!;
+    expect(within(archRowBtn).getByText("Done")).toBeInTheDocument();
+    expect(within(archRowBtn).getByText("now")).toBeInTheDocument();
+    expect(
+      within(archRowBtn).queryByLabelText("In progress"),
+    ).not.toBeInTheDocument();
+
+    act(() => {
+      mock.emitGlobalEvent({
+        org_id: "org_demo",
+        session_id: "chat_pinned_2",
+        kind: "turn_started",
+        turn_id: "turn_live_arch",
+        turn_status: "running",
+        needs_attention: false,
+        last_read_seq: 1,
+        latest_event_seq: 1,
+        unread_count: 0,
+        timestamp: new Date(Date.now() + 3_000).toISOString(),
+      });
+    });
+
+    expect(
+      await within(archRowBtn).findByLabelText("In progress"),
+    ).toBeInTheDocument();
+    expect(within(archRowBtn).queryByText("Done")).not.toBeInTheDocument();
+    expect(within(archRowBtn).queryByText("now")).not.toBeInTheDocument();
+
+    act(() => {
+      mock.emitGlobalEvent({
+        org_id: "org_demo",
+        session_id: "chat_pinned_2",
+        kind: "turn_completed",
+        turn_id: "turn_live_arch",
+        turn_status: "completed",
+        needs_attention: false,
+        last_read_seq: 2,
+        latest_event_seq: 2,
+        unread_count: 0,
+        timestamp: new Date(Date.now() + 4_000).toISOString(),
+      });
+    });
+
+    await waitFor(() => {
+      expect(
+        within(archRowBtn).queryByLabelText("In progress"),
+      ).not.toBeInTheDocument();
+    });
+    expect(within(archRowBtn).getByText("Done")).toBeInTheDocument();
+    expect(within(archRowBtn).getByText("now")).toBeInTheDocument();
 
     // Open compact Filter popover next to search input.
     const filterToggle = within(hubSidebar).getByRole("button", {
@@ -931,6 +1006,10 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     expect(
       await within(hubSidebar).findByText("Follow up next week"),
     ).toBeInTheDocument();
+    // Redundant bottom Snoozed footer is hidden when explicitly filtered to Snoozed bucket.
+    expect(
+      within(hubSidebar).queryByLabelText("Snoozed threads"),
+    ).not.toBeInTheDocument();
 
     await user.click(
       within(filterPopover).getByRole("tab", { name: /Archived/i }),
@@ -1297,6 +1376,15 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       );
     });
 
+    // Currently open thread row immediately shows blue spinning "In progress" icon while running.
+    const hubSidebar = screen.getByLabelText("Chat threads hub");
+    const liveRowBtn = within(hubSidebar)
+      .getByText("Live Build & Review")
+      .closest("button")!;
+    expect(
+      await within(liveRowBtn).findByLabelText("In progress"),
+    ).toBeInTheDocument();
+
     const runningTurnId = "turn_chat_attn_1_2";
     const markReadCountBeforeStream =
       vi.mocked(mock.client.markChatSessionRead).mock.calls.length;
@@ -1505,10 +1593,15 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       await within(transcript).findByText("All 42 unit tests passed cleanly."),
     ).toBeInTheDocument();
 
-    // Stop / Interrupt queued follow-up turn.
+    // Stop / Interrupt queued follow-up turn -> active spinner clears once no running/queued turns remain.
     await user.click(within(mainPane).getByRole("button", { name: "Stop" }));
     await waitFor(() => {
       expect(mock.client.interruptChatTurn).toHaveBeenCalled();
+    });
+    await waitFor(() => {
+      expect(
+        within(liveRowBtn).queryByLabelText("In progress"),
+      ).not.toBeInTheDocument();
     });
 
     // Stream error state surfaces Disconnected pill + manual Reconnect button.
@@ -1532,7 +1625,6 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
 
     // Switching to Antigravity session closes prior stream, hides Steer, and shows provider setup callout.
     const firstStreamClose = mock.activeSessionStreams.get("chat_attn_1")!.close;
-    const hubSidebar = screen.getByLabelText("Chat threads hub");
     await user.click(within(hubSidebar).getByText("Architecture Notes"));
     await waitFor(() => {
       expect(firstStreamClose).toHaveBeenCalled();

@@ -43,6 +43,35 @@ const NAV_ITEMS: readonly {
   { id: "settings", label: "Settings", to: "/settings" },
 ];
 
+function deriveRunningStateFromOrgEvent(
+  event: OrgChatStreamEvent,
+): boolean | null {
+  switch (event.turn_status) {
+    case "queued":
+    case "running":
+      return true;
+    case "completed":
+    case "interrupted":
+    case "failed":
+    case "unavailable":
+      return false;
+    default:
+      break;
+  }
+  switch (event.kind) {
+    case "turn_queued":
+    case "turn_started":
+    case "turn_steered":
+      return true;
+    case "turn_completed":
+    case "turn_interrupted":
+    case "turn_failed":
+      return false;
+    default:
+      return null;
+  }
+}
+
 export function ShellLayout() {
   const api = useWorkspaceApi();
   const queryClient = useQueryClient();
@@ -61,6 +90,9 @@ export function ShellLayout() {
   const [quickAddOpen, setQuickAddOpen] = useState(false);
   const [liveChatBadgeEvents, setLiveChatBadgeEvents] = useState<
     Record<string, OrgChatStreamEvent>
+  >({});
+  const [runningSessionIds, setRunningSessionIds] = useState<
+    Record<string, boolean>
   >({});
 
   const metaQuery = useQuery({
@@ -95,15 +127,18 @@ export function ShellLayout() {
     dashboard?.org_id ?? chatSessionsBadgeQuery.data?.org_id;
 
   const knownSessionIdsRef = useRef<Set<string>>(new Set());
+  const latestRunningSeqRef = useRef<Record<string, number>>({});
   useEffect(() => {
     knownSessionIdsRef.current = new Set(
       (chatSessionsBadgeQuery.data?.sessions ?? []).map((s) => s.id),
     );
   }, [chatSessionsBadgeQuery.data?.sessions]);
 
-  // Clear live SSE overlays whenever the API client or active organization changes.
+  // Clear live SSE overlays & active turn running state whenever the API client or org changes.
   useEffect(() => {
+    latestRunningSeqRef.current = {};
     setLiveChatBadgeEvents({});
+    setRunningSessionIds({});
   }, [api, resolvedOrgId]);
 
   const isGlobalStreamReady = chatSessionsBadgeQuery.isSuccess;
@@ -132,6 +167,24 @@ export function ShellLayout() {
             event,
           ),
         }));
+        const nextRunning = deriveRunningStateFromOrgEvent(event);
+        const prevRunningSeq =
+          latestRunningSeqRef.current[event.session_id] ?? -1;
+        if (nextRunning !== null && event.latest_event_seq >= prevRunningSeq) {
+          latestRunningSeqRef.current[event.session_id] =
+            event.latest_event_seq;
+          setRunningSessionIds((prev) => {
+            if (Boolean(prev[event.session_id]) === nextRunning) {
+              return prev;
+            }
+            if (!nextRunning) {
+              const next = { ...prev };
+              delete next[event.session_id];
+              return next;
+            }
+            return { ...prev, [event.session_id]: true };
+          });
+        }
         if (
           !knownSessionIdsRef.current.has(event.session_id) ||
           event.kind === "session_updated" ||
@@ -190,12 +243,31 @@ export function ShellLayout() {
     [],
   );
 
+  const setSessionRunning = useCallback(
+    (sessionId: string, running: boolean) => {
+      setRunningSessionIds((prev) => {
+        if (Boolean(prev[sessionId]) === running) {
+          return prev;
+        }
+        if (!running) {
+          const next = { ...prev };
+          delete next[sessionId];
+          return next;
+        }
+        return { ...prev, [sessionId]: true };
+      });
+    },
+    [],
+  );
+
   const globalChatStreamValue = useMemo(
     () => ({
       eventsBySession: liveChatBadgeEvents,
+      runningSessionIds,
       clearSessionEvent,
+      setSessionRunning,
     }),
-    [clearSessionEvent, liveChatBadgeEvents],
+    [clearSessionEvent, liveChatBadgeEvents, runningSessionIds, setSessionRunning],
   );
 
   const chatAttentionCount = useMemo(() => {

@@ -149,13 +149,14 @@ describe("SafeMarkdown", () => {
     expect(screen.getByText("bold").tagName).toBe("STRONG");
   });
 
-  it("does not treat single-line triple-backtick prose as an unclosed fenced code block", () => {
-    render(
+  it("does not treat single-line triple-backtick prose as an unclosed fenced code block and renders horizontal rules", () => {
+    const { container } = render(
       <SafeMarkdown
-        content={"```inline_token```\n\nFollowing paragraph stays outside code block."}
+        content={"```inline_token```\n\n---\n\nFollowing paragraph stays outside code block."}
       />,
     );
 
+    expect(container.querySelector("hr.md-hr")).toBeInTheDocument();
     expect(
       screen.getByText("Following paragraph stays outside code block.").tagName,
     ).toBe("P");

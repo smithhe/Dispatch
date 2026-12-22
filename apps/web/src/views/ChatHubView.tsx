@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
@@ -73,6 +80,7 @@ function getRowStatusIndicator(
   unreadCount: number,
   snoozed: boolean,
   nowMs: number,
+  isRunning: boolean,
 ): { label: string; tone: RowStatusTone } | null {
   const snoozeTs = session.snoozed_until
     ? Date.parse(session.snoozed_until)
@@ -98,7 +106,7 @@ function getRowStatusIndicator(
   if (session.status === "archived") {
     return { label: "Archived", tone: "muted" };
   }
-  if (session.message_count > 0) {
+  if (!isRunning && session.message_count > 0) {
     return { label: "Done", tone: "done" };
   }
   return null;
@@ -112,7 +120,10 @@ export function ChatHubView({
   const api = useWorkspaceApi();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { eventsBySession, clearSessionEvent } = useGlobalChatStream();
+  const { eventsBySession, runningSessionIds, clearSessionEvent } =
+    useGlobalChatStream();
+  const snoozedFooterListId = useId();
+  const [snoozedFooterOpen, setSnoozedFooterOpen] = useState(false);
 
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
     initialSearch.session ?? null,
@@ -444,6 +455,22 @@ export function ChatHubView({
     return counts;
   }, [entityFilteredSessions, nowMs]);
 
+  const snoozedSessions = useMemo(
+    () =>
+      entityFilteredSessions.filter(
+        (s) => classifySessionBucket(s, nowMs) === "snoozed",
+      ),
+    [entityFilteredSessions, nowMs],
+  );
+
+  const mainAllSessions = useMemo(
+    () =>
+      entityFilteredSessions.filter(
+        (s) => s.status !== "archived" && !isSessionSnoozed(s, nowMs),
+      ),
+    [entityFilteredSessions, nowMs],
+  );
+
   const visibleSessions = useMemo(() => {
     if (bucket === "all") {
       return entityFilteredSessions.filter((s) => s.status !== "archived");
@@ -459,17 +486,27 @@ export function ChatHubView({
     );
   }, [bucket, entityFilteredSessions, nowMs]);
 
-  // Auto-select strictly from visibleSessions so an empty bucket never selects an out-of-bucket thread.
+  // Auto-select strictly from visibleSessions (preferring non-snoozed main threads in `All` view)
+  // so an empty bucket never selects an out-of-bucket thread.
   // Passive initial selection keeps `explicitSelection === false` so unread/attention state is preserved
   // until the operator explicitly clicks a thread or interacts with it.
   useEffect(() => {
     if (selectedSessionId !== null) return;
     if (sessionsQuery.isFetching) return;
-    const first = visibleSessions[0];
+    const first =
+      bucket === "all"
+        ? (mainAllSessions[0] ?? visibleSessions[0])
+        : visibleSessions[0];
     if (first) {
       setSelectedSessionId(first.id);
     }
-  }, [selectedSessionId, sessionsQuery.isFetching, visibleSessions]);
+  }, [
+    bucket,
+    mainAllSessions,
+    selectedSessionId,
+    sessionsQuery.isFetching,
+    visibleSessions,
+  ]);
 
   // Escape closes New Chat modal, inline rename, row action menu, or filter popover.
   useEffect(() => {
@@ -829,6 +866,7 @@ export function ChatHubView({
 
   function renderSessionRow(session: AgentChatSessionSummary) {
     const isSelected = selectedSessionId === session.id;
+    const isRunning = Boolean(runningSessionIds[session.id]);
     const unreadCount = getSessionUnreadCount(session);
     const snoozed = isSessionSnoozed(session, nowMs);
     const needsAttention = isSessionAttentionOrUnread(session, nowMs);
@@ -837,6 +875,7 @@ export function ChatHubView({
       unreadCount,
       snoozed,
       nowMs,
+      isRunning,
     );
     const elapsed = formatCompactElapsed(
       session.last_message_at || session.updated_at,
@@ -911,7 +950,37 @@ export function ChatHubView({
                   </span>
                 ) : null}
                 <span className="chat-hub-row-title">{session.title}</span>
-                {elapsed ? (
+                {isRunning ? (
+                  <span
+                    className="chat-hub-row-spinner"
+                    role="status"
+                    aria-label="In progress"
+                    title="In progress"
+                  >
+                    <svg
+                      width="14"
+                      height="14"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <circle
+                        cx="8"
+                        cy="8"
+                        r="6"
+                        stroke="currentColor"
+                        strokeOpacity="0.24"
+                        strokeWidth="2"
+                      />
+                      <path
+                        d="M14 8a6 6 0 0 0-6-6"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                  </span>
+                ) : elapsed ? (
                   <span className="chat-hub-row-time">{elapsed}</span>
                 ) : null}
               </div>
@@ -1345,25 +1414,35 @@ export function ChatHubView({
                 No threads match this filter.
               </div>
             ) : bucket === "all" ? (
-              GROUP_SECTIONS.filter((g) => g.id !== "archived").map((group) => {
-                const groupItems = visibleSessions.filter(
-                  (s) => classifySessionBucket(s, nowMs) === group.id,
-                );
-                if (groupItems.length === 0) return null;
-                return (
-                  <section
-                    key={group.id}
-                    className="chat-hub-group"
-                    aria-label={group.label}
-                  >
-                    <h2 className="chat-hub-group-label">
-                      <span>{group.label}</span>
-                      <span>{groupItems.length}</span>
-                    </h2>
-                    {groupItems.map(renderSessionRow)}
-                  </section>
-                );
-              })
+              mainAllSessions.length === 0 ? (
+                <div className="agent-chat-rail-empty">
+                  {snoozedSessions.length > 0
+                    ? "All matching threads are snoozed."
+                    : "No threads match this filter."}
+                </div>
+              ) : (
+                GROUP_SECTIONS.filter(
+                  (g) => g.id !== "archived" && g.id !== "snoozed",
+                ).map((group) => {
+                  const groupItems = mainAllSessions.filter(
+                    (s) => classifySessionBucket(s, nowMs) === group.id,
+                  );
+                  if (groupItems.length === 0) return null;
+                  return (
+                    <section
+                      key={group.id}
+                      className="chat-hub-group"
+                      aria-label={group.label}
+                    >
+                      <h2 className="chat-hub-group-label">
+                        <span>{group.label}</span>
+                        <span>{groupItems.length}</span>
+                      </h2>
+                      {groupItems.map(renderSessionRow)}
+                    </section>
+                  );
+                })
+              )
             ) : (
               <section
                 className="chat-hub-group"
@@ -1382,6 +1461,53 @@ export function ChatHubView({
               </section>
             )}
           </div>
+
+          {/* Minimized collapsible Snoozed footer in default All view */}
+          {bucket === "all" && snoozedSessions.length > 0 ? (
+            <div
+              className={`chat-hub-snoozed-footer${snoozedFooterOpen ? " is-open" : ""}`}
+              aria-label="Snoozed threads"
+            >
+              <button
+                type="button"
+                className="chat-hub-snoozed-toggle"
+                aria-expanded={snoozedFooterOpen}
+                aria-controls={snoozedFooterListId}
+                onClick={() => setSnoozedFooterOpen((open) => !open)}
+              >
+                <span className="chat-hub-snoozed-toggle-left">
+                  <svg
+                    className={`chat-hub-snoozed-chevron${snoozedFooterOpen ? " is-open" : ""}`}
+                    width="12"
+                    height="12"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M6 4.25 10.25 8 6 11.75"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  <span>Snoozed</span>
+                </span>
+                <span className="chat-hub-snoozed-count">
+                  {snoozedSessions.length}
+                </span>
+              </button>
+              {snoozedFooterOpen ? (
+                <div
+                  id={snoozedFooterListId}
+                  className="chat-hub-snoozed-list"
+                >
+                  {snoozedSessions.map(renderSessionRow)}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </aside>
 
         {/* Right Live Thread Panel */}

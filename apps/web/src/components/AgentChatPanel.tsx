@@ -95,6 +95,8 @@ export interface AgentChatPanelProps {
   onClose?: () => void;
   /** Whether viewing the active session should automatically advance the read cursor (default `true`). */
   autoMarkRead?: boolean;
+  /** Optional callback invoked whenever the active session's turn running state changes. */
+  onSessionRunningChange?: (sessionId: string, running: boolean) => void;
 }
 
 function formatScopeLabel(
@@ -432,10 +434,11 @@ export function AgentChatPanel({
   subheading,
   onClose,
   autoMarkRead = true,
+  onSessionRunningChange,
 }: AgentChatPanelProps) {
   const api = useWorkspaceApi();
   const queryClient = useQueryClient();
-  const { clearSessionEvent } = useGlobalChatStream();
+  const { clearSessionEvent, setSessionRunning } = useGlobalChatStream();
   const headingId = useId();
   const isControlled = controlledSessionId !== undefined;
 
@@ -1989,6 +1992,53 @@ export function AgentChatPanel({
   const lastTranscriptMessageSeq = lastTranscriptMessage?.seq ?? 0;
 
   const isTurnBusy = isClientSendPending || hasActiveTurn;
+  const isSessionActivelyRunning = Boolean(
+    activeSessionId &&
+      (isClientSendPending ||
+        Boolean(
+          activeTurn &&
+            (activeTurn.status === "queued" || activeTurn.status === "running"),
+        )),
+  );
+
+  // Sync active session running state immediately to GlobalChatStreamContext (and optional parent callback)
+  // so sidebar rows show the spinning in-progress icon as soon as Send is clicked or a turn runs,
+  // without clearing another running session before its turns finish loading.
+  const lastReportedRunningRef = useRef<{
+    sessionId: string;
+    running: boolean;
+  } | null>(null);
+  useEffect(() => {
+    if (!activeSessionId) {
+      return;
+    }
+    const turnsLoadedForActive =
+      turnsQuery.isSuccess && detailSessionId === activeSessionId;
+    if (!isSessionActivelyRunning && !turnsLoadedForActive) {
+      return;
+    }
+    const prev = lastReportedRunningRef.current;
+    if (
+      prev &&
+      prev.sessionId === activeSessionId &&
+      prev.running === isSessionActivelyRunning
+    ) {
+      return;
+    }
+    lastReportedRunningRef.current = {
+      sessionId: activeSessionId,
+      running: isSessionActivelyRunning,
+    };
+    setSessionRunning(activeSessionId, isSessionActivelyRunning);
+    onSessionRunningChange?.(activeSessionId, isSessionActivelyRunning);
+  }, [
+    activeSessionId,
+    detailSessionId,
+    isSessionActivelyRunning,
+    onSessionRunningChange,
+    setSessionRunning,
+    turnsQuery.isSuccess,
+  ]);
 
   const hasRecoveredLatestSend = Boolean(
     latestActiveSendMutation &&
@@ -3139,7 +3189,10 @@ export function AgentChatPanel({
                           ? turnCardAnchorByMsgId.afterOwner.get(msg.id)
                           : undefined;
                       return (
-                        <div key={msg.id} className="agent-chat-turn-unit">
+                        <div
+                          key={msg.id}
+                          className={`agent-chat-turn-unit ${isOwner ? "is-owner-turn" : "is-agent-turn"}`}
+                        >
                           {renderTurnActivityCards(beforeAgentTurnIds)}
                           <div
                             className={`agent-chat-bubble ${

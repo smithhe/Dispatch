@@ -22,11 +22,14 @@
 
   /* High-contrast warm neutral typography */
   --text-primary: #f5f4f0;
+  --text-heading: #f1f5f9;
+  --text-prose: #cfd6e4;
   --text-muted: #b0ada5;
   --text-faint: #807d75;
 
   /* Restrained accent tokens */
   --accent-primary: #7ca7dc;
+  --accent-spinner: #3b82f6;
   --accent-primary-surface: rgba(124, 167, 220, 0.14);
   --accent-primary-surface-hover: rgba(124, 167, 220, 0.22);
   --accent-primary-border: rgba(124, 167, 220, 0.36);
@@ -82,10 +85,13 @@
   --shadow-popover: 0 12px 32px rgba(15, 23, 42, 0.14);
 
   --text-primary: #111827;
+  --text-heading: #0f172a;
+  --text-prose: #334155;
   --text-muted: #4b5563;
   --text-faint: #6b7280;
 
   --accent-primary: #4f46e5;
+  --accent-spinner: #2563eb;
   --accent-primary-surface: rgba(79, 70, 229, 0.09);
   --accent-primary-surface-hover: rgba(79, 70, 229, 0.15);
   --accent-primary-border: rgba(79, 70, 229, 0.28);
