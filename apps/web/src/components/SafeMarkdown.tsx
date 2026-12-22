@@ -3,7 +3,6 @@ import {
   isValidElement,
   memo,
   useEffect,
-  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -12,6 +11,7 @@ import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   isHtmlPreviewLanguage,
+  MarkdownStreamingContext,
   SandboxedHtmlPreview,
 } from "./SandboxedHtmlPreview";
 
@@ -121,6 +121,123 @@ function extractTextFromChildren(children: ReactNode): string {
   return "";
 }
 
+/**
+ * Reference-stable ReactMarkdown component map so code blocks and sandboxed HTML
+ * previews never unmount/remount across streaming transitions.
+ */
+const MARKDOWN_COMPONENTS: Components = {
+  h1: ({ children }) => <h1 className="md-h1">{children}</h1>,
+  h2: ({ children }) => <h2 className="md-h2">{children}</h2>,
+  h3: ({ children }) => <h3 className="md-h3">{children}</h3>,
+  h4: ({ children }) => <h4 className="md-h4">{children}</h4>,
+  h5: ({ children }) => <h4 className="md-h4">{children}</h4>,
+  h6: ({ children }) => <h4 className="md-h4">{children}</h4>,
+  p: ({ children }) => <p className="md-p">{children}</p>,
+  hr: () => <hr className="md-hr" />,
+  blockquote: ({ children }) => (
+    <blockquote className="md-blockquote">{children}</blockquote>
+  ),
+  ul: ({ children, className: ulClass }) => (
+    <ul
+      className={
+        ulClass?.includes("contains-task-list")
+          ? "md-list md-task-list"
+          : "md-list"
+      }
+    >
+      {children}
+    </ul>
+  ),
+  ol: ({ children }) => (
+    <ol className="md-list md-list-ordered">{children}</ol>
+  ),
+  li: ({ children, className: liClass }) => (
+    <li
+      className={
+        liClass?.includes("task-list-item") ? "md-task-item" : undefined
+      }
+    >
+      {children}
+    </li>
+  ),
+  input: ({ type, checked }) => {
+    if (type === "checkbox") {
+      return (
+        <input
+          type="checkbox"
+          className="md-task-checkbox"
+          checked={Boolean(checked)}
+          disabled
+          readOnly
+        />
+      );
+    }
+    return null;
+  },
+  table: ({ children }) => (
+    <div className="md-table-wrap">
+      <table className="md-table">{children}</table>
+    </div>
+  ),
+  a: ({ href, children }) => {
+    const safeHref = href ? sanitizeMarkdownUrl(href) : null;
+    if (!safeHref) {
+      return <span className="md-blocked-link">{children}</span>;
+    }
+    return (
+      <a
+        href={safeHref}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="md-link"
+      >
+        {children}
+      </a>
+    );
+  },
+  img: ({ src, alt }) => {
+    const safeSrc = src ? sanitizeMarkdownUrl(src) : null;
+    if (!safeSrc) {
+      return (
+        <span className="md-blocked-link">{alt || "[blocked image]"}</span>
+      );
+    }
+    return (
+      <img
+        src={safeSrc}
+        alt={alt ?? ""}
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        className="md-image"
+      />
+    );
+  },
+  code: ({ children }) => <code className="md-inline-code">{children}</code>,
+  pre: ({ children }) => {
+    const childArray = Children.toArray(children);
+    const firstChild = childArray[0];
+    if (
+      childArray.length === 1 &&
+      isValidElement<{ className?: string; children?: ReactNode }>(firstChild)
+    ) {
+      const classList = firstChild.props.className ?? "";
+      const langMatch = /language-([^\s]+)/.exec(classList);
+      const language = langMatch ? langMatch[1]! : "";
+      const rawCode = extractTextFromChildren(firstChild.props.children);
+      const code = rawCode.endsWith("\n") ? rawCode.slice(0, -1) : rawCode;
+      if (isHtmlPreviewLanguage(language)) {
+        return <SandboxedHtmlPreview code={code} language={language} />;
+      }
+      return <FencedCodeBlock language={language} code={code} />;
+    }
+    return <pre className="md-code-pre">{children}</pre>;
+  },
+};
+
+function transformMarkdownUrl(url: string): string {
+  return sanitizeMarkdownUrl(url) ?? "";
+}
+
 export interface SafeMarkdownProps {
   content: string;
   className?: string;
@@ -130,7 +247,7 @@ export interface SafeMarkdownProps {
 
 /**
  * XSS-safe GitHub Flavored Markdown renderer built on `react-markdown` + `remark-gfm`
- * (pure React elements, zero `dangerouslySetInnerHTML`, no `rehype-raw`).
+ * (pure React elements, no raw HTML parsing, no `rehype-raw`).
  * Strictly validates all URLs to `http://` / `https://` without credentials and
  * renders HTML/SVG visual blocks in an opaque-origin sandboxed iframe.
  */
@@ -139,141 +256,21 @@ export const SafeMarkdown = memo(function SafeMarkdown({
   className,
   isStreaming = false,
 }: SafeMarkdownProps) {
-  const components = useMemo<Components>(
-    () => ({
-      h1: ({ children }) => <h1 className="md-h1">{children}</h1>,
-      h2: ({ children }) => <h2 className="md-h2">{children}</h2>,
-      h3: ({ children }) => <h3 className="md-h3">{children}</h3>,
-      h4: ({ children }) => <h4 className="md-h4">{children}</h4>,
-      h5: ({ children }) => <h4 className="md-h4">{children}</h4>,
-      h6: ({ children }) => <h4 className="md-h4">{children}</h4>,
-      p: ({ children }) => <p className="md-p">{children}</p>,
-      hr: () => <hr className="md-hr" />,
-      blockquote: ({ children }) => (
-        <blockquote className="md-blockquote">{children}</blockquote>
-      ),
-      ul: ({ children, className: ulClass }) => (
-        <ul
-          className={
-            ulClass?.includes("contains-task-list")
-              ? "md-list md-task-list"
-              : "md-list"
-          }
-        >
-          {children}
-        </ul>
-      ),
-      ol: ({ children }) => (
-        <ol className="md-list md-list-ordered">{children}</ol>
-      ),
-      li: ({ children, className: liClass }) => (
-        <li
-          className={
-            liClass?.includes("task-list-item") ? "md-task-item" : undefined
-          }
-        >
-          {children}
-        </li>
-      ),
-      input: ({ type, checked }) => {
-        if (type === "checkbox") {
-          return (
-            <input
-              type="checkbox"
-              className="md-task-checkbox"
-              checked={Boolean(checked)}
-              disabled
-              readOnly
-            />
-          );
-        }
-        return null;
-      },
-      table: ({ children }) => (
-        <div className="md-table-wrap">
-          <table className="md-table">{children}</table>
-        </div>
-      ),
-      a: ({ href, children }) => {
-        const safeHref = href ? sanitizeMarkdownUrl(href) : null;
-        if (!safeHref) {
-          return <span className="md-blocked-link">{children}</span>;
-        }
-        return (
-          <a
-            href={safeHref}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="md-link"
-          >
-            {children}
-          </a>
-        );
-      },
-      img: ({ src, alt }) => {
-        const safeSrc = src ? sanitizeMarkdownUrl(src) : null;
-        if (!safeSrc) {
-          return (
-            <span className="md-blocked-link">{alt || "[blocked image]"}</span>
-          );
-        }
-        return (
-          <img
-            src={safeSrc}
-            alt={alt ?? ""}
-            loading="lazy"
-            referrerPolicy="no-referrer"
-            className="md-image"
-          />
-        );
-      },
-      code: ({ children }) => (
-        <code className="md-inline-code">{children}</code>
-      ),
-      pre: ({ children }) => {
-        const childArray = Children.toArray(children);
-        const firstChild = childArray[0];
-        if (
-          childArray.length === 1 &&
-          isValidElement<{ className?: string; children?: ReactNode }>(
-            firstChild,
-          )
-        ) {
-          const classList = firstChild.props.className ?? "";
-          const langMatch = /language-([^\s]+)/.exec(classList);
-          const language = langMatch ? langMatch[1]! : "";
-          const rawCode = extractTextFromChildren(firstChild.props.children);
-          const code = rawCode.endsWith("\n") ? rawCode.slice(0, -1) : rawCode;
-          if (isHtmlPreviewLanguage(language)) {
-            return (
-              <SandboxedHtmlPreview
-                code={code}
-                language={language}
-                isStreaming={isStreaming}
-              />
-            );
-          }
-          return <FencedCodeBlock language={language} code={code} />;
-        }
-        return <pre className="md-code-pre">{children}</pre>;
-      },
-    }),
-    [isStreaming],
-  );
-
   if (!content.trim()) {
     return null;
   }
 
   return (
-    <div className={className ? `md-root ${className}` : "md-root"}>
-      <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
-        urlTransform={(url) => sanitizeMarkdownUrl(url) ?? ""}
-        components={components}
-      >
-        {content}
-      </ReactMarkdown>
-    </div>
+    <MarkdownStreamingContext.Provider value={isStreaming}>
+      <div className={className ? `md-root ${className}` : "md-root"}>
+        <ReactMarkdown
+          remarkPlugins={REMARK_PLUGINS}
+          urlTransform={transformMarkdownUrl}
+          components={MARKDOWN_COMPONENTS}
+        >
+          {content}
+        </ReactMarkdown>
+      </div>
+    </MarkdownStreamingContext.Provider>
   );
 });

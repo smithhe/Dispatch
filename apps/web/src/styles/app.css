@@ -6893,6 +6893,19 @@ a {
   border-color: var(--accent-primary-border);
 }
 
+.chat-history-load-more {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0 8px;
+}
+
+.chat-history-load-btn {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .agent-chat-empty-thread {
   margin: auto 0;
   padding: 24px 18px;
@@ -8164,6 +8177,16 @@ a {
   max-height: 1400px;
   border: none;
   background: transparent;
+}
+
+.md-html-preview-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  font-size: 12px;
+  color: var(--text-muted);
+  background: var(--bg-surface);
 }
 
 .md-table-wrap {

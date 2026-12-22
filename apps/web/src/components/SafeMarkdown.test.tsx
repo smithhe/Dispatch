@@ -2,6 +2,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { SafeMarkdown, sanitizeMarkdownUrl } from "./SafeMarkdown";
+import { buildSandboxedHtmlSrcDoc } from "./SandboxedHtmlPreview";
 
 describe("SafeMarkdown", () => {
   it("renders headings, inline formatting, lists, blockquotes, and valid http(s) links safely", () => {
@@ -208,7 +209,9 @@ describe("SafeMarkdown", () => {
       "```",
     ].join("\n");
 
-    const { rerender } = render(<SafeMarkdown content={htmlVisual} />);
+    const { unmount: unmountFirst } = render(
+      <SafeMarkdown content={htmlVisual} />,
+    );
 
     // Defaults to Preview when not streaming.
     const iframe = screen.getByTitle(
@@ -241,21 +244,69 @@ describe("SafeMarkdown", () => {
       screen.getByTitle("Sandboxed HTML visualization"),
     ).toBeInTheDocument();
 
-    // Streaming HTML visual defaults to Code until streaming completes.
-    rerender(
-      <SafeMarkdown
-        content={"```html\n<!doctype html><html><body>Hi</body></html>\n```"}
-        isStreaming
-      />,
-    );
-    // Cleanly mount fresh streaming instance to verify default mode.
-    const { unmount } = render(
+    unmountFirst();
+
+    // Cleanly mount fresh streaming instance to verify default mode, then transition to non-streaming
+    // without remounting and flip automatically to Preview.
+    const streamed = render(
       <SafeMarkdown
         content={"```html\n<!doctype html><html><body>Streamed</body></html>\n```"}
         isStreaming
       />,
     );
-    expect(screen.getByText(/Streamed/)).toBeInTheDocument();
-    unmount();
+    expect(streamed.getByText(/Streamed/)).toBeInTheDocument();
+    expect(
+      streamed.queryByTitle("Sandboxed HTML visualization"),
+    ).not.toBeInTheDocument();
+
+    streamed.rerender(
+      <SafeMarkdown
+        content={"```html\n<!doctype html><html><body>Streamed</body></html>\n```"}
+        isStreaming={false}
+      />,
+    );
+    expect(
+      streamed.getByTitle("Sandboxed HTML visualization"),
+    ).toBeInTheDocument();
+    streamed.unmount();
+  });
+
+  it("hardens buildSandboxedHtmlSrcDoc against comment CSP bypasses, untrusted meta/base tags, and $ replacement tokens", () => {
+    const hostile =
+      '<!-- <html><head> --><base href="https://evil.test/"><meta http-equiv="Content-Security-Policy" content="default-src *"><script>fetch("https://evil.test"); const x = "$&$1";</script><p>Price: $&</p>';
+    const srcDoc = buildSandboxedHtmlSrcDoc(hostile, "sbx_sec_1", {
+      "--background": "#1f1e1c",
+      "--foreground": "#f5f4f0",
+    });
+
+    const parsed = new DOMParser().parseFromString(srcDoc, "text/html");
+    const headChildren = Array.from(parsed.head.children);
+    expect(headChildren[0]?.tagName).toBe("META");
+    expect(headChildren[0]?.getAttribute("charset")).toBe("utf-8");
+    expect(headChildren[1]?.tagName).toBe("META");
+    expect(headChildren[1]?.getAttribute("http-equiv")).toBe(
+      "Content-Security-Policy",
+    );
+    expect(headChildren[1]?.getAttribute("content")).toContain(
+      "default-src 'none'",
+    );
+    expect(headChildren[2]?.tagName).toBe("STYLE");
+
+    // Untrusted <base> and attacker CSP meta must be completely stripped.
+    expect(parsed.querySelectorAll("base")).toHaveLength(0);
+    const allCspMetas = Array.from(
+      parsed.querySelectorAll("meta[http-equiv]"),
+    ).filter(
+      (m) =>
+        (m.getAttribute("http-equiv") ?? "").toLowerCase() ===
+        "content-security-policy",
+    );
+    expect(allCspMetas).toHaveLength(1);
+
+    // Literal `$&` / `$1` preserved without String.replace corruption.
+    expect(srcDoc).toContain('const x = "$&$1";');
+    expect(srcDoc).toContain("<p>Price: $&amp;</p>");
+    // Height measurement script must measure body only (never docEl.scrollHeight) so visuals can shrink.
+    expect(srcDoc).not.toContain("docEl.scrollHeight");
   });
 });

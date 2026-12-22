@@ -1360,7 +1360,14 @@ export interface components {
          *     `POST /api/v1/chat/sessions` and `GET /api/v1/chat/sessions/{session_id}`.
          */
         AgentChatSessionDetailResponse: {
+            /** @description `true` when older messages exist prior to `oldest_seq`. */
+            has_more?: boolean;
             messages: components["schemas"]["AgentChatMessageItem"][];
+            /**
+             * Format: int64
+             * @description Sequence number of the earliest message included in `messages`, if any.
+             */
+            oldest_seq?: number;
             session: components["schemas"]["AgentChatSessionSummary"];
         };
         /** @description Summary metadata for a persistent interactive agent chat session. */
@@ -1587,6 +1594,13 @@ export interface components {
         ChatTurnId: string;
         /** @description Response returned by `GET /api/v1/chat/sessions/{session_id}/turns`. */
         ChatTurnListResponse: {
+            /** @description `true` when older turns exist prior to `oldest_turn_seq`. */
+            has_more?: boolean;
+            /**
+             * Format: int64
+             * @description Sequence number of the earliest turn included in `turns`, if any.
+             */
+            oldest_turn_seq?: number;
             session_id: components["schemas"]["ChatSessionId"];
             turns: components["schemas"]["AgentChatTurnItem"][];
         };
@@ -4237,8 +4251,11 @@ export interface operations {
     get_chat_session: {
         parameters: {
             query?: {
-                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
                 org_id?: string;
+                /** @description Optional page size (clamped to `1..=200`). When omitted alongside `before_seq`, returns full history. */
+                limit?: number;
+                /** @description Optional reverse-cursor message sequence (`seq < before_seq`, must be `> 0`). */
+                before_seq?: number;
             };
             header?: never;
             path: {
@@ -4258,7 +4275,7 @@ export interface operations {
                     "application/json": components["schemas"]["AgentChatSessionDetailResponse"];
                 };
             };
-            /** @description Invalid session_id or org_id parameter */
+            /** @description Invalid session_id, org_id, or pagination parameter */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -4441,6 +4458,11 @@ export interface operations {
                 org_id?: string;
                 /** @description Return only events with strictly greater sequence (`seq > since_seq`, default `0`). */
                 since_seq?: number;
+                /**
+                 * @description When `true`, omit historical `delta_text` events belonging to terminal turns while retaining
+                 *     `delta_text` events for any currently active (`queued` / `running`) turn and preserving true `latest_seq`.
+                 */
+                exclude_deltas?: boolean;
             };
             header?: never;
             path: {
@@ -4697,8 +4719,11 @@ export interface operations {
     list_chat_turns: {
         parameters: {
             query?: {
-                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
                 org_id?: string;
+                /** @description Optional page size (clamped to `1..=200`). When omitted alongside `before_turn_seq`, returns full history. */
+                limit?: number;
+                /** @description Optional reverse-cursor turn sequence (`turn_seq < before_turn_seq`, must be `> 0`). */
+                before_turn_seq?: number;
             };
             header?: never;
             path: {
@@ -4718,7 +4743,7 @@ export interface operations {
                     "application/json": components["schemas"]["ChatTurnListResponse"];
                 };
             };
-            /** @description Invalid session_id or org_id parameter */
+            /** @description Invalid session_id, org_id, or pagination parameter */
             400: {
                 headers: {
                     [name: string]: unknown;

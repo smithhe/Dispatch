@@ -1681,12 +1681,34 @@ pub struct CreateChatSessionRequest {
     pub autonomy_override: Option<ChatAutonomyMode>,
 }
 
+/// Query parameters for `GET /api/v1/chat/sessions/{session_id}`.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct ChatSessionDetailQuery {
+    #[param(value_type = Option<String>)]
+    pub org_id: Option<String>,
+    /// Optional page size (clamped to `1..=200`). When omitted alongside `before_seq`, returns full history.
+    #[param(minimum = 1, maximum = 200)]
+    pub limit: Option<usize>,
+    /// Optional reverse-cursor message sequence (`seq < before_seq`, must be `> 0`).
+    #[param(minimum = 1)]
+    pub before_seq: Option<i64>,
+}
+
 /// Session metadata paired with its ordered message transcript returned by
 /// `POST /api/v1/chat/sessions` and `GET /api/v1/chat/sessions/{session_id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct AgentChatSessionDetailResponse {
     pub session: AgentChatSessionSummary,
     pub messages: Vec<AgentChatMessageItem>,
+    /// `true` when older messages exist prior to `oldest_seq`.
+    #[serde(default)]
+    pub has_more: bool,
+    /// Sequence number of the earliest message included in `messages`, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub oldest_seq: Option<i64>,
 }
 
 /// Request body for `PATCH /api/v1/chat/sessions/{session_id}`.
@@ -1771,11 +1793,33 @@ pub struct AgentChatTurnItem {
     pub completed_at: Option<DateTime<Utc>>,
 }
 
+/// Query parameters for `GET /api/v1/chat/sessions/{session_id}/turns`.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct ChatTurnListQuery {
+    #[param(value_type = Option<String>)]
+    pub org_id: Option<String>,
+    /// Optional page size (clamped to `1..=200`). When omitted alongside `before_turn_seq`, returns full history.
+    #[param(minimum = 1, maximum = 200)]
+    pub limit: Option<usize>,
+    /// Optional reverse-cursor turn sequence (`turn_seq < before_turn_seq`, must be `> 0`).
+    #[param(minimum = 1)]
+    pub before_turn_seq: Option<i64>,
+}
+
 /// Response returned by `GET /api/v1/chat/sessions/{session_id}/turns`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ChatTurnListResponse {
     pub session_id: ChatSessionId,
     pub turns: Vec<AgentChatTurnItem>,
+    /// `true` when older turns exist prior to `oldest_turn_seq`.
+    #[serde(default)]
+    pub has_more: bool,
+    /// Sequence number of the earliest turn included in `turns`, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub oldest_turn_seq: Option<i64>,
 }
 
 /// Request body for `POST /api/v1/chat/sessions/{session_id}/turns`.
@@ -1827,7 +1871,23 @@ pub struct SteerChatTurnResponse {
     pub delivered: bool,
 }
 
-/// Query parameters for event catch-up, SSE stream, and WebSocket stream endpoints.
+/// Query parameters for `GET /api/v1/chat/sessions/{session_id}/events`.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct ChatEventsListQuery {
+    #[param(value_type = Option<String>)]
+    pub org_id: Option<String>,
+    /// Return only events with strictly greater sequence (`seq > since_seq`, default `0`).
+    #[param(minimum = 0)]
+    pub since_seq: Option<i64>,
+    /// When `true`, omit historical `delta_text` events belonging to terminal turns while retaining
+    /// `delta_text` events for any currently active (`queued` / `running`) turn and preserving true `latest_seq`.
+    #[serde(default)]
+    pub exclude_deltas: Option<bool>,
+}
+
+/// Query parameters for SSE stream and WebSocket stream endpoints.
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]

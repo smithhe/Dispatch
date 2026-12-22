@@ -615,6 +615,16 @@ pub trait OwnerBackend: Send + Sync {
         session_id: &ChatSessionId,
     ) -> Result<Vec<AgentChatMessageRecord>, OwnerError>;
 
+    /// Lists the newest `limit` messages strictly before `before_seq` (chronologically ordered `seq ASC`),
+    /// returning `(messages, has_more)`.
+    async fn list_chat_messages_page(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        limit: usize,
+        before_seq: Option<i64>,
+    ) -> Result<(Vec<AgentChatMessageRecord>, bool), OwnerError>;
+
     async fn create_chat_session(
         &self,
         input: &NewChatSessionInput,
@@ -654,6 +664,16 @@ pub trait OwnerBackend: Send + Sync {
         org_id: &OrgId,
         session_id: &ChatSessionId,
     ) -> Result<Vec<AgentChatTurnRecord>, OwnerError>;
+
+    /// Lists the newest `limit` turns strictly before `before_turn_seq` (ordered `turn_seq ASC`),
+    /// returning `(turns, has_more)`.
+    async fn list_chat_turns_page(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        limit: usize,
+        before_turn_seq: Option<i64>,
+    ) -> Result<(Vec<AgentChatTurnRecord>, bool), OwnerError>;
 
     /// Lists all active (`running` or `queued`) chat turns across organizations for startup
     /// restart recovery, ordered by `(org_id, session_id, turn_seq ASC)`.
@@ -703,6 +723,18 @@ pub trait OwnerBackend: Send + Sync {
         session_id: &ChatSessionId,
         since_seq: i64,
     ) -> Result<Vec<AgentChatEventRecord>, OwnerError>;
+
+    /// Lists persisted chat events with `seq > since_seq`, optionally omitting `delta_text`
+    /// events belonging to terminal turns while retaining `delta_text` events for active
+    /// (`queued` / `running`) turns. Also returns the authoritative `MAX(seq)` across ALL
+    /// persisted events for the session (including excluded deltas).
+    async fn list_chat_events_since_filtered(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        since_seq: i64,
+        exclude_historical_deltas: bool,
+    ) -> Result<(Vec<AgentChatEventRecord>, i64), OwnerError>;
 
     async fn get_chat_runtime_handle(
         &self,

@@ -984,4 +984,49 @@ describe("createApiClient", () => {
       (fetch503.mock.calls[1]?.[1]?.headers as Headers).get("Authorization"),
     ).toBe("Bearer dsp_own_stream_token");
   });
+
+  it("encodes pagination (limit/before_seq/before_turn_seq) and exclude_deltas query params cleanly", async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    );
+
+    const client = createApiClient({
+      baseUrl: "https://dispatch.example.test",
+      fetchImpl: fetchMock,
+    });
+
+    await client.getChatSession("chat_pg_1", {
+      orgId: "org_1",
+      limit: 30,
+      beforeSeq: 41,
+    });
+    await client.getChatSession("chat_pg_1", "org_legacy");
+    await client.listChatTurns("chat_pg_1", {
+      orgId: "org_1",
+      limit: 30,
+      beforeTurnSeq: 12,
+    });
+    await client.listChatEvents("chat_pg_1", {
+      orgId: "org_1",
+      sinceSeq: 5,
+      excludeDeltas: true,
+    });
+
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/sessions/chat_pg_1?org_id=org_1&limit=30&before_seq=41",
+    );
+    expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/sessions/chat_pg_1?org_id=org_legacy",
+    );
+    expect(String(fetchMock.mock.calls[2]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/sessions/chat_pg_1/turns?org_id=org_1&limit=30&before_turn_seq=12",
+    );
+    expect(String(fetchMock.mock.calls[3]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/sessions/chat_pg_1/events?org_id=org_1&since_seq=5&exclude_deltas=true",
+    );
+  });
 });

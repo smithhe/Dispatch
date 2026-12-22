@@ -439,6 +439,26 @@ function buildQueryString(
   return encoded ? `?${encoded}` : "";
 }
 
+export interface GetChatSessionOptions {
+  orgId?: string;
+  limit?: number;
+  beforeSeq?: number;
+  signal?: AbortSignal;
+}
+
+export interface ListChatTurnsOptions {
+  orgId?: string;
+  limit?: number;
+  beforeTurnSeq?: number;
+  signal?: AbortSignal;
+}
+
+export interface ListChatEventsParams {
+  orgId?: string;
+  sinceSeq?: number;
+  excludeDeltas?: boolean;
+}
+
 export interface DispatchApiClient {
   getHealth(signal?: AbortSignal): Promise<JsonResponse<"/healthz", "get">>;
   getMeta(signal?: AbortSignal): Promise<JsonResponse<"/api/v1/meta", "get">>;
@@ -691,7 +711,7 @@ export interface DispatchApiClient {
   ): Promise<JsonResponse<"/api/v1/chat/sessions", "post", 201>>;
   getChatSession(
     sessionId: components["schemas"]["ChatSessionId"],
-    orgId?: string,
+    orgIdOrOptions?: string | GetChatSessionOptions,
     signal?: AbortSignal,
   ): Promise<JsonResponse<"/api/v1/chat/sessions/{session_id}", "get">>;
   updateChatSession(
@@ -719,7 +739,7 @@ export interface DispatchApiClient {
   >;
   listChatTurns(
     sessionId: components["schemas"]["ChatSessionId"],
-    orgId?: string,
+    orgIdOrOptions?: string | ListChatTurnsOptions,
     signal?: AbortSignal,
   ): Promise<JsonResponse<"/api/v1/chat/sessions/{session_id}/turns", "get">>;
   interruptChatTurn(
@@ -749,7 +769,7 @@ export interface DispatchApiClient {
   >;
   listChatEvents(
     sessionId: components["schemas"]["ChatSessionId"],
-    params?: { orgId?: string; sinceSeq?: number },
+    params?: ListChatEventsParams,
     signal?: AbortSignal,
   ): Promise<JsonResponse<"/api/v1/chat/sessions/{session_id}/events", "get">>;
   markChatSessionRead(
@@ -1775,15 +1795,29 @@ export function createApiClient(
         signal: opts?.signal,
       });
     },
-    async getChatSession(sessionId, orgId, signal) {
+    async getChatSession(sessionId, orgIdOrOptions, signal) {
       assertValidDomainId(sessionId, "sessionId");
-      const qs = buildQueryString({ org_id: orgId });
+      const opts: GetChatSessionOptions =
+        typeof orgIdOrOptions === "object" && orgIdOrOptions !== null
+          ? orgIdOrOptions
+          : { orgId: orgIdOrOptions, signal };
+      const qs = buildQueryString({
+        org_id: opts.orgId,
+        limit:
+          typeof opts.limit === "number" && Number.isFinite(opts.limit)
+            ? Math.floor(opts.limit)
+            : undefined,
+        before_seq:
+          typeof opts.beforeSeq === "number" && Number.isFinite(opts.beforeSeq)
+            ? Math.floor(opts.beforeSeq)
+            : undefined,
+      });
       return requestJson(
         `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}${qs}`,
         {
           method: "GET",
           auth: "owner",
-          signal,
+          signal: opts.signal ?? signal,
         },
       );
     },
@@ -1837,15 +1871,30 @@ export function createApiClient(
         },
       );
     },
-    async listChatTurns(sessionId, orgId, signal) {
+    async listChatTurns(sessionId, orgIdOrOptions, signal) {
       assertValidDomainId(sessionId, "sessionId");
-      const qs = buildQueryString({ org_id: orgId });
+      const opts: ListChatTurnsOptions =
+        typeof orgIdOrOptions === "object" && orgIdOrOptions !== null
+          ? orgIdOrOptions
+          : { orgId: orgIdOrOptions, signal };
+      const qs = buildQueryString({
+        org_id: opts.orgId,
+        limit:
+          typeof opts.limit === "number" && Number.isFinite(opts.limit)
+            ? Math.floor(opts.limit)
+            : undefined,
+        before_turn_seq:
+          typeof opts.beforeTurnSeq === "number" &&
+          Number.isFinite(opts.beforeTurnSeq)
+            ? Math.floor(opts.beforeTurnSeq)
+            : undefined,
+      });
       return requestJson(
         `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/turns${qs}`,
         {
           method: "GET",
           auth: "owner",
-          signal,
+          signal: opts.signal ?? signal,
         },
       );
     },
@@ -1884,6 +1933,7 @@ export function createApiClient(
       const qs = buildQueryString({
         org_id: params?.orgId,
         since_seq: params?.sinceSeq,
+        exclude_deltas: params?.excludeDeltas ? true : undefined,
       });
       return requestJson(
         `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/events${qs}`,

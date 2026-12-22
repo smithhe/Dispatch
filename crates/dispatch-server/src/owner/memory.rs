@@ -1856,6 +1856,31 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(messages)
     }
 
+    async fn list_chat_messages_page(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        limit: usize,
+        before_seq: Option<i64>,
+    ) -> Result<(Vec<AgentChatMessageRecord>, bool), OwnerError> {
+        let guard = self.inner.read().await;
+        let mut messages: Vec<AgentChatMessageRecord> = guard
+            .chat_messages
+            .get(&(org_id.clone(), session_id.clone()))
+            .map(|list| {
+                list.iter()
+                    .filter(|m| before_seq.is_none_or(|cursor| m.seq < cursor))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        messages.sort_by_key(|a| std::cmp::Reverse(a.seq));
+        let has_more = messages.len() > limit;
+        messages.truncate(limit);
+        messages.reverse();
+        Ok((messages, has_more))
+    }
+
     async fn create_chat_session(
         &self,
         input: &NewChatSessionInput,
@@ -2375,6 +2400,31 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(turns)
     }
 
+    async fn list_chat_turns_page(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        limit: usize,
+        before_turn_seq: Option<i64>,
+    ) -> Result<(Vec<AgentChatTurnRecord>, bool), OwnerError> {
+        let guard = self.inner.read().await;
+        let mut turns: Vec<AgentChatTurnRecord> = guard
+            .chat_turns
+            .get(&(org_id.clone(), session_id.clone()))
+            .map(|list| {
+                list.iter()
+                    .filter(|t| before_turn_seq.is_none_or(|cursor| t.turn_seq < cursor))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        turns.sort_by_key(|a| std::cmp::Reverse(a.turn_seq));
+        let has_more = turns.len() > limit;
+        turns.truncate(limit);
+        turns.reverse();
+        Ok((turns, has_more))
+    }
+
     async fn list_active_chat_turns(&self) -> Result<Vec<AgentChatTurnRecord>, OwnerError> {
         let guard = self.inner.read().await;
         let mut active: Vec<AgentChatTurnRecord> = guard
@@ -2710,6 +2760,57 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .unwrap_or_default();
         events.sort_by_key(|e| e.seq);
         Ok(events)
+    }
+
+    async fn list_chat_events_since_filtered(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        since_seq: i64,
+        exclude_historical_deltas: bool,
+    ) -> Result<(Vec<AgentChatEventRecord>, i64), OwnerError> {
+        let guard = self.inner.read().await;
+        let key = (org_id.clone(), session_id.clone());
+        let all_events = guard.chat_events.get(&key);
+        let max_seq = all_events
+            .and_then(|list| list.iter().map(|e| e.seq).max())
+            .unwrap_or(0);
+        let active_turn_ids: std::collections::HashSet<&ChatTurnId> = if exclude_historical_deltas {
+            guard
+                .chat_turns
+                .get(&key)
+                .map(|turns| {
+                    turns
+                        .iter()
+                        .filter(|t| t.status.is_active())
+                        .map(|t| &t.id)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            std::collections::HashSet::new()
+        };
+
+        let mut events: Vec<AgentChatEventRecord> = all_events
+            .map(|list| {
+                list.iter()
+                    .filter(|e| {
+                        if e.seq <= since_seq {
+                            return false;
+                        }
+                        if !exclude_historical_deltas || e.event_type != "delta_text" {
+                            return true;
+                        }
+                        e.turn_id
+                            .as_ref()
+                            .is_some_and(|tid| active_turn_ids.contains(tid))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        events.sort_by_key(|e| e.seq);
+        Ok((events, max_seq))
     }
 
     async fn get_chat_runtime_handle(

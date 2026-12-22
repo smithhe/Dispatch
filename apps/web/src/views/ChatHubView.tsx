@@ -326,11 +326,23 @@ export function ChatHubView({
       closeRowMenu(false);
     }
     function onScroll(event: Event) {
-      const target = event.target as Node | null;
-      if (portalMenuRef.current && portalMenuRef.current.contains(target)) {
+      const target = event.target;
+      if (
+        portalMenuRef.current &&
+        target instanceof Node &&
+        portalMenuRef.current.contains(target)
+      ) {
         return;
       }
-      closeRowMenu(false);
+      if (
+        target === window ||
+        target === document ||
+        (menuTriggerElRef.current &&
+          target instanceof Node &&
+          target.contains(menuTriggerElRef.current))
+      ) {
+        closeRowMenu(false);
+      }
     }
     document.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("resize", onResize);

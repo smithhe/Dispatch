@@ -148,11 +148,20 @@
       "AgentChatSessionDetailResponse": {
         "description": "Session metadata paired with its ordered message transcript returned by\n`POST /api/v1/chat/sessions` and `GET /api/v1/chat/sessions/{session_id}`.",
         "properties": {
+          "has_more": {
+            "description": "`true` when older messages exist prior to `oldest_seq`.",
+            "type": "boolean"
+          },
           "messages": {
             "items": {
               "$ref": "#/components/schemas/AgentChatMessageItem"
             },
             "type": "array"
+          },
+          "oldest_seq": {
+            "description": "Sequence number of the earliest message included in `messages`, if any.",
+            "format": "int64",
+            "type": "integer"
           },
           "session": {
             "$ref": "#/components/schemas/AgentChatSessionSummary"
@@ -781,6 +790,15 @@
       "ChatTurnListResponse": {
         "description": "Response returned by `GET /api/v1/chat/sessions/{session_id}/turns`.",
         "properties": {
+          "has_more": {
+            "description": "`true` when older turns exist prior to `oldest_turn_seq`.",
+            "type": "boolean"
+          },
+          "oldest_turn_seq": {
+            "description": "Sequence number of the earliest turn included in `turns`, if any.",
+            "format": "int64",
+            "type": "integer"
+          },
           "session_id": {
             "$ref": "#/components/schemas/ChatSessionId"
           },
@@ -7831,12 +7849,33 @@
             }
           },
           {
-            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
             "in": "query",
             "name": "org_id",
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Optional page size (clamped to `1..=200`). When omitted alongside `before_seq`, returns full history.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Optional reverse-cursor message sequence (`seq < before_seq`, must be `> 0`).",
+            "in": "query",
+            "name": "before_seq",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 1,
+              "type": "integer"
             }
           }
         ],
@@ -7859,7 +7898,7 @@
                 }
               }
             },
-            "description": "Invalid session_id or org_id parameter"
+            "description": "Invalid session_id, org_id, or pagination parameter"
           },
           "401": {
             "content": {
@@ -8143,6 +8182,15 @@
               "format": "int64",
               "minimum": 0,
               "type": "integer"
+            }
+          },
+          {
+            "description": "When `true`, omit historical `delta_text` events belonging to terminal turns while retaining\n`delta_text` events for any currently active (`queued` / `running`) turn and preserving true `latest_seq`.",
+            "in": "query",
+            "name": "exclude_deltas",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -8528,12 +8576,33 @@
             }
           },
           {
-            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
             "in": "query",
             "name": "org_id",
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Optional page size (clamped to `1..=200`). When omitted alongside `before_turn_seq`, returns full history.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Optional reverse-cursor turn sequence (`turn_seq < before_turn_seq`, must be `> 0`).",
+            "in": "query",
+            "name": "before_turn_seq",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 1,
+              "type": "integer"
             }
           }
         ],
@@ -8556,7 +8625,7 @@
                 }
               }
             },
-            "description": "Invalid session_id or org_id parameter"
+            "description": "Invalid session_id, org_id, or pagination parameter"
           },
           "401": {
             "content": {

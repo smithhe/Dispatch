@@ -2528,6 +2528,44 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(map_db_err)
     }
 
+    async fn list_chat_messages_page(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        limit: usize,
+        before_seq: Option<i64>,
+    ) -> Result<(Vec<AgentChatMessageRecord>, bool), OwnerError> {
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(201);
+        let rows = sqlx::query(
+            r#"
+            SELECT id, org_id, session_id, seq, role, content, model, status, created_at
+            FROM agent_chat_messages
+            WHERE org_id = $1
+              AND session_id = $2
+              AND ($3::bigint IS NULL OR seq < $3)
+            ORDER BY seq DESC
+            LIMIT $4
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .bind(before_seq)
+        .bind(fetch_limit)
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let mut messages = rows
+            .iter()
+            .map(map_chat_message_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)?;
+        let has_more = messages.len() > limit;
+        messages.truncate(limit);
+        messages.reverse();
+        Ok((messages, has_more))
+    }
+
     async fn create_chat_session(
         &self,
         input: &NewChatSessionInput,
@@ -3372,6 +3410,47 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(map_db_err)
     }
 
+    async fn list_chat_turns_page(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        limit: usize,
+        before_turn_seq: Option<i64>,
+    ) -> Result<(Vec<AgentChatTurnRecord>, bool), OwnerError> {
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(201);
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, session_id, turn_seq, mode, status,
+                owner_message_id, agent_message_id, checkpoint_ref, error_summary,
+                created_at, started_at, completed_at
+            FROM agent_chat_turns
+            WHERE org_id = $1
+              AND session_id = $2
+              AND ($3::bigint IS NULL OR turn_seq < $3)
+            ORDER BY turn_seq DESC
+            LIMIT $4
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .bind(before_turn_seq)
+        .bind(fetch_limit)
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let mut turns = rows
+            .iter()
+            .map(map_chat_turn_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)?;
+        let has_more = turns.len() > limit;
+        turns.truncate(limit);
+        turns.reverse();
+        Ok((turns, has_more))
+    }
+
     async fn list_active_chat_turns(&self) -> Result<Vec<AgentChatTurnRecord>, OwnerError> {
         let rows = sqlx::query(
             r#"
@@ -3948,6 +4027,74 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map(map_chat_event_row)
             .collect::<Result<Vec<_>, _>>()
             .map_err(map_db_err)
+    }
+
+    async fn list_chat_events_since_filtered(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        since_seq: i64,
+        exclude_historical_deltas: bool,
+    ) -> Result<(Vec<AgentChatEventRecord>, i64), OwnerError> {
+        let max_seq: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COALESCE(MAX(seq), 0)::bigint
+            FROM agent_chat_events
+            WHERE org_id = $1 AND session_id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_one(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let rows = if exclude_historical_deltas {
+            sqlx::query(
+                r#"
+                SELECT e.org_id, e.session_id, e.seq, e.turn_id, e.event_type, e.payload_json, e.created_at
+                FROM agent_chat_events e
+                LEFT JOIN agent_chat_turns t
+                  ON t.org_id = e.org_id AND t.session_id = e.session_id AND t.id = e.turn_id
+                WHERE e.org_id = $1
+                  AND e.session_id = $2
+                  AND e.seq > $3
+                  AND (
+                    e.event_type <> 'delta_text'
+                    OR t.status IN ('queued', 'running')
+                  )
+                ORDER BY e.seq ASC
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(session_id.as_str())
+            .bind(since_seq)
+            .fetch_all(self.repos.pool())
+            .await
+            .map_err(|e| map_db_err(e.into()))?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT org_id, session_id, seq, turn_id, event_type, payload_json, created_at
+                FROM agent_chat_events
+                WHERE org_id = $1 AND session_id = $2 AND seq > $3
+                ORDER BY seq ASC
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(session_id.as_str())
+            .bind(since_seq)
+            .fetch_all(self.repos.pool())
+            .await
+            .map_err(|e| map_db_err(e.into()))?
+        };
+
+        let events = rows
+            .iter()
+            .map(map_chat_event_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)?;
+        Ok((events, max_seq))
     }
 
     async fn get_chat_runtime_handle(

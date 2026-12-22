@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -53,6 +54,8 @@ import type {
 } from "../types";
 import { formatProviderStatusLabel } from "./ProviderSetupPanel";
 import { SafeMarkdown } from "./SafeMarkdown";
+
+const INITIAL_CHAT_HISTORY_PAGE_SIZE = 30;
 
 export interface AgentChatPanelProps {
   /** Render inside a slide-over drawer overlay or embedded directly within a page layout. */
@@ -470,11 +473,38 @@ export function AgentChatPanel({
   >("");
   const [createError, setCreateError] = useState<string | null>(null);
 
-  // Sticky-bottom transcript scroll state & refs
+  // Sticky-bottom transcript scroll & reverse-infinite history pagination state/refs
   const transcriptRef = useRef<HTMLDivElement | null>(null);
+  const topHistorySentinelRef = useRef<HTMLDivElement | null>(null);
   const isPinnedToBottomRef = useRef<boolean>(true);
   const lastScrolledSessionRef = useRef<string | null>(null);
+  const [initialScrollReady, setInitialScrollReady] = useState(false);
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+
+  const [olderMessages, setOlderMessages] = useState<AgentChatMessageItem[]>(
+    [],
+  );
+  const [olderMessagesHasMore, setOlderMessagesHasMore] = useState<
+    boolean | null
+  >(null);
+  const [olderMessagesOldestSeq, setOlderMessagesOldestSeq] = useState<
+    number | null
+  >(null);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+  const [olderLoadError, setOlderLoadError] = useState<string | null>(null);
+  const [olderTurns, setOlderTurns] = useState<AgentChatTurnItem[]>([]);
+  const [olderTurnsHasMore, setOlderTurnsHasMore] = useState<boolean | null>(
+    null,
+  );
+  const [olderTurnsOldestSeq, setOlderTurnsOldestSeq] = useState<number | null>(
+    null,
+  );
+  const loadingOlderRef = useRef(false);
+  const olderLoadEpochRef = useRef(0);
+  const pendingScrollRestoreRef = useRef<{
+    prevScrollHeight: number;
+    prevScrollTop: number;
+  } | null>(null);
 
   const scrollTranscriptToBottom = useCallback(() => {
     const el = transcriptRef.current;
@@ -929,7 +959,11 @@ export function AgentChatPanel({
   const detailQuery = useQuery({
     queryKey: detailQueryKey,
     queryFn: ({ signal }) =>
-      api.getChatSession(activeSessionId!, orgId, signal),
+      api.getChatSession(activeSessionId!, {
+        orgId,
+        limit: INITIAL_CHAT_HISTORY_PAGE_SIZE,
+        signal,
+      }),
     enabled: Boolean(activeSessionId),
     staleTime: 5_000,
     retry: false,
@@ -943,7 +977,11 @@ export function AgentChatPanel({
   const turnsQuery = useQuery({
     queryKey: turnsQueryKey,
     queryFn: ({ signal }) =>
-      api.listChatTurns(activeSessionId!, orgId, signal),
+      api.listChatTurns(activeSessionId!, {
+        orgId,
+        limit: INITIAL_CHAT_HISTORY_PAGE_SIZE,
+        signal,
+      }),
     enabled: Boolean(activeSessionId),
     staleTime: 5_000,
     retry: false,
@@ -957,7 +995,11 @@ export function AgentChatPanel({
   const eventsQuery = useQuery({
     queryKey: eventsQueryKey,
     queryFn: ({ signal }) =>
-      api.listChatEvents(activeSessionId!, { orgId }, signal),
+      api.listChatEvents(
+        activeSessionId!,
+        { orgId, excludeDeltas: true },
+        signal,
+      ),
     enabled: Boolean(activeSessionId),
     staleTime: 5_000,
     retry: false,
@@ -990,14 +1032,209 @@ export function AgentChatPanel({
     detailQuery.data?.session.id === activeSessionId
       ? detailQuery.data.session
       : (sessions.find((s) => s.id === activeSessionId) ?? null);
-  const messages: AgentChatMessageItem[] =
-    detailQuery.data?.session.id === activeSessionId
-      ? detailQuery.data.messages
-      : [];
-  const turns: AgentChatTurnItem[] =
-    turnsQuery.data?.session_id === activeSessionId
-      ? turnsQuery.data.turns
-      : [];
+
+  // Merge paginated older history with the latest live page (deduped by id, sorted chronologically)
+  // so live updates / refetches never clobber already-loaded earlier history.
+  const messages: AgentChatMessageItem[] = useMemo(() => {
+    const latestPage =
+      detailQuery.data?.session.id === activeSessionId
+        ? detailQuery.data.messages
+        : [];
+    if (olderMessages.length === 0) {
+      return latestPage;
+    }
+    const byId = new Map<string, AgentChatMessageItem>();
+    for (const msg of olderMessages) {
+      if (msg.session_id === activeSessionId) {
+        byId.set(msg.id, msg);
+      }
+    }
+    for (const msg of latestPage) {
+      byId.set(msg.id, msg);
+    }
+    return Array.from(byId.values()).sort((a, b) => a.seq - b.seq);
+  }, [activeSessionId, detailQuery.data, olderMessages]);
+
+  const turns: AgentChatTurnItem[] = useMemo(() => {
+    const latestPage =
+      turnsQuery.data?.session_id === activeSessionId
+        ? turnsQuery.data.turns
+        : [];
+    if (olderTurns.length === 0) {
+      return latestPage;
+    }
+    const byId = new Map<string, AgentChatTurnItem>();
+    for (const turn of olderTurns) {
+      if (turn.session_id === activeSessionId) {
+        byId.set(turn.id, turn);
+      }
+    }
+    for (const turn of latestPage) {
+      byId.set(turn.id, turn);
+    }
+    return Array.from(byId.values()).sort((a, b) => a.turn_seq - b.turn_seq);
+  }, [activeSessionId, olderTurns, turnsQuery.data]);
+
+  const hasMoreMessages =
+    olderMessagesHasMore !== null
+      ? olderMessagesHasMore
+      : Boolean(
+          detailQuery.data?.session.id === activeSessionId &&
+            detailQuery.data?.has_more,
+        );
+  const oldestMessageSeq =
+    olderMessagesOldestSeq !== null
+      ? olderMessagesOldestSeq
+      : detailQuery.data?.session.id === activeSessionId
+        ? (detailQuery.data.oldest_seq ??
+          detailQuery.data.messages[0]?.seq ??
+          null)
+        : null;
+
+  const hasMoreTurns =
+    olderTurnsHasMore !== null
+      ? olderTurnsHasMore
+      : Boolean(
+          turnsQuery.data?.session_id === activeSessionId &&
+            turnsQuery.data?.has_more,
+        );
+  const oldestTurnSeq =
+    olderTurnsOldestSeq !== null
+      ? olderTurnsOldestSeq
+      : turnsQuery.data?.session_id === activeSessionId
+        ? (turnsQuery.data.oldest_turn_seq ??
+          turnsQuery.data.turns[0]?.turn_seq ??
+          null)
+        : null;
+
+  const loadEarlierMessages = useCallback(async () => {
+    const targetSessionId = activeSessionId;
+    if (
+      !targetSessionId ||
+      loadingOlderRef.current ||
+      !hasMoreMessages ||
+      oldestMessageSeq === null ||
+      oldestMessageSeq <= 1
+    ) {
+      return;
+    }
+    const requestOrgId = orgId;
+    const epoch = olderLoadEpochRef.current;
+    loadingOlderRef.current = true;
+    setLoadingOlderMessages(true);
+    setOlderLoadError(null);
+
+    try {
+      const messagesPromise = api.getChatSession(targetSessionId, {
+        orgId: requestOrgId,
+        limit: INITIAL_CHAT_HISTORY_PAGE_SIZE,
+        beforeSeq: oldestMessageSeq,
+      });
+      const turnsPromise =
+        hasMoreTurns && oldestTurnSeq !== null && oldestTurnSeq > 1
+          ? api
+              .listChatTurns(targetSessionId, {
+                orgId: requestOrgId,
+                limit: INITIAL_CHAT_HISTORY_PAGE_SIZE,
+                beforeTurnSeq: oldestTurnSeq,
+              })
+              .catch(() => null)
+          : Promise.resolve(null);
+
+      const [detailRes, turnsRes] = await Promise.all([
+        messagesPromise,
+        turnsPromise,
+      ]);
+
+      if (
+        !isMountedRef.current ||
+        olderLoadEpochRef.current !== epoch ||
+        activeSessionIdRef.current !== targetSessionId
+      ) {
+        return;
+      }
+
+      const el = transcriptRef.current;
+      if (el) {
+        pendingScrollRestoreRef.current = {
+          prevScrollHeight: el.scrollHeight,
+          prevScrollTop: el.scrollTop,
+        };
+        if (el.scrollHeight > el.clientHeight) {
+          isPinnedToBottomRef.current = false;
+        }
+      }
+
+      setOlderMessages((prev) => {
+        const byId = new Map<string, AgentChatMessageItem>();
+        for (const msg of detailRes.messages) {
+          byId.set(msg.id, msg);
+        }
+        for (const msg of prev) {
+          byId.set(msg.id, msg);
+        }
+        return Array.from(byId.values()).sort((a, b) => a.seq - b.seq);
+      });
+      setOlderMessagesHasMore(
+        Boolean(detailRes.has_more && detailRes.messages.length > 0),
+      );
+      setOlderMessagesOldestSeq(
+        detailRes.oldest_seq ??
+          detailRes.messages[0]?.seq ??
+          oldestMessageSeq,
+      );
+
+      if (turnsRes) {
+        setOlderTurns((prev) => {
+          const byId = new Map<string, AgentChatTurnItem>();
+          for (const turn of turnsRes.turns) {
+            byId.set(turn.id, turn);
+          }
+          for (const turn of prev) {
+            byId.set(turn.id, turn);
+          }
+          return Array.from(byId.values()).sort(
+            (a, b) => a.turn_seq - b.turn_seq,
+          );
+        });
+        setOlderTurnsHasMore(
+          Boolean(turnsRes.has_more && turnsRes.turns.length > 0),
+        );
+        setOlderTurnsOldestSeq(
+          turnsRes.oldest_turn_seq ??
+            turnsRes.turns[0]?.turn_seq ??
+            oldestTurnSeq,
+        );
+      }
+    } catch (err) {
+      if (
+        isMountedRef.current &&
+        olderLoadEpochRef.current === epoch &&
+        activeSessionIdRef.current === targetSessionId
+      ) {
+        setOlderLoadError(
+          err instanceof ApiError
+            ? err.message
+            : "Unable to load earlier messages.",
+        );
+      }
+    } finally {
+      if (olderLoadEpochRef.current === epoch) {
+        loadingOlderRef.current = false;
+        if (isMountedRef.current) {
+          setLoadingOlderMessages(false);
+        }
+      }
+    }
+  }, [
+    activeSessionId,
+    api,
+    hasMoreMessages,
+    hasMoreTurns,
+    oldestMessageSeq,
+    oldestTurnSeq,
+    orgId,
+  ]);
 
   // Merge persisted initial events with live SSE events, deduplicated by seq.
   const mergedEvents = useMemo(() => {
@@ -1601,6 +1838,14 @@ export function AgentChatPanel({
         ),
       );
       if (!otherSendsInFlight && !hasCachedActiveTurn) {
+        if (
+          lastReportedRunningRef.current?.sessionId === variables.sessionId
+        ) {
+          lastReportedRunningRef.current = {
+            sessionId: variables.sessionId,
+            running: false,
+          };
+        }
         setSessionRunning(variables.sessionId, false);
         onSessionRunningChange?.(variables.sessionId, false);
       }
@@ -2032,19 +2277,32 @@ export function AgentChatPanel({
         )),
   );
 
-  // Reconcile active session running state directly against GlobalChatStreamContext
-  // (and optional parent callback). Only clear `running === false` once both turns and events
-  // have finished fetching for the exact active session so switching onto a running thread
-  // never prematurely clears its global SSE spinner.
+  // Reconcile active session running state against both GlobalChatStreamContext and
+  // standalone `onSessionRunningChange` callers (outside `GlobalChatStreamContext.Provider`).
+  // Only clear `running === false` once both turns and events have finished fetching for
+  // the exact active session so switching onto a running thread never clears its spinner early.
   const contextSessionRunning = Boolean(
     activeSessionId && runningSessionIds[activeSessionId],
   );
+  const lastReportedRunningRef = useRef<{
+    sessionId: string;
+    running: boolean;
+  } | null>(null);
   useEffect(() => {
     if (!activeSessionId) {
       return;
     }
+    const reportedRunningForActive = Boolean(
+      lastReportedRunningRef.current &&
+        lastReportedRunningRef.current.sessionId === activeSessionId &&
+        lastReportedRunningRef.current.running,
+    );
     if (isSessionActivelyRunning) {
-      if (!contextSessionRunning) {
+      if (!contextSessionRunning || !reportedRunningForActive) {
+        lastReportedRunningRef.current = {
+          sessionId: activeSessionId,
+          running: true,
+        };
         setSessionRunning(activeSessionId, true);
         onSessionRunningChange?.(activeSessionId, true);
       }
@@ -2055,7 +2313,14 @@ export function AgentChatPanel({
       !turnsQuery.isFetching &&
       !eventsQuery.isFetching &&
       turnsQuery.data?.session_id === activeSessionId;
-    if (authoritativeIdleForActive && contextSessionRunning) {
+    if (
+      authoritativeIdleForActive &&
+      (contextSessionRunning || reportedRunningForActive)
+    ) {
+      lastReportedRunningRef.current = {
+        sessionId: activeSessionId,
+        running: false,
+      };
       setSessionRunning(activeSessionId, false);
       onSessionRunningChange?.(activeSessionId, false);
     }
@@ -2071,12 +2336,24 @@ export function AgentChatPanel({
     turnsQuery.isSuccess,
   ]);
 
-  // Reset sticky-bottom scroll pinning whenever activeSessionId changes.
+  // Reset sticky-bottom scroll pinning and paginated older history on session or org change.
   useEffect(() => {
+    olderLoadEpochRef.current += 1;
+    loadingOlderRef.current = false;
+    pendingScrollRestoreRef.current = null;
     isPinnedToBottomRef.current = true;
     lastScrolledSessionRef.current = null;
+    setInitialScrollReady(false);
     setShowJumpToBottom(false);
-  }, [activeSessionId]);
+    setOlderMessages([]);
+    setOlderMessagesHasMore(null);
+    setOlderMessagesOldestSeq(null);
+    setLoadingOlderMessages(false);
+    setOlderLoadError(null);
+    setOlderTurns([]);
+    setOlderTurnsHasMore(null);
+    setOlderTurnsOldestSeq(null);
+  }, [activeSessionId, orgId]);
 
   const hasRecoveredLatestSend = Boolean(
     latestActiveSendMutation &&
@@ -2418,6 +2695,17 @@ export function AgentChatPanel({
     return map;
   }, [effectiveApprovals]);
 
+  // Preserve visual scroll position (zero jump) when older history pages prepend at the top.
+  useLayoutEffect(() => {
+    const pending = pendingScrollRestoreRef.current;
+    if (!pending) return;
+    pendingScrollRestoreRef.current = null;
+    const el = transcriptRef.current;
+    if (!el) return;
+    const delta = el.scrollHeight - pending.prevScrollHeight;
+    el.scrollTop = pending.prevScrollTop + Math.max(0, delta);
+  }, [messages.length, turns.length]);
+
   // Jump to bottom on initial session load/switch and stay pinned during live updates
   // unless the operator manually scrolled up (> 80px from bottom).
   const transcriptToolCount = runtimeState.toolCalls.length;
@@ -2434,6 +2722,10 @@ export function AgentChatPanel({
       isPinnedToBottomRef.current = true;
       lastScrolledSessionRef.current = activeSessionId;
       setShowJumpToBottom(false);
+      setInitialScrollReady(true);
+      return;
+    }
+    if (pendingScrollRestoreRef.current) {
       return;
     }
     if (isPinnedToBottomRef.current) {
@@ -2448,6 +2740,38 @@ export function AgentChatPanel({
     transcriptApprovalCount,
     transcriptReconciledCount,
     transcriptToolCount,
+  ]);
+
+  // Reverse-infinite scroll: observe top sentinel ONLY after initial jump-to-bottom completes.
+  useEffect(() => {
+    if (
+      !initialScrollReady ||
+      !hasMoreMessages ||
+      loadingOlderMessages ||
+      typeof IntersectionObserver !== "function"
+    ) {
+      return;
+    }
+    const root = transcriptRef.current;
+    const sentinel = topHistorySentinelRef.current;
+    if (!root || !sentinel) {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void loadEarlierMessages();
+        }
+      },
+      { root, rootMargin: "160px 0px 0px 0px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [
+    hasMoreMessages,
+    initialScrollReady,
+    loadEarlierMessages,
+    loadingOlderMessages,
   ]);
 
   function handleManualReconnect() {
@@ -3239,6 +3563,28 @@ export function AgentChatPanel({
                   </div>
                 ) : (
                   <>
+                    {hasMoreMessages ? (
+                      <div
+                        ref={topHistorySentinelRef}
+                        className="chat-history-load-more"
+                      >
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost chat-history-load-btn"
+                          disabled={loadingOlderMessages}
+                          onClick={() => void loadEarlierMessages()}
+                        >
+                          {loadingOlderMessages
+                            ? "Loading earlier messages..."
+                            : "Load earlier messages"}
+                        </button>
+                        {olderLoadError ? (
+                          <span className="form-error" role="alert">
+                            {olderLoadError}
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
                     {messages.map((msg) => {
                       const statusLabel = formatMessageStatusLabel(msg.status);
                       const isOwner = msg.role === "owner";

@@ -576,11 +576,32 @@ function createChatHubMockClient() {
       eventsBySession[created.id] = [];
       return { session: created, messages: [] };
     }),
-    getChatSession: vi.fn(async (sessionId) => {
+    getChatSession: vi.fn(async (sessionId, orgIdOrOptions) => {
       const session = sessions.find((s) => s.id === sessionId)!;
+      const all = messagesBySession[sessionId] ?? [];
+      const opts =
+        typeof orgIdOrOptions === "object" && orgIdOrOptions !== null
+          ? orgIdOrOptions
+          : {};
+      if (opts.limit !== undefined || opts.beforeSeq !== undefined) {
+        const filtered =
+          opts.beforeSeq !== undefined
+            ? all.filter((m) => m.seq < opts.beforeSeq!)
+            : all;
+        const limit = opts.limit ?? 30;
+        const page = filtered.slice(-limit);
+        return {
+          session,
+          messages: page,
+          has_more: filtered.length > page.length,
+          oldest_seq: page[0]?.seq,
+        };
+      }
       return {
         session,
-        messages: messagesBySession[sessionId] ?? [],
+        messages: all,
+        has_more: false,
+        oldest_seq: all[0]?.seq,
       };
     }),
     updateChatSession: vi.fn(async (sessionId, body) => {
@@ -643,10 +664,33 @@ function createChatHubMockClient() {
         owner_message: ownerMsg,
       };
     }),
-    listChatTurns: vi.fn(async (sessionId) => ({
-      session_id: sessionId,
-      turns: turnsBySession[sessionId] ?? [],
-    })),
+    listChatTurns: vi.fn(async (sessionId, orgIdOrOptions) => {
+      const all = turnsBySession[sessionId] ?? [];
+      const opts =
+        typeof orgIdOrOptions === "object" && orgIdOrOptions !== null
+          ? orgIdOrOptions
+          : {};
+      if (opts.limit !== undefined || opts.beforeTurnSeq !== undefined) {
+        const filtered =
+          opts.beforeTurnSeq !== undefined
+            ? all.filter((t) => t.turn_seq < opts.beforeTurnSeq!)
+            : all;
+        const limit = opts.limit ?? 30;
+        const page = filtered.slice(-limit);
+        return {
+          session_id: sessionId,
+          turns: page,
+          has_more: filtered.length > page.length,
+          oldest_turn_seq: page[0]?.turn_seq,
+        };
+      }
+      return {
+        session_id: sessionId,
+        turns: all,
+        has_more: false,
+        oldest_turn_seq: all[0]?.turn_seq,
+      };
+    }),
     steerChatTurn: vi.fn(async (sessionId, turnId, body) => {
       const existing = sessions.find((s) => s.id === sessionId)!;
       const priorMsgs = messagesBySession[sessionId] ?? [];
@@ -1663,6 +1707,36 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       within(mainPane).queryByRole("button", { name: /Jump to bottom/i }),
     ).not.toBeInTheDocument();
 
+    // Verify conservative initial loading params (limit: 30, excludeDeltas: true).
+    expect(mock.client.getChatSession).toHaveBeenCalledWith(
+      "chat_attn_1",
+      expect.objectContaining({ limit: 30 }),
+    );
+    expect(mock.client.listChatTurns).toHaveBeenCalledWith(
+      "chat_attn_1",
+      expect.objectContaining({ limit: 30 }),
+    );
+    expect(mock.client.listChatEvents).toHaveBeenCalledWith(
+      "chat_attn_1",
+      expect.objectContaining({ excludeDeltas: true }),
+      expect.anything(),
+    );
+
+    // Scrolling the right-pane transcript must NOT close an open sidebar portaled row menu!
+    await user.click(
+      within(hubSidebar).getByRole("button", {
+        name: "Thread actions for Architecture Notes",
+      }),
+    );
+    expect(
+      screen.getByRole("menu", { name: "Actions for Architecture Notes" }),
+    ).toBeInTheDocument();
+    fireEvent.scroll(transcript);
+    expect(
+      screen.getByRole("menu", { name: "Actions for Architecture Notes" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
     // Stop / Interrupt queued follow-up turn -> active spinner clears once no running/queued turns remain.
     await user.click(within(mainPane).getByRole("button", { name: "Stop" }));
     await waitFor(() => {
@@ -1710,5 +1784,111 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       mock.activeSessionStreams.get("chat_pinned_2")!.close;
     rendered.unmount();
     expect(secondStreamClose).toHaveBeenCalled();
+  });
+
+  it("loads latest 30 messages first, paginates older history via Load earlier messages without scroll jump, and hydrates running spinner from session_snapshot", async () => {
+    const user = userEvent.setup();
+    const mock = createChatHubMockClient();
+
+    // Override chat_pinned_2 with 35 messages so page 1 returns seq 6..35 (has_more: true)
+    // and clicking "Load earlier messages" fetches seq 1..5 via beforeSeq: 6!
+    const manyMessages: AgentChatMessageItem[] = Array.from(
+      { length: 35 },
+      (_, i) => ({
+        id: `msg_many_${i + 1}`,
+        session_id: "chat_pinned_2",
+        seq: i + 1,
+        role: i % 2 === 0 ? ("owner" as const) : ("agent" as const),
+        content: `Paginated message #${i + 1}`,
+        status: "completed" as const,
+        created_at: mock.nowIso,
+      }),
+    );
+    mock.client.getChatSession = vi.fn(async (sessionId, orgIdOrOptions) => {
+      const opts =
+        typeof orgIdOrOptions === "object" && orgIdOrOptions !== null
+          ? orgIdOrOptions
+          : {};
+      const list = sessionId === "chat_pinned_2" ? manyMessages : [];
+      const filtered =
+        opts.beforeSeq !== undefined
+          ? list.filter((m) => m.seq < opts.beforeSeq!)
+          : list;
+      const limit = opts.limit ?? 30;
+      const page = filtered.slice(-limit);
+      const listRes = await mock.client.listChatSessions();
+      const session = listRes.sessions.find((s) => s.id === sessionId)!;
+      return {
+        session,
+        messages: page,
+        has_more: filtered.length > page.length,
+        oldest_seq: page[0]?.seq,
+      };
+    });
+
+    const history = createMemoryHistory({
+      initialEntries: ["/chat?session=chat_pinned_2"],
+    });
+    render(<App apiClient={mock.client} history={history} />);
+
+    const mainPane = await screen.findByLabelText("Active chat thread");
+    const transcript = await within(mainPane).findByRole("log", {
+      name: "Transcript for Architecture Notes",
+    });
+
+    // Latest 30 messages loaded (seq 6..35); seq 1..5 not yet in DOM.
+    expect(
+      await within(transcript).findByText("Paginated message #35"),
+    ).toBeInTheDocument();
+    expect(
+      within(transcript).getByText("Paginated message #6"),
+    ).toBeInTheDocument();
+    expect(
+      within(transcript).queryByText("Paginated message #1"),
+    ).not.toBeInTheDocument();
+
+    // Hydrate running spinner from authoritative org `session_snapshot` event.
+    const hubSidebar = screen.getByLabelText("Chat threads hub");
+    const activeRowBtn = within(hubSidebar)
+      .getByText("CLI Docs Polish")
+      .closest("button")!;
+    act(() => {
+      mock.emitGlobalEvent({
+        org_id: "org_demo",
+        session_id: "chat_active_3",
+        kind: "session_snapshot",
+        turn_id: "turn_bg_active",
+        turn_status: "running",
+        needs_attention: false,
+        last_read_seq: 0,
+        latest_event_seq: 1,
+        unread_count: 0,
+        timestamp: new Date(Date.now() + 2_000).toISOString(),
+      });
+    });
+    expect(
+      await within(activeRowBtn).findByLabelText("In progress"),
+    ).toBeInTheDocument();
+
+    // Load earlier messages via beforeSeq: 6 and verify seq 1..5 prepend cleanly.
+    const loadMoreBtn = within(transcript).getByRole("button", {
+      name: "Load earlier messages",
+    });
+    await user.click(loadMoreBtn);
+    expect(
+      await within(transcript).findByText("Paginated message #1"),
+    ).toBeInTheDocument();
+    expect(
+      within(transcript).getByText("Paginated message #35"),
+    ).toBeInTheDocument();
+    expect(mock.client.getChatSession).toHaveBeenCalledWith(
+      "chat_pinned_2",
+      expect.objectContaining({ limit: 30, beforeSeq: 6 }),
+    );
+    expect(
+      within(transcript).queryByRole("button", {
+        name: "Load earlier messages",
+      }),
+    ).not.toBeInTheDocument();
   });
 });

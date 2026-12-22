@@ -1,4 +1,12 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 const MIN_FRAME_HEIGHT_PX = 80;
 const MAX_FRAME_HEIGHT_PX = 1400;
@@ -13,6 +21,12 @@ const HTML_PREVIEW_LANGUAGES = new Set([
   "html-visual",
   "svg",
 ]);
+
+/**
+ * Lightweight streaming context so `SafeMarkdown` keeps its `ReactMarkdown`
+ * `components` prop reference-stable across streaming transitions.
+ */
+export const MarkdownStreamingContext = createContext<boolean>(false);
 
 export function isHtmlPreviewLanguage(language: string): boolean {
   return HTML_PREVIEW_LANGUAGES.has(language.trim().toLowerCase());
@@ -182,6 +196,13 @@ function collectActiveThemeVars(): Record<string, string> {
   };
 }
 
+/**
+ * Builds an isolated HTML document for `<iframe sandbox="allow-scripts" srcDoc={...}>`
+ * using an inert `DOMParser` (avoiding regex injection bypasses and `$` replacement
+ * interpolation bugs). Strips any untrusted CSP `<meta>` or `<base>` elements,
+ * prepends strict CSP + active Dispatch theme variables as the first children of `<head>`,
+ * and appends a height-reporting `ResizeObserver` script to `<body>`.
+ */
 export function buildSandboxedHtmlSrcDoc(
   code: string,
   frameId: string,
@@ -192,14 +213,16 @@ export function buildSandboxedHtmlSrcDoc(
     .map(([k, v]) => `  ${k}: ${v.replace(/<\/style/gi, "")};`)
     .join("\n");
 
-  const headInjection = `<meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP}" />
-<style data-dispatch-theme="true">
-:root {
+  const themeCss = `:root {
 ${cssVarLines}
 }
 *, *::before, *::after { box-sizing: border-box; }
-html, body {
+html {
+  margin: 0;
+  padding: 0;
+  background: var(--background);
+}
+body {
   margin: 0;
   padding: 12px;
   background: var(--background);
@@ -208,22 +231,16 @@ html, body {
   font-size: 13.5px;
   line-height: 1.5;
 }
-svg { max-width: 100%; height: auto; }
-</style>`;
+svg { max-width: 100%; height: auto; }`;
 
-  const resizeScript = `<script data-dispatch-resize="true">
-(function() {
+  const resizeJs = `(function() {
   var frameId = ${JSON.stringify(safeFrameId)};
   var lastHeight = 0;
   function measure() {
     var body = document.body;
-    var docEl = document.documentElement;
-    if (!body || !docEl) return;
-    var h = Math.max(
-      body.scrollHeight || 0,
-      body.offsetHeight || 0,
-      docEl.scrollHeight || 0
-    );
+    if (!body) return;
+    var rectH = body.getBoundingClientRect ? Math.ceil(body.getBoundingClientRect().height) : 0;
+    var h = Math.max(body.scrollHeight || 0, body.offsetHeight || 0, rectH);
     if (h > 0 && Math.abs(h - lastHeight) >= 2) {
       lastHeight = h;
       try {
@@ -235,7 +252,6 @@ svg { max-width: 100%; height: auto; }
     try {
       var ro = new ResizeObserver(measure);
       ro.observe(document.body);
-      ro.observe(document.documentElement);
     } catch (_) {}
   }
   window.addEventListener("load", measure);
@@ -243,37 +259,69 @@ svg { max-width: 100%; height: auto; }
   measure();
   setTimeout(measure, 60);
   setTimeout(measure, 250);
-})();
-</script>`;
+})();`;
 
   const trimmed = code.trim();
-  const hasHtmlTag = /<html[\s>]/i.test(trimmed);
-  if (hasHtmlTag) {
-    let doc = trimmed;
-    if (/<head[\s>]/i.test(doc)) {
-      doc = doc.replace(/<head([^>]*)>/i, `<head$1>\n${headInjection}\n`);
-    } else {
-      doc = doc.replace(
-        /<html([^>]*)>/i,
-        `<html$1>\n<head>\n${headInjection}\n</head>\n`,
-      );
+
+  if (typeof DOMParser === "function") {
+    const doc = new DOMParser().parseFromString(trimmed, "text/html");
+
+    // Strip any untrusted CSP meta tags or <base> elements anywhere in the document.
+    for (const meta of Array.from(doc.querySelectorAll("meta[http-equiv]"))) {
+      if (
+        (meta.getAttribute("http-equiv") ?? "").trim().toLowerCase() ===
+        "content-security-policy"
+      ) {
+        meta.remove();
+      }
     }
-    if (/<\/body>/i.test(doc)) {
-      doc = doc.replace(/<\/body>/i, `${resizeScript}\n</body>`);
-    } else {
-      doc = `${doc}\n${resizeScript}`;
+    for (const baseEl of Array.from(doc.querySelectorAll("base"))) {
+      baseEl.remove();
     }
-    return doc;
+
+    const head = doc.head ?? doc.createElement("head");
+    if (!doc.head) {
+      doc.documentElement.insertBefore(head, doc.documentElement.firstChild);
+    }
+
+    const charsetMeta = doc.createElement("meta");
+    charsetMeta.setAttribute("charset", "utf-8");
+
+    const cspMeta = doc.createElement("meta");
+    cspMeta.setAttribute("http-equiv", "Content-Security-Policy");
+    cspMeta.setAttribute("content", SANDBOX_CSP);
+
+    const styleEl = doc.createElement("style");
+    styleEl.setAttribute("data-dispatch-theme", "true");
+    styleEl.textContent = themeCss;
+
+    // Prepend strictly in order: charset -> CSP -> theme style as first children of <head>.
+    head.insertBefore(styleEl, head.firstChild);
+    head.insertBefore(cspMeta, head.firstChild);
+    head.insertBefore(charsetMeta, head.firstChild);
+
+    const body = doc.body ?? doc.createElement("body");
+    if (!doc.body) {
+      doc.documentElement.appendChild(body);
+    }
+    const scriptEl = doc.createElement("script");
+    scriptEl.setAttribute("data-dispatch-resize", "true");
+    scriptEl.textContent = resizeJs;
+    body.appendChild(scriptEl);
+
+    return `<!DOCTYPE html>\n${doc.documentElement.outerHTML}`;
   }
 
   return `<!DOCTYPE html>
 <html>
 <head>
-${headInjection}
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP}" />
+<style data-dispatch-theme="true">${themeCss}</style>
 </head>
 <body>
 ${trimmed}
-${resizeScript}
+<script data-dispatch-resize="true">${resizeJs}</script>
 </body>
 </html>`;
 }
@@ -287,13 +335,17 @@ export interface SandboxedHtmlPreviewProps {
 export function SandboxedHtmlPreview({
   code,
   language,
-  isStreaming = false,
+  isStreaming: isStreamingProp,
 }: SandboxedHtmlPreviewProps) {
+  const contextStreaming = useContext(MarkdownStreamingContext);
+  const isStreaming = isStreamingProp ?? contextStreaming;
+
   const reactId = useId();
   const frameId = useMemo(
     () => `sbx_${reactId.replace(/[^A-Za-z0-9_-]/g, "")}`,
     [reactId],
   );
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const userToggledRef = useRef(false);
 
@@ -302,6 +354,10 @@ export function SandboxedHtmlPreview({
       ? "preview"
       : "code",
   );
+  // Lazy-mount off-screen iframes via IntersectionObserver (default mounted when IO unavailable).
+  const [isNearViewport, setIsNearViewport] = useState<boolean>(
+    () => typeof IntersectionObserver !== "function",
+  );
   const [frameHeight, setFrameHeight] = useState<number>(
     DEFAULT_FRAME_HEIGHT_PX,
   );
@@ -309,19 +365,38 @@ export function SandboxedHtmlPreview({
     "idle",
   );
   const copyTimerRef = useRef<number | null>(null);
-
   const [themeRevision, setThemeRevision] = useState(0);
 
   // Flip from Code to Preview once streaming finishes if the user hasn't manually chosen a mode.
   useEffect(() => {
     if (userToggledRef.current) return;
-    if (
-      !isStreaming &&
-      shouldDefaultToHtmlPreview(language, code, false)
-    ) {
+    if (!isStreaming && shouldDefaultToHtmlPreview(language, code, false)) {
       setMode("preview");
     }
   }, [code, isStreaming, language]);
+
+  // Lazy-mount iframe only when scrolled within 300px of viewport.
+  useEffect(() => {
+    if (isNearViewport || mode !== "preview") {
+      return;
+    }
+    const target = containerRef.current;
+    if (!target || typeof IntersectionObserver !== "function") {
+      setIsNearViewport(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setIsNearViewport(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "300px 0px" },
+    );
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [isNearViewport, mode]);
 
   // Observe document data-theme changes so sandboxed previews stay synced with light/dark theme.
   useEffect(() => {
@@ -384,8 +459,11 @@ export function SandboxedHtmlPreview({
 
   const srcDoc = useMemo(() => {
     void themeRevision;
+    if (mode !== "preview" || !isNearViewport) {
+      return "";
+    }
     return buildSandboxedHtmlSrcDoc(code, frameId, collectActiveThemeVars());
-  }, [code, frameId, themeRevision]);
+  }, [code, frameId, isNearViewport, mode, themeRevision]);
 
   async function handleCopy() {
     if (copyTimerRef.current !== null) {
@@ -409,7 +487,7 @@ export function SandboxedHtmlPreview({
   }
 
   return (
-    <div className="md-code-block md-html-preview-block">
+    <div ref={containerRef} className="md-code-block md-html-preview-block">
       <div className="md-code-head">
         <span className="md-code-lang">{language || "html"}</span>
         <div className="md-code-head-actions">
@@ -424,6 +502,7 @@ export function SandboxedHtmlPreview({
               aria-pressed={mode === "preview"}
               onClick={() => {
                 userToggledRef.current = true;
+                setIsNearViewport(true);
                 setMode("preview");
               }}
             >
@@ -457,15 +536,24 @@ export function SandboxedHtmlPreview({
 
       {mode === "preview" ? (
         <div className="md-html-preview-wrap">
-          <iframe
-            ref={iframeRef}
-            className="md-html-preview-frame"
-            sandbox="allow-scripts"
-            referrerPolicy="no-referrer"
-            title="Sandboxed HTML visualization"
-            srcDoc={srcDoc}
-            style={{ height: `${frameHeight}px` }}
-          />
+          {isNearViewport ? (
+            <iframe
+              ref={iframeRef}
+              className="md-html-preview-frame"
+              sandbox="allow-scripts"
+              referrerPolicy="no-referrer"
+              title="Sandboxed HTML visualization"
+              srcDoc={srcDoc}
+              style={{ height: `${frameHeight}px` }}
+            />
+          ) : (
+            <div
+              className="md-html-preview-placeholder"
+              style={{ height: `${frameHeight}px` }}
+            >
+              Visual preview loads when scrolled into view…
+            </div>
+          )}
         </div>
       ) : (
         <pre className="md-code-pre">

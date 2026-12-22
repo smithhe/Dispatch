@@ -776,7 +776,16 @@ impl ChatRuntimeEngine {
         owner: &OwnerService,
         requested_org_id: Option<&str>,
         session_id: &ChatSessionId,
+        limit: Option<usize>,
+        before_turn_seq: Option<i64>,
     ) -> Result<ChatTurnListResponse, OwnerError> {
+        if let Some(cursor) = before_turn_seq
+            && cursor <= 0
+        {
+            return Err(OwnerError::BadRequest(
+                "before_turn_seq must be greater than 0",
+            ));
+        }
         let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
             return Err(OwnerError::NotFound("chat session not found"));
         };
@@ -788,13 +797,26 @@ impl ChatRuntimeEngine {
         {
             return Err(OwnerError::NotFound("chat session not found"));
         }
-        let turns = owner
-            .backend()
-            .list_chat_turns_for_session(&org_id, session_id)
-            .await?;
+        let (turns_raw, has_more) = if limit.is_some() || before_turn_seq.is_some() {
+            let clamped = limit.unwrap_or(30).clamp(1, 200);
+            owner
+                .backend()
+                .list_chat_turns_page(&org_id, session_id, clamped, before_turn_seq)
+                .await?
+        } else {
+            let all = owner
+                .backend()
+                .list_chat_turns_for_session(&org_id, session_id)
+                .await?;
+            (all, false)
+        };
+        let turns: Vec<AgentChatTurnItem> = turns_raw.into_iter().map(format_chat_turn).collect();
+        let oldest_turn_seq = turns.first().map(|t| t.turn_seq);
         Ok(ChatTurnListResponse {
             session_id: session_id.clone(),
-            turns: turns.into_iter().map(format_chat_turn).collect(),
+            turns,
+            has_more,
+            oldest_turn_seq,
         })
     }
 
@@ -1089,6 +1111,7 @@ impl ChatRuntimeEngine {
         requested_org_id: Option<&str>,
         session_id: &ChatSessionId,
         since_seq: i64,
+        exclude_deltas: bool,
     ) -> Result<ChatEventsListResponse, OwnerError> {
         if since_seq < 0 {
             return Err(OwnerError::BadRequest("since_seq must be non-negative"));
@@ -1103,16 +1126,16 @@ impl ChatRuntimeEngine {
         else {
             return Err(OwnerError::NotFound("chat session not found"));
         };
-        let raw_events = owner
+        let (raw_events, max_event_seq) = owner
             .backend()
-            .list_chat_events_since(&org_id, session_id, since_seq)
+            .list_chat_events_since_filtered(&org_id, session_id, since_seq, exclude_deltas)
             .await?;
         let events: Vec<AgentChatEventItem> =
             raw_events.into_iter().map(format_chat_event).collect();
-        let latest_seq = events
-            .last()
-            .map(|e| e.seq)
-            .unwrap_or(session.latest_event_seq);
+        let latest_seq = session
+            .latest_event_seq
+            .max(max_event_seq)
+            .max(events.last().map(|e| e.seq).unwrap_or(0));
         Ok(ChatEventsListResponse {
             session_id: session_id.clone(),
             events,

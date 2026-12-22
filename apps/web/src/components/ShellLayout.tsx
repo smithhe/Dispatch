@@ -189,10 +189,9 @@ export function ShellLayout() {
           sawDisconnect = true;
         } else if (state === "open" && sawDisconnect) {
           sawDisconnect = false;
-          // Clear potentially stale running spinners after an SSE disconnect and refresh queries.
-          activeTurnIdsBySessionRef.current = {};
+          // Let authoritative `session_snapshot` events immediately hydrate running state
+          // on reconnect without prematurely flickering spinners, while refreshing cached queries.
           latestRunningSeqRef.current = {};
-          setRunningSessionIds({});
           scheduleSessionsRefresh();
           void queryClient.invalidateQueries({ queryKey: ["chat-turns"] });
         }
@@ -220,13 +219,22 @@ export function ShellLayout() {
           let effectiveRunning = nextRunning;
           const sid = event.session_id;
           if (event.kind === "session_snapshot") {
-            if (nextRunning && event.turn_id) {
+            if (
+              nextRunning &&
+              event.turn_id &&
+              (event.turn_status === "queued" ||
+                event.turn_status === "running")
+            ) {
               activeTurnIdsBySessionRef.current[sid] = new Set([event.turn_id]);
             } else {
               delete activeTurnIdsBySessionRef.current[sid];
             }
           } else if (nextRunning) {
-            if (event.turn_id) {
+            if (
+              event.turn_id &&
+              (event.turn_status === "queued" ||
+                event.turn_status === "running")
+            ) {
               const set =
                 activeTurnIdsBySessionRef.current[sid] ?? new Set<string>();
               set.add(event.turn_id);

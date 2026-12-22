@@ -37,17 +37,18 @@ use super::providers::{
 };
 use super::types::{
     AgentChatSessionDetailResponse, AgentChatSessionSummary, AgentsTeamsResponse,
-    CancelProviderAuthQuery, ChatEventsListResponse, ChatEventsQuery, ChatProvidersResponse,
-    ChatSessionListQuery, ChatSessionListResponse, ChatTurnDiffResponse, ChatTurnListResponse,
-    CreateAgentRequest, CreateChatSessionRequest, CreateChatTurnRequest, CreateChatTurnResponse,
-    CreateProductRequest, CreateProjectRequest, CreateRosterRequest, CreateRosterRequestResponse,
-    CreateRoutineRequest, CreateSavedViewRequest, CreateTicketRequest, DashboardResponse,
-    DeleteSavedViewResponse, InboxListQuery, InboxListResponse, InterruptChatTurnRequest,
-    InterruptChatTurnResponse, MarkChatSessionReadRequest, MarkChatSessionReadResponse,
-    OrgScopeQuery, OwnerAgentDetail, OwnerProductDetail, OwnerProjectDetail, OwnerRoutineItem,
-    OwnerSettingsResponse, OwnerTicketDetailResponse, OwnerTicketSummary, PostChatMessageRequest,
-    PostChatMessageResponse, ProductListResponse, ProjectListQuery, ProjectListResponse,
-    ResolveInboxCardRequest, ResolveInboxCardResponse, ResumeProjectResponse, ResumeTicketResponse,
+    CancelProviderAuthQuery, ChatEventsListQuery, ChatEventsListResponse, ChatEventsQuery,
+    ChatProvidersResponse, ChatSessionDetailQuery, ChatSessionListQuery, ChatSessionListResponse,
+    ChatTurnDiffResponse, ChatTurnListQuery, ChatTurnListResponse, CreateAgentRequest,
+    CreateChatSessionRequest, CreateChatTurnRequest, CreateChatTurnResponse, CreateProductRequest,
+    CreateProjectRequest, CreateRosterRequest, CreateRosterRequestResponse, CreateRoutineRequest,
+    CreateSavedViewRequest, CreateTicketRequest, DashboardResponse, DeleteSavedViewResponse,
+    InboxListQuery, InboxListResponse, InterruptChatTurnRequest, InterruptChatTurnResponse,
+    MarkChatSessionReadRequest, MarkChatSessionReadResponse, OrgScopeQuery, OwnerAgentDetail,
+    OwnerProductDetail, OwnerProjectDetail, OwnerRoutineItem, OwnerSettingsResponse,
+    OwnerTicketDetailResponse, OwnerTicketSummary, PostChatMessageRequest, PostChatMessageResponse,
+    ProductListResponse, ProjectListQuery, ProjectListResponse, ResolveInboxCardRequest,
+    ResolveInboxCardResponse, ResumeProjectResponse, ResumeTicketResponse,
     RollbackChatCheckpointResponse, RotateAgentTokenRequest, RotateAgentTokenResponse,
     RoutineListResponse, SavedViewItem, SavedViewListResponse, SteerChatTurnRequest,
     SteerChatTurnResponse, StopProjectRequest, StopProjectResponse, StopTicketRequest,
@@ -1472,11 +1473,11 @@ pub async fn create_chat_session(
     ),
     params(
         ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
-        OrgScopeQuery
+        ChatSessionDetailQuery
     ),
     responses(
         (status = 200, description = "Interactive chat session detail and message transcript", body = AgentChatSessionDetailResponse),
-        (status = 400, description = "Invalid session_id or org_id parameter", body = ErrorResponse),
+        (status = 400, description = "Invalid session_id, org_id, or pagination parameter", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 404, description = "Chat session or organization not found", body = ErrorResponse)
     )
@@ -1485,13 +1486,18 @@ pub async fn get_chat_session(
     State(state): State<AppState>,
     _owner: OwnerPrincipal,
     path: Result<Path<String>, PathRejection>,
-    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    query: Result<Query<ChatSessionDetailQuery>, QueryRejection>,
 ) -> Result<Response, OwnerError> {
     let session_id = parse_chat_session_id(path)?;
     let query = parse_query(query)?;
     let response = state
         .owner
-        .get_chat_session(query.org_id.as_deref(), &session_id)
+        .get_chat_session(
+            query.org_id.as_deref(),
+            &session_id,
+            query.limit,
+            query.before_seq,
+        )
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }
@@ -1702,11 +1708,11 @@ pub async fn create_chat_turn(
     ),
     params(
         ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
-        OrgScopeQuery
+        ChatTurnListQuery
     ),
     responses(
         (status = 200, description = "Ordered durable chat turns for the session", body = ChatTurnListResponse),
-        (status = 400, description = "Invalid session_id or org_id parameter", body = ErrorResponse),
+        (status = 400, description = "Invalid session_id, org_id, or pagination parameter", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 404, description = "Chat session or organization not found", body = ErrorResponse)
     )
@@ -1715,13 +1721,19 @@ pub async fn list_chat_turns(
     State(state): State<AppState>,
     _owner: OwnerPrincipal,
     path: Result<Path<String>, PathRejection>,
-    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    query: Result<Query<ChatTurnListQuery>, QueryRejection>,
 ) -> Result<Response, OwnerError> {
     let session_id = parse_chat_session_id(path)?;
     let query = parse_query(query)?;
     let response = state
         .chat_runtime
-        .list_turns(&state.owner, query.org_id.as_deref(), &session_id)
+        .list_turns(
+            &state.owner,
+            query.org_id.as_deref(),
+            &session_id,
+            query.limit,
+            query.before_turn_seq,
+        )
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }
@@ -1836,7 +1848,7 @@ pub async fn steer_chat_turn(
     ),
     params(
         ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
-        ChatEventsQuery
+        ChatEventsListQuery
     ),
     responses(
         (status = 200, description = "Ordered chat events since the requested sequence", body = ChatEventsListResponse),
@@ -1849,11 +1861,12 @@ pub async fn list_chat_events(
     State(state): State<AppState>,
     _owner: OwnerPrincipal,
     path: Result<Path<String>, PathRejection>,
-    query: Result<Query<ChatEventsQuery>, QueryRejection>,
+    query: Result<Query<ChatEventsListQuery>, QueryRejection>,
 ) -> Result<Response, OwnerError> {
     let session_id = parse_chat_session_id(path)?;
     let query = parse_query(query)?;
     let since_seq = query.since_seq.unwrap_or(0);
+    let exclude_deltas = query.exclude_deltas.unwrap_or(false);
     let response = state
         .chat_runtime
         .list_events(
@@ -1861,6 +1874,7 @@ pub async fn list_chat_events(
             query.org_id.as_deref(),
             &session_id,
             since_seq,
+            exclude_deltas,
         )
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
@@ -2257,14 +2271,47 @@ pub async fn stream_org_chat_events(
         .backend()
         .list_chat_sessions_for_org(&org_id)
         .await?;
+    let initial_active_turns = state.owner.backend().list_active_chat_turns().await?;
     let backend = std::sync::Arc::clone(state.owner.backend());
+
+    fn active_turn_by_session(
+        org_id: &dispatch_core::OrgId,
+        turns: &[super::backend::AgentChatTurnRecord],
+    ) -> std::collections::HashMap<
+        ChatSessionId,
+        (dispatch_core::ChatTurnId, dispatch_core::ChatTurnStatus),
+    > {
+        let mut map: std::collections::HashMap<
+            ChatSessionId,
+            (dispatch_core::ChatTurnId, dispatch_core::ChatTurnStatus),
+        > = std::collections::HashMap::new();
+        for turn in turns {
+            if turn.org_id != *org_id || !turn.status.is_active() {
+                continue;
+            }
+            match map.get(&turn.session_id) {
+                // Prefer an actively Running turn over a Queued turn for the session snapshot.
+                Some((_, existing_status))
+                    if *existing_status == dispatch_core::ChatTurnStatus::Running => {}
+                _ => {
+                    map.insert(turn.session_id.clone(), (turn.id.clone(), turn.status));
+                }
+            }
+        }
+        map
+    }
 
     let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(64);
     let target_org = org_id.clone();
     tokio::spawn(async move {
         let _permit = stream_permit;
+        let initial_active_map = active_turn_by_session(&target_org, &initial_active_turns);
         for rec in initial_sessions {
-            let ev_payload = org_event_from_session(&rec, "session_snapshot", None, None);
+            let (turn_id, turn_status) = initial_active_map
+                .get(&rec.id)
+                .map(|(tid, status)| (Some(tid.clone()), Some(*status)))
+                .unwrap_or((None, None));
+            let ev_payload = org_event_from_session(&rec, "session_snapshot", turn_id, turn_status);
             if let Ok(ev) = SseEvent::default()
                 .event("session_snapshot")
                 .json_data(&ev_payload)
@@ -2296,9 +2343,17 @@ pub async fn stream_org_chat_events(
                     else {
                         break;
                     };
+                    let Ok(refreshed_turns) = backend.list_active_chat_turns().await else {
+                        break;
+                    };
+                    let active_map = active_turn_by_session(&target_org, &refreshed_turns);
                     for rec in refreshed {
+                        let (turn_id, turn_status) = active_map
+                            .get(&rec.id)
+                            .map(|(tid, status)| (Some(tid.clone()), Some(*status)))
+                            .unwrap_or((None, None));
                         let ev_payload =
-                            org_event_from_session(&rec, "session_snapshot", None, None);
+                            org_event_from_session(&rec, "session_snapshot", turn_id, turn_status);
                         if let Ok(ev) = SseEvent::default()
                             .event("session_snapshot")
                             .json_data(&ev_payload)

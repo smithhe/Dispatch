@@ -2626,6 +2626,8 @@ impl OwnerService {
         Ok(AgentChatSessionDetailResponse {
             session: enrichment.format_session(&created),
             messages: Vec::new(),
+            has_more: false,
+            oldest_seq: None,
         })
     }
 
@@ -2634,7 +2636,15 @@ impl OwnerService {
         &self,
         requested_org_id: Option<&str>,
         session_id: &ChatSessionId,
+        limit: Option<usize>,
+        before_seq: Option<i64>,
     ) -> Result<AgentChatSessionDetailResponse, OwnerError> {
+        if let Some(cursor) = before_seq
+            && cursor <= 0
+        {
+            return Err(OwnerError::BadRequest("before_seq must be greater than 0"));
+        }
+
         let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
             return Err(OwnerError::NotFound("chat session not found"));
         };
@@ -2642,15 +2652,28 @@ impl OwnerService {
         let Some(session_rec) = self.backend.get_chat_session(&org_id, session_id).await? else {
             return Err(OwnerError::NotFound("chat session not found"));
         };
-        let messages_raw = self
-            .backend
-            .list_chat_messages_for_session(&org_id, session_id)
-            .await?;
+        let (messages_raw, has_more) = if limit.is_some() || before_seq.is_some() {
+            let clamped = limit.unwrap_or(30).clamp(1, 200);
+            self.backend
+                .list_chat_messages_page(&org_id, session_id, clamped, before_seq)
+                .await?
+        } else {
+            let all = self
+                .backend
+                .list_chat_messages_for_session(&org_id, session_id)
+                .await?;
+            (all, false)
+        };
         let enrichment = self.load_chat_enrichment(&org_id).await?;
+        let messages: Vec<AgentChatMessageItem> =
+            messages_raw.into_iter().map(format_chat_message).collect();
+        let oldest_seq = messages.first().map(|m| m.seq);
 
         Ok(AgentChatSessionDetailResponse {
             session: enrichment.format_session(&session_rec),
-            messages: messages_raw.into_iter().map(format_chat_message).collect(),
+            messages,
+            has_more,
+            oldest_seq,
         })
     }
 
