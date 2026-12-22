@@ -36,6 +36,7 @@ import {
   formatRelativeTime,
   formatRuntimeLabel,
 } from "../lib/format";
+import { useGlobalChatStream } from "../lib/globalChatStream";
 import type {
   AgentChatEventItem,
   AgentChatMessageItem,
@@ -430,6 +431,7 @@ export function AgentChatPanel({
 }: AgentChatPanelProps) {
   const api = useWorkspaceApi();
   const queryClient = useQueryClient();
+  const { clearSessionEvent } = useGlobalChatStream();
   const headingId = useId();
   const isControlled = controlledSessionId !== undefined;
 
@@ -564,12 +566,12 @@ export function AgentChatPanel({
         { orgId: pending.orgId },
       )
       .then((res) => {
-        if (!isMountedRef.current) return;
+        clearSessionEvent(res.session.id);
         queryClient.setQueryData<AgentChatSessionDetailResponse>(
           ["chat-session-detail", pending.sessionId, pending.orgId ?? null],
           (prev) => (prev ? { ...prev, session: res.session } : prev),
         );
-        // Patch cached session lists in-place rather than triggering a full list refetch.
+        // Patch cached session lists in-place even after unmount so ShellLayout's nav badge stays fresh.
         queryClient.setQueriesData<ChatSessionListResponse>(
           { queryKey: ["chat-sessions"] },
           (prev) =>
@@ -588,7 +590,7 @@ export function AgentChatPanel({
           lastMarkedReadSeqRef.current[pending.sessionId] = alreadyMarked;
         }
       });
-  }, [api, queryClient]);
+  }, [api, clearSessionEvent, queryClient]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -643,7 +645,6 @@ export function AgentChatPanel({
     setDiffTarget(null);
     setRollbackConfirmTarget(null);
     setRollbackNotice(null);
-    capturedStreamSinceSeqRef.current = null;
   }
 
   const listFilterAgentId =
@@ -957,6 +958,20 @@ export function AgentChatPanel({
     return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
   }, [activeSessionId, eventsQuery.data, liveEvents]);
 
+  const latestEventsForSessionRef = useRef<{
+    sessionId: string;
+    latestSeq: number;
+  } | null>(null);
+  if (
+    activeSessionId &&
+    eventsQuery.data?.session_id === activeSessionId
+  ) {
+    latestEventsForSessionRef.current = {
+      sessionId: activeSessionId,
+      latestSeq: eventsQuery.data.latest_seq,
+    };
+  }
+
   // Capture initial `sinceSeq` ONCE per activeSessionId so `eventsQuery` refetches
   // never tear down and reconnect an active live SSE stream mid-turn.
   const eventsReadyForSession = Boolean(
@@ -985,7 +1000,9 @@ export function AgentChatPanel({
     const initialSinceSeq =
       capturedStreamSinceSeqRef.current?.sessionId === targetSessionId
         ? capturedStreamSinceSeqRef.current.sinceSeq
-        : 0;
+        : latestEventsForSessionRef.current?.sessionId === targetSessionId
+          ? latestEventsForSessionRef.current.latestSeq
+          : 0;
 
     const subscription = api.openChatSessionStream(targetSessionId, {
       orgId,
@@ -1031,9 +1048,6 @@ export function AgentChatPanel({
           void queryClient.invalidateQueries({ queryKey: detailKey });
           void queryClient.invalidateQueries({ queryKey: turnsKey });
           void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
-
-          // Flush any debounced mark-read on turn settlement.
-          flushPendingMarkRead();
 
           // Schedule short bounded retry invalidations in case `turn_completed` arrived
           // slightly before `complete_chat_turn` committed `agent_message_id`.
@@ -1098,7 +1112,6 @@ export function AgentChatPanel({
     api,
     clearTerminalRetryTimers,
     eventsReadyForSession,
-    flushPendingMarkRead,
     orgId,
     queryClient,
     streamReconnectNonce,
@@ -1393,6 +1406,7 @@ export function AgentChatPanel({
         { orgId: payload.requestOrgId ?? undefined },
       ),
     onSuccess: (updated, variables) => {
+      clearSessionEvent(updated.id);
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
         ["chat-session-detail", updated.id, variables.requestOrgId],
         (prev) => (prev ? { ...prev, session: updated } : prev),
@@ -1792,6 +1806,7 @@ export function AgentChatPanel({
       return;
     }
     resolvingCardIdsRef.current.add(decisionCardId);
+    setHasInteractedWithSession(true);
     setResolvingCardIds(new Set(resolvingCardIdsRef.current));
     setApprovalErrors((prev) => {
       const next = { ...prev };
@@ -2008,6 +2023,7 @@ export function AgentChatPanel({
       return;
     }
     setActionError(null);
+    setHasInteractedWithSession(true);
     steerTurnMutation.mutate({
       requestOrgId: orgId ?? null,
       sessionId: activeSession.id,
@@ -3594,7 +3610,8 @@ export function AgentChatPanel({
         className="agent-chat-drawer"
         role="dialog"
         aria-modal="true"
-        aria-labelledby={headingId}
+        aria-labelledby={hideSessionRail ? undefined : headingId}
+        aria-label={hideSessionRail ? "Chat thread panel" : undefined}
       >
         {panelBody}
       </aside>

@@ -148,4 +148,16 @@ describe("SafeMarkdown", () => {
     expect(screen.getByText("italic").tagName).toBe("EM");
     expect(screen.getByText("bold").tagName).toBe("STRONG");
   });
+
+  it("does not treat single-line triple-backtick prose as an unclosed fenced code block", () => {
+    render(
+      <SafeMarkdown
+        content={"```inline_token```\n\nFollowing paragraph stays outside code block."}
+      />,
+    );
+
+    expect(
+      screen.getByText("Following paragraph stays outside code block.").tagName,
+    ).toBe("P");
+  });
 });

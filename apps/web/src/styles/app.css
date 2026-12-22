@@ -8101,7 +8101,7 @@ a {
 .chat-hub-list {
   flex: 1;
   overflow-y: auto;
-  padding: 8px 8px 180px;
+  padding: 8px 8px 340px;
   display: flex;
   flex-direction: column;
   gap: 10px;

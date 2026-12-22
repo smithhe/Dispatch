@@ -184,7 +184,7 @@ type BlockNode =
 function matchFenceOpen(
   line: string,
 ): { tickLen: number; language: string } | null {
-  const m = /^(`{3,})\s*([^\n]*)$/.exec(line.trim());
+  const m = /^(`{3,})\s*([^`\n]*)$/.exec(line.trim());
   if (!m) return null;
   const ticks = m[1]!;
   const info = (m[2] ?? "").trim();

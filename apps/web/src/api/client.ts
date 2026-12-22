@@ -991,6 +991,9 @@ export function createApiClient(
           } catch {
             // Non-JSON error body
           }
+          if (closed || controller.signal.aborted) {
+            return;
+          }
           const apiErr = isErrorResponse(parsedError)
             ? new ApiError(
                 response.status,
