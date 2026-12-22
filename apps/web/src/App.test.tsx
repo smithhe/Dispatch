@@ -5128,29 +5128,37 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
 
     // First submit returns `awaiting_browser` (needs_code_input still true) -> paste-code form must
     // be replaced by the verifying loading status until polling observes `completed`.
-    vi.mocked(client.submitProviderAuthCode).mockResolvedValueOnce({
-      session_id: "pauth_agy_1",
-      runtime_kind: "antigravity",
-      status: "awaiting_browser",
-      auth_url: "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo",
-      needs_code_input: true,
-      started_at: "2026-12-13T18:00:00Z",
-      updated_at: "2026-12-13T18:00:02Z",
-      expires_at: "2026-12-13T18:05:00Z",
-    });
-    vi.mocked(client.getProviderAuthStatus).mockResolvedValueOnce({
-      runtime_kind: "antigravity",
-      session: {
-        session_id: "pauth_agy_1",
-        runtime_kind: "antigravity",
-        status: "completed",
-        auth_url: "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo",
-        needs_code_input: true,
-        started_at: "2026-12-13T18:00:00Z",
-        updated_at: "2026-12-13T18:00:03Z",
-        expires_at: "2026-12-13T18:05:00Z",
+    // Queue the `completed` status response inside `submitProviderAuthCode` so a slow CI runner
+    // cannot consume it during an earlier 1500ms poll before Submit Code is clicked.
+    vi.mocked(client.submitProviderAuthCode).mockImplementationOnce(
+      async () => {
+        vi.mocked(client.getProviderAuthStatus).mockResolvedValueOnce({
+          runtime_kind: "antigravity",
+          session: {
+            session_id: "pauth_agy_1",
+            runtime_kind: "antigravity",
+            status: "completed",
+            auth_url:
+              "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo",
+            needs_code_input: true,
+            started_at: "2026-12-13T18:00:00Z",
+            updated_at: "2026-12-13T18:00:03Z",
+            expires_at: "2026-12-13T18:05:00Z",
+          },
+        });
+        return {
+          session_id: "pauth_agy_1",
+          runtime_kind: "antigravity",
+          status: "awaiting_browser",
+          auth_url:
+            "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo",
+          needs_code_input: true,
+          started_at: "2026-12-13T18:00:00Z",
+          updated_at: "2026-12-13T18:00:02Z",
+          expires_at: "2026-12-13T18:05:00Z",
+        };
       },
-    });
+    );
     await user.type(
       within(modal).getByLabelText("Paste Authorization Code"),
       "4/0A-browser-code",

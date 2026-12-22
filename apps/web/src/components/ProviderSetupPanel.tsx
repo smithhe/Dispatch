@@ -869,7 +869,11 @@ function BrowserAuthModal({
         );
       }
     } catch {
-      setCopyError("Clipboard access is unavailable — copy the value manually.");
+      setCopyError(
+        target === "url"
+          ? "Clipboard access is unavailable — right-click Open in Browser to copy the link address."
+          : "Clipboard access is unavailable — copy the value manually.",
+      );
     }
   }
 

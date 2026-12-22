@@ -1572,26 +1572,53 @@ impl ProviderSetupService {
             {
                 let binary = self.effective_binary(runtime_kind, &cfg_snapshot);
                 if self.cli_transport().binary_exists(&binary) {
-                    let spec = build_official_logout_spec(runtime_kind, binary, Some(isolated_dir));
+                    let spec = build_official_logout_spec(
+                        runtime_kind,
+                        binary.clone(),
+                        Some(isolated_dir.clone()),
+                    );
                     match self.cli_transport().run_command(spec).await {
                         Ok(out) if out.success() => {}
                         Ok(out) => {
-                            let detail = if !out.stderr.trim().is_empty() {
-                                out.stderr.trim()
-                            } else if !out.stdout.trim().is_empty() {
-                                out.stdout.trim()
+                            // Some CLIs (e.g. `agy logout` on headless Linux without D-Bus
+                            // `org.freedesktop.secrets`) remove the file-backed token cleanly yet
+                            // exit non-zero on a secondary keyring cleanup error. Run a follow-up
+                            // status probe against the same isolated directory and treat logout as
+                            // succeeded when the CLI itself confirms credentials are gone.
+                            let status_spec = build_official_status_spec(
+                                runtime_kind,
+                                binary,
+                                Some(isolated_dir),
+                            );
+                            let confirmed_signed_out = matches!(
+                                self.cli_transport().run_command(status_spec).await,
+                                Ok(status_out) if !is_cli_authenticated(runtime_kind, &status_out)
+                            );
+                            if confirmed_signed_out {
+                                tracing::debug!(
+                                    org_id = %org_id,
+                                    runtime_kind = ?runtime_kind,
+                                    exit_code = ?out.exit_code,
+                                    "CLI logout exited non-zero, but follow-up status probe confirmed credentials are removed"
+                                );
                             } else {
-                                "logout command returned non-zero exit status"
-                            };
-                            logout_error = Some(sanitize_error(
-                                &format!(
-                                    "CLI logout failed (exit {}): {detail}",
-                                    out.exit_code
-                                        .map(|c| c.to_string())
-                                        .unwrap_or_else(|| "terminated".to_string())
-                                ),
-                                &[],
-                            ));
+                                let detail = if !out.stderr.trim().is_empty() {
+                                    out.stderr.trim()
+                                } else if !out.stdout.trim().is_empty() {
+                                    out.stdout.trim()
+                                } else {
+                                    "logout command returned non-zero exit status"
+                                };
+                                logout_error = Some(sanitize_error(
+                                    &format!(
+                                        "CLI logout failed (exit {}): {detail}",
+                                        out.exit_code
+                                            .map(|c| c.to_string())
+                                            .unwrap_or_else(|| "terminated".to_string())
+                                    ),
+                                    &[],
+                                ));
+                            }
                         }
                         Err(err) => {
                             logout_error =

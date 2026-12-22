@@ -1894,7 +1894,9 @@ async fn council_fixes_cover_cursor_json_unauthed_supervisor_reuse_logout_safety
     );
 
     // Verify DELETE /credentials calls CLI `logout` in isolated mode, tears down the live managed
-    // Codex supervisor, AND surfaces logout errors honestly!
+    // Codex supervisor, AND surfaces logout errors honestly when follow-up status confirms the
+    // CLI is still authenticated!
+    let status_calls_before_failed_logout = cli_transport.status_calls.lock().unwrap().len();
     cli_transport.set_logout_output(CliCommandOutput {
         exit_code: Some(1),
         stdout: String::new(),
@@ -1911,6 +1913,11 @@ async fn council_fixes_cover_cursor_json_unauthed_supervisor_reuse_logout_safety
     .await;
     assert_eq!(del_err_st, StatusCode::OK);
     assert_eq!(cli_transport.logout_calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        cli_transport.status_calls.lock().unwrap().len(),
+        status_calls_before_failed_logout + 1,
+        "non-zero CLI logout must trigger a follow-up status verification probe"
+    );
     assert!(
         terminated_count.load(Ordering::SeqCst) >= 1,
         "DELETE /credentials must tear down active ManagedCodex supervisor"
@@ -1921,7 +1928,7 @@ async fn council_fixes_cover_cursor_json_unauthed_supervisor_reuse_logout_safety
             .as_str()
             .unwrap_or("")
             .contains("logout failed"),
-        "failed CLI logout must be surfaced honestly in last_error"
+        "failed CLI logout must be surfaced honestly in last_error when status stays authenticated"
     );
     assert!(
         state
@@ -1929,6 +1936,49 @@ async fn council_fixes_cover_cursor_json_unauthed_supervisor_reuse_logout_safety
             .configured_provider_for_org(&alpha_org, RuntimeKind::Codex)
             .is_none(),
         "failed logout must still disconnect live provider in ChatRuntimeEngine"
+    );
+
+    // Headless Linux `agy logout` case: logout exits 1 on secondary D-Bus keyring cleanup while
+    // file-backed token removal succeeded -> follow-up status confirms `Error: not signed in`, so
+    // DELETE /credentials cleanly disconnects to `auth_required` with `last_error: null`.
+    cli_transport.set_status_output(
+        "agy",
+        CliCommandOutput {
+            exit_code: Some(1),
+            stdout: String::new(),
+            stderr: "Error: not signed in".to_string(),
+        },
+    );
+    cli_transport.set_logout_output(CliCommandOutput {
+        exit_code: Some(1),
+        stdout: String::new(),
+        stderr: "Error: failed to remove saved credentials: The name org.freedesktop.secrets was not provided by any .service files".to_string(),
+    });
+    let status_calls_before_headless_logout = cli_transport.status_calls.lock().unwrap().len();
+    let (agy_del_st, agy_del_body) = send_json_request(
+        &app,
+        Method::DELETE,
+        "/api/v1/providers/antigravity/credentials?org_id=org_alpha",
+        &cookie,
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(agy_del_st, StatusCode::OK);
+    assert_eq!(cli_transport.logout_calls.lock().unwrap().len(), 2);
+    assert_eq!(
+        cli_transport.status_calls.lock().unwrap().len(),
+        status_calls_before_headless_logout + 1,
+        "headless non-zero agy logout must verify sign-out via follow-up status probe"
+    );
+    assert_eq!(
+        agy_del_body["status"], "auth_required",
+        "confirmed post-logout sign-out must transition cleanly to auth_required"
+    );
+    assert!(
+        agy_del_body["last_error"].is_null(),
+        "confirmed post-logout sign-out must clear last_error, got: {}",
+        agy_del_body["last_error"]
     );
 
     // Inherited-home mode: DELETE /credentials MUST NOT invoke host CLI `logout`!
