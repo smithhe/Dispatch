@@ -317,6 +317,16 @@ export function reconcileOrgChatEvent(
   return session;
 }
 
+export interface MergeSessionSummaryOptions {
+  /**
+   * Set `true` for explicit mark-read or explicit `needs_attention` PATCH responses
+   * so a timestamp-fresher incoming response can cleanly clear or set `needs_attention`.
+   * Metadata-only PATCHes (pin/rename/snooze/archive) omit this flag so `needs_attention: true`
+   * is preserved symmetrically whenever either snapshot has a strictly higher `latest_event_seq`.
+   */
+  preferIncomingAttention?: boolean;
+}
+
 /**
  * Monotonically merges an HTTP session mutation/read response onto a cached
  * `AgentChatSessionSummary`, preserving higher `latest_event_seq` / `last_read_seq`
@@ -325,6 +335,7 @@ export function reconcileOrgChatEvent(
 export function mergeSessionSummary(
   prev: AgentChatSessionSummary,
   incoming: AgentChatSessionSummary,
+  options?: MergeSessionSummaryOptions,
 ): AgentChatSessionSummary {
   const prevLatest = prev.latest_event_seq ?? 0;
   const incLatest = incoming.latest_event_seq ?? 0;
@@ -344,17 +355,59 @@ export function mergeSessionSummary(
   const prevSeqAhead = prevLatest > incLatest || prevRead > incRead;
   const prevIsFresher = prevMetaIsNewer || (!incMetaIsNewer && prevSeqAhead);
   const base = prevIsFresher ? prev : incoming;
+
+  const isSkewed =
+    (prevIsFresher && incLatest > prevLatest) ||
+    (!prevIsFresher && prevLatest > incLatest);
+
+  let nextAttention: boolean | undefined;
+  if (options?.preferIncomingAttention) {
+    if (prevIsFresher) {
+      nextAttention = prev.needs_attention;
+    } else if (prevLatest > incLatest) {
+      nextAttention =
+        Boolean(prev.needs_attention) || Boolean(incoming.needs_attention);
+    } else {
+      nextAttention = incoming.needs_attention;
+    }
+  } else if (isSkewed) {
+    nextAttention =
+      Boolean(prev.needs_attention) || Boolean(incoming.needs_attention);
+  } else {
+    nextAttention = prevIsFresher
+      ? prev.needs_attention
+      : incoming.needs_attention;
+  }
+
   return {
     ...base,
     latest_event_seq: nextLatest,
     last_read_seq: nextRead,
     unread_count: nextUnread,
-    needs_attention: prevIsFresher
-      ? prev.needs_attention
-      : prevLatest > incLatest
-        ? Boolean(prev.needs_attention) || Boolean(incoming.needs_attention)
-        : incoming.needs_attention,
+    needs_attention: nextAttention,
   };
+}
+
+/**
+ * Formats a compact elapsed time token (`now`, `2m`, `12m`, `1h`, `3d`, `2w`) for sidebar rows.
+ */
+export function formatCompactElapsed(
+  iso: string | undefined,
+  nowMs: number = Date.now(),
+): string {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return "";
+  const diffSecs = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSecs < 60) return "now";
+  const mins = Math.floor(diffSecs / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h`;
+  const days = Math.floor(hrs / 24);
+  if (days < 14) return `${days}d`;
+  const weeks = Math.floor(days / 7);
+  return `${weeks}w`;
 }
 
 export type DerivedTurnStatus = ChatTurnStatus | "awaiting_approval";

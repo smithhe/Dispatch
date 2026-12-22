@@ -369,9 +369,93 @@ describe("chatRuntime state machine & helpers", () => {
     const mergedMarkUnread = mergeSessionSummary(
       prevCleanNewerSeq,
       newerMarkUnreadPatch,
+      { preferIncomingAttention: true },
     );
     expect(mergedMarkUnread.needs_attention).toBe(true);
     expect(mergedMarkUnread.latest_event_seq).toBe(12);
     expect(mergedMarkUnread.last_read_seq).toBe(12);
+
+    // (e) Explicit mark-read (`preferIncomingAttention: true`) clears `needs_attention` when
+    //     incoming is timestamp-fresher and caught up.
+    const prevUnread: AgentChatSessionSummary = {
+      ...base,
+      latest_event_seq: 10,
+      last_read_seq: 8,
+      unread_count: 2,
+      needs_attention: true,
+      updated_at: "2026-12-20T12:10:00.000Z",
+    };
+    const explicitMarkReadRes: AgentChatSessionSummary = {
+      ...base,
+      latest_event_seq: 10,
+      last_read_seq: 10,
+      unread_count: 0,
+      needs_attention: false,
+      updated_at: "2026-12-20T12:11:00.000Z",
+    };
+    const mergedExplicitRead = mergeSessionSummary(
+      prevUnread,
+      explicitMarkReadRes,
+      { preferIncomingAttention: true },
+    );
+    expect(mergedExplicitRead.needs_attention).toBe(false);
+    expect(mergedExplicitRead.unread_count).toBe(0);
+
+    // (f) Metadata-only PATCH (no `preferIncomingAttention`) preserves `needs_attention: true`
+    //     symmetrically when `incoming` has a strictly higher `latest_event_seq` with `needs_attention: true`
+    //     even if `prev` had a slightly newer `updated_at` (reverse skew).
+    const prevFresherMetaLowerSeq: AgentChatSessionSummary = {
+      ...base,
+      latest_event_seq: 10,
+      last_read_seq: 10,
+      unread_count: 0,
+      needs_attention: false,
+      pinned: true,
+      updated_at: "2026-12-20T12:13:00.000Z",
+    };
+    const incHigherSeqAttention: AgentChatSessionSummary = {
+      ...base,
+      latest_event_seq: 12,
+      last_read_seq: 10,
+      unread_count: 2,
+      needs_attention: true,
+      pinned: false,
+      updated_at: "2026-12-20T12:12:00.000Z",
+    };
+    const mergedReverseSkew = mergeSessionSummary(
+      prevFresherMetaLowerSeq,
+      incHigherSeqAttention,
+    );
+    expect(mergedReverseSkew.pinned).toBe(true);
+    expect(mergedReverseSkew.latest_event_seq).toBe(12);
+    expect(mergedReverseSkew.unread_count).toBe(2);
+    expect(mergedReverseSkew.needs_attention).toBe(true);
+
+    // (g) Strictly stale metadata-only PATCH (both older `updated_at` AND lower `latest_event_seq`)
+    //     does NOT resurrect `needs_attention: true` on a caught-up fresher `prev`.
+    const prevCaughtUpNewer: AgentChatSessionSummary = {
+      ...base,
+      latest_event_seq: 12,
+      last_read_seq: 12,
+      unread_count: 0,
+      needs_attention: false,
+      updated_at: "2026-12-20T12:15:00.000Z",
+    };
+    const strictlyStalePatch: AgentChatSessionSummary = {
+      ...base,
+      latest_event_seq: 8,
+      last_read_seq: 5,
+      unread_count: 3,
+      needs_attention: true,
+      updated_at: "2026-12-20T12:10:00.000Z",
+    };
+    const mergedStale = mergeSessionSummary(
+      prevCaughtUpNewer,
+      strictlyStalePatch,
+    );
+    expect(mergedStale.needs_attention).toBe(false);
+    expect(mergedStale.latest_event_seq).toBe(12);
+    expect(mergedStale.last_read_seq).toBe(12);
+    expect(mergedStale.unread_count).toBe(0);
   });
 });

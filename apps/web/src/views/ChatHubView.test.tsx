@@ -856,16 +856,63 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
 
     const hubSidebar = screen.getByLabelText("Chat threads hub");
 
-    // Verify Needs Attention, Pinned (includes pinned+attention thread!), Active, Snoozed, Archived tabs.
+    // Compact sidebar: no bulky "Chat Hub" title header, filters collapsed by default,
+    // minimal 2-line rows show agent name, status, and compact elapsed time — NOT message previews or harness/product labels.
+    expect(within(hubSidebar).queryByText("Chat Hub")).not.toBeInTheDocument();
+    expect(
+      within(hubSidebar).queryByRole("dialog", { name: "Thread filters" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(hubSidebar).queryByText("Ready to patch auth handler."),
+    ).not.toBeInTheDocument();
+    expect(
+      within(hubSidebar).queryByText("Design review summary."),
+    ).not.toBeInTheDocument();
+    expect(
+      within(hubSidebar).queryByText("Dispatch Core"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(hubSidebar).queryByText(/^Codex$/),
+    ).not.toBeInTheDocument();
+    expect(
+      within(hubSidebar).queryByText(/^Antigravity$/),
+    ).not.toBeInTheDocument();
+    expect(
+      within(hubSidebar).getAllByText("Codex Builder").length,
+    ).toBeGreaterThan(0);
+    expect(
+      within(hubSidebar).getAllByText("Input needed").length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(within(hubSidebar).getByText("Done")).toBeInTheDocument();
+    expect(
+      within(hubSidebar).getAllByText("Snoozed").length,
+    ).toBeGreaterThanOrEqual(2);
+    expect(within(hubSidebar).getAllByText("now").length).toBeGreaterThan(0);
+
+    // Open compact Filter popover next to search input.
+    const filterToggle = within(hubSidebar).getByRole("button", {
+      name: "Filter threads",
+    });
+    await user.click(filterToggle);
+    const filterPopover = within(hubSidebar).getByRole("dialog", {
+      name: "Thread filters",
+    });
+
+    // Verify Needs Attention, Pinned (includes pinned+attention thread!), Snoozed, Archived tabs inside popover.
     await user.click(
-      within(hubSidebar).getByRole("tab", { name: /Needs Attention/i }),
+      within(filterPopover).getByRole("tab", { name: /Needs Attention/i }),
     );
     expect(history.location.search).toContain("bucket=attention");
+    expect(
+      within(filterToggle).getByLabelText("1 active filter"),
+    ).toBeInTheDocument();
     expect(
       await within(hubSidebar).findByText("CLI Docs Polish"),
     ).toBeInTheDocument();
 
-    await user.click(within(hubSidebar).getByRole("tab", { name: /Pinned/i }));
+    await user.click(
+      within(filterPopover).getByRole("tab", { name: /Pinned/i }),
+    );
     expect(history.location.search).toContain("bucket=pinned");
     // Switching buckets or filters after passive initial auto-selection must NOT promote
     // `?session=` into the URL or trigger markChatSessionRead!
@@ -878,20 +925,24 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       within(hubSidebar).getByText("Live Build & Review"),
     ).toBeInTheDocument();
 
-    await user.click(within(hubSidebar).getByRole("tab", { name: /Snoozed/i }));
+    await user.click(
+      within(filterPopover).getByRole("tab", { name: /Snoozed/i }),
+    );
     expect(
       await within(hubSidebar).findByText("Follow up next week"),
     ).toBeInTheDocument();
 
-    await user.click(within(hubSidebar).getByRole("tab", { name: /Archived/i }));
+    await user.click(
+      within(filterPopover).getByRole("tab", { name: /Archived/i }),
+    );
     expect(
       await within(hubSidebar).findByText("Old Sprint Retro"),
     ).toBeInTheDocument();
 
-    await user.click(within(hubSidebar).getByRole("tab", { name: /All/i }));
+    await user.click(within(filterPopover).getByRole("tab", { name: /All/i }));
 
-    // Search input filtering.
-    const searchInput = within(hubSidebar).getByLabelText("Search chat threads");
+    // Search input filtering on compact toolbar row.
+    const searchInput = within(hubSidebar).getByLabelText("Search threads");
     await user.type(searchInput, "Architecture");
     expect(
       within(hubSidebar).getByText("Architecture Notes"),
@@ -901,9 +952,9 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     ).not.toBeInTheDocument();
     await user.clear(searchInput);
 
-    // Filter by Agent -> Product -> Project -> Ticket -> Clear filters.
+    // Filter by Agent -> Product -> Project -> Ticket -> Clear filters inside popover.
     await user.selectOptions(
-      within(hubSidebar).getByLabelText("Filter by Agent"),
+      within(filterPopover).getByLabelText("Filter by Agent"),
       "agent_agy",
     );
     expect(history.location.search).toContain("agentId=agent_agy");
@@ -911,25 +962,34 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       within(hubSidebar).queryByText("Live Build & Review"),
     ).not.toBeInTheDocument();
     await user.click(
-      within(hubSidebar).getByRole("button", { name: "Clear filters" }),
+      within(filterPopover).getByRole("button", { name: "Clear filters" }),
     );
 
     await user.selectOptions(
-      within(hubSidebar).getByLabelText("Filter by Product"),
+      within(filterPopover).getByLabelText("Filter by Product"),
       "prod_core",
     );
     await user.selectOptions(
-      within(hubSidebar).getByLabelText("Filter by Project"),
+      within(filterPopover).getByLabelText("Filter by Project"),
       "proj_1",
     );
     await user.selectOptions(
-      within(hubSidebar).getByLabelText("Filter by Ticket"),
+      within(filterPopover).getByLabelText("Filter by Ticket"),
       "tkt_1",
     );
     expect(history.location.search).toContain("ticketId=tkt_1");
     expect(
+      within(filterToggle).getByLabelText("3 active filters"),
+    ).toBeInTheDocument();
+    expect(
       within(hubSidebar).getByText("Live Build & Review"),
     ).toBeInTheDocument();
+
+    // Escape closes the Filter popover cleanly.
+    await user.keyboard("{Escape}");
+    expect(
+      within(hubSidebar).queryByRole("dialog", { name: "Thread filters" }),
+    ).not.toBeInTheDocument();
 
     rendered.unmount();
     expect(mock.globalStreams[0]?.close).toHaveBeenCalledTimes(1);
@@ -1028,8 +1088,17 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       );
     });
 
-    // Clear Snooze on Follow up next week
-    await user.click(within(hubSidebar).getByRole("tab", { name: /Snoozed/i }));
+    // Clear Snooze on Follow up next week (via Filter popover -> Snoozed tab)
+    await user.click(
+      within(hubSidebar).getByRole("button", { name: "Filter threads" }),
+    );
+    const filterDialog = within(hubSidebar).getByRole("dialog", {
+      name: "Thread filters",
+    });
+    await user.click(
+      within(filterDialog).getByRole("tab", { name: /Snoozed/i }),
+    );
+    await user.keyboard("{Escape}");
     await user.click(
       within(hubSidebar).getByRole("button", {
         name: "Thread actions for Follow up next week",
@@ -1045,8 +1114,17 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       );
     });
 
-    // Archive & Restore
-    await user.click(within(hubSidebar).getByRole("tab", { name: /Archived/i }));
+    // Archive & Restore (via Filter popover -> Archived tab)
+    await user.click(
+      within(hubSidebar).getByRole("button", { name: "Filter threads" }),
+    );
+    const filterDialog2 = within(hubSidebar).getByRole("dialog", {
+      name: "Thread filters",
+    });
+    await user.click(
+      within(filterDialog2).getByRole("tab", { name: /Archived/i }),
+    );
+    await user.keyboard("{Escape}");
     await user.click(
       within(hubSidebar).getByRole("button", {
         name: "Thread actions for Old Sprint Retro",
@@ -1062,9 +1140,9 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       );
     });
 
-    // 4. + New Chat modal validation + Project-scoped worktree + monotonic autonomy step-down.
+    // 4. Compact `+` New Chat button opens modal with validation + Project-scoped worktree + monotonic autonomy step-down.
     await user.click(
-      within(hubSidebar).getByRole("button", { name: "+ New Chat" }),
+      within(hubSidebar).getByRole("button", { name: "New Chat" }),
     );
     const modal = await screen.findByRole("dialog", {
       name: "New Agent Chat Thread",
@@ -1376,13 +1454,44 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     // SSE stream stayed continuously open without reconnect churn during approvals.
     expect(mock.client.openChatSessionStream).toHaveBeenCalledTimes(1);
 
+    // Emit cardless blocked approval_resolved where summary === reason:
+    // must render message ONCE (never duplicate `Reason: ...`).
+    act(() => {
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 9,
+        turn_id: runningTurnId,
+        event_type: "approval_resolved",
+        payload: {
+          event_type: "approval_resolved",
+          approved: false,
+          resolution: "policy_blocked",
+          reason:
+            "approval request blocked: missing required product or policy target context",
+        },
+        created_at: mock.nowIso,
+      });
+    });
+    const blockedCard = await within(transcript).findByRole("region", {
+      name: /Approval request: policy blocked/i,
+    });
+    expect(
+      within(blockedCard).getByText(
+        "approval request blocked: missing required product or policy target context",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(blockedCard).queryByText(/^Reason:/),
+    ).not.toBeInTheDocument();
+
     // Emit turn_completed BEFORE persisted agent_message_id exists in getChatSession:
     // reconciled fallback bubble must render final_text immediately without vanishing!
     act(() => {
       mock.emitSessionEvent("chat_attn_1", {
         org_id: "org_demo",
         session_id: "chat_attn_1",
-        seq: 9,
+        seq: 10,
         turn_id: runningTurnId,
         event_type: "turn_completed",
         payload: {

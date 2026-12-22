@@ -14,6 +14,7 @@ import {
   computeSnoozeUntilIso,
   defaultCustomSnoozeInputValue,
   formatAutonomyModeLabel,
+  formatCompactElapsed,
   getSessionUnreadCount,
   isSessionAttentionOrUnread,
   isSessionSnoozed,
@@ -23,7 +24,7 @@ import {
   type ChatHubBucket,
   type SnoozePreset,
 } from "../lib/chatRuntime";
-import { formatRelativeTime, formatRuntimeLabel } from "../lib/format";
+import { formatRuntimeLabel } from "../lib/format";
 import { useGlobalChatStream } from "../lib/globalChatStream";
 import type {
   AgentChatSessionDetailResponse,
@@ -58,12 +59,50 @@ const GROUP_SECTIONS: readonly {
   id: Exclude<ChatHubBucket, "all">;
   label: string;
 }[] = [
-  { id: "attention", label: "Needs Attention / Unread" },
+  { id: "attention", label: "Needs Attention" },
   { id: "pinned", label: "Pinned" },
   { id: "active", label: "Active" },
   { id: "snoozed", label: "Snoozed" },
   { id: "archived", label: "Archived" },
 ];
+
+type RowStatusTone = "attention" | "unread" | "done" | "muted";
+
+function getRowStatusIndicator(
+  session: AgentChatSessionSummary,
+  unreadCount: number,
+  snoozed: boolean,
+  nowMs: number,
+): { label: string; tone: RowStatusTone } | null {
+  const snoozeTs = session.snoozed_until
+    ? Date.parse(session.snoozed_until)
+    : Number.NaN;
+  const snoozeExpired = !Number.isNaN(snoozeTs) && snoozeTs <= nowMs;
+
+  if (
+    session.status === "active" &&
+    snoozeExpired &&
+    (Boolean(session.needs_attention) || unreadCount > 0)
+  ) {
+    return { label: "Woke up", tone: "attention" };
+  }
+  if (session.status === "active" && !snoozed && session.needs_attention) {
+    return { label: "Input needed", tone: "attention" };
+  }
+  if (session.status === "active" && !snoozed && unreadCount > 0) {
+    return { label: "Unread", tone: "unread" };
+  }
+  if (snoozed) {
+    return { label: "Snoozed", tone: "muted" };
+  }
+  if (session.status === "archived") {
+    return { label: "Archived", tone: "muted" };
+  }
+  if (session.message_count > 0) {
+    return { label: "Done", tone: "done" };
+  }
+  return null;
+}
 
 export function ChatHubView({
   initialSearch = {},
@@ -106,6 +145,10 @@ export function ChatHubView({
     }, 30_000);
     return () => window.clearInterval(id);
   }, []);
+
+  // Compact toolbar filter popover state
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const filterPopoverContainerRef = useRef<HTMLDivElement | null>(null);
 
   // Quick row actions menu / rename / custom snooze state
   const [openMenuSessionId, setOpenMenuSessionId] = useState<string | null>(
@@ -156,6 +199,21 @@ export function ChatHubView({
       modalAgentSelectRef.current?.focus();
     }
   }, [newChatOpen]);
+
+  // Dismiss filter popover on outside pointerdown.
+  useEffect(() => {
+    if (!filtersOpen) return;
+    function onPointerDown(event: PointerEvent) {
+      if (
+        filterPopoverContainerRef.current &&
+        !filterPopoverContainerRef.current.contains(event.target as Node)
+      ) {
+        setFiltersOpen(false);
+      }
+    }
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [filtersOpen]);
 
   // Dismiss row action menu on outside pointerdown.
   useEffect(() => {
@@ -413,9 +471,16 @@ export function ChatHubView({
     }
   }, [selectedSessionId, sessionsQuery.isFetching, visibleSessions]);
 
-  // Escape closes New Chat modal, inline rename, or row action menu.
+  // Escape closes New Chat modal, inline rename, row action menu, or filter popover.
   useEffect(() => {
-    if (!newChatOpen && !openMenuSessionId && !renamingSessionId) return;
+    if (
+      !newChatOpen &&
+      !openMenuSessionId &&
+      !renamingSessionId &&
+      !filtersOpen
+    ) {
+      return;
+    }
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       event.preventDefault();
@@ -427,11 +492,13 @@ export function ChatHubView({
       } else if (openMenuSessionId) {
         setOpenMenuSessionId(null);
         setRowCustomSnoozeError(null);
+      } else if (filtersOpen) {
+        setFiltersOpen(false);
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [newChatOpen, openMenuSessionId, renamingSessionId]);
+  }, [filtersOpen, newChatOpen, openMenuSessionId, renamingSessionId]);
 
   const updateSessionMutation = useMutation({
     mutationFn: (payload: {
@@ -451,12 +518,15 @@ export function ChatHubView({
         clear_snoozed_until: payload.clear_snoozed_until,
         needs_attention: payload.needs_attention,
       }),
-    onSuccess: (updated) => {
+    onSuccess: (updated, variables) => {
       clearSessionEvent(updated.id, {
         latestEventSeq: updated.latest_event_seq ?? 0,
         lastReadSeq: updated.last_read_seq ?? 0,
         updatedAt: updated.updated_at,
       });
+      const mergeOpts = {
+        preferIncomingAttention: variables.needs_attention !== undefined,
+      };
       queryClient.setQueriesData<ChatSessionListResponse>(
         { queryKey: ["chat-sessions"] },
         (prev) =>
@@ -464,7 +534,9 @@ export function ChatHubView({
             ? {
                 ...prev,
                 sessions: prev.sessions.map((s) =>
-                  s.id === updated.id ? mergeSessionSummary(s, updated) : s,
+                  s.id === updated.id
+                    ? mergeSessionSummary(s, updated, mergeOpts)
+                    : s,
                 ),
               }
             : prev,
@@ -473,7 +545,10 @@ export function ChatHubView({
         ["chat-session-detail", updated.id, null],
         (prev) =>
           prev
-            ? { ...prev, session: mergeSessionSummary(prev.session, updated) }
+            ? {
+                ...prev,
+                session: mergeSessionSummary(prev.session, updated, mergeOpts),
+              }
             : prev,
       );
       setOpenMenuSessionId(null);
@@ -513,7 +588,9 @@ export function ChatHubView({
                 ...prev,
                 sessions: prev.sessions.map((s) =>
                   s.id === res.session.id
-                    ? mergeSessionSummary(s, res.session)
+                    ? mergeSessionSummary(s, res.session, {
+                        preferIncomingAttention: true,
+                      })
                     : s,
                 ),
               }
@@ -525,10 +602,13 @@ export function ChatHubView({
           prev
             ? {
                 ...prev,
-                session: mergeSessionSummary(prev.session, res.session),
+                session: mergeSessionSummary(prev.session, res.session, {
+                  preferIncomingAttention: true,
+                }),
               }
             : prev,
       );
+      void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
     },
     onError: (err) => {
       setHubActionError(
@@ -737,19 +817,31 @@ export function ChatHubView({
     (p) => p.product_id === selectedModalProductId,
   );
 
-  const hasEntityFilters = Boolean(
-    agentFilter ||
-      productFilter ||
-      projectFilter ||
-      ticketFilter ||
-      searchQuery.trim(),
-  );
+  const activeFilterCount =
+    (bucket !== "all" ? 1 : 0) +
+    (agentFilter ? 1 : 0) +
+    (productFilter ? 1 : 0) +
+    (projectFilter ? 1 : 0) +
+    (ticketFilter ? 1 : 0);
+
+  const hasAnyActiveFilter =
+    activeFilterCount > 0 || searchQuery.trim().length > 0;
 
   function renderSessionRow(session: AgentChatSessionSummary) {
     const isSelected = selectedSessionId === session.id;
     const unreadCount = getSessionUnreadCount(session);
     const snoozed = isSessionSnoozed(session, nowMs);
     const needsAttention = isSessionAttentionOrUnread(session, nowMs);
+    const statusIndicator = getRowStatusIndicator(
+      session,
+      unreadCount,
+      snoozed,
+      nowMs,
+    );
+    const elapsed = formatCompactElapsed(
+      session.last_message_at || session.updated_at,
+      nowMs,
+    );
     const menuOpen = openMenuSessionId === session.id;
     const isRenaming = renamingSessionId === session.id;
 
@@ -797,54 +889,46 @@ export function ChatHubView({
               aria-current={isSelected ? "true" : undefined}
               onClick={() => handleSelectSession(session.id)}
             >
-              <div className="agent-chat-session-top">
-                <span className="agent-chat-session-title">{session.title}</span>
-                <span className="agent-chat-session-badges">
-                  {unreadCount > 0 ? (
-                    <span
-                      className="nav-badge"
-                      aria-label={`${unreadCount} unread`}
+              <div className="chat-hub-row-line1">
+                {session.pinned ? (
+                  <span
+                    className="chat-hub-row-pin"
+                    title="Pinned"
+                    aria-label="Pinned"
+                  >
+                    <svg
+                      width="11"
+                      height="11"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      aria-hidden="true"
                     >
-                      {unreadCount}
-                    </span>
-                  ) : null}
-                  {session.needs_attention && unreadCount === 0 ? (
-                    <span className="pill pill-blocked">Attention</span>
-                  ) : null}
-                  {session.pinned ? (
-                    <span className="agent-chat-pin-badge">Pinned</span>
-                  ) : null}
-                  {snoozed ? <span className="pill">Snoozed</span> : null}
-                  {session.status === "archived" ? (
-                    <span className="pill">Archived</span>
-                  ) : null}
-                </span>
-              </div>
-              <div className="agent-chat-session-meta">
-                <span>{session.agent_name}</span>
-                <span>·</span>
-                <span>{formatRuntimeLabel(session.agent_runtime_kind)}</span>
-                {session.product_name ? (
-                  <>
-                    <span>·</span>
-                    <span>{session.product_name}</span>
-                  </>
+                      <path
+                        d="M9.8 2.2 13.8 6.2 12.4 7.6 11.4 7.1 8.8 9.7 9.4 12.1 8.2 13.3 5.5 10.6 2.5 13.6 2.4 13.5 5.4 10.5 2.7 7.8 3.9 6.6 6.3 7.2 8.9 4.6 8.4 3.6 9.8 2.2Z"
+                        fill="currentColor"
+                      />
+                    </svg>
+                  </span>
                 ) : null}
-                {session.repository ? (
-                  <>
-                    <span>·</span>
-                    <code className="mono-ref">{session.repository}</code>
-                  </>
+                <span className="chat-hub-row-title">{session.title}</span>
+                {elapsed ? (
+                  <span className="chat-hub-row-time">{elapsed}</span>
                 ) : null}
               </div>
-              {session.last_message_preview ? (
-                <p className="agent-chat-session-preview">
-                  {session.last_message_preview}
-                </p>
-              ) : null}
-              <span className="agent-chat-session-time">
-                {formatRelativeTime(session.last_message_at)}
-              </span>
+              <div className="chat-hub-row-line2">
+                <span className="chat-hub-row-agent">{session.agent_name}</span>
+                {statusIndicator ? (
+                  <span
+                    className={`chat-hub-row-status is-${statusIndicator.tone}`}
+                  >
+                    <span
+                      className="chat-hub-row-status-dot"
+                      aria-hidden="true"
+                    />
+                    <span>{statusIndicator.label}</span>
+                  </span>
+                ) : null}
+              </div>
             </button>
 
             <div
@@ -1033,152 +1117,210 @@ export function ChatHubView({
       <div className="chat-hub-shell">
         {/* Left Thread Hub Sidebar */}
         <aside className="chat-hub-sidebar" aria-label="Chat threads hub">
-          <div className="chat-hub-sidebar-head">
-            <div>
-              <span className="dash-eyebrow">Live Workspace</span>
-              <h1 className="chat-hub-title">Chat Hub</h1>
-            </div>
-            <button
-              ref={newChatTriggerRef}
-              type="button"
-              className="inbox-btn inbox-btn-primary roster-btn-sm"
-              disabled={selectableAgents.length === 0}
-              onClick={openNewChatModal}
-            >
-              + New Chat
-            </button>
-          </div>
-
-          <div className="chat-hub-search-row">
-            <input
-              type="search"
-              className="field-input inbox-field-control"
-              aria-label="Search chat threads"
-              placeholder="Search threads, agents, repos..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-          </div>
-
-          {/* Bucket Filter Pills */}
           <div
-            className="chat-hub-buckets"
-            role="tablist"
-            aria-label="Thread buckets"
+            className="chat-hub-toolbar-wrap"
+            ref={filterPopoverContainerRef}
           >
-            {BUCKET_OPTIONS.map((opt) => {
-              const active = bucket === opt.id;
-              const count = bucketCounts[opt.id];
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  className={`chat-hub-bucket-btn${active ? " is-active" : ""}`}
-                  onClick={() => handleBucketChange(opt.id)}
-                >
-                  <span>{opt.label}</span>
-                  <span className="chat-hub-bucket-count">{count}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Entity Filters */}
-          <div className="chat-hub-filters" aria-label="Filter threads">
-            <select
-              aria-label="Filter by Agent"
-              className="field-select inbox-field-control chat-hub-filter-select"
-              value={agentFilter}
-              onChange={(e) => {
-                const val = e.target.value;
-                setAgentFilter(val);
-                syncUrlSearch({ agentId: val || undefined });
-              }}
-            >
-              <option value="">All Agents</option>
-              {agents.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.name}
-                </option>
-              ))}
-            </select>
-
-            <select
-              aria-label="Filter by Product"
-              className="field-select inbox-field-control chat-hub-filter-select"
-              value={productFilter}
-              onChange={(e) => {
-                const val = e.target.value;
-                setProductFilter(val);
-                syncUrlSearch({ productId: val || undefined });
-              }}
-            >
-              <option value="">All Products</option>
-              {products.map((p) => (
-                <option key={p.product_id} value={p.product_id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-
-            <select
-              aria-label="Filter by Project"
-              className="field-select inbox-field-control chat-hub-filter-select"
-              value={projectFilter}
-              onChange={(e) => {
-                const val = e.target.value;
-                setProjectFilter(val);
-                syncUrlSearch({ projectId: val || undefined });
-              }}
-            >
-              <option value="">All Projects</option>
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.title}
-                </option>
-              ))}
-            </select>
-
-            <select
-              aria-label="Filter by Ticket"
-              className="field-select inbox-field-control chat-hub-filter-select"
-              value={ticketFilter}
-              onChange={(e) => {
-                const val = e.target.value;
-                setTicketFilter(val);
-                syncUrlSearch({ ticketId: val || undefined });
-              }}
-            >
-              <option value="">All Tickets</option>
-              {tickets.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.title}
-                </option>
-              ))}
-            </select>
-
-            {hasEntityFilters ? (
+            <div className="chat-hub-toolbar">
+              <input
+                type="search"
+                className="field-input inbox-field-control chat-hub-search-input"
+                aria-label="Search threads"
+                placeholder="Search threads..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
               <button
                 type="button"
-                className="roster-inline-link chat-hub-clear-filters"
-                onClick={() => {
-                  setAgentFilter("");
-                  setProductFilter("");
-                  setProjectFilter("");
-                  setTicketFilter("");
-                  setSearchQuery("");
-                  syncUrlSearch({
-                    agentId: undefined,
-                    productId: undefined,
-                    projectId: undefined,
-                    ticketId: undefined,
-                  });
-                }}
+                className={`chat-hub-icon-btn${filtersOpen || activeFilterCount > 0 ? " is-active" : ""}`}
+                aria-label="Filter threads"
+                title="Filter threads"
+                aria-expanded={filtersOpen}
+                aria-haspopup="dialog"
+                onClick={() => setFiltersOpen((open) => !open)}
               >
-                Clear filters
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M2.5 3.5h11l-4.2 5v4l-2.6-1.3V8.5l-4.2-5Z"
+                    stroke="currentColor"
+                    strokeWidth="1.35"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+                {activeFilterCount > 0 ? (
+                  <span
+                    className="chat-hub-filter-badge"
+                    aria-label={`${activeFilterCount} active ${activeFilterCount === 1 ? "filter" : "filters"}`}
+                  >
+                    {activeFilterCount}
+                  </span>
+                ) : null}
               </button>
+              <button
+                ref={newChatTriggerRef}
+                type="button"
+                className="chat-hub-icon-btn is-primary"
+                aria-label="New Chat"
+                title="New Chat"
+                disabled={selectableAgents.length === 0}
+                onClick={openNewChatModal}
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M8 3.25v9.5M3.25 8h9.5"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              </button>
+            </div>
+
+            {filtersOpen ? (
+              <div
+                className="chat-hub-filter-popover"
+                role="dialog"
+                aria-label="Thread filters"
+              >
+                <div className="chat-hub-filter-popover-head">
+                  <span className="chat-hub-filter-popover-title">Filters</span>
+                  {hasAnyActiveFilter ? (
+                    <button
+                      type="button"
+                      className="roster-inline-link chat-hub-clear-filters"
+                      onClick={() => {
+                        setBucket("all");
+                        setAgentFilter("");
+                        setProductFilter("");
+                        setProjectFilter("");
+                        setTicketFilter("");
+                        setSearchQuery("");
+                        syncUrlSearch({
+                          bucket: "all",
+                          agentId: undefined,
+                          productId: undefined,
+                          projectId: undefined,
+                          ticketId: undefined,
+                        });
+                      }}
+                    >
+                      Clear filters
+                    </button>
+                  ) : null}
+                </div>
+
+                {/* Bucket Filter Pills */}
+                <div
+                  className="chat-hub-buckets"
+                  role="tablist"
+                  aria-label="Thread buckets"
+                >
+                  {BUCKET_OPTIONS.map((opt) => {
+                    const active = bucket === opt.id;
+                    const count = bucketCounts[opt.id];
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        className={`chat-hub-bucket-btn${active ? " is-active" : ""}`}
+                        onClick={() => handleBucketChange(opt.id)}
+                      >
+                        <span>{opt.label}</span>
+                        <span className="chat-hub-bucket-count">{count}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Entity Filters */}
+                <div className="chat-hub-filters" aria-label="Filter threads">
+                  <select
+                    aria-label="Filter by Agent"
+                    className="field-select inbox-field-control chat-hub-filter-select"
+                    value={agentFilter}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setAgentFilter(val);
+                      syncUrlSearch({ agentId: val || undefined });
+                    }}
+                  >
+                    <option value="">All Agents</option>
+                    {agents.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    aria-label="Filter by Product"
+                    className="field-select inbox-field-control chat-hub-filter-select"
+                    value={productFilter}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setProductFilter(val);
+                      syncUrlSearch({ productId: val || undefined });
+                    }}
+                  >
+                    <option value="">All Products</option>
+                    {products.map((p) => (
+                      <option key={p.product_id} value={p.product_id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    aria-label="Filter by Project"
+                    className="field-select inbox-field-control chat-hub-filter-select"
+                    value={projectFilter}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setProjectFilter(val);
+                      syncUrlSearch({ projectId: val || undefined });
+                    }}
+                  >
+                    <option value="">All Projects</option>
+                    {projects.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.title}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    aria-label="Filter by Ticket"
+                    className="field-select inbox-field-control chat-hub-filter-select"
+                    value={ticketFilter}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setTicketFilter(val);
+                      syncUrlSearch({ ticketId: val || undefined });
+                    }}
+                  >
+                    <option value="">All Tickets</option>
+                    {tickets.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
             ) : null}
           </div>
 
@@ -1223,7 +1365,21 @@ export function ChatHubView({
                 );
               })
             ) : (
-              visibleSessions.map(renderSessionRow)
+              <section
+                className="chat-hub-group"
+                aria-label={
+                  GROUP_SECTIONS.find((g) => g.id === bucket)?.label ?? bucket
+                }
+              >
+                <h2 className="chat-hub-group-label">
+                  <span>
+                    {GROUP_SECTIONS.find((g) => g.id === bucket)?.label ??
+                      bucket}
+                  </span>
+                  <span>{visibleSessions.length}</span>
+                </h2>
+                {visibleSessions.map(renderSessionRow)}
+              </section>
             )}
           </div>
         </aside>

@@ -329,7 +329,9 @@ function InlineApprovalCard({
 
       <p className="chat-approval-summary">{card.summary}</p>
 
-      {card.status !== "pending" && card.reason ? (
+      {card.status !== "pending" &&
+      card.reason &&
+      card.reason.trim() !== card.summary.trim() ? (
         <p className="chat-approval-reason">Reason: {card.reason}</p>
       ) : null}
 
@@ -593,7 +595,9 @@ export function AgentChatPanel({
             prev
               ? {
                   ...prev,
-                  session: mergeSessionSummary(prev.session, res.session),
+                  session: mergeSessionSummary(prev.session, res.session, {
+                    preferIncomingAttention: true,
+                  }),
                 }
               : prev,
         );
@@ -606,7 +610,9 @@ export function AgentChatPanel({
                   ...prev,
                   sessions: prev.sessions.map((s) =>
                     s.id === res.session.id
-                      ? mergeSessionSummary(s, res.session)
+                      ? mergeSessionSummary(s, res.session, {
+                          preferIncomingAttention: true,
+                        })
                       : s,
                   ),
                 }
@@ -1447,11 +1453,17 @@ export function AgentChatPanel({
         lastReadSeq: updated.last_read_seq ?? 0,
         updatedAt: updated.updated_at,
       });
+      const mergeOpts = {
+        preferIncomingAttention: variables.needs_attention !== undefined,
+      };
       queryClient.setQueryData<AgentChatSessionDetailResponse>(
         ["chat-session-detail", updated.id, variables.requestOrgId],
         (prev) =>
           prev
-            ? { ...prev, session: mergeSessionSummary(prev.session, updated) }
+            ? {
+                ...prev,
+                session: mergeSessionSummary(prev.session, updated, mergeOpts),
+              }
             : prev,
       );
       queryClient.setQueriesData<ChatSessionListResponse>(
@@ -1461,7 +1473,9 @@ export function AgentChatPanel({
             ? {
                 ...prev,
                 sessions: prev.sessions.map((s) =>
-                  s.id === updated.id ? mergeSessionSummary(s, updated) : s,
+                  s.id === updated.id
+                    ? mergeSessionSummary(s, updated, mergeOpts)
+                    : s,
                 ),
               }
             : prev,
