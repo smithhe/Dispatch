@@ -1818,7 +1818,11 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .chat_sessions
             .iter()
             .filter(|((s_org, _), _)| s_org == org_id)
-            .map(|(_, session)| session.clone())
+            .map(|(_, session)| {
+                let mut rec = session.clone();
+                rec.pending_approval_count = count_pending_chat_approvals(&guard, org_id, &rec.id);
+                rec
+            })
             .collect();
         sessions.sort_by(|a, b| {
             b.pinned
@@ -1838,7 +1842,12 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(guard
             .chat_sessions
             .get(&(org_id.clone(), session_id.clone()))
-            .cloned())
+            .cloned()
+            .map(|mut rec| {
+                rec.pending_approval_count =
+                    count_pending_chat_approvals(&guard, org_id, session_id);
+                rec
+            }))
     }
 
     async fn list_chat_messages_for_session(
@@ -1854,6 +1863,31 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .unwrap_or_default();
         messages.sort_by_key(|m| m.seq);
         Ok(messages)
+    }
+
+    async fn list_chat_messages_page(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        limit: usize,
+        before_seq: Option<i64>,
+    ) -> Result<(Vec<AgentChatMessageRecord>, bool), OwnerError> {
+        let guard = self.inner.read().await;
+        let mut messages: Vec<AgentChatMessageRecord> = guard
+            .chat_messages
+            .get(&(org_id.clone(), session_id.clone()))
+            .map(|list| {
+                list.iter()
+                    .filter(|m| before_seq.is_none_or(|cursor| m.seq < cursor))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        messages.sort_by_key(|a| std::cmp::Reverse(a.seq));
+        let has_more = messages.len() > limit;
+        messages.truncate(limit);
+        messages.reverse();
+        Ok((messages, has_more))
     }
 
     async fn create_chat_session(
@@ -2012,6 +2046,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             last_read_seq: 0,
             latest_event_seq: 0,
             needs_attention: false,
+            pending_approval_count: 0,
             repository: parsed_repo.map(|r| r.as_str().to_string()),
             base_ref: validated_base_ref,
             worktree_path: None,
@@ -2095,7 +2130,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
             session.autonomy_override = autonomy_override;
         }
         session.updated_at = Utc::now();
-        Ok(Some(session.clone()))
+        let mut updated = session.clone();
+        updated.pending_approval_count = count_pending_chat_approvals(&guard, org_id, session_id);
+        Ok(Some(updated))
     }
 
     async fn append_owner_chat_message(
@@ -2179,7 +2216,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
         session.last_message_preview = format_chat_message_preview(&content);
         session.last_message_at = session.last_message_at.max(now);
         session.updated_at = now;
-        let updated_session = session.clone();
+        let mut updated_session = session.clone();
+        updated_session.pending_approval_count =
+            count_pending_chat_approvals(&guard, &input.org_id, &input.session_id);
 
         Ok((updated_session, msg))
     }
@@ -2238,7 +2277,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
         session.last_message_preview = format_chat_message_preview(&content);
         session.last_message_at = session.last_message_at.max(now);
         session.updated_at = now;
-        let updated_session = session.clone();
+        let mut updated_session = session.clone();
+        updated_session.pending_approval_count =
+            count_pending_chat_approvals(&guard, &input.org_id, &input.session_id);
 
         Ok((updated_session, msg))
     }
@@ -2355,7 +2396,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
         session.last_message_preview = format_chat_message_preview(&content);
         session.last_message_at = session.last_message_at.max(now);
         session.updated_at = now;
-        let updated_session = session.clone();
+        let mut updated_session = session.clone();
+        updated_session.pending_approval_count =
+            count_pending_chat_approvals(&guard, &input.org_id, &input.session_id);
 
         Ok((updated_session, owner_msg, turn))
     }
@@ -2373,6 +2416,31 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .unwrap_or_default();
         turns.sort_by_key(|t| t.turn_seq);
         Ok(turns)
+    }
+
+    async fn list_chat_turns_page(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        limit: usize,
+        before_turn_seq: Option<i64>,
+    ) -> Result<(Vec<AgentChatTurnRecord>, bool), OwnerError> {
+        let guard = self.inner.read().await;
+        let mut turns: Vec<AgentChatTurnRecord> = guard
+            .chat_turns
+            .get(&(org_id.clone(), session_id.clone()))
+            .map(|list| {
+                list.iter()
+                    .filter(|t| before_turn_seq.is_none_or(|cursor| t.turn_seq < cursor))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        turns.sort_by_key(|a| std::cmp::Reverse(a.turn_seq));
+        let has_more = turns.len() > limit;
+        turns.truncate(limit);
+        turns.reverse();
+        Ok((turns, has_more))
     }
 
     async fn list_active_chat_turns(&self) -> Result<Vec<AgentChatTurnRecord>, OwnerError> {
@@ -2613,7 +2681,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
             session.needs_attention = true;
         }
         session.updated_at = now;
-        let updated_session = session.clone();
+        let mut updated_session = session.clone();
+        updated_session.pending_approval_count =
+            count_pending_chat_approvals(&guard, &input.org_id, &input.session_id);
 
         Ok((updated_session, updated_turn, inserted_msg))
     }
@@ -2712,6 +2782,82 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(events)
     }
 
+    async fn list_chat_events_since_filtered(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        since_seq: i64,
+        exclude_historical_deltas: bool,
+    ) -> Result<(Vec<AgentChatEventRecord>, i64), OwnerError> {
+        let guard = self.inner.read().await;
+        let key = (org_id.clone(), session_id.clone());
+        let all_events = guard.chat_events.get(&key);
+        let max_seq = all_events
+            .and_then(|list| list.iter().map(|e| e.seq).max())
+            .unwrap_or(0);
+        let active_turn_ids: std::collections::HashSet<&ChatTurnId> = if exclude_historical_deltas {
+            guard
+                .chat_turns
+                .get(&key)
+                .map(|turns| {
+                    turns
+                        .iter()
+                        .filter(|t| t.status.is_active())
+                        .map(|t| &t.id)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            std::collections::HashSet::new()
+        };
+
+        let mut events: Vec<AgentChatEventRecord> = all_events
+            .map(|list| {
+                list.iter()
+                    .filter(|e| {
+                        if e.seq <= since_seq {
+                            return false;
+                        }
+                        if !exclude_historical_deltas || e.event_type != "delta_text" {
+                            return true;
+                        }
+                        e.turn_id
+                            .as_ref()
+                            .is_some_and(|tid| active_turn_ids.contains(tid))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        events.sort_by_key(|e| e.seq);
+        Ok((events, max_seq))
+    }
+
+    async fn list_chat_telemetry_events(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<Vec<AgentChatEventRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut events: Vec<AgentChatEventRecord> = guard
+            .chat_events
+            .get(&(org_id.clone(), session_id.clone()))
+            .map(|list| {
+                list.iter()
+                    .filter(|e| {
+                        matches!(
+                            e.event_type.as_str(),
+                            "context_usage_updated" | "context_compacted" | "sub_agent_updated"
+                        )
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        events.sort_by_key(|e| e.seq);
+        Ok(events)
+    }
+
     async fn get_chat_runtime_handle(
         &self,
         org_id: &OrgId,
@@ -2767,6 +2913,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .get(&key)
             .and_then(|ev| ev.last().map(|e| e.seq))
             .unwrap_or(0);
+        let pending_approvals = count_pending_chat_approvals(&guard, org_id, session_id);
         let Some(session) = guard.chat_sessions.get_mut(&key) else {
             return Ok(None);
         };
@@ -2775,7 +2922,59 @@ impl OwnerBackend for InMemoryOwnerBackend {
             session.last_read_seq = target;
         }
         session.latest_event_seq = latest_seq;
-        if session.last_read_seq >= latest_seq {
+        session.pending_approval_count = pending_approvals;
+        if pending_approvals > 0 {
+            session.needs_attention = true;
+        } else if session.last_read_seq >= latest_seq {
+            session.needs_attention = false;
+        }
+        session.updated_at = Utc::now();
+        let mut updated = session.clone();
+        updated.pending_approval_count = count_pending_chat_approvals(&guard, org_id, session_id);
+        Ok(Some(updated))
+    }
+
+    async fn clear_chat_session_attention_after_approval(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        baseline_seq: i64,
+        approval_resolved_seq: i64,
+    ) -> Result<Option<AgentChatSessionRecord>, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), session_id.clone());
+        let events = guard.chat_events.get(&key);
+        let latest_seq = events.and_then(|ev| ev.last().map(|e| e.seq)).unwrap_or(0);
+        let has_newer_attention = events.is_some_and(|list| {
+            list.iter().any(|ev| {
+                ev.seq > baseline_seq
+                    && ev.seq != approval_resolved_seq
+                    && (matches!(
+                        ev.event_type.as_str(),
+                        "approval_requested" | "turn_failed" | "turn_interrupted"
+                    ) || (ev.event_type == "approval_resolved"
+                        && ev.payload_json.get("approved").and_then(Value::as_bool) == Some(false)))
+            })
+        });
+        let has_intervening_events = events.is_some_and(|list| {
+            list.iter()
+                .any(|ev| ev.seq > baseline_seq && ev.seq < approval_resolved_seq)
+        });
+        let pending_approvals = count_pending_chat_approvals(&guard, org_id, session_id);
+        let Some(session) = guard.chat_sessions.get_mut(&key) else {
+            return Ok(None);
+        };
+        if !has_intervening_events {
+            let target = approval_resolved_seq.clamp(0, latest_seq);
+            if target > session.last_read_seq {
+                session.last_read_seq = target;
+            }
+        }
+        session.latest_event_seq = latest_seq;
+        session.pending_approval_count = pending_approvals;
+        if pending_approvals > 0 {
+            session.needs_attention = true;
+        } else if !has_newer_attention {
             session.needs_attention = false;
         }
         session.updated_at = Utc::now();
@@ -2901,4 +3100,26 @@ const fn runtime_kind_sort_key(kind: RuntimeKind) -> &'static str {
         RuntimeKind::CursorCloud => "cursor_cloud",
         RuntimeKind::Antigravity => "antigravity",
     }
+}
+
+fn count_pending_chat_approvals(
+    state: &MemoryOwnerState,
+    org_id: &OrgId,
+    session_id: &ChatSessionId,
+) -> u32 {
+    let count = state
+        .decision_cards
+        .values()
+        .filter(|rec| {
+            rec.card.org_id() == org_id
+                && rec.card.is_pending()
+                && rec
+                    .inbox_metadata
+                    .get("chat_approval")
+                    .and_then(|v| v.get("session_id"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(session_id.as_str())
+        })
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
 }

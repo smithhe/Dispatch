@@ -6,9 +6,11 @@ import {
   type RouterHistory,
 } from "@tanstack/react-router";
 import { ShellLayout } from "./components/ShellLayout";
+import type { ChatHubBucket } from "./lib/chatRuntime";
 import type { TicketKind, TicketStage } from "./types";
 import { AgentsTeamsView } from "./views/AgentsTeamsView";
 import { BoardView, type BoardSearchParams } from "./views/BoardView";
+import { ChatHubView, type ChatHubSearchParams } from "./views/ChatHubView";
 import { DashboardView } from "./views/DashboardView";
 import { InboxView } from "./views/InboxView";
 import { ProductsView } from "./views/ProductsView";
@@ -101,6 +103,39 @@ const boardRoute = createRoute({
   },
 });
 
+const VALID_CHAT_BUCKETS: readonly ChatHubBucket[] = [
+  "all",
+  "attention",
+  "pinned",
+  "active",
+  "snoozed",
+  "archived",
+];
+
+function parseOptionalChatBucket(value: unknown): ChatHubBucket | undefined {
+  if (typeof value !== "string") return undefined;
+  return VALID_CHAT_BUCKETS.includes(value as ChatHubBucket)
+    ? (value as ChatHubBucket)
+    : undefined;
+}
+
+const chatRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/chat",
+  validateSearch: (search: Record<string, unknown>): ChatHubSearchParams => ({
+    session: parseOptionalString(search.session),
+    agentId: parseOptionalString(search.agentId),
+    productId: parseOptionalString(search.productId),
+    projectId: parseOptionalString(search.projectId),
+    ticketId: parseOptionalString(search.ticketId),
+    bucket: parseOptionalChatBucket(search.bucket),
+  }),
+  component: function ChatRouteComponent() {
+    const search = chatRoute.useSearch();
+    return <ChatHubView initialSearch={search} />;
+  },
+});
+
 const inboxRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/inbox",
@@ -183,6 +218,7 @@ const routeTree = rootRoute.addChildren([
   indexRoute,
   dashboardRoute,
   boardRoute,
+  chatRoute,
   inboxRoute,
   agentsRoute,
   routinesRoute,

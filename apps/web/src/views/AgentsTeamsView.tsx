@@ -9,6 +9,10 @@ import {
   providerStatusPillClass,
 } from "../components/ProviderSetupPanel";
 import {
+  CHAT_AUTONOMY_MODES,
+  formatAutonomyModeLabel,
+} from "../lib/chatRuntime";
+import {
   formatAgentInitials,
   formatOutcomeLabel,
   formatRelativeTime,
@@ -17,6 +21,7 @@ import {
 import { useWorkspacePreferences } from "../lib/preferences";
 import {
   ALL_RUNTIMES,
+  type ChatAutonomyMode,
   type OwnerAgentDetail,
   type OwnerAgentStatus,
   type RotateAgentTokenResponse,
@@ -116,6 +121,8 @@ export function AgentsTeamsView() {
   const [editHostId, setEditHostId] = useState<string>("");
   const [editAvailability, setEditAvailability] =
     useState<OwnerAgentStatus>("active");
+  const [editChatAutonomyMode, setEditChatAutonomyMode] =
+    useState<ChatAutonomyMode>("approval_required");
   const [editModel, setEditModel] = useState<string>("");
   const [editProfile, setEditProfile] = useState<string>("");
   const [editError, setEditError] = useState<string | null>(null);
@@ -145,6 +152,8 @@ export function AgentsTeamsView() {
   const [hireRole, setHireRole] = useState<string>("");
   const [hireTeamId, setHireTeamId] = useState<string>("");
   const [hireRuntime, setHireRuntime] = useState<RuntimeKind>("codex");
+  const [hireChatAutonomyMode, setHireChatAutonomyMode] =
+    useState<ChatAutonomyMode>("approval_required");
   const [hireModel, setHireModel] = useState<string>("");
   const [hireProfile, setHireProfile] = useState<string>("");
   const [hireError, setHireError] = useState<string | null>(null);
@@ -201,6 +210,7 @@ export function AgentsTeamsView() {
     setEditRuntime(agent.runtime);
     setEditHostId(agent.host_id ?? "");
     setEditAvailability(agent.status);
+    setEditChatAutonomyMode(agent.chat_autonomy_mode ?? "approval_required");
     setEditModel(agent.model ?? "");
     setEditProfile(agent.profile ?? "");
     setEditError(null);
@@ -224,6 +234,7 @@ export function AgentsTeamsView() {
       host_id?: string;
       clear_host_id: boolean;
       availability: OwnerAgentStatus;
+      chat_autonomy_mode?: ChatAutonomyMode;
       model?: string;
       clear_model: boolean;
       profile?: string;
@@ -237,6 +248,7 @@ export function AgentsTeamsView() {
         host_id: payload.host_id,
         clear_host_id: payload.clear_host_id,
         availability: payload.availability,
+        chat_autonomy_mode: payload.chat_autonomy_mode,
         model: payload.model,
         clear_model: payload.clear_model,
         profile: payload.profile,
@@ -423,6 +435,7 @@ export function AgentsTeamsView() {
         name: trimmedName,
         role: trimmedRole,
         runtime_kind: hireRuntime,
+        chat_autonomy_mode: hireChatAutonomyMode,
         model: trimmedModel || undefined,
         profile: trimmedProfile || undefined,
       },
@@ -486,6 +499,7 @@ export function AgentsTeamsView() {
               setHireRole(prefs.agentRoles[0] ?? "Engineer");
               setHireTeamId(teams[0]?.id ?? "");
               setHireRuntime("codex");
+              setHireChatAutonomyMode("approval_required");
               setHireModel("");
               setHireProfile("");
               setHireError(null);
@@ -799,6 +813,14 @@ export function AgentsTeamsView() {
                               </dd>
                             </div>
                             <div className="roster-prop-row">
+                              <dt>Chat autonomy</dt>
+                              <dd>
+                                {formatAutonomyModeLabel(
+                                  agent.chat_autonomy_mode,
+                                )}
+                              </dd>
+                            </div>
+                            <div className="roster-prop-row">
                               <dt>Model</dt>
                               <dd className={!agent.model ? "is-muted" : ""}>
                                 {agent.model ?? "Default"}
@@ -1046,6 +1068,33 @@ export function AgentsTeamsView() {
                                 </div>
                               </div>
 
+                              <div className="form-field">
+                                <label htmlFor={`autonomy-${agent.id}`}>
+                                  Chat Autonomy Mode
+                                </label>
+                                <select
+                                  id={`autonomy-${agent.id}`}
+                                  className="field-select inbox-field-control"
+                                  value={editChatAutonomyMode}
+                                  onChange={(e) =>
+                                    setEditChatAutonomyMode(
+                                      e.target.value as ChatAutonomyMode,
+                                    )
+                                  }
+                                >
+                                  {CHAT_AUTONOMY_MODES.map((opt) => (
+                                    <option key={opt.value} value={opt.value}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                <span className="chat-hub-field-hint">
+                                  Product safety policies and Review-vs-Trust
+                                  settings always cap an agent&apos;s effective
+                                  authority.
+                                </span>
+                              </div>
+
                               {editError ? (
                                 <div className="form-error" role="alert">
                                   {editError}
@@ -1101,6 +1150,7 @@ export function AgentsTeamsView() {
                                         trimmedHost.length === 0 &&
                                         Boolean(agent.host_id),
                                       availability: editAvailability,
+                                      chat_autonomy_mode: editChatAutonomyMode,
                                       model:
                                         trimmedModel.length > 0
                                           ? trimmedModel
@@ -1484,9 +1534,31 @@ export function AgentsTeamsView() {
                 </div>
               </div>
 
+              <div className="form-field">
+                <label htmlFor="hire-autonomy">Chat Autonomy Mode</label>
+                <select
+                  id="hire-autonomy"
+                  className="field-select inbox-field-control"
+                  value={hireChatAutonomyMode}
+                  onChange={(e) =>
+                    setHireChatAutonomyMode(e.target.value as ChatAutonomyMode)
+                  }
+                >
+                  {CHAT_AUTONOMY_MODES.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <span className="chat-hub-field-hint">
+                  Product safety policies and Review-vs-Trust settings always
+                  cap an agent&apos;s effective authority.
+                </span>
+              </div>
+
               {!data ? (
                 <div className="form-error" role="status">
-                  {agentsQuery.isLoading
+                  {agentsQuery.isFetching
                     ? "Loading workspace teams..."
                     : "Unable to load workspace teams. Close and refresh to try again."}
                 </div>
@@ -1532,6 +1604,9 @@ export function AgentsTeamsView() {
           filterByDefaultAgent
           heading={`Chat with ${chatAgent.name}`}
           subheading={`${formatRoleLabel(chatAgent.role)} · ${formatRuntimeLabel(chatAgent.runtime)}${chatAgent.model ? ` · ${chatAgent.model}` : ""}`}
+          onNavigateProviders={() =>
+            void navigate({ to: "/settings", search: { tab: "providers" } })
+          }
           onClose={() => setChatAgentId(null)}
         />
       ) : null}

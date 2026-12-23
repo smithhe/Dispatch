@@ -8295,3 +8295,1175 @@ async fn live_mid_turn_approval_pause_resume_codex_antigravity_and_cursor_follow
 
     cur_server.abort();
 }
+
+#[tokio::test]
+async fn live_chat_pagination_exclude_deltas_and_snapshot_active_turn_hydration() {
+    use dispatch_core::{ChatMessageId, ChatMessageRole, ChatSessionId, ChatTurnId, ChatTurnMode};
+    use dispatch_server::owner::backend::{
+        AppendChatEventInput, AppendChatMessageInput, CompleteChatTurnInput, EnqueueChatTurnInput,
+    };
+    use futures_util::StreamExt;
+    use std::time::Duration;
+
+    let h = setup_harness().await;
+    let backend = h.state.owner.backend();
+    let app = build_router(h.state.clone()).expect("build router");
+
+    // Create two sessions: one with multi-turn history + an active running turn, and one idle.
+    let (s1_st, s1_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "title": "Paginated History Thread"
+        })),
+    )
+    .await;
+    assert_eq!(s1_st, StatusCode::CREATED);
+    let sid1 = ChatSessionId::new(s1_body["session"]["id"].as_str().unwrap()).unwrap();
+
+    let (s2_st, s2_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "title": "Idle Thread"
+        })),
+    )
+    .await;
+    assert_eq!(s2_st, StatusCode::CREATED);
+    let sid2 = s2_body["session"]["id"].as_str().unwrap().to_string();
+
+    // Turn 1: enqueue -> claim -> append delta_text + tool_call -> complete (produces messages seq 1, 2).
+    let t1_id = ChatTurnId::new("turn_pgn_1").unwrap();
+    backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: t1_id.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_pgn_1").unwrap(),
+            org_id: h.org_a.clone(),
+            session_id: sid1.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: dispatch_core::ChatTurnStatus::Queued,
+            content: "Prompt 1".into(),
+        })
+        .await
+        .unwrap();
+    backend
+        .claim_next_queued_chat_turn(&h.org_a, &sid1)
+        .await
+        .unwrap();
+    backend
+        .append_chat_event(&AppendChatEventInput {
+            org_id: h.org_a.clone(),
+            session_id: sid1.clone(),
+            turn_id: Some(t1_id.clone()),
+            event_type: "delta_text".into(),
+            payload_json: json!({ "event_type": "delta_text", "delta": "Hist delta 1" }),
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+    backend
+        .append_chat_event(&AppendChatEventInput {
+            org_id: h.org_a.clone(),
+            session_id: sid1.clone(),
+            turn_id: Some(t1_id.clone()),
+            event_type: "tool_call_started".into(),
+            payload_json: json!({ "event_type": "tool_call_started", "call_id": "c1", "tool_name": "grep" }),
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+    backend
+        .complete_chat_turn(&CompleteChatTurnInput {
+            org_id: h.org_a.clone(),
+            session_id: sid1.clone(),
+            turn_id: t1_id.clone(),
+            status: dispatch_core::ChatTurnStatus::Completed,
+            agent_message: Some(AppendChatMessageInput {
+                id: ChatMessageId::new("cmsg_pgn_2").unwrap(),
+                org_id: h.org_a.clone(),
+                session_id: sid1.clone(),
+                role: ChatMessageRole::Agent,
+                content: "Reply 1".into(),
+                model: Some("codex".into()),
+                status: dispatch_core::ChatMessageStatus::Completed,
+            }),
+            checkpoint_ref: None,
+            error_summary: None,
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+
+    // Turn 2: enqueue -> claim -> append delta_text -> complete (produces messages seq 3, 4).
+    let t2_id = ChatTurnId::new("turn_pgn_2").unwrap();
+    backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: t2_id.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_pgn_3").unwrap(),
+            org_id: h.org_a.clone(),
+            session_id: sid1.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: dispatch_core::ChatTurnStatus::Queued,
+            content: "Prompt 2".into(),
+        })
+        .await
+        .unwrap();
+    backend
+        .claim_next_queued_chat_turn(&h.org_a, &sid1)
+        .await
+        .unwrap();
+    backend
+        .append_chat_event(&AppendChatEventInput {
+            org_id: h.org_a.clone(),
+            session_id: sid1.clone(),
+            turn_id: Some(t2_id.clone()),
+            event_type: "delta_text".into(),
+            payload_json: json!({ "event_type": "delta_text", "delta": "Hist delta 2" }),
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+    backend
+        .complete_chat_turn(&CompleteChatTurnInput {
+            org_id: h.org_a.clone(),
+            session_id: sid1.clone(),
+            turn_id: t2_id.clone(),
+            status: dispatch_core::ChatTurnStatus::Completed,
+            agent_message: Some(AppendChatMessageInput {
+                id: ChatMessageId::new("cmsg_pgn_4").unwrap(),
+                org_id: h.org_a.clone(),
+                session_id: sid1.clone(),
+                role: ChatMessageRole::Agent,
+                content: "Reply 2".into(),
+                model: Some("codex".into()),
+                status: dispatch_core::ChatMessageStatus::Completed,
+            }),
+            checkpoint_ref: None,
+            error_summary: None,
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+
+    // Turn 3: enqueue -> claim (stays actively Running) -> append live delta_text (message seq 5).
+    let t3_id = ChatTurnId::new("turn_pgn_3").unwrap();
+    backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: t3_id.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_pgn_5").unwrap(),
+            org_id: h.org_a.clone(),
+            session_id: sid1.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: dispatch_core::ChatTurnStatus::Queued,
+            content: "Prompt 3".into(),
+        })
+        .await
+        .unwrap();
+    backend
+        .claim_next_queued_chat_turn(&h.org_a, &sid1)
+        .await
+        .unwrap();
+    let live_delta_ev = backend
+        .append_chat_event(&AppendChatEventInput {
+            org_id: h.org_a.clone(),
+            session_id: sid1.clone(),
+            turn_id: Some(t3_id.clone()),
+            event_type: "delta_text".into(),
+            payload_json: json!({ "event_type": "delta_text", "delta": "Active partial stream" }),
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+
+    // 1. Message reverse-cursor pagination (`limit` + `before_seq` + validation + backward-compat full fetch).
+    let (full_st, full_detail) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{sid1}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(full_st, StatusCode::OK);
+    assert_eq!(full_detail["messages"].as_array().unwrap().len(), 5);
+    assert_eq!(full_detail["has_more"], false);
+    assert_eq!(full_detail["oldest_seq"], 1);
+
+    let (p1_st, p1) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{sid1}?org_id={}&limit=2", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(p1_st, StatusCode::OK);
+    let p1_seqs: Vec<i64> = p1["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(p1_seqs, vec![4, 5]);
+    assert_eq!(p1["has_more"], true);
+    assert_eq!(p1["oldest_seq"], 4);
+
+    let (p2_st, p2) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{sid1}?org_id={}&limit=2&before_seq=4",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(p2_st, StatusCode::OK);
+    let p2_seqs: Vec<i64> = p2["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(p2_seqs, vec![2, 3]);
+    assert_eq!(p2["has_more"], true);
+    assert_eq!(p2["oldest_seq"], 2);
+
+    let (p3_st, p3) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{sid1}?org_id={}&limit=2&before_seq=2",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(p3_st, StatusCode::OK);
+    let p3_seqs: Vec<i64> = p3["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(p3_seqs, vec![1]);
+    assert_eq!(p3["has_more"], false);
+    assert_eq!(p3["oldest_seq"], 1);
+
+    let (bad_before_st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{sid1}?org_id={}&before_seq=0",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(bad_before_st, StatusCode::BAD_REQUEST);
+
+    // 2. Turn reverse-cursor pagination (`limit` + `before_turn_seq` + validation).
+    let (tp1_st, tp1) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{sid1}/turns?org_id={}&limit=2",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(tp1_st, StatusCode::OK);
+    let tp1_seqs: Vec<i64> = tp1["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["turn_seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(tp1_seqs, vec![2, 3]);
+    assert_eq!(tp1["has_more"], true);
+    assert_eq!(tp1["oldest_turn_seq"], 2);
+
+    let (tp2_st, tp2) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{sid1}/turns?org_id={}&limit=2&before_turn_seq=2",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(tp2_st, StatusCode::OK);
+    let tp2_seqs: Vec<i64> = tp2["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["turn_seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(tp2_seqs, vec![1]);
+    assert_eq!(tp2["has_more"], false);
+    assert_eq!(tp2["oldest_turn_seq"], 1);
+
+    let (bad_turn_before_st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{sid1}/turns?org_id={}&before_turn_seq=0",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(bad_turn_before_st, StatusCode::BAD_REQUEST);
+
+    // 3. `exclude_deltas=true` omits historical delta_text, retains active-turn delta_text,
+    //    and preserves authoritative `latest_seq`.
+    let (ev_st, ev_body) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{sid1}/events?org_id={}&exclude_deltas=true",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(ev_st, StatusCode::OK);
+    let filtered_events = ev_body["events"].as_array().unwrap();
+    assert!(
+        !filtered_events.iter().any(|e| {
+            e["event_type"] == "delta_text"
+                && (e["turn_id"] == t1_id.as_str() || e["turn_id"] == t2_id.as_str())
+        }),
+        "historical terminal-turn delta_text must be omitted"
+    );
+    assert!(
+        filtered_events
+            .iter()
+            .any(|e| e["event_type"] == "tool_call_started" && e["turn_id"] == t1_id.as_str()),
+        "historical non-delta events (tool calls) must remain"
+    );
+    assert!(
+        filtered_events
+            .iter()
+            .any(|e| e["event_type"] == "delta_text" && e["turn_id"] == t3_id.as_str()),
+        "active running turn delta_text must still be returned"
+    );
+    assert_eq!(ev_body["latest_seq"].as_i64().unwrap(), live_delta_ev.seq);
+
+    // 4. Org SSE `session_snapshot` hydrates active `turn_id` and `turn_status` for running sessions
+    //    and omits them for idle sessions.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let http = reqwest::Client::new();
+    let org_sse = http
+        .get(format!(
+            "http://{addr}/api/v1/chat/stream?org_id={}",
+            h.org_a
+        ))
+        .bearer_auth(&h.owner_bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(org_sse.status(), reqwest::StatusCode::OK);
+    let mut stream = org_sse.bytes_stream();
+    let mut buf = String::new();
+    let mut saw_sid1 = None;
+    let mut saw_sid2 = None;
+    for _ in 0..10 {
+        let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("snapshot chunk timeout")
+            .expect("chunk")
+            .expect("bytes");
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        for block in buf.split("\n\n") {
+            if let Some(data_line) = block.lines().find(|l| l.starts_with("data:")) {
+                let raw = data_line.trim_start_matches("data:").trim();
+                if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+                    if parsed["session_id"] == sid1.as_str() {
+                        saw_sid1 = Some(parsed);
+                    } else if parsed["session_id"] == sid2.as_str() {
+                        saw_sid2 = Some(parsed);
+                    }
+                }
+            }
+        }
+        if saw_sid1.is_some() && saw_sid2.is_some() {
+            break;
+        }
+    }
+    let snap1 = saw_sid1.expect("expected session_snapshot for active session");
+    assert_eq!(snap1["kind"], "session_snapshot");
+    assert_eq!(snap1["turn_id"], t3_id.as_str());
+    assert_eq!(snap1["turn_status"], "running");
+
+    let snap2 = saw_sid2.expect("expected session_snapshot for idle session");
+    assert_eq!(snap2["kind"], "session_snapshot");
+    assert!(snap2.get("turn_id").is_none());
+    assert!(snap2.get("turn_status").is_none());
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn chat_skills_catalog_compact_subagents_and_multi_turn_snapshot() {
+    use dispatch_core::{ChatMessageId, ChatScopeKind, ChatSessionId, ChatTurnId, ChatTurnMode};
+    use dispatch_server::owner::backend::{
+        AppendChatEventInput, EnqueueChatTurnInput, NewChatSessionInput,
+    };
+    use futures_util::StreamExt as _;
+    use std::time::Duration;
+
+    let h = setup_harness().await;
+    let app = build_router(h.state.clone()).expect("build router");
+    let backend = h.state.owner.backend();
+
+    // 1. `GET /api/v1/chat/skills` requires owner auth and returns built-in commands cleanly.
+    let (unauth_st, _) = send_json(&app, Method::GET, "/api/v1/chat/skills", None, None).await;
+    assert_eq!(unauth_st, StatusCode::UNAUTHORIZED);
+
+    let (skills_st, skills_body) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/chat/skills",
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(skills_st, StatusCode::OK);
+    let cmds = skills_body["commands"].as_array().unwrap();
+    assert!(cmds.iter().any(|c| c["name"] == "compact"));
+    assert!(cmds.iter().any(|c| c["name"] == "skills"));
+    assert!(skills_body["skills"].is_array());
+
+    // 2. Create an idle session, append context_usage_updated + sub_agent_updated events,
+    //    verify GET detail folds both, and POST /compact succeeds (200) & persists context_compacted.
+    let sid_idle = ChatSessionId::new("chat_sk_idle").unwrap();
+    backend
+        .create_chat_session(&NewChatSessionInput {
+            id: sid_idle.clone(),
+            org_id: h.org_a.clone(),
+            agent_id: h.agent_codex.clone(),
+            scope_kind: ChatScopeKind::Workspace,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            title: "Telemetry & Compact Session".into(),
+            pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
+        })
+        .await
+        .unwrap();
+
+    backend
+        .append_chat_event(&AppendChatEventInput {
+            org_id: h.org_a.clone(),
+            session_id: sid_idle.clone(),
+            turn_id: None,
+            event_type: "context_usage_updated".into(),
+            payload_json: json!({
+                "event_type": "context_usage_updated",
+                "used_tokens": 84_000,
+                "max_tokens": 200_000,
+                "percent_used": 42.0
+            }),
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+    backend
+        .append_chat_event(&AppendChatEventInput {
+            org_id: h.org_a.clone(),
+            session_id: sid_idle.clone(),
+            turn_id: None,
+            event_type: "sub_agent_updated".into(),
+            payload_json: json!({
+                "event_type": "sub_agent_updated",
+                "sub_agent_id": "sa_1",
+                "role": "Codebase Explorer",
+                "status": "running",
+                "summary": "Scanning handlers"
+            }),
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+    backend
+        .append_chat_event(&AppendChatEventInput {
+            org_id: h.org_a.clone(),
+            session_id: sid_idle.clone(),
+            turn_id: None,
+            event_type: "sub_agent_updated".into(),
+            payload_json: json!({
+                "event_type": "sub_agent_updated",
+                "sub_agent_id": "sa_1",
+                "role": "Codebase Explorer",
+                "status": "completed",
+                "summary": "Inspected 3 modules"
+            }),
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+
+    let (detail_st, detail_body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{sid_idle}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(detail_st, StatusCode::OK);
+    assert_eq!(detail_body["context_usage"]["used_tokens"], 84_000);
+    assert_eq!(detail_body["context_usage"]["max_tokens"], 200_000);
+    assert_eq!(detail_body["context_usage"]["percent_used"], 42.0);
+    let sub_agents = detail_body["sub_agents"].as_array().unwrap();
+    assert_eq!(sub_agents.len(), 1);
+    assert_eq!(sub_agents[0]["id"], "sa_1");
+    assert_eq!(sub_agents[0]["role"], "Codebase Explorer");
+    assert_eq!(sub_agents[0]["status"], "completed");
+
+    // `before_seq` history paging skips redundant telemetry folding.
+    let (paged_st, paged_body) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{sid_idle}?org_id={}&limit=10&before_seq=10",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(paged_st, StatusCode::OK);
+    assert!(paged_body.get("context_usage").is_none());
+    assert!(paged_body.get("sub_agents").is_none());
+
+    // `GET /api/v1/chat/skills` validates `session_id` (200 valid, 400 malformed, 404 unknown).
+    let (sk_sess_st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/skills?org_id={}&session_id={sid_idle}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(sk_sess_st, StatusCode::OK);
+    let (sk_bad_st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/chat/skills?session_id=bad../id",
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(sk_bad_st, StatusCode::BAD_REQUEST);
+    let (sk_miss_st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/skills?org_id={}&session_id=chat_missing_1",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(sk_miss_st, StatusCode::NOT_FOUND);
+
+    // Append 6 messages so compaction summarizes messages #1..#2 while keeping #3..#6 verbatim!
+    for i in 1..=6i64 {
+        let role = if i % 2 == 1 {
+            dispatch_core::ChatMessageRole::Owner
+        } else {
+            dispatch_core::ChatMessageRole::Agent
+        };
+        backend
+            .append_agent_chat_reply(&dispatch_server::owner::backend::AppendChatMessageInput {
+                id: ChatMessageId::new(format!("cmsg_cmp_{i}")).unwrap(),
+                org_id: h.org_a.clone(),
+                session_id: sid_idle.clone(),
+                role,
+                content: format!("Discussion message #{i} about auth architecture"),
+                model: None,
+                status: dispatch_core::ChatMessageStatus::Completed,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Persist a runtime handle before compaction and verify `POST /compact` resets it cleanly.
+    backend
+        .upsert_chat_runtime_handle(
+            &dispatch_server::owner::backend::AgentChatRuntimeHandleRecord {
+                org_id: h.org_a.clone(),
+                session_id: sid_idle.clone(),
+                runtime_kind: RuntimeKind::Codex,
+                handle_json: json!({ "thread_id": "thr_pre_compact" }),
+                updated_at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        backend
+            .get_chat_runtime_handle(&h.org_a, &sid_idle)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let (cmp_st, cmp_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{sid_idle}/compact?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(cmp_st, StatusCode::OK);
+    assert!(
+        cmp_body["context_usage"]["used_tokens"].as_u64().unwrap() < 84_000,
+        "compaction should reduce reported token usage"
+    );
+    assert!(cmp_body["context_usage"]["compacted_at"].is_string());
+    assert!(
+        backend
+            .get_chat_runtime_handle(&h.org_a, &sid_idle)
+            .await
+            .unwrap()
+            .is_none(),
+        "POST /compact must delete persisted runtime handle so next turn starts fresh context"
+    );
+    // Verify persisted `context_compacted` event holds substantive summary and retains trailing 4 messages.
+    let cmp_evs = backend
+        .list_chat_telemetry_events(&h.org_a, &sid_idle)
+        .await
+        .unwrap();
+    let cmp_ev = cmp_evs
+        .iter()
+        .rev()
+        .find(|e| e.event_type == "context_compacted")
+        .expect("context_compacted event");
+    assert_eq!(cmp_ev.payload_json["compacted_through_message_seq"], 2);
+    let summary_text = cmp_ev.payload_json["summary"].as_str().unwrap();
+    assert!(
+        summary_text.contains("Discussion message #1 about auth architecture"),
+        "compaction summary must capture earlier conversation highlights: {summary_text}"
+    );
+    assert!(
+        summary_text.contains("last 4 messages retained"),
+        "compaction summary must note retained trailing messages: {summary_text}"
+    );
+
+    // Archived session returns 409 Conflict on /compact.
+    let (arch_st, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/chat/sessions/{sid_idle}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "status": "archived" })),
+    )
+    .await;
+    assert_eq!(arch_st, StatusCode::OK);
+    let (cmp_arch_st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{sid_idle}/compact?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(cmp_arch_st, StatusCode::CONFLICT);
+
+    // 3. Session with BOTH a running turn AND a queued turn returns 409 on /compact
+    //    AND hydrates ALL active_turn_ids in org SSE `session_snapshot`.
+    let sid_multi = ChatSessionId::new("chat_sk_multi").unwrap();
+    backend
+        .create_chat_session(&NewChatSessionInput {
+            id: sid_multi.clone(),
+            org_id: h.org_a.clone(),
+            agent_id: h.agent_codex.clone(),
+            scope_kind: ChatScopeKind::Workspace,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            title: "Multi Active Turns".into(),
+            pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
+        })
+        .await
+        .unwrap();
+
+    let t_run = ChatTurnId::new("turn_sk_run").unwrap();
+    let t_q = ChatTurnId::new("turn_sk_queued").unwrap();
+    backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: t_run.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_sk_1").unwrap(),
+            org_id: h.org_a.clone(),
+            session_id: sid_multi.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: dispatch_core::ChatTurnStatus::Queued,
+            content: "First active turn".into(),
+        })
+        .await
+        .unwrap();
+    backend
+        .claim_next_queued_chat_turn(&h.org_a, &sid_multi)
+        .await
+        .unwrap();
+    backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: t_q.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_sk_2").unwrap(),
+            org_id: h.org_a.clone(),
+            session_id: sid_multi.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: dispatch_core::ChatTurnStatus::Queued,
+            content: "Queued follow-up turn".into(),
+        })
+        .await
+        .unwrap();
+
+    let (cmp_busy_st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{sid_multi}/compact?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(cmp_busy_st, StatusCode::CONFLICT);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let http = reqwest::Client::new();
+    let org_sse = http
+        .get(format!(
+            "http://{addr}/api/v1/chat/stream?org_id={}",
+            h.org_a
+        ))
+        .bearer_auth(&h.owner_bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(org_sse.status(), reqwest::StatusCode::OK);
+    let mut stream = org_sse.bytes_stream();
+    let mut buf = String::new();
+    let mut saw_multi = None;
+    for _ in 0..10 {
+        let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("snapshot timeout")
+            .expect("chunk")
+            .expect("bytes");
+        buf.push_str(&String::from_utf8_lossy(&chunk));
+        for block in buf.split("\n\n") {
+            if let Some(data_line) = block.lines().find(|l| l.starts_with("data:")) {
+                let raw = data_line.trim_start_matches("data:").trim();
+                if let Ok(parsed) = serde_json::from_str::<Value>(raw)
+                    && parsed["session_id"] == sid_multi.as_str()
+                {
+                    saw_multi = Some(parsed);
+                }
+            }
+        }
+        if saw_multi.is_some() {
+            break;
+        }
+    }
+    let snap = saw_multi.expect("expected session_snapshot for multi-turn session");
+    let active_ids: Vec<&str> = snap["active_turn_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(active_ids, vec![t_run.as_str(), t_q.as_str()]);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn chat_persistent_input_needed_and_non_repo_product_local_approvals() {
+    use dispatch_server::runtime::{
+        CodexAdapterConfig, CodexChatProvider, HarnessProviderRegistry,
+    };
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let h = setup_harness().await;
+
+    let codex_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind codex mock");
+    let codex_addr = codex_listener.local_addr().unwrap();
+    let decisions: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+    let decisions_srv = Arc::clone(&decisions);
+
+    let codex_server = tokio::spawn(async move {
+        let commands = [
+            "ls -la && git status",
+            "ls -la && git status",
+            "git push origin main",
+        ];
+        for (idx, cmd) in commands.iter().enumerate() {
+            let (stream, _) = codex_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(WsMessage::Text(txt))) = ws.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws.send(WsMessage::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/start") | Some("thread/resume") => {
+                        ws.send(WsMessage::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": val["id"],
+                                "result": { "thread": { "id": "thr_nonrepo" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        ws.send(WsMessage::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": val["id"],
+                                "result": { "turn": { "id": format!("rt_nr_{}", idx + 1) } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(WsMessage::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 900 + idx as u64,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": { "command": cmd }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    None if val.get("result").is_some() => {
+                        let decision = val["result"]["decision"]
+                            .as_str()
+                            .unwrap_or("unknown")
+                            .to_string();
+                        decisions_srv.lock().unwrap().push(decision.clone());
+                        ws.send(WsMessage::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": {
+                                    "status": "completed",
+                                    "finalText": format!("Turn {} decision={decision}", idx + 1),
+                                    "model": "gpt-5.3-codex"
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    let codex_provider =
+        CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{codex_addr}")))
+            .expect("codex provider");
+    let mut registry = HarnessProviderRegistry::new();
+    registry.register(Arc::new(codex_provider));
+
+    let state = h
+        .state
+        .clone()
+        .with_chat_provider_registry(registry)
+        .with_chat_approval_timeout(Duration::from_secs(5));
+    let app = build_router(state).expect("build router");
+
+    // Create a Product (with NO repository attached on the chat session itself!).
+    let (prod_st, prod_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/products",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "name": "Local Scratch Product",
+            "allowed_repositories": ["acme/core"],
+            "allowed_actions": ["read_repo", "run_tests", "push_code"]
+        })),
+    )
+    .await;
+    assert_eq!(prod_st, StatusCode::CREATED);
+    let prod_id = prod_res["product_id"].as_str().unwrap().to_string();
+
+    // Product-scoped chat WITHOUT `repository`.
+    let (sess_st, sess_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "scope_kind": "product",
+            "product_id": prod_id,
+            "title": "Non-Repo Product Chat"
+        })),
+    )
+    .await;
+    assert_eq!(sess_st, StatusCode::CREATED);
+    let sid = sess_res["session"]["id"].as_str().unwrap().to_string();
+
+    async fn wait_for_card_id(
+        app: &Router,
+        org: &OrgId,
+        bearer: &str,
+        sid: &str,
+        turn_id: &str,
+    ) -> String {
+        for _ in 0..80 {
+            let (_, evs) = send_json(
+                app,
+                Method::GET,
+                &format!("/api/v1/chat/sessions/{sid}/events?org_id={org}&since_seq=0"),
+                Some(bearer),
+                None,
+            )
+            .await;
+            if let Some(ev) = evs["events"].as_array().unwrap().iter().find(|e| {
+                e["turn_id"] == turn_id
+                    && e["event_type"] == "approval_requested"
+                    && e["payload"]["decision_card_id"].is_string()
+            }) {
+                return ev["payload"]["decision_card_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        panic!("timed out waiting for approval card on turn {turn_id}");
+    }
+
+    async fn wait_done(app: &Router, org: &OrgId, bearer: &str, sid: &str, turn_id: &str) {
+        for _ in 0..80 {
+            let (_, body) = send_json(
+                app,
+                Method::GET,
+                &format!("/api/v1/chat/sessions/{sid}/turns?org_id={org}"),
+                Some(bearer),
+                None,
+            )
+            .await;
+            if let Some(t) = body["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == turn_id)
+                && matches!(
+                    t["status"].as_str(),
+                    Some("completed" | "failed" | "interrupted" | "unavailable")
+                )
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        panic!("timed out waiting for turn {turn_id} to complete");
+    }
+
+    // Turn 1: non-repo RunTests -> creates clickable ClarificationQuestion card;
+    // marking session read MUST keep `needs_attention == true` while `pending_approval_count == 1`;
+    // accepting the card clears both `pending_approval_count` and `needs_attention`!
+    let (t1_st, t1_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{sid}/turns?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Inspect local workspace", "mode": "send" })),
+    )
+    .await;
+    assert_eq!(t1_st, StatusCode::ACCEPTED);
+    let t1_id = t1_res["turn"]["id"].as_str().unwrap().to_string();
+    let card1 = wait_for_card_id(&app, &h.org_a, &h.owner_bearer, &sid, &t1_id).await;
+
+    // Mark session read while approval card is still pending:
+    // unread_count drops to 0, but pending_approval_count == 1 keeps needs_attention == true!
+    let (read_st, read_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{sid}/read?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(read_st, StatusCode::OK);
+    assert_eq!(read_res["session"]["unread_count"], 0);
+    assert_eq!(read_res["session"]["pending_approval_count"], 1);
+    assert_eq!(read_res["session"]["needs_attention"], true);
+
+    // Approve card1 -> turn completes with "accept" AND needs_attention clears to false!
+    let (res1_st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card1}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "action": "accept" })),
+    )
+    .await;
+    assert_eq!(res1_st, StatusCode::OK);
+    wait_done(&app, &h.org_a, &h.owner_bearer, &sid, &t1_id).await;
+
+    let (_, after1) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{sid}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(after1["session"]["pending_approval_count"], 0);
+    assert_eq!(after1["session"]["needs_attention"], false);
+
+    // Turn 2: non-repo RunTests -> Reject (`request_changes`) sends "decline" cleanly.
+    let (t2_st, t2_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{sid}/turns?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Inspect again", "mode": "send" })),
+    )
+    .await;
+    assert_eq!(t2_st, StatusCode::ACCEPTED);
+    let t2_id = t2_res["turn"]["id"].as_str().unwrap().to_string();
+    let card2 = wait_for_card_id(&app, &h.org_a, &h.owner_bearer, &sid, &t2_id).await;
+    let (res2_st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card2}/resolve?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "action": "request_changes", "note": "Skip command" })),
+    )
+    .await;
+    assert_eq!(res2_st, StatusCode::OK);
+    wait_done(&app, &h.org_a, &h.owner_bearer, &sid, &t2_id).await;
+
+    // Turn 3: privileged `git push origin main` (`PushCode`) without bound repository
+    // MUST STILL fail closed (`policy_blocked`, zero approval card created, "decline" sent).
+    let (t3_st, t3_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{sid}/turns?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Push changes", "mode": "send" })),
+    )
+    .await;
+    assert_eq!(t3_st, StatusCode::ACCEPTED);
+    let t3_id = t3_res["turn"]["id"].as_str().unwrap().to_string();
+    wait_done(&app, &h.org_a, &h.owner_bearer, &sid, &t3_id).await;
+
+    let (_, evs3) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{sid}/events?org_id={}&since_seq=0",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    let t3_evs: Vec<&Value> = evs3["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["turn_id"] == t3_id.as_str())
+        .collect();
+    assert!(
+        !t3_evs
+            .iter()
+            .any(|e| e["event_type"] == "approval_requested"),
+        "privileged PushCode without bound repository must not create an approval card"
+    );
+    assert!(
+        t3_evs.iter().any(|e| {
+            e["event_type"] == "approval_resolved"
+                && e["payload"]["approved"] == false
+                && e["payload"].get("decision_card_id").is_none()
+                && e["payload"]["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("approval request blocked"))
+        }),
+        "privileged PushCode without bound repository must emit blocked approval_resolved"
+    );
+
+    codex_server.await.unwrap();
+    let got = decisions.lock().unwrap().clone();
+    assert_eq!(got, vec!["accept", "decline", "decline"]);
+}

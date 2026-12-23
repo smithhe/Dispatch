@@ -615,6 +615,16 @@ pub trait OwnerBackend: Send + Sync {
         session_id: &ChatSessionId,
     ) -> Result<Vec<AgentChatMessageRecord>, OwnerError>;
 
+    /// Lists the newest `limit` messages strictly before `before_seq` (chronologically ordered `seq ASC`),
+    /// returning `(messages, has_more)`.
+    async fn list_chat_messages_page(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        limit: usize,
+        before_seq: Option<i64>,
+    ) -> Result<(Vec<AgentChatMessageRecord>, bool), OwnerError>;
+
     async fn create_chat_session(
         &self,
         input: &NewChatSessionInput,
@@ -654,6 +664,16 @@ pub trait OwnerBackend: Send + Sync {
         org_id: &OrgId,
         session_id: &ChatSessionId,
     ) -> Result<Vec<AgentChatTurnRecord>, OwnerError>;
+
+    /// Lists the newest `limit` turns strictly before `before_turn_seq` (ordered `turn_seq ASC`),
+    /// returning `(turns, has_more)`.
+    async fn list_chat_turns_page(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        limit: usize,
+        before_turn_seq: Option<i64>,
+    ) -> Result<(Vec<AgentChatTurnRecord>, bool), OwnerError>;
 
     /// Lists all active (`running` or `queued`) chat turns across organizations for startup
     /// restart recovery, ordered by `(org_id, session_id, turn_seq ASC)`.
@@ -704,6 +724,26 @@ pub trait OwnerBackend: Send + Sync {
         since_seq: i64,
     ) -> Result<Vec<AgentChatEventRecord>, OwnerError>;
 
+    /// Lists persisted chat events with `seq > since_seq`, optionally omitting `delta_text`
+    /// events belonging to terminal turns while retaining `delta_text` events for active
+    /// (`queued` / `running`) turns. Also returns the authoritative `MAX(seq)` across ALL
+    /// persisted events for the session (including excluded deltas).
+    async fn list_chat_events_since_filtered(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        since_seq: i64,
+        exclude_historical_deltas: bool,
+    ) -> Result<(Vec<AgentChatEventRecord>, i64), OwnerError>;
+
+    /// Lists only session telemetry events (`context_usage_updated`, `context_compacted`,
+    /// `sub_agent_updated`) ordered chronologically by `seq` without scanning tool/delta history.
+    async fn list_chat_telemetry_events(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<Vec<AgentChatEventRecord>, OwnerError>;
+
     async fn get_chat_runtime_handle(
         &self,
         org_id: &OrgId,
@@ -726,6 +766,17 @@ pub trait OwnerBackend: Send + Sync {
         org_id: &OrgId,
         session_id: &ChatSessionId,
         read_seq: Option<i64>,
+    ) -> Result<Option<AgentChatSessionRecord>, OwnerError>;
+
+    /// Atomically advances `last_read_seq` over `approval_resolved_seq` and clears
+    /// `needs_attention` if and only if zero pending chat approvals remain and no newer
+    /// attention-requiring event arrived after `baseline_seq` (excluding `approval_resolved_seq`).
+    async fn clear_chat_session_attention_after_approval(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        baseline_seq: i64,
+        approval_resolved_seq: i64,
     ) -> Result<Option<AgentChatSessionRecord>, OwnerError>;
 
     async fn set_chat_session_worktree_path(
@@ -905,6 +956,7 @@ pub struct AgentChatSessionRecord {
     pub last_read_seq: i64,
     pub latest_event_seq: i64,
     pub needs_attention: bool,
+    pub pending_approval_count: u32,
     pub repository: Option<String>,
     pub base_ref: Option<String>,
     pub worktree_path: Option<String>,
@@ -1534,6 +1586,9 @@ pub fn resolve_locked_decision_card(
     // Derive `should_unblock` strictly from the actual resolution outcome: rejections and
     // `RequestChanges` never unblock a linked ticket.
     let should_unblock = input.action != InboxResolutionAction::RequestChanges
+        && !chosen_option
+            .as_deref()
+            .is_some_and(|opt| option_is_rejection(inbox_metadata, opt))
         && matches!(
             next_card.resolution().map(|r| &r.resolution),
             Some(

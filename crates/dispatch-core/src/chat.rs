@@ -580,13 +580,16 @@ pub enum ChatTurnEventKind {
     ApprovalRequested,
     ApprovalResolved,
     CheckpointCreated,
+    ContextUsageUpdated,
+    ContextCompacted,
+    SubAgentUpdated,
     TurnCompleted,
     TurnInterrupted,
     TurnFailed,
 }
 
 impl ChatTurnEventKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::TurnStarted,
         Self::DeltaText,
         Self::ToolCallStarted,
@@ -594,6 +597,9 @@ impl ChatTurnEventKind {
         Self::ApprovalRequested,
         Self::ApprovalResolved,
         Self::CheckpointCreated,
+        Self::ContextUsageUpdated,
+        Self::ContextCompacted,
+        Self::SubAgentUpdated,
         Self::TurnCompleted,
         Self::TurnInterrupted,
         Self::TurnFailed,
@@ -608,6 +614,9 @@ impl ChatTurnEventKind {
             Self::ApprovalRequested => "approval_requested",
             Self::ApprovalResolved => "approval_resolved",
             Self::CheckpointCreated => "checkpoint_created",
+            Self::ContextUsageUpdated => "context_usage_updated",
+            Self::ContextCompacted => "context_compacted",
+            Self::SubAgentUpdated => "sub_agent_updated",
             Self::TurnCompleted => "turn_completed",
             Self::TurnInterrupted => "turn_interrupted",
             Self::TurnFailed => "turn_failed",
@@ -633,6 +642,9 @@ impl FromStr for ChatTurnEventKind {
             "approval_requested" => Ok(Self::ApprovalRequested),
             "approval_resolved" => Ok(Self::ApprovalResolved),
             "checkpoint_created" => Ok(Self::CheckpointCreated),
+            "context_usage_updated" => Ok(Self::ContextUsageUpdated),
+            "context_compacted" => Ok(Self::ContextCompacted),
+            "sub_agent_updated" => Ok(Self::SubAgentUpdated),
             "turn_completed" => Ok(Self::TurnCompleted),
             "turn_interrupted" => Ok(Self::TurnInterrupted),
             "turn_failed" => Ok(Self::TurnFailed),

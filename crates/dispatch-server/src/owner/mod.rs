@@ -11,6 +11,7 @@ pub mod memory;
 pub mod postgres;
 pub mod providers;
 pub mod service;
+pub mod skills;
 pub mod types;
 pub mod workspace_ops;
 pub mod worktree;

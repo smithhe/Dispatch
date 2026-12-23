@@ -738,6 +738,7 @@ function ProductOverviewCard({
 
 export function ProductsView() {
   const api = useWorkspaceApi();
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
 
   const productsQuery = useQuery({
@@ -1476,6 +1477,9 @@ export function ProductsView() {
           )}
           defaultPinned
           isScopeArchived={chatProduct.status === "archived"}
+          onNavigateProviders={() =>
+            void navigate({ to: "/settings", search: { tab: "providers" } })
+          }
           onClose={() => setChatProductId(null)}
         />
       ) : null}

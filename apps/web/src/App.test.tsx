@@ -1256,6 +1256,13 @@ function createMockClient() {
           title: body.title ?? existing.title,
           pinned: body.pinned ?? existing.pinned,
           status: body.status ?? existing.status,
+          needs_attention: body.needs_attention ?? existing.needs_attention,
+          snoozed_until: body.clear_snoozed_until
+            ? undefined
+            : (body.snoozed_until ?? existing.snoozed_until),
+          autonomy_override: body.clear_autonomy_override
+            ? undefined
+            : (body.autonomy_override ?? existing.autonomy_override),
           updated_at: now,
         };
         chatSessionsState = chatSessionsState.map((s) =>
@@ -1491,27 +1498,59 @@ function createMockClient() {
       };
     }),
     createChatTurn: vi.fn<DispatchApiClient["createChatTurn"]>(
-      async (sessionId, body) => ({
-        session: chatSessionsState[0]!,
-        turn: {
-          id: "turn_1",
+      async (sessionId, body) => {
+        const existing = chatSessionsState.find((s) => s.id === sessionId)!;
+        const prior = chatMessagesBySession[sessionId] ?? [];
+        const ownerSeq = prior.length + 1;
+        const agentSeq = ownerSeq + 1;
+        const ownerMsg: AgentChatMessageItem = {
+          id: `cmsg_${sessionId}_${ownerSeq}`,
           session_id: sessionId,
-          turn_seq: 1,
-          mode: body.mode ?? "send",
-          status: "queued",
-          owner_message_id: "cmsg_1",
-          created_at: new Date().toISOString(),
-        },
-        owner_message: {
-          id: "cmsg_1",
-          session_id: sessionId,
-          seq: 1,
+          seq: ownerSeq,
           role: "owner",
           content: body.content,
           status: "completed",
-          created_at: new Date().toISOString(),
-        },
-      }),
+          created_at: now,
+        };
+        const agentReplyText = `Reply from ${existing.agent_name}: "${body.content}"`;
+        const agentMsg: AgentChatMessageItem = {
+          id: `cmsg_${sessionId}_${agentSeq}`,
+          session_id: sessionId,
+          seq: agentSeq,
+          role: "agent",
+          content: agentReplyText,
+          model: existing.agent_model ?? "mock-agent-v1",
+          status: "completed",
+          created_at: now,
+        };
+        const updatedMsgs = [...prior, ownerMsg, agentMsg];
+        chatMessagesBySession[sessionId] = updatedMsgs;
+        const updatedSession: AgentChatSessionSummary = {
+          ...existing,
+          message_count: updatedMsgs.length,
+          last_message_preview: agentReplyText,
+          last_message_at: now,
+          updated_at: now,
+        };
+        chatSessionsState = chatSessionsState.map((s) =>
+          s.id === sessionId ? updatedSession : s,
+        );
+        return {
+          session: updatedSession,
+          turn: {
+            id: `turn_${sessionId}_${ownerSeq}`,
+            session_id: sessionId,
+            turn_seq: ownerSeq,
+            mode: body.mode ?? "send",
+            status: "completed",
+            owner_message_id: ownerMsg.id,
+            agent_message_id: agentMsg.id,
+            created_at: now,
+            completed_at: now,
+          },
+          owner_message: ownerMsg,
+        };
+      },
     ),
     listChatTurns: vi.fn<DispatchApiClient["listChatTurns"]>(
       async (sessionId) => ({ session_id: sessionId, turns: [] }),
@@ -1593,6 +1632,38 @@ function createMockClient() {
     ),
     orgChatStreamUrl: vi.fn<DispatchApiClient["orgChatStreamUrl"]>(
       () => "/api/v1/chat/stream",
+    ),
+    openChatSessionStream: vi.fn<DispatchApiClient["openChatSessionStream"]>(
+      () => ({ close: vi.fn() }),
+    ),
+    listChatSkills: vi.fn<DispatchApiClient["listChatSkills"]>(async () => ({
+      commands: [
+        {
+          name: "compact",
+          description: "Compact conversation context window to free up space",
+        },
+        {
+          name: "skills",
+          description: "Browse available skills and slash commands",
+        },
+      ],
+      skills: [],
+    })),
+    compactChatSession: vi.fn<DispatchApiClient["compactChatSession"]>(
+      async (sessionId) => ({
+        session:
+          chatSessionsState.find((s) => s.id === sessionId) ??
+          chatSessionsState[0]!,
+        context_usage: {
+          used_tokens: 12000,
+          max_tokens: 200000,
+          percent_used: 6,
+          compacted_at: now,
+        },
+      }),
+    ),
+    openGlobalChatStream: vi.fn<DispatchApiClient["openGlobalChatStream"]>(
+      () => ({ close: vi.fn() }),
     ),
   };
 
@@ -4264,9 +4335,11 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     const user = userEvent.setup();
     const { client } = createMockClient();
 
-    // Override postChatMessage to simulate an unconfigured/unavailable harness reply while preserving owner message.
-    client.postChatMessage = vi.fn(async (sessionId, body) => {
-      const detail = await client.getChatSession(sessionId);
+    // Override createChatTurn to simulate an unconfigured/unavailable harness reply while preserving owner message.
+    const originalGetSession = client.getChatSession;
+    const unavailMessages = new Map<string, AgentChatMessageItem[]>();
+    client.createChatTurn = vi.fn(async (sessionId, body) => {
+      const detail = await originalGetSession(sessionId);
       const seq = detail.messages.length + 1;
       const ownerMsg: AgentChatMessageItem = {
         id: `cmsg_unavail_${seq}`,
@@ -4287,16 +4360,30 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
         status: "unavailable",
         created_at: "2026-12-13T18:00:00Z",
       };
+      unavailMessages.set(sessionId, [...detail.messages, ownerMsg, agentMsg]);
       return {
         session: {
           ...detail.session,
           message_count: detail.messages.length + 2,
           last_message_preview: agentMsg.content,
         },
+        turn: {
+          id: `turn_unavail_${seq}`,
+          session_id: sessionId,
+          turn_seq: 1,
+          mode: "send" as const,
+          status: "unavailable" as const,
+          owner_message_id: ownerMsg.id,
+          agent_message_id: agentMsg.id,
+          created_at: "2026-12-13T18:00:00Z",
+        },
         owner_message: ownerMsg,
-        agent_message: agentMsg,
-        assistant_status: "unconfigured" as const,
       };
+    });
+    client.getChatSession = vi.fn(async (sessionId, orgIdArg, signal) => {
+      const base = await originalGetSession(sessionId, orgIdArg, signal);
+      const override = unavailMessages.get(sessionId);
+      return override ? { ...base, messages: override } : base;
     });
 
     render(
@@ -4440,14 +4527,14 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       return originalList(params, signal);
     });
 
-    // Make postChatMessage controllable so we can switch sessions mid-flight.
-    const originalPost = client.postChatMessage;
+    // Make createChatTurn controllable so we can switch sessions mid-flight.
+    const originalCreateTurn = client.createChatTurn;
     const slowPostGate: { resolve: (() => void) | null } = { resolve: null };
-    client.postChatMessage = vi.fn(async (sessionId, body, opts) => {
+    client.createChatTurn = vi.fn(async (sessionId, body, opts) => {
       await new Promise<void>((resolve) => {
         slowPostGate.resolve = resolve;
       });
-      return originalPost(sessionId, body, opts);
+      return originalCreateTurn(sessionId, body, opts);
     });
 
     render(
@@ -4638,13 +4725,13 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       pinned: false,
     });
 
-    const originalPost = client.postChatMessage;
+    const originalCreateTurn = client.createChatTurn;
     const postGates = new Map<string, () => void>();
-    client.postChatMessage = vi.fn(async (sessionId, body, opts) => {
+    client.createChatTurn = vi.fn(async (sessionId, body, opts) => {
       await new Promise<void>((resolve) => {
         postGates.set(sessionId, resolve);
       });
-      return originalPost(sessionId, body, opts);
+      return originalCreateTurn(sessionId, body, opts);
     });
 
     render(
@@ -4761,7 +4848,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     const pendingPost: {
       reject: ((err: Error) => void) | null;
     } = { reject: null };
-    client.postChatMessage = vi.fn(
+    client.createChatTurn = vi.fn(
       () =>
         new Promise<never>((_, reject) => {
           pendingPost.reject = reject;
@@ -4786,7 +4873,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     const transcript = await within(drawer).findByRole("log");
     await within(transcript).findByText("All core checks are green.");
 
-    // 1. Same-tick double submit must only fire postChatMessage once.
+    // 1. Same-tick double submit must only fire createChatTurn once.
     const composer = within(drawer).getByLabelText("Message Codex Builder");
     await user.type(composer, "Double-tap guard check");
     const composerForm = composer.closest("form");
@@ -4796,7 +4883,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(
       await within(drawer).findByText(/Waiting for Codex Builder to reply/i),
     ).toBeInTheDocument();
-    expect(client.postChatMessage).toHaveBeenCalledTimes(1);
+    expect(client.createChatTurn).toHaveBeenCalledTimes(1);
 
     // 2. Close drawer (unmount AgentChatPanel) and reopen mid-turn: pending state persists via MutationCache.
     await user.keyboard("{Escape}");
@@ -4839,7 +4926,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(
       await within(reopenedDrawer).findByText("upstream chat runtime failed"),
     ).toBeInTheDocument();
-    expect(client.postChatMessage).toHaveBeenCalledTimes(1);
+    expect(client.createChatTurn).toHaveBeenCalledTimes(1);
     expect(
       within(reopenedDrawer).queryByText(/Waiting for Codex Builder to reply/i),
     ).not.toBeInTheDocument();
@@ -5042,28 +5129,30 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     ).toBeInTheDocument();
   });
 
-  it("deterministically unlocks composer and Archive when an unchanged unpaired owner message expires past 120s", async () => {
+  it("locks Archive while a live turn is running and unlocks once turn_completed arrives over SSE while keeping composer enabled for follow-ups", async () => {
     const { client } = createMockClient();
-    const baseDetail = await client.getChatSession("chat_prod_core_1");
-    // Seed an unpaired owner message ~119.1s old (~900ms remaining) so initial render +
-    // query waterfall have wide headroom under CI load while expiry still runs quickly.
-    const nearExpiryCreatedAt = new Date(Date.now() - 119_100).toISOString();
-    const stuckDetail = {
-      ...baseDetail,
-      messages: [
-        ...baseDetail.messages,
+    let emitEvent:
+      | Parameters<DispatchApiClient["openChatSessionStream"]>[1]["onEvent"]
+      | null = null;
+
+    client.listChatTurns = vi.fn(async (sessionId) => ({
+      session_id: sessionId,
+      turns: [
         {
-          id: "cmsg_unpaired_owner_3",
-          session_id: "chat_prod_core_1",
-          seq: 3,
-          role: "owner" as const,
-          content: "Orphaned owner turn",
-          status: "completed" as const,
-          created_at: nearExpiryCreatedAt,
+          id: "turn_running_1",
+          session_id: sessionId,
+          turn_seq: 1,
+          mode: "send" as const,
+          status: "running" as const,
+          created_at: "2026-12-13T18:00:00Z",
         },
       ],
-    };
-    client.getChatSession = vi.fn(async () => stuckDetail);
+    }));
+    client.openChatSessionStream = vi.fn((_sessionId, opts) => {
+      emitEvent = opts.onEvent;
+      opts.onStateChange?.("open");
+      return { close: vi.fn() };
+    });
 
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -5082,24 +5171,41 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       </QueryClientProvider>,
     );
 
-    // Initially locked while inside the 120s unpaired-owner window.
+    // While running, Archive is disabled, Stop button is shown, and composer stays enabled for follow-up queueing.
     expect(
       await screen.findByText(/Waiting for Codex Builder to reply/i),
     ).toBeInTheDocument();
-    expect(screen.getByLabelText("Message Codex Builder")).toBeDisabled();
     expect(screen.getByRole("button", { name: "Archive" })).toBeDisabled();
-
-    // After the scheduled expiry timeout (~900ms), composer & Archive unlock with no new data.
-    await waitFor(
-      () => {
-        expect(
-          screen.queryByText(/Waiting for Codex Builder to reply/i),
-        ).not.toBeInTheDocument();
-      },
-      { timeout: 3_000 },
-    );
+    expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
     expect(screen.getByLabelText("Message Codex Builder")).not.toBeDisabled();
-    expect(screen.getByRole("button", { name: "Archive" })).not.toBeDisabled();
+
+    // Update turns mock to completed and emit turn_completed over SSE.
+    client.listChatTurns = vi.fn(async (sessionId) => ({
+      session_id: sessionId,
+      turns: [
+        {
+          id: "turn_running_1",
+          session_id: sessionId,
+          turn_seq: 1,
+          mode: "send" as const,
+          status: "completed" as const,
+          created_at: "2026-12-13T18:00:00Z",
+        },
+      ],
+    }));
+    emitEvent!({
+      org_id: "org_demo",
+      session_id: "chat_prod_core_1",
+      seq: 1,
+      turn_id: "turn_running_1",
+      event_type: "turn_completed",
+      payload: { event_type: "turn_completed", final_text: "Done." },
+      created_at: "2026-12-13T18:00:02Z",
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Archive" })).not.toBeDisabled();
+    });
   });
 
   it("renders Settings -> Providers cards, runs Browser OAuth paste-code sign-in, and switches Cursor modes", async () => {
@@ -5366,6 +5472,113 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       within(errorDialog).getByRole("button", { name: "Hire Agent" }),
     ).toBeDisabled();
     errorRender.unmount();
+
+    // Verify per-agent chat_autonomy_mode in both Hire modal and inline Edit panel, plus isFetching notice.
+    const { client: autonomyClient } = createMockClient();
+    const autonomyRender = render(
+      <App
+        apiClient={autonomyClient}
+        history={createMemoryHistory({ initialEntries: ["/agents"] })}
+      />,
+    );
+    const codexAgentCard = await within(autonomyRender.container).findByLabelText(
+      "Agent Codex Builder",
+    );
+    await user.click(
+      within(codexAgentCard).getByRole("button", { name: "Edit Runtime Config" }),
+    );
+    const editAutonomySelect = within(codexAgentCard).getByLabelText(
+      "Chat Autonomy Mode",
+    );
+    expect(
+      within(codexAgentCard).getByText(
+        /Product safety policies and Review-vs-Trust settings always cap an agent's effective authority/i,
+      ),
+    ).toBeInTheDocument();
+    await user.selectOptions(editAutonomySelect, "plan_read_only");
+    await user.click(
+      within(codexAgentCard).getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(autonomyClient.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_codex",
+        expect.objectContaining({
+          chat_autonomy_mode: "plan_read_only",
+        }),
+      );
+    });
+
+    await user.click(
+      within(autonomyRender.container).getByRole("button", {
+        name: /^Hire Agent$/i,
+      }),
+    );
+    const hireAutonomyDialog = await screen.findByRole("dialog", {
+      name: "Hire Agent",
+    });
+    await user.type(
+      within(hireAutonomyDialog).getByLabelText("Name"),
+      "Auto Editor",
+    );
+    await user.selectOptions(
+      within(hireAutonomyDialog).getByLabelText("Chat Autonomy Mode"),
+      "auto_edit",
+    );
+    expect(
+      within(hireAutonomyDialog).getByText(
+        /Product safety policies and Review-vs-Trust settings always cap an agent's effective authority/i,
+      ),
+    ).toBeInTheDocument();
+    await user.click(
+      within(hireAutonomyDialog).getByRole("button", { name: "Hire Agent" }),
+    );
+    await waitFor(() => {
+      expect(autonomyClient.createAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "Auto Editor",
+          chat_autonomy_mode: "auto_edit",
+        }),
+      );
+    });
+    autonomyRender.unmount();
+
+    // When roster refetch is actively in flight with !data, Hire Agent modal shows "Loading workspace teams...".
+    let resolveRefetch!: (val: AgentsTeamsResponse) => void;
+    const { client: refetchClient } = createMockClient();
+    vi.mocked(refetchClient.listAgentsAndTeams)
+      .mockRejectedValueOnce(new ApiError(500, "internal_error", "initial fail"))
+      .mockImplementationOnce(
+        () =>
+          new Promise<AgentsTeamsResponse>((resolve) => {
+            resolveRefetch = resolve;
+          }),
+      );
+    const refetchRender = render(
+      <App
+        apiClient={refetchClient}
+        history={createMemoryHistory({ initialEntries: ["/agents"] })}
+      />,
+    );
+    await within(refetchRender.container).findByText(
+      /Unable to load agent roster from dispatch-server/i,
+    );
+    // Trigger Retry (isFetching = true, data = undefined), then open Hire Agent modal.
+    await user.click(
+      within(refetchRender.container).getByRole("button", { name: "Retry" }),
+    );
+    await user.click(
+      within(refetchRender.container).getByRole("button", {
+        name: /^Hire Agent$/i,
+      }),
+    );
+    const refetchDialog = await screen.findByRole("dialog", {
+      name: "Hire Agent",
+    });
+    expect(
+      within(refetchDialog).getByText("Loading workspace teams..."),
+    ).toBeInTheDocument();
+    resolveRefetch({ org_id: "org_demo", teams: [], agents: [] });
+    refetchRender.unmount();
   });
 
   it("covers Test Connection, Disconnect, Codex device-code modal Cancel, StrictMode single start, and non-HTTPS URL blocking", async () => {

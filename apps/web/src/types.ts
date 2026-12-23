@@ -199,6 +199,17 @@ export type ChatTurnDiffResponse =
 export type RollbackChatCheckpointResponse =
   components["schemas"]["RollbackChatCheckpointResponse"];
 export type OrgChatStreamEvent = components["schemas"]["OrgChatStreamEvent"];
+export type ChatContextUsage = components["schemas"]["ChatContextUsage"];
+export type ChatSubAgentStatus = components["schemas"]["ChatSubAgentStatus"];
+export type ChatSubAgentItem = components["schemas"]["ChatSubAgentItem"];
+export type ChatSlashCommandSummary =
+  components["schemas"]["ChatSlashCommandSummary"];
+export type ChatSkillSource = components["schemas"]["ChatSkillSource"];
+export type ChatSkillSummary = components["schemas"]["ChatSkillSummary"];
+export type ChatSkillsCatalogResponse =
+  components["schemas"]["ChatSkillsCatalogResponse"];
+export type CompactChatSessionResponse =
+  components["schemas"]["CompactChatSessionResponse"];
 
 export const ALL_ACTION_TYPES: readonly ActionType[] = [
   "read_repo",
@@ -238,6 +249,7 @@ export type ServerMeta = Omit<
 export type NavSection =
   | "dashboard"
   | "board"
+  | "chat"
   | "inbox"
   | "agents"
   | "routines"

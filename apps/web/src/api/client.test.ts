@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { ApiError, CSRF_HEADER_NAME, createApiClient } from "./client";
+import {
+  ApiError,
+  CSRF_HEADER_NAME,
+  createApiClient,
+  createSseParser,
+} from "./client";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -669,5 +674,411 @@ describe("createApiClient", () => {
       client.testProvider("../codex"),
     ).rejects.toBeInstanceOf(TypeError);
     expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("passes org_id to listChatProviders and streams SSE events with since_seq reconnect replay and clean teardown", async () => {
+    const encoder = new TextEncoder();
+    let callCount = 0;
+
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/v1/chat/providers")) {
+        return jsonResponse({ providers: [] });
+      }
+      if (url.includes("/api/v1/chat/sessions/chat_sse_1/stream")) {
+        callCount += 1;
+        if (callCount === 1) {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode(": keepalive\n\n"));
+              controller.enqueue(
+                encoder.encode(
+                  'id: 1\nevent: delta_text\ndata: {"org_id":"org_1","session_id":"chat_sse_1","seq":1,"turn_id":"turn_1","event_type":"delta_text","payload":{"event_type":"delta_text","delta":"Hello "},"created_at":"2026-12-13T18:00:00Z"}\n\n',
+                ),
+              );
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            // Replay duplicate seq 1 (must be ignored) followed by seq 2.
+            controller.enqueue(
+              encoder.encode(
+                'id: 1\nevent: delta_text\ndata: {"org_id":"org_1","session_id":"chat_sse_1","seq":1,"turn_id":"turn_1","event_type":"delta_text","payload":{"event_type":"delta_text","delta":"Hello "},"created_at":"2026-12-13T18:00:00Z"}\n\n',
+              ),
+            );
+            controller.enqueue(
+              encoder.encode(
+                'id: 2\nevent: delta_text\ndata: {"org_id":"org_1","session_id":"chat_sse_1","seq":2,"turn_id":"turn_1","event_type":"delta_text","payload":{"event_type":"delta_text","delta":"world"},"created_at":"2026-12-13T18:00:01Z"}\n\n',
+              ),
+            );
+            init?.signal?.addEventListener("abort", () => {
+              try {
+                controller.close();
+              } catch {
+                // already closed
+              }
+            });
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      // Global org stream
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              'event: session_snapshot\ndata: {"org_id":"org_1","session_id":"chat_sse_1","kind":"session_snapshot","needs_attention":true,"last_read_seq":0,"latest_event_seq":2,"unread_count":2,"timestamp":"2026-12-13T18:00:01Z"}\n\n',
+            ),
+          );
+          init?.signal?.addEventListener("abort", () => {
+            try {
+              controller.close();
+            } catch {
+              // already closed
+            }
+          });
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    });
+
+    const client = createApiClient({
+      baseUrl: "https://dispatch.example.test",
+      fetchImpl,
+      credentials: "same-origin",
+    });
+
+    await client.listChatProviders("org_1");
+    expect(String(fetchImpl.mock.calls[0]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/providers?org_id=org_1",
+    );
+
+    // Invalid sessionId rejected synchronously before calling fetch.
+    expect(() =>
+      client.openChatSessionStream("../bad", { onEvent: () => {} }),
+    ).toThrow(TypeError);
+
+    const receivedSeqs: number[] = [];
+    const receivedDeltas: string[] = [];
+    const states: string[] = [];
+
+    await new Promise<void>((resolve) => {
+      const sub = client.openChatSessionStream("chat_sse_1", {
+        orgId: "org_1",
+        initialRetryMs: 50,
+        maxRetryMs: 100,
+        onStateChange: (s) => states.push(s),
+        onEvent: (ev) => {
+          receivedSeqs.push(ev.seq);
+          const payload = ev.payload as { delta?: string };
+          if (payload.delta) receivedDeltas.push(payload.delta);
+          if (ev.seq === 2) {
+            sub.close();
+            resolve();
+          }
+        },
+      });
+    });
+
+    expect(receivedSeqs).toEqual([1, 2]);
+    expect(receivedDeltas.join("")).toBe("Hello world");
+    // Second connect included since_seq=1, same-origin credentials, cache: "no-store",
+    // and strictly CORS-safe headers (no Cache-Control or Last-Event-ID).
+    expect(String(fetchImpl.mock.calls[1]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/sessions/chat_sse_1/stream?org_id=org_1",
+    );
+    expect(fetchImpl.mock.calls[1]?.[1]?.credentials).toBe("same-origin");
+    expect(fetchImpl.mock.calls[1]?.[1]?.cache).toBe("no-store");
+    const firstHeaders = fetchImpl.mock.calls[1]?.[1]?.headers as Headers;
+    expect(firstHeaders.has("Cache-Control")).toBe(false);
+    expect(firstHeaders.has("Last-Event-ID")).toBe(false);
+
+    expect(String(fetchImpl.mock.calls[2]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/sessions/chat_sse_1/stream?org_id=org_1&since_seq=1",
+    );
+    const secondHeaders = fetchImpl.mock.calls[2]?.[1]?.headers as Headers;
+    expect(secondHeaders.has("Cache-Control")).toBe(false);
+    expect(secondHeaders.has("Last-Event-ID")).toBe(false);
+    expect(states).toContain("reconnecting");
+    expect(states[states.length - 1]).toBe("closed");
+
+    // Global org chat stream test.
+    const orgEvents: number[] = [];
+    await new Promise<void>((resolve) => {
+      const sub = client.openGlobalChatStream({
+        orgId: "org_1",
+        onEvent: (ev) => {
+          orgEvents.push(ev.unread_count ?? 0);
+          sub.close();
+          resolve();
+        },
+      });
+    });
+    expect(orgEvents).toEqual([2]);
+  });
+
+  it("handles SSE parser edge cases, 4xx stop-retry, 5xx retry, non-SSE 200 rejection, null JSON ignoring, bearer auth, and AbortSignal", async () => {
+    // 1. Parser: standalone \r, split \r\n across chunks, multiline data, discard unterminated trailing frame on EOF.
+    const frames: { event?: string; id?: string; data: string }[] = [];
+    const parser = createSseParser((f) => frames.push(f));
+    parser.push("event: alpha\rid: 1\rdata: line1\rdata: line2\r\r");
+    parser.push("event: split\r");
+    parser.push("\ndata: ok\r\n\r");
+    parser.push("\ndata: unterminated_at_eof");
+    parser.flush();
+    expect(frames).toEqual([
+      { event: "alpha", id: "1", data: "line1\nline2" },
+      { event: "split", id: undefined, data: "ok" },
+    ]);
+
+    // 1b. Large multi-frame catch-up chunk (>2 MiB total of small frames) drains cleanly without dropping frames;
+    //     a single >2 MiB unterminated line is dropped safely.
+    const bulkFrames: { data: string }[] = [];
+    const bulkParser = createSseParser((f) => bulkFrames.push(f));
+    const singleFrame = `data: ${"x".repeat(200)}\n\n`;
+    const frameCount = 11_000; // ~2.29 MiB in a single chunk
+    bulkParser.push(singleFrame.repeat(frameCount));
+    expect(bulkFrames).toHaveLength(frameCount);
+
+    const oversizedFrames: { data: string }[] = [];
+    const oversizedParser = createSseParser((f) => oversizedFrames.push(f));
+    oversizedParser.push(`data: ${"y".repeat(2_200_000)}\n\ndata: after_ok\n\n`);
+    expect(oversizedFrames).toEqual([{ event: undefined, id: undefined, data: "after_ok" }]);
+
+    // 1c. Chunk-split oversized line (>2 MiB ending right before \n) discards the rest of its
+    //     frame (`same_frame`) and recovers cleanly on `next_frame`.
+    const splitOversizedFrames: { data: string }[] = [];
+    const splitOversizedParser = createSseParser((f) =>
+      splitOversizedFrames.push(f),
+    );
+    splitOversizedParser.push(`data: ${"z".repeat(2_200_000)}`);
+    splitOversizedParser.push("\ndata: same_frame\n\ndata: next_frame\n\n");
+    expect(splitOversizedFrames).toEqual([
+      { event: undefined, id: undefined, data: "next_frame" },
+    ]);
+
+    // 2. Deterministic 401 stops retrying immediately without looping.
+    const fetch401 = vi.fn<typeof fetch>(async () =>
+      jsonResponse({ error: "unauthorized", message: "sign in required" }, 401),
+    );
+    const client401 = createApiClient({
+      baseUrl: "https://dispatch.example.test",
+      fetchImpl: fetch401,
+    });
+    const states401: string[] = [];
+    const errors401: unknown[] = [];
+    await new Promise<void>((resolve) => {
+      client401.openChatSessionStream("chat_401", {
+        initialRetryMs: 50,
+        maxRetries: 3,
+        onError: (e) => errors401.push(e),
+        onStateChange: (s) => {
+          states401.push(s);
+          if (s === "error") resolve();
+        },
+        onEvent: () => {},
+      });
+    });
+    expect(fetch401).toHaveBeenCalledTimes(1);
+    expect(errors401[0]).toBeInstanceOf(ApiError);
+    expect(states401[states401.length - 1]).toBe("error");
+
+    // 3. 200 text/html (non-SSE) does NOT reset retryCount and stops cleanly after maxRetries.
+    const fetchHtml = vi.fn<typeof fetch>(
+      async () =>
+        new Response("<html>login</html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html" },
+        }),
+    );
+    const clientHtml = createApiClient({
+      baseUrl: "https://dispatch.example.test",
+      fetchImpl: fetchHtml,
+    });
+    await new Promise<void>((resolve) => {
+      clientHtml.openGlobalChatStream({
+        initialRetryMs: 50,
+        maxRetryMs: 60,
+        maxRetries: 1,
+        onStateChange: (s) => {
+          if (s === "error") resolve();
+        },
+        onEvent: () => {},
+      });
+    });
+    expect(fetchHtml).toHaveBeenCalledTimes(2);
+
+    // 4. 503 retries and succeeds with Bearer token (credentials: "omit"), ignores JSON null/array frames, and honors NaN sinceSeq.
+    const encoder = new TextEncoder();
+    let attempt = 0;
+    const fetch503 = vi.fn<typeof fetch>(async (_input, init) => {
+      attempt += 1;
+      if (attempt === 1) {
+        return jsonResponse({ error: "unavailable", message: "retry" }, 503);
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode("data: null\n\n"));
+          controller.enqueue(encoder.encode("data: [1,2,3]\n\n"));
+          controller.enqueue(
+            encoder.encode(
+              'data: {"org_id":"org_1","session_id":"chat_bearer","seq":5,"event_type":"turn_started","payload":{},"created_at":"2026-12-13T18:00:00Z"}\n\n',
+            ),
+          );
+          init?.signal?.addEventListener("abort", () => {
+            try {
+              controller.close();
+            } catch {
+              // already closed
+            }
+          });
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+      });
+    });
+
+    const clientBearer = createApiClient({
+      baseUrl: "https://dispatch.example.test",
+      fetchImpl: fetch503,
+      credentials: "include",
+      getBearerToken: async () => "dsp_own_stream_token",
+    });
+
+    const received: number[] = [];
+    const ac = new AbortController();
+    await new Promise<void>((resolve) => {
+      clientBearer.openChatSessionStream("chat_bearer", {
+        sinceSeq: Number.NaN,
+        signal: ac.signal,
+        initialRetryMs: 50,
+        maxRetryMs: 60,
+        onEvent: (ev) => {
+          received.push(ev.seq);
+          ac.abort();
+          resolve();
+        },
+      });
+    });
+    expect(received).toEqual([5]);
+    expect(fetch503).toHaveBeenCalledTimes(2);
+    expect(String(fetch503.mock.calls[0]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/sessions/chat_bearer/stream",
+    );
+    expect(fetch503.mock.calls[1]?.[1]?.credentials).toBe("omit");
+    expect(
+      (fetch503.mock.calls[1]?.[1]?.headers as Headers).get("Authorization"),
+    ).toBe("Bearer dsp_own_stream_token");
+  });
+
+  it("encodes pagination (limit/before_seq/before_turn_seq) and exclude_deltas query params cleanly", async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    );
+
+    const client = createApiClient({
+      baseUrl: "https://dispatch.example.test",
+      fetchImpl: fetchMock,
+    });
+
+    await client.getChatSession("chat_pg_1", {
+      orgId: "org_1",
+      limit: 30,
+      beforeSeq: 41,
+    });
+    await client.getChatSession("chat_pg_1", "org_legacy");
+    await client.listChatTurns("chat_pg_1", {
+      orgId: "org_1",
+      limit: 30,
+      beforeTurnSeq: 12,
+    });
+    await client.listChatEvents("chat_pg_1", {
+      orgId: "org_1",
+      sinceSeq: 5,
+      excludeDeltas: true,
+    });
+
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/sessions/chat_pg_1?org_id=org_1&limit=30&before_seq=41",
+    );
+    expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/sessions/chat_pg_1?org_id=org_legacy",
+    );
+    expect(String(fetchMock.mock.calls[2]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/sessions/chat_pg_1/turns?org_id=org_1&limit=30&before_turn_seq=12",
+    );
+    expect(String(fetchMock.mock.calls[3]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/sessions/chat_pg_1/events?org_id=org_1&since_seq=5&exclude_deltas=true",
+    );
+  });
+
+  it("wires listChatSkills and compactChatSession with strict ID validation and CSRF token", async () => {
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, _init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/v1/auth/csrf")) {
+          return new Response(JSON.stringify({ csrf_token: "csrf_tok_1" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    );
+
+    const client = createApiClient({
+      baseUrl: "https://dispatch.example.test",
+      fetchImpl: fetchMock,
+    });
+
+    await client.listChatSkills();
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/skills",
+    );
+
+    await client.listChatSkills({ orgId: "org_1", sessionId: "chat_sk_1" });
+    expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/skills?org_id=org_1&session_id=chat_sk_1",
+    );
+    expect(() =>
+      client.listChatSkills({ sessionId: "../bad" }),
+    ).toThrow(TypeError);
+
+    await expect(client.compactChatSession("../bad")).rejects.toThrow(
+      TypeError,
+    );
+
+    await client.compactChatSession("chat_cmp_1", { orgId: "org_1" });
+    const compactCall = fetchMock.mock.calls.find((c) =>
+      String(c[0]).includes("/compact"),
+    );
+    expect(String(compactCall?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/sessions/chat_cmp_1/compact?org_id=org_1",
+    );
+    expect(compactCall?.[1]?.method).toBe("POST");
+    expect(
+      new Headers(compactCall?.[1]?.headers).get("x-dispatch-csrf"),
+    ).toBe("csrf_tok_1");
   });
 });

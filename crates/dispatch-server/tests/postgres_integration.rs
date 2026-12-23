@@ -7908,3 +7908,301 @@ async fn postgres_mutate_agent_config_team_reassignment_enforces_org_and_active_
 
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn postgres_chat_pagination_and_exclude_historical_deltas() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+
+    use dispatch_core::{
+        ChatMessageId, ChatMessageRole, ChatMessageStatus, ChatScopeKind, ChatSessionId,
+        ChatTurnId, ChatTurnMode, ChatTurnStatus,
+    };
+    use dispatch_server::owner::PostgresOwnerBackend;
+    use dispatch_server::owner::backend::{
+        AppendChatEventInput, AppendChatMessageInput, CompleteChatTurnInput, EnqueueChatTurnInput,
+        NewChatSessionInput, OwnerBackend as _,
+    };
+
+    let repos = db.repos();
+    let backend = PostgresOwnerBackend::new(repos.clone());
+
+    let org_id = OrgId::new("org_pg_chat_page").unwrap();
+    let team_id = TeamId::new("team_pg_chat_page").unwrap();
+    let agent_id = AgentId::new("agt_pg_chat_page").unwrap();
+    let sid = ChatSessionId::new("chat_pg_page_1").unwrap();
+
+    repos
+        .roster()
+        .create_organization(
+            &Organization::new(org_id.clone(), "PG Chat Page Org", "pg-chat-page").unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+        .await
+        .unwrap();
+    backend
+        .create_agent(
+            &Agent::new(
+                agent_id.clone(),
+                org_id.clone(),
+                team_id.clone(),
+                "PG Chat Agent",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    backend
+        .create_chat_session(&NewChatSessionInput {
+            id: sid.clone(),
+            org_id: org_id.clone(),
+            agent_id: agent_id.clone(),
+            scope_kind: ChatScopeKind::Workspace,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            title: "PG Paginated Session".into(),
+            pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: None,
+        })
+        .await
+        .unwrap();
+
+    // Turn 1 (completed with historical delta_text + tool event) -> messages seq 1, 2.
+    let t1 = ChatTurnId::new("turn_pg_p1").unwrap();
+    backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: t1.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_pg_p1").unwrap(),
+            org_id: org_id.clone(),
+            session_id: sid.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Queued,
+            content: "Msg 1".into(),
+        })
+        .await
+        .unwrap();
+    backend
+        .claim_next_queued_chat_turn(&org_id, &sid)
+        .await
+        .unwrap();
+    backend
+        .append_chat_event(&AppendChatEventInput {
+            org_id: org_id.clone(),
+            session_id: sid.clone(),
+            turn_id: Some(t1.clone()),
+            event_type: "delta_text".into(),
+            payload_json: serde_json::json!({ "delta": "old delta" }),
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+    backend
+        .append_chat_event(&AppendChatEventInput {
+            org_id: org_id.clone(),
+            session_id: sid.clone(),
+            turn_id: Some(t1.clone()),
+            event_type: "tool_call_started".into(),
+            payload_json: serde_json::json!({ "call_id": "c_pg_1" }),
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+    backend
+        .complete_chat_turn(&CompleteChatTurnInput {
+            org_id: org_id.clone(),
+            session_id: sid.clone(),
+            turn_id: t1.clone(),
+            status: ChatTurnStatus::Completed,
+            agent_message: Some(AppendChatMessageInput {
+                id: ChatMessageId::new("cmsg_pg_p2").unwrap(),
+                org_id: org_id.clone(),
+                session_id: sid.clone(),
+                role: ChatMessageRole::Agent,
+                content: "Reply 1".into(),
+                model: Some("gpt-5".into()),
+                status: ChatMessageStatus::Completed,
+            }),
+            checkpoint_ref: None,
+            error_summary: None,
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+
+    // Turn 2 (actively running with live delta_text) -> message seq 3.
+    let t2 = ChatTurnId::new("turn_pg_p2").unwrap();
+    backend
+        .enqueue_chat_turn(&EnqueueChatTurnInput {
+            turn_id: t2.clone(),
+            owner_message_id: ChatMessageId::new("cmsg_pg_p3").unwrap(),
+            org_id: org_id.clone(),
+            session_id: sid.clone(),
+            mode: ChatTurnMode::Send,
+            initial_status: ChatTurnStatus::Queued,
+            content: "Msg 2".into(),
+        })
+        .await
+        .unwrap();
+    backend
+        .claim_next_queued_chat_turn(&org_id, &sid)
+        .await
+        .unwrap();
+    let active_delta = backend
+        .append_chat_event(&AppendChatEventInput {
+            org_id: org_id.clone(),
+            session_id: sid.clone(),
+            turn_id: Some(t2.clone()),
+            event_type: "delta_text".into(),
+            payload_json: serde_json::json!({ "delta": "live delta" }),
+            mark_needs_attention: false,
+        })
+        .await
+        .unwrap();
+
+    let (page1, has_more1) = backend
+        .list_chat_messages_page(&org_id, &sid, 2, None)
+        .await
+        .unwrap();
+    assert!(has_more1);
+    assert_eq!(page1.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![2, 3]);
+
+    let (page2, has_more2) = backend
+        .list_chat_messages_page(&org_id, &sid, 2, Some(2))
+        .await
+        .unwrap();
+    assert!(!has_more2);
+    assert_eq!(page2.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![1]);
+
+    let (tpage1, thas_more1) = backend
+        .list_chat_turns_page(&org_id, &sid, 1, None)
+        .await
+        .unwrap();
+    assert!(thas_more1);
+    assert_eq!(
+        tpage1.iter().map(|t| t.turn_seq).collect::<Vec<_>>(),
+        vec![2]
+    );
+
+    let (tpage2, thas_more2) = backend
+        .list_chat_turns_page(&org_id, &sid, 1, Some(2))
+        .await
+        .unwrap();
+    assert!(!thas_more2);
+    assert_eq!(
+        tpage2.iter().map(|t| t.turn_seq).collect::<Vec<_>>(),
+        vec![1]
+    );
+
+    let (filtered, max_seq) = backend
+        .list_chat_events_since_filtered(&org_id, &sid, 0, true)
+        .await
+        .unwrap();
+    assert_eq!(max_seq, active_delta.seq);
+    assert!(
+        !filtered
+            .iter()
+            .any(|e| e.event_type == "delta_text" && e.turn_id.as_ref() == Some(&t1))
+    );
+    assert!(
+        filtered
+            .iter()
+            .any(|e| e.event_type == "tool_call_started" && e.turn_id.as_ref() == Some(&t1))
+    );
+    assert!(
+        filtered
+            .iter()
+            .any(|e| e.event_type == "delta_text" && e.turn_id.as_ref() == Some(&t2))
+    );
+
+    // Pending approval cards keep `needs_attention = true` across `mark_chat_session_read`
+    // and clear cleanly once resolved.
+    let prod_id = ProductId::new("prod_pg_chat_page").unwrap();
+    repos
+        .policy()
+        .upsert_product(&sample_product(&org_id, &prod_id))
+        .await
+        .unwrap();
+    repos
+        .policy()
+        .upsert_product_policy(&sample_product_policy(&org_id, &prod_id))
+        .await
+        .unwrap();
+    let approval_card_id = DecisionCardId::new("card_pg_chat_pend").unwrap();
+    let approval_card = DecisionCard::new(
+        approval_card_id.clone(),
+        org_id.clone(),
+        prod_id.clone(),
+        "Approve local check",
+        DecisionCardKind::ClarificationQuestion {
+            question: "Run local check?".into(),
+            options: vec!["Approve action".into(), "Reject action".into()],
+        },
+    )
+    .unwrap();
+    backend
+        .create_decision_card_with_metadata(
+            &approval_card,
+            &serde_json::json!({
+                "chat_approval": {
+                    "session_id": sid.as_str(),
+                    "turn_id": t2.as_str(),
+                    "action": "run_tests"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+    let read_while_pending = backend
+        .mark_chat_session_read(&org_id, &sid, Some(active_delta.seq))
+        .await
+        .unwrap()
+        .expect("session exists");
+    assert_eq!(read_while_pending.last_read_seq, active_delta.seq);
+    assert_eq!(read_while_pending.pending_approval_count, 1);
+    assert!(
+        read_while_pending.needs_attention,
+        "mark_chat_session_read must preserve needs_attention while pending_approval_count > 0"
+    );
+
+    backend
+        .resolve_decision_card_atomic(
+            &org_id,
+            &approval_card_id,
+            &dispatch_server::owner::backend::ResolveDecisionCardInput {
+                action: dispatch_server::owner::InboxResolutionAction::Accept,
+                selected_option: None,
+                note: None,
+                terminal_outcome: None,
+                operator_id: "owner".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let read_after_resolve = backend
+        .mark_chat_session_read(&org_id, &sid, Some(active_delta.seq))
+        .await
+        .unwrap()
+        .expect("session exists");
+    assert_eq!(read_after_resolve.pending_approval_count, 0);
+    assert!(
+        !read_after_resolve.needs_attention,
+        "mark_chat_session_read must clear needs_attention once pending approvals are resolved"
+    );
+
+    db.cleanup().await;
+}

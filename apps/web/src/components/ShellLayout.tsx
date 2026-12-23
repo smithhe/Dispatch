@@ -1,10 +1,19 @@
-import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Outlet, useRouterState } from "@tanstack/react-router";
 import { useWorkspaceApi } from "../api/workspace";
+import {
+  isSessionAttentionOrUnread,
+  mergeOrgStreamEvent,
+  reconcileOrgChatEvent,
+} from "../lib/chatRuntime";
+import {
+  GlobalChatStreamContext,
+  type SessionEventClearWatermark,
+} from "../lib/globalChatStream";
 import { initialAiDrawerOpen } from "../lib/layout";
 import { isServerMeta } from "../lib/meta";
-import type { NavSection } from "../types";
+import type { NavSection, OrgChatStreamEvent } from "../types";
 import { AiDrawer } from "./AiDrawer";
 import { GlobalSearch } from "./GlobalSearch";
 import { QuickAddModal } from "./QuickAddModal";
@@ -15,6 +24,7 @@ const NAV_ITEMS: readonly {
   to:
     | "/dashboard"
     | "/board"
+    | "/chat"
     | "/inbox"
     | "/agents"
     | "/routines"
@@ -24,6 +34,7 @@ const NAV_ITEMS: readonly {
 }[] = [
   { id: "dashboard", label: "Dashboard", to: "/dashboard" },
   { id: "board", label: "Board", to: "/board" },
+  { id: "chat", label: "Chat", to: "/chat" },
   { id: "inbox", label: "Inbox", to: "/inbox" },
   { id: "agents", label: "Agents & Teams", to: "/agents" },
   { id: "routines", label: "Routines", to: "/routines" },
@@ -32,8 +43,46 @@ const NAV_ITEMS: readonly {
   { id: "settings", label: "Settings", to: "/settings" },
 ];
 
+function deriveRunningStateFromOrgEvent(
+  event: OrgChatStreamEvent,
+): boolean | null {
+  if (event.kind === "turn_steered") {
+    return true;
+  }
+  if (event.kind === "approval_requested") {
+    return false;
+  }
+  switch (event.turn_status) {
+    case "queued":
+    case "running":
+      return true;
+    case "completed":
+    case "interrupted":
+    case "failed":
+    case "unavailable":
+      return false;
+    default:
+      break;
+  }
+  switch (event.kind) {
+    case "turn_queued":
+    case "turn_started":
+    case "turn_running":
+      return true;
+    case "turn_completed":
+    case "turn_interrupted":
+    case "turn_failed":
+      return false;
+    case "session_snapshot":
+      return false;
+    default:
+      return null;
+  }
+}
+
 export function ShellLayout() {
   const api = useWorkspaceApi();
+  const queryClient = useQueryClient();
   const pathname = useRouterState({
     select: (state) => state.location.pathname,
   });
@@ -47,6 +96,12 @@ export function ShellLayout() {
     ),
   );
   const [quickAddOpen, setQuickAddOpen] = useState(false);
+  const [liveChatBadgeEvents, setLiveChatBadgeEvents] = useState<
+    Record<string, OrgChatStreamEvent>
+  >({});
+  const [runningSessionIds, setRunningSessionIds] = useState<
+    Record<string, boolean>
+  >({});
 
   const metaQuery = useQuery({
     queryKey: ["server-meta"],
@@ -64,9 +119,296 @@ export function ShellLayout() {
     retry: false,
   });
 
+  const dashboard = dashboardQuery.data;
+
+  // Stable query key avoids boot double-fetch when dashboardQuery resolves,
+  // and `include_archived: true` ensures archived sessions never inflate the badge.
+  const chatSessionsBadgeQuery = useQuery({
+    queryKey: ["chat-sessions", "shell-badge"],
+    queryFn: ({ signal }) =>
+      api.listChatSessions({ include_archived: true }, signal),
+    staleTime: 15_000,
+    retry: false,
+  });
+
+  const resolvedOrgId =
+    dashboard?.org_id ?? chatSessionsBadgeQuery.data?.org_id;
+
+  const knownSessionIdsRef = useRef<Set<string>>(new Set());
+  const latestRunningSeqRef = useRef<Record<string, number>>({});
+  const activeTurnIdsBySessionRef = useRef<Record<string, Set<string>>>({});
+  const prevScopeRef = useRef<{ api: typeof api; orgId: string | undefined }>({
+    api,
+    orgId: resolvedOrgId,
+  });
+  useEffect(() => {
+    knownSessionIdsRef.current = new Set(
+      (chatSessionsBadgeQuery.data?.sessions ?? []).map((s) => s.id),
+    );
+  }, [chatSessionsBadgeQuery.data?.sessions]);
+
+  // Clear live SSE overlays & active turn running state only on genuine API/org switches
+  // (NOT on the initial boot transition `undefined -> orgId`).
+  useEffect(() => {
+    const prev = prevScopeRef.current;
+    const apiChanged = prev.api !== api;
+    const orgSwitched =
+      prev.orgId !== undefined &&
+      resolvedOrgId !== undefined &&
+      prev.orgId !== resolvedOrgId;
+    prevScopeRef.current = { api, orgId: resolvedOrgId };
+    if (apiChanged || orgSwitched) {
+      latestRunningSeqRef.current = {};
+      activeTurnIdsBySessionRef.current = {};
+      setLiveChatBadgeEvents({});
+      setRunningSessionIds({});
+    }
+  }, [api, resolvedOrgId]);
+
+  const isGlobalStreamReady = chatSessionsBadgeQuery.isSuccess;
+
+  // Single org-wide `/api/v1/chat/stream` connection shared by ShellLayout and ChatHubView.
+  useEffect(() => {
+    if (!isGlobalStreamReady) {
+      return;
+    }
+    let invalidateTimer: number | null = null;
+    let sawDisconnect = false;
+    const scheduleSessionsRefresh = () => {
+      if (invalidateTimer !== null) return;
+      invalidateTimer = window.setTimeout(() => {
+        invalidateTimer = null;
+        void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+      }, 400);
+    };
+
+    const subscription = api.openGlobalChatStream({
+      orgId: resolvedOrgId,
+      onStateChange: (state) => {
+        if (state === "reconnecting" || state === "error") {
+          sawDisconnect = true;
+        } else if (state === "open" && sawDisconnect) {
+          sawDisconnect = false;
+          // Let authoritative `session_snapshot` events immediately hydrate running state
+          // on reconnect without prematurely flickering spinners, while refreshing cached queries.
+          latestRunningSeqRef.current = {};
+          scheduleSessionsRefresh();
+          void queryClient.invalidateQueries({ queryKey: ["chat-turns"] });
+        }
+      },
+      onEvent: (event) => {
+        setLiveChatBadgeEvents((prev) => ({
+          ...prev,
+          [event.session_id]: mergeOrgStreamEvent(
+            prev[event.session_id],
+            event,
+          ),
+        }));
+        const nextRunning = deriveRunningStateFromOrgEvent(event);
+        const prevRunningSeq =
+          latestRunningSeqRef.current[event.session_id] ?? -1;
+        if (
+          nextRunning !== null &&
+          (event.kind === "session_snapshot" ||
+            event.latest_event_seq >= prevRunningSeq)
+        ) {
+          latestRunningSeqRef.current[event.session_id] = Math.max(
+            prevRunningSeq,
+            event.latest_event_seq,
+          );
+          let effectiveRunning = nextRunning;
+          const sid = event.session_id;
+          if (event.kind === "session_snapshot") {
+            const snapshotTurnIds =
+              event.active_turn_ids && event.active_turn_ids.length > 0
+                ? event.active_turn_ids
+                : nextRunning &&
+                    event.turn_id &&
+                    (event.turn_status === "queued" ||
+                      event.turn_status === "running")
+                  ? [event.turn_id]
+                  : [];
+            if (snapshotTurnIds.length > 0) {
+              activeTurnIdsBySessionRef.current[sid] = new Set(snapshotTurnIds);
+              effectiveRunning = true;
+            } else {
+              delete activeTurnIdsBySessionRef.current[sid];
+            }
+          } else if (nextRunning) {
+            if (
+              event.turn_id &&
+              (event.turn_status === "queued" ||
+                event.turn_status === "running")
+            ) {
+              const set =
+                activeTurnIdsBySessionRef.current[sid] ?? new Set<string>();
+              set.add(event.turn_id);
+              activeTurnIdsBySessionRef.current[sid] = set;
+            }
+          } else {
+            const set = activeTurnIdsBySessionRef.current[sid];
+            if (set && event.turn_id) {
+              set.delete(event.turn_id);
+              if (set.size > 0) {
+                effectiveRunning = true;
+              } else {
+                delete activeTurnIdsBySessionRef.current[sid];
+              }
+            } else {
+              delete activeTurnIdsBySessionRef.current[sid];
+            }
+          }
+
+          setRunningSessionIds((prev) => {
+            if (Boolean(prev[sid]) === effectiveRunning) {
+              return prev;
+            }
+            if (!effectiveRunning) {
+              const next = { ...prev };
+              delete next[sid];
+              return next;
+            }
+            return { ...prev, [sid]: true };
+          });
+        }
+        if (
+          event.kind === "turn_queued" ||
+          event.kind === "turn_started" ||
+          event.kind === "turn_running" ||
+          event.kind === "turn_steered" ||
+          event.turn_status === "queued" ||
+          event.turn_status === "running"
+        ) {
+          void queryClient.invalidateQueries({
+            queryKey: ["chat-turns", event.session_id],
+          });
+        }
+        if (
+          !knownSessionIdsRef.current.has(event.session_id) ||
+          event.kind === "session_updated" ||
+          event.kind === "turn_completed" ||
+          event.kind === "turn_failed" ||
+          event.kind === "turn_interrupted" ||
+          event.kind === "approval_requested" ||
+          event.kind === "message_completed"
+        ) {
+          scheduleSessionsRefresh();
+        }
+      },
+    });
+    return () => {
+      if (invalidateTimer !== null) {
+        window.clearTimeout(invalidateTimer);
+        invalidateTimer = null;
+      }
+      subscription.close();
+    };
+  }, [api, isGlobalStreamReady, queryClient, resolvedOrgId]);
+
+  const clearSessionEvent = useCallback(
+    (sessionId: string, watermark?: SessionEventClearWatermark) => {
+      setLiveChatBadgeEvents((prev) => {
+        const cached = prev[sessionId];
+        if (!cached) return prev;
+        if (watermark) {
+          if (
+            cached.latest_event_seq > watermark.latestEventSeq ||
+            cached.last_read_seq > watermark.lastReadSeq
+          ) {
+            return prev;
+          }
+          if (
+            cached.latest_event_seq === watermark.latestEventSeq &&
+            cached.last_read_seq === watermark.lastReadSeq &&
+            watermark.updatedAt
+          ) {
+            const cachedTs = Date.parse(cached.timestamp);
+            const watermarkTs = Date.parse(watermark.updatedAt);
+            if (
+              !Number.isNaN(cachedTs) &&
+              !Number.isNaN(watermarkTs) &&
+              cachedTs > watermarkTs
+            ) {
+              return prev;
+            }
+          }
+        }
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+    },
+    [],
+  );
+
+  const setSessionRunning = useCallback(
+    (sessionId: string, running: boolean) => {
+      if (!running) {
+        delete activeTurnIdsBySessionRef.current[sessionId];
+      }
+      setRunningSessionIds((prev) => {
+        if (Boolean(prev[sessionId]) === running) {
+          return prev;
+        }
+        if (!running) {
+          const next = { ...prev };
+          delete next[sessionId];
+          return next;
+        }
+        return { ...prev, [sessionId]: true };
+      });
+    },
+    [],
+  );
+
+  const globalChatStreamValue = useMemo(
+    () => ({
+      eventsBySession: liveChatBadgeEvents,
+      runningSessionIds,
+      clearSessionEvent,
+      setSessionRunning,
+    }),
+    [clearSessionEvent, liveChatBadgeEvents, runningSessionIds, setSessionRunning],
+  );
+
+  const chatAttentionCount = useMemo(() => {
+    const sessions = chatSessionsBadgeQuery.data?.sessions ?? [];
+    const seenIds = new Set<string>();
+    const nowMs = Date.now();
+    let count = 0;
+
+    for (const session of sessions) {
+      seenIds.add(session.id);
+      const merged = reconcileOrgChatEvent(
+        session,
+        liveChatBadgeEvents[session.id],
+      );
+      if (isSessionAttentionOrUnread(merged, nowMs)) {
+        count += 1;
+      }
+    }
+
+    for (const [sessionId, live] of Object.entries(liveChatBadgeEvents)) {
+      if (seenIds.has(sessionId)) continue;
+      const snoozed =
+        Boolean(live.snoozed_until) && Date.parse(live.snoozed_until!) > nowMs;
+      const unread =
+        live.unread_count ??
+        Math.max(0, live.latest_event_seq - live.last_read_seq);
+      if (
+        !snoozed &&
+        (live.needs_attention ||
+          (live.pending_approval_count ?? 0) > 0 ||
+          unread > 0)
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [chatSessionsBadgeQuery.data?.sessions, liveChatBadgeEvents]);
+
   const serverMeta =
     metaQuery.data && isServerMeta(metaQuery.data) ? metaQuery.data : null;
-  const dashboard = dashboardQuery.data;
   const attentionCount = dashboard?.attention.total_attention_count ?? 0;
 
   return (
@@ -155,6 +497,14 @@ export function ShellLayout() {
                   aria-current={isActive ? "page" : undefined}
                 >
                   <span>{item.label}</span>
+                  {item.id === "chat" && chatAttentionCount > 0 ? (
+                    <span
+                      className="nav-badge"
+                      aria-label={`${chatAttentionCount} chat threads need attention`}
+                    >
+                      {chatAttentionCount}
+                    </span>
+                  ) : null}
                   {item.id === "inbox" && attentionCount > 0 ? (
                     <span className="nav-badge">{attentionCount}</span>
                   ) : null}
@@ -186,8 +536,12 @@ export function ShellLayout() {
           </div>
         </aside>
 
-        <main className="main-pane">
-          <Outlet />
+        <main
+          className={`main-pane${pathname === "/chat" ? " is-chat-hub" : ""}`}
+        >
+          <GlobalChatStreamContext.Provider value={globalChatStreamValue}>
+            <Outlet />
+          </GlobalChatStreamContext.Provider>
         </main>
 
         <AiDrawer

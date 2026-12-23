@@ -1608,6 +1608,9 @@ pub struct AgentChatSessionSummary {
     pub unread_count: u64,
     #[serde(default)]
     pub needs_attention: bool,
+    /// Number of unresolved pending approval/decision cards linked to this chat session.
+    #[serde(default)]
+    pub pending_approval_count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub repository: Option<String>,
@@ -1681,12 +1684,126 @@ pub struct CreateChatSessionRequest {
     pub autonomy_override: Option<ChatAutonomyMode>,
 }
 
+/// Query parameters for `GET /api/v1/chat/sessions/{session_id}`.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct ChatSessionDetailQuery {
+    #[param(value_type = Option<String>)]
+    pub org_id: Option<String>,
+    /// Optional page size (clamped to `1..=200`). When omitted alongside `before_seq`, returns full history.
+    #[param(minimum = 1, maximum = 200)]
+    pub limit: Option<usize>,
+    /// Optional reverse-cursor message sequence (`seq < before_seq`, must be `> 0`).
+    #[param(minimum = 1)]
+    pub before_seq: Option<i64>,
+}
+
+/// Query parameters for `GET /api/v1/chat/skills`.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ChatSkillsQuery {
+    /// Optional organization identifier. Defaults to the primary organization when omitted.
+    #[param(value_type = Option<String>)]
+    pub org_id: Option<String>,
+    /// Optional chat session identifier used to prioritize skills inside the session's worktree.
+    #[param(value_type = Option<String>)]
+    pub session_id: Option<String>,
+}
+
+/// Current context-window token telemetry for a chat session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ChatContextUsage {
+    pub used_tokens: u64,
+    pub max_tokens: u64,
+    pub percent_used: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub compacted_at: Option<DateTime<Utc>>,
+}
+
+/// Execution status of a sub-agent delegated within a chat session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatSubAgentStatus {
+    Running,
+    Completed,
+    Failed,
+}
+
+/// Sub-agent activity entry folded from `sub_agent_updated` chat events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ChatSubAgentItem {
+    pub id: String,
+    pub role: String,
+    pub status: ChatSubAgentStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub summary: Option<String>,
+    pub started_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// Built-in slash command descriptor returned by `GET /api/v1/chat/skills`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ChatSlashCommandSummary {
+    pub name: String,
+    pub description: String,
+}
+
+/// Source category for a discovered `SKILL.md` skill entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatSkillSource {
+    Configured,
+    Workspace,
+    User,
+}
+
+/// Secret-free skill descriptor discovered from `SKILL.md` frontmatter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ChatSkillSummary {
+    pub name: String,
+    pub description: String,
+    pub source: ChatSkillSource,
+}
+
+/// Response returned by `GET /api/v1/chat/skills`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ChatSkillsCatalogResponse {
+    pub commands: Vec<ChatSlashCommandSummary>,
+    pub skills: Vec<ChatSkillSummary>,
+}
+
+/// Response returned by `POST /api/v1/chat/sessions/{session_id}/compact`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CompactChatSessionResponse {
+    pub session: AgentChatSessionSummary,
+    pub context_usage: ChatContextUsage,
+}
+
 /// Session metadata paired with its ordered message transcript returned by
 /// `POST /api/v1/chat/sessions` and `GET /api/v1/chat/sessions/{session_id}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct AgentChatSessionDetailResponse {
     pub session: AgentChatSessionSummary,
     pub messages: Vec<AgentChatMessageItem>,
+    /// `true` when older messages exist prior to `oldest_seq`.
+    #[serde(default)]
+    pub has_more: bool,
+    /// Sequence number of the earliest message included in `messages`, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub oldest_seq: Option<i64>,
+    /// Optional context-window token telemetry folded from session events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub context_usage: Option<ChatContextUsage>,
+    /// Sub-agent activity entries folded from session events.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_agents: Vec<ChatSubAgentItem>,
 }
 
 /// Request body for `PATCH /api/v1/chat/sessions/{session_id}`.
@@ -1771,11 +1888,33 @@ pub struct AgentChatTurnItem {
     pub completed_at: Option<DateTime<Utc>>,
 }
 
+/// Query parameters for `GET /api/v1/chat/sessions/{session_id}/turns`.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct ChatTurnListQuery {
+    #[param(value_type = Option<String>)]
+    pub org_id: Option<String>,
+    /// Optional page size (clamped to `1..=200`). When omitted alongside `before_turn_seq`, returns full history.
+    #[param(minimum = 1, maximum = 200)]
+    pub limit: Option<usize>,
+    /// Optional reverse-cursor turn sequence (`turn_seq < before_turn_seq`, must be `> 0`).
+    #[param(minimum = 1)]
+    pub before_turn_seq: Option<i64>,
+}
+
 /// Response returned by `GET /api/v1/chat/sessions/{session_id}/turns`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ChatTurnListResponse {
     pub session_id: ChatSessionId,
     pub turns: Vec<AgentChatTurnItem>,
+    /// `true` when older turns exist prior to `oldest_turn_seq`.
+    #[serde(default)]
+    pub has_more: bool,
+    /// Sequence number of the earliest turn included in `turns`, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub oldest_turn_seq: Option<i64>,
 }
 
 /// Request body for `POST /api/v1/chat/sessions/{session_id}/turns`.
@@ -1827,7 +1966,23 @@ pub struct SteerChatTurnResponse {
     pub delivered: bool,
 }
 
-/// Query parameters for event catch-up, SSE stream, and WebSocket stream endpoints.
+/// Query parameters for `GET /api/v1/chat/sessions/{session_id}/events`.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct ChatEventsListQuery {
+    #[param(value_type = Option<String>)]
+    pub org_id: Option<String>,
+    /// Return only events with strictly greater sequence (`seq > since_seq`, default `0`).
+    #[param(minimum = 0)]
+    pub since_seq: Option<i64>,
+    /// When `true`, omit historical `delta_text` events belonging to terminal turns while retaining
+    /// `delta_text` events for any currently active (`queued` / `running`) turn and preserving true `latest_seq`.
+    #[serde(default)]
+    pub exclude_deltas: Option<bool>,
+}
+
+/// Query parameters for SSE stream and WebSocket stream endpoints.
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
@@ -1908,6 +2063,9 @@ pub struct OrgChatStreamEvent {
     pub session_id: ChatSessionId,
     pub kind: String,
     pub needs_attention: bool,
+    /// Number of unresolved pending approval/decision cards linked to this chat session.
+    #[serde(default)]
+    pub pending_approval_count: u32,
     pub last_read_seq: i64,
     pub latest_event_seq: i64,
     #[serde(default)]
@@ -1921,5 +2079,9 @@ pub struct OrgChatStreamEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub turn_status: Option<ChatTurnStatus>,
+    /// All currently active (`running` and `queued`) turn identifiers for this session
+    /// (populated on `session_snapshot` hydration).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_turn_ids: Vec<ChatTurnId>,
     pub timestamp: DateTime<Utc>,
 }
