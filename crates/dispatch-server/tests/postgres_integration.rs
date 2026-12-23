@@ -8184,7 +8184,7 @@ async fn postgres_chat_pagination_and_exclude_historical_deltas() {
             &approval_card_id,
             &dispatch_server::owner::backend::ResolveDecisionCardInput {
                 action: dispatch_server::owner::InboxResolutionAction::Accept,
-                selected_option: Some("Approve action".into()),
+                selected_option: None,
                 note: None,
                 terminal_outcome: None,
                 operator_id: "owner".into(),
