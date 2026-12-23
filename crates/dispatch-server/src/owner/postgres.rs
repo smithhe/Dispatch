@@ -4407,8 +4407,32 @@ impl OwnerBackend for PostgresOwnerBackend {
         .await
         .map_err(|e| map_db_err(e.into()))?;
 
-        let target = approval_resolved_seq.clamp(0, latest_seq);
-        let next_read = current_read.max(target);
+        let has_intervening_events: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM agent_chat_events
+                WHERE org_id = $1
+                  AND session_id = $2
+                  AND seq > $3
+                  AND seq < $4
+            )
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .bind(baseline_seq)
+        .bind(approval_resolved_seq)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let next_read = if has_intervening_events {
+            current_read
+        } else {
+            let target = approval_resolved_seq.clamp(0, latest_seq);
+            current_read.max(target)
+        };
         let clear_attention = pending_approvals == 0 && !has_newer_attention;
         let force_attention = pending_approvals > 0;
         let now = Utc::now();

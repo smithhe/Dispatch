@@ -3143,8 +3143,11 @@ pub fn normalize_acp_notification_with_subagents(
                     update.get("title").and_then(Value::as_str),
                 )
             {
-                let fallback = tracked_role.as_deref().unwrap_or(&tool_name);
-                let role = extract_subagent_role(update, fallback);
+                let role = if let Some(ref existing_role) = tracked_role {
+                    extract_explicit_subagent_role(update).unwrap_or_else(|| existing_role.clone())
+                } else {
+                    extract_subagent_role(update, &tool_name)
+                };
                 let sub_status = match status {
                     "failed" | "error" | "cancelled" => "failed",
                     "completed" | "succeeded" => "completed",
@@ -6330,20 +6333,30 @@ fn is_subagent_descriptor(kind: Option<&str>, name: Option<&str>, title: Option<
         || title.is_some_and(matches_token)
 }
 
-fn extract_subagent_role(obj: &Value, fallback: &str) -> String {
+fn extract_explicit_subagent_role(obj: &Value) -> Option<String> {
     obj.get("role")
         .or_else(|| obj.get("agentRole"))
         .or_else(|| obj.get("agent_role"))
         .or_else(|| obj.get("receiverRole"))
         .or_else(|| obj.get("receiver_role"))
         .or_else(|| obj.get("subagentRole"))
-        .or_else(|| obj.get("title"))
-        .or_else(|| obj.get("name"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(fallback)
-        .to_string()
+        .map(str::to_string)
+}
+
+fn extract_subagent_role(obj: &Value, fallback: &str) -> String {
+    extract_explicit_subagent_role(obj)
+        .or_else(|| {
+            obj.get("title")
+                .or_else(|| obj.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 /// Normalizes a Codex `app-server` v2 JSON-RPC notification into a [`ChatTurnEvent`].
@@ -8134,6 +8147,30 @@ mod tests {
         .unwrap();
         assert_eq!(tracked_start.kind(), ChatTurnEventKind::SubAgentUpdated);
         assert!(active_subagents.contains_key("acp_sa_sparse_1"));
+
+        let progress_with_title = normalize_acp_notification_with_subagents(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_sa_sparse_1",
+                    "title": "Analyzing composite index selectivity",
+                    "status": "in_progress"
+                }
+            }),
+            &mut active_subagents,
+        )
+        .unwrap();
+        assert_eq!(
+            progress_with_title.kind(),
+            ChatTurnEventKind::SubAgentUpdated
+        );
+        assert_eq!(
+            progress_with_title.to_payload_json()["role"],
+            "Database Debugger",
+            "progress title on tool_call_update must never overwrite tracked sub-agent role"
+        );
+        assert_eq!(progress_with_title.to_payload_json()["status"], "running");
 
         let sparse_done = normalize_acp_notification_with_subagents(
             "session/update",

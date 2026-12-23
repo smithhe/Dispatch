@@ -2496,13 +2496,23 @@ impl ChatRuntimeEngine {
             None
         };
 
-        let existing_handle = backend
+        let existing_handle = match backend
             .get_chat_runtime_handle(org_id, session_id)
             .await
             .ok()
             .flatten()
-            .filter(|h| h.runtime_kind == runtime_kind)
-            .map(|h| h.handle_json);
+        {
+            Some(h) if h.runtime_kind == runtime_kind => {
+                let stale_pre_compaction = compacted_at_ts.is_some_and(|ts| h.updated_at <= ts);
+                if stale_pre_compaction {
+                    let _ = backend.delete_chat_runtime_handle(org_id, session_id).await;
+                    None
+                } else {
+                    Some(h.handle_json)
+                }
+            }
+            _ => None,
+        };
 
         let current_interrupt_reason = || -> String {
             interrupt_reason
@@ -3684,14 +3694,18 @@ fn build_compaction_summary(
     }
 
     let redactor = Redactor::new();
-    // Pick up to MAX_BULLETS representative highlights (first owner request + most recent exchanges).
+    // Pick up to MAX_BULLETS representative highlights: anchor with the first owner request,
+    // then walk newest-first so the most recent compacted exchanges right before the retained
+    // window are never dropped when `usable.len() > MAX_BULLETS`.
     let mut selected: Vec<&super::backend::AgentChatMessageRecord> = Vec::new();
     if let Some(first_owner) = usable.iter().find(|m| m.role == ChatMessageRole::Owner) {
         selected.push(*first_owner);
     }
-    let tail_start = usable.len().saturating_sub(MAX_BULLETS);
-    for msg in &usable[tail_start..] {
-        if !selected.iter().any(|existing| existing.id == msg.id) && selected.len() < MAX_BULLETS {
+    for msg in usable.iter().rev() {
+        if selected.len() >= MAX_BULLETS {
+            break;
+        }
+        if !selected.iter().any(|existing| existing.id == msg.id) {
             selected.push(*msg);
         }
     }
@@ -3931,6 +3945,44 @@ mod tests {
         assert_eq!(
             map_cancel_decision_card_result(Err(OwnerError::Internal)),
             CancelApprovalOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn build_compaction_summary_preserves_first_owner_and_newest_compacted_message() {
+        let org_id = OrgId::new("org_cmp_sum").unwrap();
+        let session_id = ChatSessionId::new("chat_cmp_sum").unwrap();
+        let now = Utc::now();
+        let msgs: Vec<crate::owner::backend::AgentChatMessageRecord> = (1..=12i64)
+            .map(|seq| crate::owner::backend::AgentChatMessageRecord {
+                id: ChatMessageId::new(format!("cmsg_sum_{seq}")).unwrap(),
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                seq,
+                role: if seq % 2 == 1 {
+                    ChatMessageRole::Owner
+                } else {
+                    ChatMessageRole::Agent
+                },
+                content: format!("Compacted exchange message number {seq}"),
+                model: None,
+                status: ChatMessageStatus::Completed,
+                created_at: now,
+            })
+            .collect();
+
+        let summary = build_compaction_summary(&msgs, 4, Some(12));
+        assert!(
+            summary.contains("(#1): Compacted exchange message number 1"),
+            "first owner message must be anchored: {summary}"
+        );
+        assert!(
+            summary.contains("(#12): Compacted exchange message number 12"),
+            "newest compacted message must never be dropped: {summary}"
+        );
+        assert!(
+            summary.contains("(#11): Compacted exchange message number 11"),
+            "recent compacted messages right before retained window must be kept: {summary}"
         );
     }
 }

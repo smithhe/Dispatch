@@ -620,16 +620,20 @@ export function AgentChatPanel({
   const [expandedSubAgentIds, setExpandedSubAgentIds] = useState<
     Record<string, boolean>
   >({});
-  // Telemetry fold snapshot stamped ONLY by full `getChatSession` fetches (and context-usage-only
-  // updates on `compactSessionMutation`), never mutated by read-cursor or session-summary patches.
-  const [telemetrySnapshot, setTelemetrySnapshot] = useState<{
-    sessionId: string;
-    orgId: string | null;
-    asOfSeq: number;
-    contextUsageAsOfSeq: number;
-    contextUsage: ChatContextUsage | null;
-    subAgents: NonNullable<AgentChatSessionDetailResponse["sub_agents"]>;
-  } | null>(null);
+  // Per-session monotonic telemetry snapshots stamped ONLY by full `getChatSession` fetches
+  // (and independent context-usage updates on `compactSessionMutation`), preserved across
+  // session switches so cached revisits within `staleTime` retain their fold watermark.
+  const [telemetrySnapshots, setTelemetrySnapshots] = useState<
+    Record<
+      string,
+      {
+        asOfSeq: number;
+        contextUsageAsOfSeq: number;
+        contextUsage: ChatContextUsage | null;
+        subAgents: NonNullable<AgentChatSessionDetailResponse["sub_agents"]>;
+      }
+    >
+  >({});
 
   // Page visibility state for auto mark-read gating
   const [isTabVisible, setIsTabVisible] = useState(() =>
@@ -1093,27 +1097,25 @@ export function AgentChatPanel({
         limit: INITIAL_CHAT_HISTORY_PAGE_SIZE,
         signal,
       });
-      if (isMountedRef.current) {
+      if (!signal?.aborted && isMountedRef.current) {
         const fetchedSeq = res.session.latest_event_seq ?? 0;
-        setTelemetrySnapshot((prev) => {
-          const sameSession =
-            prev !== null &&
-            prev.sessionId === res.session.id &&
-            prev.orgId === targetOrgKey;
-          const keepPrevContext = Boolean(
-            sameSession && prev.contextUsageAsOfSeq > fetchedSeq,
-          );
+        const key = `${targetOrgKey ?? ""}:${res.session.id}`;
+        setTelemetrySnapshots((prevMap) => {
+          const prev = prevMap[key];
+          const updateMain = !prev || fetchedSeq >= prev.asOfSeq;
+          const updateContext = !prev || fetchedSeq >= prev.contextUsageAsOfSeq;
           return {
-            sessionId: res.session.id,
-            orgId: targetOrgKey,
-            asOfSeq: fetchedSeq,
-            contextUsageAsOfSeq: keepPrevContext
-              ? prev!.contextUsageAsOfSeq
-              : fetchedSeq,
-            contextUsage: keepPrevContext
-              ? prev!.contextUsage
-              : (res.context_usage ?? null),
-            subAgents: res.sub_agents ?? [],
+            ...prevMap,
+            [key]: {
+              asOfSeq: updateMain ? fetchedSeq : prev.asOfSeq,
+              subAgents: updateMain ? (res.sub_agents ?? []) : prev.subAgents,
+              contextUsageAsOfSeq: updateContext
+                ? fetchedSeq
+                : prev.contextUsageAsOfSeq,
+              contextUsage: updateContext
+                ? (res.context_usage ?? null)
+                : prev.contextUsage,
+            },
           };
         });
       }
@@ -1660,17 +1662,17 @@ export function AgentChatPanel({
   ]);
 
   const initialTelemetry = useMemo(() => {
-    const targetOrgKey = orgId ?? null;
-    if (
-      telemetrySnapshot &&
-      telemetrySnapshot.sessionId === activeSessionId &&
-      telemetrySnapshot.orgId === targetOrgKey
-    ) {
+    if (!activeSessionId) {
+      return undefined;
+    }
+    const key = `${orgId ?? ""}:${activeSessionId}`;
+    const snap = telemetrySnapshots[key];
+    if (snap) {
       return {
-        asOfSeq: telemetrySnapshot.asOfSeq,
-        contextUsageAsOfSeq: telemetrySnapshot.contextUsageAsOfSeq,
-        contextUsage: telemetrySnapshot.contextUsage,
-        subAgents: telemetrySnapshot.subAgents,
+        asOfSeq: snap.asOfSeq,
+        contextUsageAsOfSeq: snap.contextUsageAsOfSeq,
+        contextUsage: snap.contextUsage,
+        subAgents: snap.subAgents,
       };
     }
     if (detailQuery.data?.session.id !== activeSessionId) {
@@ -1682,7 +1684,7 @@ export function AgentChatPanel({
       contextUsage: detailQuery.data.context_usage,
       subAgents: detailQuery.data.sub_agents,
     };
-  }, [activeSessionId, detailQuery.data, orgId, telemetrySnapshot]);
+  }, [activeSessionId, detailQuery.data, orgId, telemetrySnapshots]);
 
   const runtimeState = useMemo(
     () => deriveChatRuntimeState(turns, mergedEvents, initialTelemetry),
@@ -2296,33 +2298,42 @@ export function AgentChatPanel({
               }
             : prev,
       );
-      if (
-        isMountedRef.current &&
-        activeSessionIdRef.current === variables.sessionId
-      ) {
+      if (isMountedRef.current) {
         const compactSeq = res.session.latest_event_seq ?? 0;
-        setTelemetrySnapshot((prev) => {
-          const sameSession =
-            prev !== null &&
-            prev.sessionId === variables.sessionId &&
-            prev.orgId === variables.requestOrgId;
+        const key = `${variables.requestOrgId ?? ""}:${variables.sessionId}`;
+        const cachedDetail =
+          queryClient.getQueryData<AgentChatSessionDetailResponse>([
+            "chat-session-detail",
+            variables.sessionId,
+            variables.requestOrgId,
+          ]);
+        setTelemetrySnapshots((prevMap) => {
+          const prev = prevMap[key];
+          const updateContext = !prev || compactSeq >= prev.contextUsageAsOfSeq;
           return {
-            sessionId: variables.sessionId,
-            orgId: variables.requestOrgId,
-            asOfSeq: sameSession ? prev.asOfSeq : 0,
-            contextUsageAsOfSeq: Math.max(
-              sameSession ? prev.contextUsageAsOfSeq : 0,
-              compactSeq,
-            ),
-            contextUsage: res.context_usage,
-            subAgents: sameSession ? prev.subAgents : [],
+            ...prevMap,
+            [key]: {
+              asOfSeq: prev?.asOfSeq ?? 0,
+              subAgents: prev?.subAgents ?? cachedDetail?.sub_agents ?? [],
+              contextUsageAsOfSeq: updateContext
+                ? compactSeq
+                : prev.contextUsageAsOfSeq,
+              contextUsage: updateContext
+                ? res.context_usage
+                : prev.contextUsage,
+            },
           };
         });
-        setActionError(null);
-        const pct = Math.round(res.context_usage.percent_used);
-        setCompactNotice(
-          `Context compacted (${pct}% · ${formatCompactTokens(res.context_usage.used_tokens)} / ${formatCompactTokens(res.context_usage.max_tokens)}).`,
-        );
+        if (
+          activeSessionIdRef.current === variables.sessionId &&
+          activeOrgIdRef.current === variables.requestOrgId
+        ) {
+          setActionError(null);
+          const pct = Math.round(res.context_usage.percent_used);
+          setCompactNotice(
+            `Context compacted (${pct}% · ${formatCompactTokens(res.context_usage.used_tokens)} / ${formatCompactTokens(res.context_usage.max_tokens)}).`,
+          );
+        }
       }
       void queryClient.invalidateQueries({
         queryKey: [
@@ -2738,7 +2749,6 @@ export function AgentChatPanel({
     setLoadedTurnsById({});
     setOlderTurnsHasMore(null);
     setOlderTurnsOldestSeq(null);
-    setTelemetrySnapshot(null);
   }, [activeSessionId, orgId]);
 
   const hasRecoveredLatestSend = Boolean(

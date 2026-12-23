@@ -2956,13 +2956,19 @@ impl OwnerBackend for InMemoryOwnerBackend {
                         && ev.payload_json.get("approved").and_then(Value::as_bool) == Some(false)))
             })
         });
+        let has_intervening_events = events.is_some_and(|list| {
+            list.iter()
+                .any(|ev| ev.seq > baseline_seq && ev.seq < approval_resolved_seq)
+        });
         let pending_approvals = count_pending_chat_approvals(&guard, org_id, session_id);
         let Some(session) = guard.chat_sessions.get_mut(&key) else {
             return Ok(None);
         };
-        let target = approval_resolved_seq.clamp(0, latest_seq);
-        if target > session.last_read_seq {
-            session.last_read_seq = target;
+        if !has_intervening_events {
+            let target = approval_resolved_seq.clamp(0, latest_seq);
+            if target > session.last_read_seq {
+                session.last_read_seq = target;
+            }
         }
         session.latest_event_seq = latest_seq;
         session.pending_approval_count = pending_approvals;
