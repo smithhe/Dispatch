@@ -8287,7 +8287,7 @@ async fn postgres_migration_0014_linked_hosts_and_agent_auth_roundtrip() {
     assert_eq!(created.id, host_id);
     assert_eq!(created.name, "PG Remote Host");
 
-    // Replaying the same pairing token MUST fail!
+    // Replaying the same pairing token MUST fail with OwnerError::Unauthorized!
     let replay_err = backend
         .consume_host_pairing_token_and_create_host(
             &dispatch_server::owner::backend::ConsumeHostPairingInput {
@@ -8304,7 +8304,46 @@ async fn postgres_migration_0014_linked_hosts_and_agent_auth_roundtrip() {
             },
         )
         .await;
-    assert!(replay_err.is_err());
+    assert!(matches!(
+        replay_err,
+        Err(dispatch_server::owner::OwnerError::Unauthorized(_))
+    ));
+
+    // Expired pairing token MUST fail with OwnerError::Unauthorized!
+    let expired_hash = dispatch_server::hosts::hash_pairing_token("dpair_pg_expired");
+    backend
+        .create_host_pairing_token(&dispatch_server::owner::backend::HostPairingTokenRecord {
+            id: "hpair_pg_expired".to_string(),
+            org_id: org_id.clone(),
+            token_hash: expired_hash.clone(),
+            label: Some("Expired Host".to_string()),
+            expires_at: now - chrono::Duration::minutes(1),
+            consumed_at: None,
+            consumed_host_id: None,
+            created_at: now - chrono::Duration::minutes(11),
+        })
+        .await
+        .unwrap();
+    let expired_err = backend
+        .consume_host_pairing_token_and_create_host(
+            &dispatch_server::owner::backend::ConsumeHostPairingInput {
+                pairing_token_hash: expired_hash,
+                now,
+                host_id: HostId::new("host_pg_remote_exp").unwrap(),
+                requested_name: None,
+                host_token_hash: dispatch_server::hosts::hash_host_bearer_token("dhost_pg_exp"),
+                hostname: None,
+                os: None,
+                arch: None,
+                daemon_version: None,
+                installed_runtimes_json: serde_json::json!({}),
+            },
+        )
+        .await;
+    assert!(matches!(
+        expired_err,
+        Err(dispatch_server::owner::OwnerError::Unauthorized(_))
+    ));
 
     // 2. Create agent bound to remote host + upsert agent_harness_auth with 12-byte nonce check.
     let agent = Agent::new_with_host(
@@ -8319,6 +8358,53 @@ async fn postgres_migration_0014_linked_hosts_and_agent_auth_roundtrip() {
     .unwrap();
     backend.create_agent(&agent, None, None).await.unwrap();
 
+    // Malformed nonce (8 bytes instead of 12) MUST be rejected with BadRequest!
+    let bad_nonce_err = backend
+        .upsert_agent_harness_auth(&dispatch_server::owner::backend::AgentHarnessAuthRecord {
+            agent_id: agent_id.clone(),
+            org_id: org_id.clone(),
+            runtime_kind: RuntimeKind::Codex,
+            mode: "cloud_api".to_string(),
+            config_json: serde_json::json!({}),
+            encrypted_secret_blob: Some(vec![1, 2, 3, 4]),
+            secret_nonce: Some(vec![0u8; 8]),
+            account_hint: None,
+            last_verified_at: None,
+            last_status: Some("connected".to_string()),
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    assert!(matches!(
+        bad_nonce_err,
+        Err(dispatch_server::owner::OwnerError::BadRequest(_))
+    ));
+
+    // Missing agent FK MUST map to OwnerError::NotFound!
+    let missing_agent_err = backend
+        .upsert_agent_harness_auth(&dispatch_server::owner::backend::AgentHarnessAuthRecord {
+            agent_id: AgentId::new("agent_pg_nonexistent").unwrap(),
+            org_id: org_id.clone(),
+            runtime_kind: RuntimeKind::Codex,
+            mode: "managed_local".to_string(),
+            config_json: serde_json::json!({}),
+            encrypted_secret_blob: None,
+            secret_nonce: None,
+            account_hint: None,
+            last_verified_at: None,
+            last_status: None,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    assert!(matches!(
+        missing_agent_err,
+        Err(dispatch_server::owner::OwnerError::NotFound(_))
+    ));
+
+    // Valid 12-byte nonce + ciphertext round-trips cleanly!
     let saved_auth = backend
         .upsert_agent_harness_auth(&dispatch_server::owner::backend::AgentHarnessAuthRecord {
             agent_id: agent_id.clone(),
@@ -8326,8 +8412,8 @@ async fn postgres_migration_0014_linked_hosts_and_agent_auth_roundtrip() {
             runtime_kind: RuntimeKind::Codex,
             mode: "managed_local".to_string(),
             config_json: serde_json::json!({}),
-            encrypted_secret_blob: None,
-            secret_nonce: None,
+            encrypted_secret_blob: Some(vec![9, 8, 7, 6]),
+            secret_nonce: Some(vec![42u8; 12]),
             account_hint: Some("pg-agent@example.com".to_string()),
             last_verified_at: Some(now),
             last_status: Some("connected".to_string()),
@@ -8341,17 +8427,51 @@ async fn postgres_migration_0014_linked_hosts_and_agent_auth_roundtrip() {
         saved_auth.account_hint.as_deref(),
         Some("pg-agent@example.com")
     );
+    assert_eq!(saved_auth.secret_nonce.as_deref(), Some(&[42u8; 12][..]));
 
-    // Revoking host while active agent is assigned fails with Conflict.
-    assert!(backend.revoke_linked_host(&org_id, &host_id).await.is_err());
+    // Revoking host while active agent is assigned fails with OwnerError::Conflict.
+    assert!(matches!(
+        backend.revoke_linked_host(&org_id, &host_id).await,
+        Err(dispatch_server::owner::OwnerError::Conflict(_))
+    ));
 
-    // Reassigning agent to host_local clears stale agent_harness_auth and lets revoke succeed!
+    // Disabling agent lets host revoke succeed; re-enabling onto revoked host MUST fail with BadRequest!
+    backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                status: Some(AgentStatus::Disabled),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(backend.revoke_linked_host(&org_id, &host_id).await.unwrap());
+
+    let reenable_err = backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                status: Some(AgentStatus::Active),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(
+        reenable_err,
+        Err(dispatch_server::owner::OwnerError::BadRequest(_))
+    ));
+
+    // Reassigning agent to host_local clears stale agent_harness_auth and succeeds!
     backend
         .mutate_agent_config(
             &org_id,
             &agent_id,
             &dispatch_server::owner::backend::AgentConfigMutation {
                 host_id: Some(Some(HostId::local())),
+                status: Some(AgentStatus::Active),
                 ..Default::default()
             },
         )
@@ -8364,7 +8484,6 @@ async fn postgres_migration_0014_linked_hosts_and_agent_auth_roundtrip() {
             .unwrap()
             .is_none()
     );
-    assert!(backend.revoke_linked_host(&org_id, &host_id).await.unwrap());
 
     db.cleanup().await;
 }

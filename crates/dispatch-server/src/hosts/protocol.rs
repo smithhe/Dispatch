@@ -20,8 +20,8 @@ use utoipa::ToSchema;
 
 use crate::owner::types::ChatSkillsCatalogResponse;
 use crate::runtime::{
-    ChatProviderTurnOutput, ChatTurnEvent, DEFAULT_CODEX_BINARY, DEFAULT_CURSOR_ACP_BINARY,
-    ProviderAuthSessionSnapshot, ProviderCliTransport,
+    CancelApprovalOutcome, ChatProviderTurnOutput, ChatTurnEvent, DEFAULT_CODEX_BINARY,
+    DEFAULT_CURSOR_ACP_BINARY, ProviderAuthSessionSnapshot, ProviderCliTransport,
 };
 use crate::writing::config::DEFAULT_ACP_BINARY;
 
@@ -68,6 +68,35 @@ impl InstalledRuntimesSummary {
     /// Parses from `linked_hosts.installed_runtimes_json`, defaulting missing fields to `false`.
     pub fn from_json_value(value: &Value) -> Self {
         serde_json::from_value(value.clone()).unwrap_or_default()
+    }
+}
+
+/// Wire representation of [`CancelApprovalOutcome`] returned from `dispatch-server` to `dispatch-host`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteCancelApprovalOutcome {
+    Cancelled,
+    AlreadyResolved,
+    Failed,
+}
+
+impl From<CancelApprovalOutcome> for RemoteCancelApprovalOutcome {
+    fn from(value: CancelApprovalOutcome) -> Self {
+        match value {
+            CancelApprovalOutcome::Cancelled => Self::Cancelled,
+            CancelApprovalOutcome::AlreadyResolved => Self::AlreadyResolved,
+            CancelApprovalOutcome::Failed => Self::Failed,
+        }
+    }
+}
+
+impl From<RemoteCancelApprovalOutcome> for CancelApprovalOutcome {
+    fn from(value: RemoteCancelApprovalOutcome) -> Self {
+        match value {
+            RemoteCancelApprovalOutcome::Cancelled => Self::Cancelled,
+            RemoteCancelApprovalOutcome::AlreadyResolved => Self::AlreadyResolved,
+            RemoteCancelApprovalOutcome::Failed => Self::Failed,
+        }
     }
 }
 
@@ -118,6 +147,13 @@ pub enum TunnelFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repository: Option<String>,
     },
+    /// Server acknowledgement returning the real persisted [`DecisionCardId`] (or `None` when
+    /// approval registration failed/was blocked) so `dispatch-host` never leaks synthetic IDs.
+    TurnApprovalRegistered {
+        approval_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision_card_id: Option<DecisionCardId>,
+    },
     TurnApprovalResponse {
         approval_id: String,
         approved: bool,
@@ -133,6 +169,11 @@ pub enum TunnelFrame {
         decision_card_id: Option<DecisionCardId>,
         resolution: String,
         reason: String,
+    },
+    /// Server acknowledgement returning the authoritative storage CAS [`RemoteCancelApprovalOutcome`].
+    TurnApprovalCancelAck {
+        approval_id: String,
+        outcome: RemoteCancelApprovalOutcome,
     },
 }
 
@@ -200,6 +241,14 @@ impl fmt::Debug for TunnelFrame {
                 .field("turn_id", turn_id)
                 .field("action", action)
                 .finish(),
+            Self::TurnApprovalRegistered {
+                approval_id,
+                decision_card_id,
+            } => f
+                .debug_struct("TunnelFrame::TurnApprovalRegistered")
+                .field("approval_id", approval_id)
+                .field("decision_card_id", decision_card_id)
+                .finish(),
             Self::TurnApprovalResponse {
                 approval_id,
                 approved,
@@ -223,6 +272,14 @@ impl fmt::Debug for TunnelFrame {
                 .field("approval_id", approval_id)
                 .field("decision_card_id", decision_card_id)
                 .field("resolution", resolution)
+                .finish(),
+            Self::TurnApprovalCancelAck {
+                approval_id,
+                outcome,
+            } => f
+                .debug_struct("TunnelFrame::TurnApprovalCancelAck")
+                .field("approval_id", approval_id)
+                .field("outcome", outcome)
                 .finish(),
         }
     }
@@ -285,8 +342,7 @@ pub enum HostRpcRequest {
         session_id: ChatSessionId,
     },
     SkillsList {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        working_directory: Option<String>,
+        agent_id: AgentId,
     },
 }
 
@@ -378,9 +434,9 @@ impl fmt::Debug for HostRpcRequest {
                 .field("org_id", org_id)
                 .field("session_id", session_id)
                 .finish(),
-            Self::SkillsList { working_directory } => f
+            Self::SkillsList { agent_id } => f
                 .debug_struct("SkillsList")
-                .field("working_directory", working_directory)
+                .field("agent_id", agent_id)
                 .finish(),
         }
     }

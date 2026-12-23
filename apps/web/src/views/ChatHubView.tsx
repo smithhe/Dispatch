@@ -17,11 +17,9 @@ import { AgentChatPanel } from "../components/AgentChatPanel";
 import {
   agentAuthStatusPillClass,
   formatAgentAuthStatusLabel,
-} from "../components/AgentHarnessAuthCard";
-import {
   formatProviderStatusLabel,
   providerStatusPillClass,
-} from "../components/ProviderSetupPanel";
+} from "../lib/agentAuth";
 import {
   allowedAutonomyStepDownOptions,
   classifySessionBucket,
@@ -441,9 +439,16 @@ export function ChatHubView({
     retry: false,
   });
 
+  const needsLegacyProviderFallback =
+    agentsQuery.isSuccess &&
+    (agentsQuery.data?.agents ?? []).some(
+      (a) => a.harness_auth_status === undefined,
+    );
+
   const providersQuery = useQuery({
     queryKey: ["providers"],
     queryFn: ({ signal }) => api.listProviders(undefined, signal),
+    enabled: needsLegacyProviderFallback,
     staleTime: 10_000,
     retry: false,
   });

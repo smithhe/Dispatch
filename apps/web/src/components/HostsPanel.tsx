@@ -321,9 +321,15 @@ function LinkRemoteHostModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
 
+  const isExpired = useMemo(() => {
+    if (!pairing) return false;
+    const target = Date.parse(pairing.expires_at);
+    return !Number.isNaN(target) && target <= nowMs;
+  }, [nowMs, pairing]);
+
   // Countdown tick + live host detection poll while waiting for the new host to connect.
   useEffect(() => {
-    if (!pairing || newlyLinkedHost) return;
+    if (!pairing || newlyLinkedHost || isExpired) return;
     const tickId = window.setInterval(() => setNowMs(Date.now()), 1000);
     const pollId = window.setInterval(() => {
       void queryClient.invalidateQueries({ queryKey: ["hosts"] });
@@ -332,7 +338,7 @@ function LinkRemoteHostModal({
       window.clearInterval(tickId);
       window.clearInterval(pollId);
     };
-  }, [newlyLinkedHost, pairing, queryClient]);
+  }, [isExpired, newlyLinkedHost, pairing, queryClient]);
 
   const createTokenMutation = useMutation({
     mutationFn: () =>
@@ -463,7 +469,9 @@ function LinkRemoteHostModal({
                     One-time pairing command
                   </span>
                   <span className="provider-verified-meta">
-                    Expires in {formatCountdown(pairing.expires_at, nowMs)}
+                    {isExpired
+                      ? "Token expired — regenerate to continue"
+                      : `Expires in ${formatCountdown(pairing.expires_at, nowMs)}`}
                   </span>
                 </div>
                 <pre className="host-pairing-cmd-pre">{pairing.command}</pre>
@@ -471,6 +479,7 @@ function LinkRemoteHostModal({
                   <button
                     type="button"
                     className="inbox-btn inbox-btn-primary roster-btn-sm"
+                    disabled={isExpired}
                     onClick={() => void handleCopyCommand()}
                   >
                     {copiedCmd ? "Copied!" : "Copy Command"}
@@ -486,16 +495,24 @@ function LinkRemoteHostModal({
                 </div>
               </div>
 
+              {pairingError ? (
+                <div className="form-error" role="alert">
+                  {pairingError}
+                </div>
+              ) : null}
+
               {copyError ? (
                 <div className="form-error" role="alert">
                   {copyError}
                 </div>
               ) : null}
 
-              <div className="provider-auth-loading" role="status">
-                <span className="provider-auth-spinner" aria-hidden="true" />
-                <span>Waiting for remote host to connect...</span>
-              </div>
+              {!isExpired ? (
+                <div className="provider-auth-loading" role="status">
+                  <span className="provider-auth-spinner" aria-hidden="true" />
+                  <span>Waiting for remote host to connect...</span>
+                </div>
+              ) : null}
             </>
           )}
         </div>

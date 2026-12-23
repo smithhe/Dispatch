@@ -1085,9 +1085,18 @@ impl OwnerBackend for InMemoryOwnerBackend {
             Some(opt) => opt.clone(),
             None => existing.host_id().cloned(),
         };
+        let prev_effective_host = existing
+            .host_id()
+            .map(HostId::as_str)
+            .unwrap_or(dispatch_core::LOCAL_HOST_ID);
+        let next_effective_host = next_host
+            .as_ref()
+            .map(HostId::as_str)
+            .unwrap_or(dispatch_core::LOCAL_HOST_ID);
         let team_changes = &next_team != existing.team_id();
-        let host_changes = next_host.as_ref() != existing.host_id();
+        let host_changes = next_effective_host != prev_effective_host;
         let runtime_changes = next_runtime != existing.runtime();
+        let next_status = mutation.status.unwrap_or_else(|| existing.status());
         if team_changes || host_changes || runtime_changes {
             let has_active = guard.executions.values().any(|run| {
                 run.record.org_id() == org_id
@@ -1100,7 +1109,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 ));
             }
         }
-        if host_changes
+        let reenabling_from_disabled = existing.status() == AgentStatus::Disabled
+            && matches!(next_status, AgentStatus::Active | AgentStatus::Paused);
+        if (host_changes || reenabling_from_disabled)
             && let Some(ref requested_host) = next_host
             && !requested_host.is_local()
         {
@@ -1117,7 +1128,6 @@ impl OwnerBackend for InMemoryOwnerBackend {
 
         let next_name = mutation.name.as_deref().unwrap_or_else(|| existing.name());
         let next_role = mutation.role.as_deref().unwrap_or_else(|| existing.role());
-        let next_status = mutation.status.unwrap_or_else(|| existing.status());
         let next_autonomy = mutation
             .chat_autonomy_mode
             .unwrap_or_else(|| existing.chat_autonomy_mode());

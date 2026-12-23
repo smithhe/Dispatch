@@ -862,12 +862,32 @@ pub async fn update_agent_config(
     let agent_id = parse_agent_id(path)?;
     let query = parse_query(query)?;
     let body = parse_json(payload)?;
-    let reset_runtime = body.runtime_kind.is_some() || body.host_id.is_some() || body.clear_host_id;
+    let prev_binding: Option<(dispatch_core::RuntimeKind, dispatch_core::HostId)> =
+        if let Ok(Some((resolved_org, _))) = state.owner.resolve_org(query.org_id.as_deref()).await
+        {
+            state
+                .owner
+                .backend()
+                .get_agent(&resolved_org, &agent_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|a| (a.runtime(), crate::hosts::effective_agent_host_id(&a)))
+        } else {
+            None
+        };
     let mut response = state
         .owner
         .update_agent_config(&state.auth, query.org_id.as_deref(), &agent_id, body)
         .await?;
-    if reset_runtime {
+    let next_host_id = response
+        .host_id
+        .clone()
+        .unwrap_or_else(dispatch_core::HostId::local);
+    let binding_changed = prev_binding.is_some_and(|(prev_rt, prev_host)| {
+        prev_rt != response.runtime || prev_host != next_host_id
+    });
+    if binding_changed {
         state.hosts.cleanup_agent_runtime(&agent_id).await;
     }
     let org_id = response.org_id.clone();
@@ -1592,6 +1612,10 @@ pub async fn update_chat_session(
             state
                 .chat_runtime
                 .evict_session_runtime(&rec.org_id, &rec.id)
+                .await;
+            state
+                .hosts
+                .evict_remote_session_for_agent(&state.owner, &rec.org_id, &rec.agent_id, &rec.id)
                 .await;
         }
         state
@@ -2511,7 +2535,8 @@ pub async fn list_chat_skills(
     query: Result<Query<ChatSkillsQuery>, QueryRejection>,
 ) -> Result<Response, OwnerError> {
     let query = parse_query(query)?;
-    let mut remote_target: Option<(dispatch_core::HostId, Option<String>)> = None;
+    let mut remote_target: Option<(dispatch_core::HostId, dispatch_core::AgentId)> = None;
+    let mut local_agent_home: Option<std::path::PathBuf> = None;
     let session_worktree: Option<std::path::PathBuf> =
         if let Some(raw_sid) = query.session_id.as_deref() {
             let sid = ChatSessionId::new(raw_sid)
@@ -2535,7 +2560,11 @@ pub async fn list_chat_skills(
             {
                 let host_id = crate::hosts::effective_agent_host_id(&agent);
                 if !host_id.is_local() {
-                    remote_target = Some((host_id, session_rec.worktree_path.clone()));
+                    remote_target = Some((host_id, agent.id().clone()));
+                } else if let Ok(home) =
+                    crate::hosts::agent_isolated_home_dir(state.hosts.data_dir(), agent.id())
+                {
+                    local_agent_home = Some(home);
                 }
             }
             session_rec.worktree_path.map(std::path::PathBuf::from)
@@ -2543,14 +2572,20 @@ pub async fn list_chat_skills(
             None
         };
 
-    if let Some((host_id, working_dir)) = remote_target
-        && let Some(remote_catalog) = state.hosts.list_remote_skills(&host_id, working_dir).await
-    {
-        return Ok(no_store_json(StatusCode::OK, remote_catalog));
+    if let Some((host_id, agent_id)) = remote_target {
+        let catalog = state
+            .hosts
+            .list_remote_skills(&host_id, &agent_id)
+            .await
+            .unwrap_or_else(super::skills::builtin_chat_skills_catalog);
+        return Ok(no_store_json(StatusCode::OK, catalog));
     }
 
     let catalog = tokio::task::spawn_blocking(move || {
-        super::skills::discover_chat_skills_catalog_for_workspace(session_worktree.as_deref())
+        super::skills::discover_chat_skills_catalog_for_agent_workspace(
+            session_worktree.as_deref(),
+            local_agent_home.as_deref(),
+        )
     })
     .await
     .map_err(|_| OwnerError::Internal)?;

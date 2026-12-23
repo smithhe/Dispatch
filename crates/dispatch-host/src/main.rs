@@ -4,17 +4,18 @@
 //!   dispatch-host link --server <https://...> --token <dpair_...> [--name <label>] [--data-dir <path>] [--ca-cert <path>] [--no-run]
 //!   dispatch-host run [--data-dir <path>] [--ca-cert <path>]
 
+use std::fmt;
 use std::path::PathBuf;
 
 use anyhow::bail;
 use dispatch_host::{
-    HostRuntimeExecutor, default_host_data_dir, link_to_server, load_host_credentials,
-    run_tunnel_loop,
+    HostConnectOptions, HostRuntimeExecutor, default_host_data_dir, link_to_server_with_options,
+    load_host_credentials, run_tunnel_loop_with_options,
 };
 use dispatch_server::linear_subscriptions::build_safe_env_filter;
 use tokio::sync::watch;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum CliCommand {
     Help,
     Version,
@@ -25,18 +26,63 @@ enum CliCommand {
         data_dir: PathBuf,
         ca_cert: Option<PathBuf>,
         no_run: bool,
+        allow_insecure_http: bool,
+        allow_custom_binaries: bool,
     },
     Run {
         data_dir: PathBuf,
         ca_cert: Option<PathBuf>,
+        allow_insecure_http: bool,
+        allow_custom_binaries: bool,
     },
+}
+
+impl fmt::Debug for CliCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Help => write!(f, "CliCommand::Help"),
+            Self::Version => write!(f, "CliCommand::Version"),
+            Self::Link {
+                server,
+                token: _,
+                name,
+                data_dir,
+                ca_cert,
+                no_run,
+                allow_insecure_http,
+                allow_custom_binaries,
+            } => f
+                .debug_struct("CliCommand::Link")
+                .field("server", server)
+                .field("token", &"[REDACTED]")
+                .field("name", name)
+                .field("data_dir", data_dir)
+                .field("ca_cert", ca_cert)
+                .field("no_run", no_run)
+                .field("allow_insecure_http", allow_insecure_http)
+                .field("allow_custom_binaries", allow_custom_binaries)
+                .finish(),
+            Self::Run {
+                data_dir,
+                ca_cert,
+                allow_insecure_http,
+                allow_custom_binaries,
+            } => f
+                .debug_struct("CliCommand::Run")
+                .field("data_dir", data_dir)
+                .field("ca_cert", ca_cert)
+                .field("allow_insecure_http", allow_insecure_http)
+                .field("allow_custom_binaries", allow_custom_binaries)
+                .finish(),
+        }
+    }
 }
 
 fn usage() -> &'static str {
     "Usage:\n\
      \n\
-     \tdispatch-host link --server <https://...> --token <dpair_...> [--name <label>] [--data-dir <path>] [--ca-cert <path>] [--no-run]\n\
-     \tdispatch-host run [--data-dir <path>] [--ca-cert <path>]\n\
+     \tdispatch-host link --server <https://...> --token <dpair_...> [--name <label>] [--data-dir <path>] [--ca-cert <path>] [--no-run] [--allow-insecure-http] [--allow-custom-binaries]\n\
+     \tdispatch-host run [--data-dir <path>] [--ca-cert <path>] [--allow-insecure-http] [--allow-custom-binaries]\n\
      \tdispatch-host --version | --help\n"
 }
 
@@ -60,6 +106,8 @@ where
             let mut data_dir: Option<PathBuf> = None;
             let mut ca_cert: Option<PathBuf> = None;
             let mut no_run = false;
+            let mut allow_insecure_http = false;
+            let mut allow_custom_binaries = false;
 
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
@@ -81,6 +129,12 @@ where
                     }
                     "--no-run" => {
                         no_run = true;
+                    }
+                    "--allow-insecure-http" => {
+                        allow_insecure_http = true;
+                    }
+                    "--allow-custom-binaries" => {
+                        allow_custom_binaries = true;
                     }
                     other => {
                         if let Some(v) = other.strip_prefix("--server=") {
@@ -120,11 +174,15 @@ where
                 data_dir: data_dir.unwrap_or_else(default_host_data_dir),
                 ca_cert,
                 no_run,
+                allow_insecure_http,
+                allow_custom_binaries,
             })
         }
         "run" => {
             let mut data_dir: Option<PathBuf> = None;
             let mut ca_cert: Option<PathBuf> = None;
+            let mut allow_insecure_http = false;
+            let mut allow_custom_binaries = false;
 
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
@@ -134,6 +192,12 @@ where
                     }
                     "--ca-cert" => {
                         ca_cert = Some(PathBuf::from(next_value(&mut iter, "--ca-cert")?));
+                    }
+                    "--allow-insecure-http" => {
+                        allow_insecure_http = true;
+                    }
+                    "--allow-custom-binaries" => {
+                        allow_custom_binaries = true;
                     }
                     other => {
                         if let Some(v) = other.strip_prefix("--data-dir=") {
@@ -150,6 +214,8 @@ where
             Ok(CliCommand::Run {
                 data_dir: data_dir.unwrap_or_else(default_host_data_dir),
                 ca_cert,
+                allow_insecure_http,
+                allow_custom_binaries,
             })
         }
         other => bail!("unknown subcommand `{other}`\n\n{}", usage()),
@@ -197,15 +263,23 @@ async fn main() -> anyhow::Result<()> {
             data_dir,
             ca_cert,
             no_run,
+            allow_insecure_http,
+            allow_custom_binaries,
         } => {
-            let executor = HostRuntimeExecutor::new(data_dir.clone());
-            let creds = link_to_server(
+            let options = HostConnectOptions {
+                allow_insecure_http,
+            };
+            let executor = HostRuntimeExecutor::new(data_dir.clone())
+                .with_allow_custom_binaries(allow_custom_binaries)
+                .with_allow_insecure_local_urls(allow_insecure_http);
+            let creds = link_to_server_with_options(
                 &server,
                 &token,
                 name,
                 &data_dir,
                 ca_cert.as_deref(),
                 &executor,
+                options,
             )
             .await?;
             tracing::info!(
@@ -219,13 +293,23 @@ async fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             let shutdown_rx = spawn_signal_watcher();
-            run_tunnel_loop(creds, executor, ca_cert, shutdown_rx).await
+            run_tunnel_loop_with_options(creds, executor, ca_cert, options, shutdown_rx).await
         }
-        CliCommand::Run { data_dir, ca_cert } => {
+        CliCommand::Run {
+            data_dir,
+            ca_cert,
+            allow_insecure_http,
+            allow_custom_binaries,
+        } => {
+            let options = HostConnectOptions {
+                allow_insecure_http,
+            };
             let creds = load_host_credentials(&data_dir)?;
-            let executor = HostRuntimeExecutor::new(data_dir);
+            let executor = HostRuntimeExecutor::new(data_dir)
+                .with_allow_custom_binaries(allow_custom_binaries)
+                .with_allow_insecure_local_urls(allow_insecure_http);
             let shutdown_rx = spawn_signal_watcher();
-            run_tunnel_loop(creds, executor, ca_cert, shutdown_rx).await
+            run_tunnel_loop_with_options(creds, executor, ca_cert, options, shutdown_rx).await
         }
     }
 }
@@ -288,16 +372,32 @@ mod tests {
                 data_dir: PathBuf::from("/tmp/dh"),
                 ca_cert: Some(PathBuf::from("/tmp/ca.pem")),
                 no_run: true,
+                allow_insecure_http: false,
+                allow_custom_binaries: false,
             }
         );
+        let debug_str = format!("{link:?}");
+        assert!(
+            !debug_str.contains("dpair_abc123"),
+            "CliCommand::Link Debug must redact pairing token"
+        );
+        assert!(debug_str.contains("[REDACTED]"));
 
-        let run =
-            parse_cli(["run", "--data-dir=/tmp/dh", "--ca-cert=/tmp/ca.pem"]).expect("parse run");
+        let run = parse_cli([
+            "run",
+            "--data-dir=/tmp/dh",
+            "--ca-cert=/tmp/ca.pem",
+            "--allow-insecure-http",
+            "--allow-custom-binaries",
+        ])
+        .expect("parse run");
         assert_eq!(
             run,
             CliCommand::Run {
                 data_dir: PathBuf::from("/tmp/dh"),
                 ca_cert: Some(PathBuf::from("/tmp/ca.pem")),
+                allow_insecure_http: true,
+                allow_custom_binaries: true,
             }
         );
     }

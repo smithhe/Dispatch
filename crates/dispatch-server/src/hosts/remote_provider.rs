@@ -3,23 +3,25 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use dispatch_core::{ChatSessionId, ChatTurnId, DecisionCardId, HostId, OrgId, RuntimeKind};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 
 use crate::owner::providers::{capabilities_for_mode, display_name_for};
 use crate::runtime::{
-    ChatApprovalDecision, ChatApprovalRequest, ChatProviderError, ChatProviderTurnOutput,
-    ChatProviderTurnRequest, ChatTurnEvent, HarnessCapabilities, HarnessProvider,
-    HarnessProviderDescriptor,
+    CancelApprovalOutcome, ChatApprovalDecision, ChatApprovalRequest, ChatProviderError,
+    ChatProviderTurnOutput, ChatProviderTurnRequest, ChatTurnEvent, HarnessCapabilities,
+    HarnessProvider, HarnessProviderDescriptor,
 };
 
 use super::protocol::{
-    HostRpcErrorCode, HostRpcRequest, HostRpcResponse, RemoteMcpBridgePayload,
-    RemoteTurnStartPayload, TunnelFrame,
+    HostRpcErrorCode, HostRpcRequest, HostRpcResponse, RemoteCancelApprovalOutcome,
+    RemoteMcpBridgePayload, RemoteTurnStartPayload, TunnelFrame,
 };
 use super::registry::{HostRegistry, HostRegistryError, InboundTurnApprovalMessage};
 
@@ -120,8 +122,8 @@ impl HarnessProvider for RemoteHostHarnessProvider {
             });
         }
 
-        let (approval_tx, mut approval_rx) = mpsc::channel::<InboundTurnApprovalMessage>(32);
-        let (_conn_id, _turn_guard) = self
+        let (approval_tx, mut approval_rx) = mpsc::channel::<InboundTurnApprovalMessage>(64);
+        let (conn_id, _turn_guard) = self
             .registry
             .register_turn_channels(
                 &self.config.host_id,
@@ -142,15 +144,28 @@ impl HarnessProvider for RemoteHostHarnessProvider {
         let host_id_for_approvals = self.config.host_id.clone();
 
         // Spawn bidirectional approval bridge forwarding remote `TurnApprovalRequest` frames
-        // to `ChatRuntimeEngine`'s `ChatApprovalBridge` (creating real DecisionCards + SSE)
-        // and sending `TurnApprovalResponse` back over the tunnel.
+        // to `ChatRuntimeEngine`'s `ChatApprovalBridge` (creating real DecisionCards + SSE),
+        // returning the real `DecisionCardId` via `TurnApprovalRegistered`, forwarding owner
+        // resolutions via `TurnApprovalResponse`, and returning real CAS `CancelApprovalOutcome`
+        // via `TurnApprovalCancelAck`. All spawned approval tasks are managed in a `JoinSet`
+        // guarded by `shutting_down` + `cancelled_ids` so zero orphaned cards can outlive `run_turn`.
         let (stop_approvals_tx, mut stop_approvals_rx) = oneshot::channel::<()>();
-        let active_waiters: Arc<
-            StdMutex<HashMap<String, (DecisionCardId, oneshot::Sender<(String, String)>)>>,
-        > = Arc::new(StdMutex::new(HashMap::new()));
+        type WaiterEntry = (DecisionCardId, oneshot::Sender<(String, String, bool)>);
+        let active_waiters: Arc<StdMutex<HashMap<String, WaiterEntry>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        let cancelled_ids: Arc<StdMutex<HashMap<String, (String, String)>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        let resolved_ids: Arc<StdMutex<std::collections::HashSet<String>>> =
+            Arc::new(StdMutex::new(std::collections::HashSet::new()));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+
         let active_waiters_for_task = Arc::clone(&active_waiters);
+        let cancelled_ids_for_task = Arc::clone(&cancelled_ids);
+        let resolved_ids_for_task = Arc::clone(&resolved_ids);
+        let shutting_down_for_task = Arc::clone(&shutting_down);
 
         let approval_task = tokio::spawn(async move {
+            let mut join_set: JoinSet<()> = JoinSet::new();
             loop {
                 tokio::select! {
                     _ = &mut stop_approvals_rx => {
@@ -167,10 +182,53 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                 summary,
                                 repository,
                             } => {
+                                let pre_cancelled = cancelled_ids_for_task
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&approval_id);
+                                if shutting_down_for_task.load(Ordering::SeqCst)
+                                    || pre_cancelled.is_some()
+                                {
+                                    let _ = registry_for_approvals
+                                        .send_frame_on_connection(
+                                            &host_id_for_approvals,
+                                            conn_id,
+                                            TunnelFrame::TurnApprovalRegistered {
+                                                approval_id: approval_id.clone(),
+                                                decision_card_id: None,
+                                            },
+                                        )
+                                        .await;
+                                    if pre_cancelled.is_some() {
+                                        let _ = registry_for_approvals
+                                            .send_frame_on_connection(
+                                                &host_id_for_approvals,
+                                                conn_id,
+                                                TunnelFrame::TurnApprovalCancelAck {
+                                                    approval_id,
+                                                    outcome: RemoteCancelApprovalOutcome::Cancelled,
+                                                },
+                                            )
+                                            .await;
+                                    }
+                                    continue;
+                                }
+
                                 let Some(ref bridge) = approval_bridge else {
                                     let _ = registry_for_approvals
-                                        .send_frame(
+                                        .send_frame_on_connection(
                                             &host_id_for_approvals,
+                                            conn_id,
+                                            TunnelFrame::TurnApprovalRegistered {
+                                                approval_id: approval_id.clone(),
+                                                decision_card_id: None,
+                                            },
+                                        )
+                                        .await;
+                                    let _ = registry_for_approvals
+                                        .send_frame_on_connection(
+                                            &host_id_for_approvals,
+                                            conn_id,
                                             TunnelFrame::TurnApprovalResponse {
                                                 approval_id,
                                                 approved: false,
@@ -186,7 +244,14 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                 let registry = registry_for_approvals.clone();
                                 let host_id = host_id_for_approvals.clone();
                                 let waiters_map = Arc::clone(&active_waiters_for_task);
-                                tokio::spawn(async move {
+                                let cancelled_map = Arc::clone(&cancelled_ids_for_task);
+                                let resolved_set = Arc::clone(&resolved_ids_for_task);
+                                let shutdown_flag = Arc::clone(&shutting_down_for_task);
+
+                                join_set.spawn(async move {
+                                    if shutdown_flag.load(Ordering::SeqCst) {
+                                        return;
+                                    }
                                     let pending = bridge
                                         .request_approval(ChatApprovalRequest {
                                             action,
@@ -196,8 +261,19 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                         .await;
                                     let Some(mut pending) = pending else {
                                         let _ = registry
-                                            .send_frame(
+                                            .send_frame_on_connection(
                                                 &host_id,
+                                                conn_id,
+                                                TunnelFrame::TurnApprovalRegistered {
+                                                    approval_id: approval_id.clone(),
+                                                    decision_card_id: None,
+                                                },
+                                            )
+                                            .await;
+                                        let _ = registry
+                                            .send_frame_on_connection(
+                                                &host_id,
+                                                conn_id,
                                                 TunnelFrame::TurnApprovalResponse {
                                                     approval_id,
                                                     approved: false,
@@ -213,27 +289,129 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                         return;
                                     };
                                     let card_id = pending.decision_card_id().clone();
-                                    let (cancel_tx, mut cancel_rx) = oneshot::channel::<(String, String)>();
+
+                                    // Re-check shutdown & early-cancel AFTER DB insertion so a
+                                    // card inserted mid-shutdown/mid-cancel is never orphaned.
+                                    let early_cancel = cancelled_map
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&approval_id);
+                                    if shutdown_flag.load(Ordering::SeqCst) || early_cancel.is_some() {
+                                        let (resolution, reason) = early_cancel
+                                            .clone()
+                                            .unwrap_or_else(|| (
+                                                "cancelled".to_string(),
+                                                "Remote turn ended before approval registration".to_string(),
+                                            ));
+                                        let outcome = if pending.take_waiter() {
+                                            bridge.cancel_approval(&card_id, &resolution, &reason).await
+                                        } else {
+                                            CancelApprovalOutcome::AlreadyResolved
+                                        };
+                                        let _ = registry
+                                            .send_frame_on_connection(
+                                                &host_id,
+                                                conn_id,
+                                                TunnelFrame::TurnApprovalRegistered {
+                                                    approval_id: approval_id.clone(),
+                                                    decision_card_id: Some(card_id),
+                                                },
+                                            )
+                                            .await;
+                                        if early_cancel.is_some() {
+                                            let _ = registry
+                                                .send_frame_on_connection(
+                                                    &host_id,
+                                                    conn_id,
+                                                    TunnelFrame::TurnApprovalCancelAck {
+                                                        approval_id,
+                                                        outcome: outcome.into(),
+                                                    },
+                                                )
+                                                .await;
+                                        }
+                                        return;
+                                    }
+
+                                    let (cancel_tx, mut cancel_rx) =
+                                        oneshot::channel::<(String, String, bool)>();
                                     {
                                         let mut map = waiters_map.lock().unwrap_or_else(|e| e.into_inner());
+                                        if shutdown_flag.load(Ordering::SeqCst) {
+                                            drop(map);
+                                            if pending.take_waiter() {
+                                                let _ = bridge
+                                                    .cancel_approval(
+                                                        &card_id,
+                                                        "cancelled",
+                                                        "Remote turn ended before approval resolution",
+                                                    )
+                                                    .await;
+                                            }
+                                            return;
+                                        }
                                         map.insert(approval_id.clone(), (card_id.clone(), cancel_tx));
                                     }
+
+                                    let _ = registry
+                                        .send_frame_on_connection(
+                                            &host_id,
+                                            conn_id,
+                                            TunnelFrame::TurnApprovalRegistered {
+                                                approval_id: approval_id.clone(),
+                                                decision_card_id: Some(card_id.clone()),
+                                            },
+                                        )
+                                        .await;
 
                                     let decision = tokio::select! {
                                         res = pending.receiver_mut() => {
                                             waiters_map.lock().unwrap_or_else(|e| e.into_inner()).remove(&approval_id);
+                                            resolved_set.lock().unwrap_or_else(|e| e.into_inner()).insert(approval_id.clone());
                                             res.ok()
                                         }
                                         cancel = &mut cancel_rx => {
                                             waiters_map.lock().unwrap_or_else(|e| e.into_inner()).remove(&approval_id);
-                                            if pending.take_waiter() {
-                                                let (resolution, reason) = cancel.unwrap_or_else(|_| (
-                                                    "cancelled".to_string(),
-                                                    "Remote turn ended before approval resolution".to_string(),
-                                                ));
-                                                let _ = bridge.cancel_approval(&card_id, &resolution, &reason).await;
+                                            let (resolution, reason, send_ack) = cancel.unwrap_or_else(|_| (
+                                                "cancelled".to_string(),
+                                                "Remote turn ended before approval resolution".to_string(),
+                                                false,
+                                            ));
+                                            let outcome = if pending.take_waiter() {
+                                                bridge.cancel_approval(&card_id, &resolution, &reason).await
+                                            } else {
+                                                CancelApprovalOutcome::AlreadyResolved
+                                            };
+                                            let mut winning_decision = None;
+                                            if outcome == CancelApprovalOutcome::AlreadyResolved {
+                                                resolved_set
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .insert(approval_id.clone());
+                                                // Owner won storage CAS concurrently: forward the
+                                                // winning decision if already ready.
+                                                if let Ok(Ok(dec)) = tokio::time::timeout(
+                                                    Duration::from_millis(250),
+                                                    pending.receiver_mut(),
+                                                )
+                                                .await
+                                                {
+                                                    winning_decision = Some(dec);
+                                                }
                                             }
-                                            None
+                                            if send_ack {
+                                                let _ = registry
+                                                    .send_frame_on_connection(
+                                                        &host_id,
+                                                        conn_id,
+                                                        TunnelFrame::TurnApprovalCancelAck {
+                                                            approval_id: approval_id.clone(),
+                                                            outcome: outcome.into(),
+                                                        },
+                                                    )
+                                                    .await;
+                                            }
+                                            winning_decision
                                         }
                                     };
 
@@ -261,7 +439,9 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                                 reason,
                                             },
                                         };
-                                        let _ = registry.send_frame(&host_id, frame).await;
+                                        let _ = registry
+                                            .send_frame_on_connection(&host_id, conn_id, frame)
+                                            .await;
                                     }
                                 });
                             }
@@ -276,15 +456,39 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                     .unwrap_or_else(|e| e.into_inner())
                                     .remove(&approval_id);
                                 if let Some((_, cancel_tx)) = removed {
-                                    let _ = cancel_tx.send((resolution, reason));
+                                    let _ = cancel_tx.send((resolution, reason, true));
+                                } else if resolved_ids_for_task
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .contains(&approval_id)
+                                {
+                                    let _ = registry_for_approvals
+                                        .send_frame_on_connection(
+                                            &host_id_for_approvals,
+                                            conn_id,
+                                            TunnelFrame::TurnApprovalCancelAck {
+                                                approval_id,
+                                                outcome: RemoteCancelApprovalOutcome::AlreadyResolved,
+                                            },
+                                        )
+                                        .await;
+                                } else {
+                                    // Cancel arrived before `request_approval` finished inserting;
+                                    // stash so the in-flight task cancels immediately on completion.
+                                    cancelled_ids_for_task
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(approval_id, (resolution, reason));
                                 }
                             }
                         }
                     }
                 }
             }
-            // Cancel any remaining open approval waiters when the turn ends or disconnects.
-            let remaining: Vec<oneshot::Sender<(String, String)>> = {
+            // Mark shutting_down first, then cancel every active waiter and join all spawned
+            // approval tasks so zero orphaned approval cards can outlive `run_turn`.
+            shutting_down_for_task.store(true, Ordering::SeqCst);
+            let remaining: Vec<oneshot::Sender<(String, String, bool)>> = {
                 let mut map = active_waiters_for_task
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
@@ -294,8 +498,10 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                 let _ = cancel_tx.send((
                     "cancelled".to_string(),
                     "Remote host turn terminated before approval was resolved".to_string(),
+                    false,
                 ));
             }
+            while join_set.join_next().await.is_some() {}
         });
 
         let payload = RemoteTurnStartPayload {
@@ -318,9 +524,11 @@ impl HarnessProvider for RemoteHostHarnessProvider {
             workspace_context: req.workspace_context,
             history: req.history,
             effective_autonomy: req.effective_autonomy,
-            working_directory: req.working_directory,
-            repository: req.repository,
-            base_ref: req.base_ref,
+            // NEVER forward control-plane filesystem paths to a linked remote host;
+            // `dispatch-host` creates its own isolated per-agent workspace directory.
+            working_directory: None,
+            repository: None,
+            base_ref: None,
             existing_handle: req.existing_handle,
             mcp_bridge: req.mcp_bridge.map(|b| RemoteMcpBridgePayload {
                 server_url: b.endpoint_url,
@@ -336,8 +544,9 @@ impl HarnessProvider for RemoteHostHarnessProvider {
         let rpc_timeout = req.timeout.saturating_add(Duration::from_secs(15));
         let rpc_res = self
             .registry
-            .call_rpc(
+            .call_rpc_on_connection(
                 &self.config.host_id,
+                conn_id,
                 HostRpcRequest::TurnStart {
                     req: Box::new(payload),
                 },

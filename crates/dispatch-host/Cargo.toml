@@ -33,6 +33,9 @@ url.workspace = true
 webpki-roots.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 axum.workspace = true
 tempfile.workspace = true

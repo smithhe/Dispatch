@@ -2916,7 +2916,7 @@
         "type": "object"
       },
       "LinkHostResponse": {
-        "description": "One-time response returned by `POST /api/v1/hosts/link` with durable `dhost_...` credentials.",
+        "description": "One-time response returned by `POST /api/v1/hosts/link` with durable host credentials.",
         "properties": {
           "host_id": {
             "$ref": "#/components/schemas/HostId"
@@ -7083,6 +7083,12 @@
         "name": "x-dispatch-csrf",
         "type": "apiKey"
       },
+      "host_bearer": {
+        "bearerFormat": "opaque",
+        "description": "Revocable linked remote host bearer token used to authenticate outbound WebSocket tunnels.",
+        "scheme": "bearer",
+        "type": "http"
+      },
       "owner_bearer": {
         "bearerFormat": "opaque",
         "description": "Revocable native desktop/mobile owner bearer token issued via desktop PKCE exchange.",
@@ -10998,7 +11004,7 @@
             "description": "Invalid, expired, or already-used pairing token"
           }
         },
-        "summary": "`POST /api/v1/hosts/link` — exchanges a one-time `dpair_...` token for durable `dhost_...` credentials.",
+        "summary": "`POST /api/v1/hosts/link` — exchanges a one-time pairing token for durable host credentials.",
         "tags": [
           "hosts"
         ]
@@ -11079,7 +11085,7 @@
             "owner_bearer": []
           }
         ],
-        "summary": "`POST /api/v1/hosts/pairing-tokens` — mints a short-lived single-use `dpair_...` pairing token.",
+        "summary": "`POST /api/v1/hosts/pairing-tokens` — mints a short-lived single-use pairing token.",
         "tags": [
           "hosts"
         ]
@@ -11103,6 +11109,11 @@
             "description": "Invalid or revoked host bearer token"
           }
         },
+        "security": [
+          {
+            "host_bearer": []
+          }
+        ],
         "summary": "`GET /api/v1/hosts/ws` — authenticated outbound WebSocket tunnel endpoint for `dispatch-host`.",
         "tags": [
           "hosts"

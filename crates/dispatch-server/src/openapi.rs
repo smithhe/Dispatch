@@ -481,6 +481,18 @@ impl Modify for SecurityAddon {
                     .build(),
             ),
         );
+        components.add_security_scheme(
+            "host_bearer",
+            SecurityScheme::Http(
+                HttpBuilder::new()
+                    .scheme(HttpAuthScheme::Bearer)
+                    .bearer_format("opaque")
+                    .description(Some(
+                        "Revocable linked remote host bearer token used to authenticate outbound WebSocket tunnels.",
+                    ))
+                    .build(),
+            ),
+        );
     }
 }
 
@@ -781,6 +793,21 @@ mod tests {
             "WorkerUploadArtifactResponse",
             "WorkerReportPullRequestRequest",
             "WorkerReportPullRequestResponse",
+            "HostKind",
+            "HostConnectionStatus",
+            "InstalledRuntimesSummary",
+            "HostItem",
+            "HostsListResponse",
+            "CreateHostPairingTokenRequest",
+            "CreateHostPairingTokenResponse",
+            "LinkHostRequest",
+            "LinkHostResponse",
+            "RenameHostRequest",
+            "UnlinkHostResponse",
+            "AgentHarnessAuthStatus",
+            "AgentHarnessAuthItem",
+            "UpdateAgentHarnessAuthRequest",
+            "AgentAuthStatusResponse",
         ] {
             assert!(
                 schemas.contains_key(expected_schema),
@@ -806,6 +833,7 @@ mod tests {
         assert_eq!(security_schemes["csrf_token"]["name"], CSRF_HEADER_NAME);
         assert_eq!(security_schemes["owner_bearer"]["scheme"], "bearer");
         assert_eq!(security_schemes["worker_bearer"]["scheme"], "bearer");
+        assert_eq!(security_schemes["host_bearer"]["scheme"], "bearer");
 
         let lowered = first.to_ascii_lowercase();
         for forbidden in [
@@ -816,6 +844,8 @@ mod tests {
             "dsp_wrk_",
             "dsp_tx_",
             "dsp_flow_",
+            "dpair_",
+            "dhost_",
             "private_key",
             "password",
         ] {

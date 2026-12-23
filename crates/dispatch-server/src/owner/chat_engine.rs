@@ -1136,6 +1136,13 @@ impl ChatRuntimeEngine {
         else {
             return Err(OwnerError::NotFound("chat session not found"));
         };
+        if let Ok(Some(agent)) = owner.backend().get_agent(&org_id, &session.agent_id).await
+            && !crate::hosts::effective_agent_host_id(&agent).is_local()
+        {
+            return Err(OwnerError::Conflict(
+                "Repository-bound git diff is not supported for linked remote host sessions.",
+            ));
+        }
         let (raw_events, max_event_seq) = owner
             .backend()
             .list_chat_events_since_filtered(&org_id, session_id, since_seq, exclude_deltas)
@@ -1388,6 +1395,13 @@ impl ChatRuntimeEngine {
         else {
             return Err(OwnerError::NotFound("chat session not found"));
         };
+        if let Ok(Some(agent)) = owner.backend().get_agent(&org_id, &session.agent_id).await
+            && !crate::hosts::effective_agent_host_id(&agent).is_local()
+        {
+            return Err(OwnerError::Conflict(
+                "Repository-bound git diff is not supported for linked remote host sessions.",
+            ));
+        }
         let Some(turn) = owner
             .backend()
             .get_chat_turn(&org_id, session_id, turn_id)
@@ -1400,6 +1414,13 @@ impl ChatRuntimeEngine {
                 "chat session does not have an isolated Git worktree",
             ));
         };
+        if let Ok(Some(agent)) = owner.backend().get_agent(&org_id, &session.agent_id).await
+            && !crate::hosts::effective_agent_host_id(&agent).is_local()
+        {
+            return Err(OwnerError::Conflict(
+                "Repository-bound git rollback is not supported for linked remote host sessions.",
+            ));
+        }
         let Some(ref checkpoint_ref) = turn.checkpoint_ref else {
             return Err(OwnerError::Conflict(
                 "chat turn does not have a recorded Git checkpoint",
@@ -1463,6 +1484,13 @@ impl ChatRuntimeEngine {
         else {
             return Err(OwnerError::NotFound("chat session not found"));
         };
+        if let Ok(Some(agent)) = owner.backend().get_agent(&org_id, &session.agent_id).await
+            && !crate::hosts::effective_agent_host_id(&agent).is_local()
+        {
+            return Err(OwnerError::Conflict(
+                "Repository-bound git diff is not supported for linked remote host sessions.",
+            ));
+        }
         if session.status.is_archived() {
             return Err(OwnerError::Conflict(
                 "cannot roll back checkpoints on an archived chat session",
@@ -1513,6 +1541,13 @@ impl ChatRuntimeEngine {
                 "chat session does not have an isolated Git worktree",
             ));
         };
+        if let Ok(Some(agent)) = owner.backend().get_agent(&org_id, &session.agent_id).await
+            && !crate::hosts::effective_agent_host_id(&agent).is_local()
+        {
+            return Err(OwnerError::Conflict(
+                "Repository-bound git rollback is not supported for linked remote host sessions.",
+            ));
+        }
         let Some(ref checkpoint_ref) = target_turn.checkpoint_ref else {
             return Err(OwnerError::Conflict(
                 "target turn does not have a recorded Git checkpoint",
@@ -1528,6 +1563,11 @@ impl ChatRuntimeEngine {
         // Evict any pooled live runtime process (e.g., persistent ACP child) so the next turn
         // does not resume against pre-rollback worktree state.
         self.evict_session_runtime(&org_id, session_id).await;
+        if let Some(ref hosts) = self.hosts {
+            hosts
+                .evict_remote_session_for_agent(owner, &org_id, &session.agent_id, session_id)
+                .await;
+        }
 
         let sys_msg_id = ChatMessageId::new(generate_random_hex_id("cmsg_")?)
             .map_err(|_| OwnerError::Internal)?;
@@ -2261,10 +2301,26 @@ impl ChatRuntimeEngine {
             &auto_merge_repos,
             parsed_repo.as_ref(),
         );
-        let allow_worktree =
-            repo_still_allowed && effective.effective_mode != ChatAutonomyMode::PlanReadOnly;
+        let is_remote_host = !crate::hosts::effective_agent_host_id(&agent).is_local();
+        let allow_worktree = !is_remote_host
+            && repo_still_allowed
+            && effective.effective_mode != ChatAutonomyMode::PlanReadOnly;
 
-        // Lazily provision isolated worktree ONLY for policy-allowed repo-bound non-read-only sessions.
+        // Remote linked hosts must NEVER receive or mutate control-plane filesystem paths.
+        // Fail closed cleanly if a repo-bound session targets a linked remote host.
+        let remote_worktree_unsupported_error: Option<String> = if is_remote_host
+            && (parsed_repo.is_some() || session.worktree_path.is_some())
+        {
+            Some(
+                    "Repository-bound git worktree sessions on linked remote hosts are not yet supported; use a workspace chat session or a Local Host agent."
+                        .to_string(),
+                )
+        } else {
+            None
+        };
+
+        // Lazily provision isolated worktree ONLY for policy-allowed repo-bound non-read-only
+        // Local Host sessions.
         if allow_worktree
             && !interrupt_flag.load(Ordering::SeqCst)
             && let Some(ref repo) = parsed_repo
@@ -2422,16 +2478,19 @@ impl ChatRuntimeEngine {
         // Provision scoped short-lived MCP worker token ONLY when the live provider supports MCP
         // AND effective autonomy is not `plan_read_only` (never mint write-capable worker tokens
         // for read-only planning sessions).
-        let live_provider = if let Some(ref hosts) = self.hosts {
+        let (live_provider, auth_required_error) = if let Some(ref hosts) = self.hosts {
             match hosts
                 .resolve_harness_provider_for_agent(owner, org_id, &agent)
                 .await
             {
-                Some(p) => Some(p),
-                None => self.configured_provider_for_org(org_id, runtime_kind),
+                crate::hosts::ResolvedAgentHarness::Resolved(p) => (Some(p), None),
+                crate::hosts::ResolvedAgentHarness::AuthRequired(msg) => (None, Some(msg)),
+                crate::hosts::ResolvedAgentHarness::LegacyFallback => {
+                    (self.configured_provider_for_org(org_id, runtime_kind), None)
+                }
             }
         } else {
-            self.configured_provider_for_org(org_id, runtime_kind)
+            (self.configured_provider_for_org(org_id, runtime_kind), None)
         };
         {
             let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
@@ -2563,6 +2622,24 @@ impl ChatRuntimeEngine {
                 None,
                 Some(current_interrupt_reason()),
                 false,
+            )
+        } else if let Some(remote_wt_err) = remote_worktree_unsupported_error {
+            (
+                ChatTurnStatus::Failed,
+                ChatMessageStatus::Unavailable,
+                Some(remote_wt_err.clone()),
+                None,
+                Some(remote_wt_err),
+                true,
+            )
+        } else if let Some(auth_err) = auth_required_error {
+            (
+                ChatTurnStatus::Failed,
+                ChatMessageStatus::Unavailable,
+                Some(auth_err.clone()),
+                None,
+                Some(auth_err),
+                true,
             )
         } else if let Some(provider) = live_provider {
             let mut current_handle = existing_handle;
@@ -2947,7 +3024,8 @@ impl ChatRuntimeEngine {
         // session's active checkpoint HEAD (`refs/dispatch/checkpoints/<session_id>/HEAD`),
         // preserving true Git parent lineage across rollbacks.
         let mut created_checkpoint_ref: Option<String> = None;
-        if let Some(ref worktree_path) = effective_working_dir
+        if !is_remote_host
+            && let Some(ref worktree_path) = effective_working_dir
             && self.worktrees.is_configured()
             && matches!(
                 final_turn_status,

@@ -252,7 +252,7 @@ impl HarnessProvider for ScriptedRemoteHarness {
             })
             .await;
 
-        if req.prompt.contains("NEED_APPROVAL") {
+        if req.prompt.contains("NEED_APPROVAL") || req.prompt.contains("REJECT_APPROVAL") {
             let bridge = req
                 .approval_bridge
                 .as_ref()
@@ -265,14 +265,27 @@ impl HarnessProvider for ScriptedRemoteHarness {
                 })
                 .await
                 .expect("approval card must be persisted on dispatch-server");
+            // Verify real server DecisionCardId (never synthetic `happr_...`!).
+            assert!(
+                !pending.decision_card_id().as_str().starts_with("happr_"),
+                "remote approval must receive real server DecisionCardId, got {}",
+                pending.decision_card_id()
+            );
             let decision = pending
                 .receiver_mut()
                 .await
                 .expect("owner resolution must arrive over tunnel");
-            assert!(
-                decision.is_approved(),
-                "owner approved the remote tool call"
-            );
+            if req.prompt.contains("REJECT_APPROVAL") {
+                assert!(
+                    !decision.is_approved(),
+                    "owner rejected the remote tool call"
+                );
+            } else {
+                assert!(
+                    decision.is_approved(),
+                    "owner approved the remote tool call"
+                );
+            }
         }
 
         let _ = event_tx
@@ -337,14 +350,6 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let server_data_dir = tmp.path().join("server_data");
     let host_data_dir = tmp.path().join("host_data");
-    let remote_skills_ws = tmp.path().join("remote_ws");
-    let skill_dir = remote_skills_ws.join(".agents/skills/remote-check");
-    fs::create_dir_all(&skill_dir).unwrap();
-    fs::write(
-        skill_dir.join("SKILL.md"),
-        "---\nname: remote-check\ndescription: Skill discovered strictly on remote dispatch-host\n---\n",
-    )
-    .unwrap();
 
     // 1. Boot live loopback `dispatch-server`.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -668,6 +673,46 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
         "ZERO CLI OAuth tokens may ever be persisted on dispatch-server"
     );
 
+    // Test `host_local` rename & unlink rejection (`400`) and expired pairing token rejection (`401`).
+    let rename_local = http
+        .patch(format!("{base_url}/api/v1/hosts/host_local"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "name": "Cannot Rename Local" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rename_local.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let delete_local = http
+        .delete(format!("{base_url}/api/v1/hosts/host_local"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delete_local.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let expired_token_raw = "dpair_expired_e2e_token_001";
+    backend
+        .create_host_pairing_token(&dispatch_server::owner::backend::HostPairingTokenRecord {
+            id: "hpair_expired_1".to_string(),
+            org_id: org_id.clone(),
+            token_hash: dispatch_server::hosts::hash_pairing_token(expired_token_raw),
+            label: Some("Expired Host".to_string()),
+            expires_at: Utc::now() - ChronoDuration::minutes(5),
+            consumed_at: None,
+            consumed_host_id: None,
+            created_at: Utc::now() - ChronoDuration::minutes(15),
+        })
+        .await
+        .unwrap();
+    let expired_link = http
+        .post(format!("{base_url}/api/v1/hosts/link"))
+        .json(&json!({ "token": expired_token_raw }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired_link.status(), reqwest::StatusCode::UNAUTHORIZED);
+
     // 7. Create chat session and run a live streaming turn with bidirectional mid-turn approval!
     let session_resp: Value = http
         .post(format!("{base_url}/api/v1/chat/sessions"))
@@ -686,15 +731,14 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
         .unwrap();
     let session_id = session_resp["session"]["id"].as_str().unwrap().to_string();
 
-    // Test remote `skills/list` RPC over the tunnel!
-    backend
-        .set_chat_session_worktree_path(
-            &org_id,
-            &ChatSessionId::new(&session_id).unwrap(),
-            remote_skills_ws.to_str().unwrap(),
-        )
-        .await
-        .unwrap();
+    // Test remote `skills/list` RPC over the tunnel (strictly confined to `<host_data_dir>/agents/<agent_id>/home`)!
+    let agent_skill_dir = expected_home.join(".agents/skills/remote-check");
+    fs::create_dir_all(&agent_skill_dir).unwrap();
+    fs::write(
+        agent_skill_dir.join("SKILL.md"),
+        "---\nname: remote-check\ndescription: Skill discovered strictly in isolated remote agent home\n---\n",
+    )
+    .unwrap();
     let skills_resp: Value = http
         .get(format!(
             "{base_url}/api/v1/chat/skills?session_id={session_id}"
@@ -805,6 +849,78 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
             .any(|m| m["content"] == "Remote reply for: Please run NEED_APPROVAL now")
     );
 
+    // 7b. Verify mid-turn approval rejection over the tunnel!
+    let reject_turn_resp: Value = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{session_id}/turns"
+        ))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "content": "Please run REJECT_APPROVAL now" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reject_turn_id = reject_turn_resp["turn"]["id"].as_str().unwrap().to_string();
+    let mut reject_card_id: Option<String> = None;
+    for _ in 0..40 {
+        let inbox: Value = http
+            .get(format!("{base_url}/api/v1/inbox"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(card) = inbox["cards"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|c| c["id"] != card_id && c["status"] == "pending")
+        }) {
+            reject_card_id = card["id"].as_str().map(str::to_string);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let reject_card = reject_card_id.expect("second remote turn must create pending approval card");
+    let reject_res = http
+        .post(format!("{base_url}/api/v1/inbox/{reject_card}/resolve"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "action": "request_changes", "note": "Declined in test" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject_res.status(), reqwest::StatusCode::OK);
+    let mut reject_completed = false;
+    for _ in 0..40 {
+        let turns: Value = http
+            .get(format!(
+                "{base_url}/api/v1/chat/sessions/{session_id}/turns"
+            ))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if turns["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == reject_turn_id && t["status"] == "completed")
+        {
+            reject_completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        reject_completed,
+        "remote turn must receive rejection resolution and complete cleanly"
+    );
+
     // 8. Test remote `interrupt` on Antigravity (steer returns 409 for ACP stdio) AND remote `steer` on Codex!
     let wait_turn: Value = http
         .post(format!(
@@ -827,6 +943,10 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    assert!(
+        scripted_harness.interrupt_notify.lock().unwrap().is_some(),
+        "Antigravity remote turn must be actively running before steer/interrupt"
+    );
 
     // Antigravity ACP stdio reports `supports_steer: false`, so steer returns 409 Conflict.
     let agy_steer_res = http
@@ -939,6 +1059,10 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    assert!(
+        scripted_harness.interrupt_notify.lock().unwrap().is_some(),
+        "Codex remote turn must be actively running before steer/interrupt"
+    );
 
     let steer_res = http
         .post(format!(
@@ -1069,14 +1193,18 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
         "revoked dispatch-host must terminate with clear 401 revocation error"
     );
 
-    // Re-enabling agent while host is offline/revoked returns `status: "host_offline"` on GET /auth!
-    let _ = http
+    // Re-enabling a disabled agent onto a revoked host MUST be rejected (`400 BadRequest`)!
+    let reenable_revoked = http
         .patch(format!("{base_url}/api/v1/agents/{agent_id_str}"))
         .bearer_auth(&owner_token)
         .json(&json!({ "availability": "active" }))
         .send()
         .await
         .unwrap();
+    assert_eq!(reenable_revoked.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // `GET /auth` on an agent whose remote host is offline/revoked returns `host_offline`,
+    // `POST /auth/start` fails cleanly with `409 Conflict`, and new chat turns fail cleanly!
     let offline_auth: Value = http
         .get(format!("{base_url}/api/v1/agents/{agent_id_str}/auth"))
         .bearer_auth(&owner_token)
@@ -1087,6 +1215,140 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
         .await
         .unwrap();
     assert_eq!(offline_auth["status"], "host_offline");
+
+    let offline_start = http
+        .post(format!(
+            "{base_url}/api/v1/agents/{agent_id_str}/auth/start"
+        ))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(offline_start.status(), reqwest::StatusCode::CONFLICT);
+
+    // Also test a second active remote host that is offline -> turn fails cleanly with offline message!
+    let pair2: Value = http
+        .post(format!("{base_url}/api/v1/hosts/pairing-tokens"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "label": "Offline Test Worker" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let host2_dir = tmp.path().join("host2_data");
+    let exec2 = HostRuntimeExecutor::new(host2_dir.clone());
+    let creds2 = link_to_server(
+        &base_url,
+        pair2["token"].as_str().unwrap(),
+        Some("Offline Test Worker".to_string()),
+        &host2_dir,
+        None,
+        &exec2,
+    )
+    .await
+    .unwrap();
+    let offline_agent: Value = http
+        .post(format!("{base_url}/api/v1/agents"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "team_id": team_id.as_str(),
+            "name": "Offline Host Agent",
+            "role": "Engineer",
+            "runtime_kind": "codex",
+            "host_id": creds2.host_id.as_str()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let offline_agent_id = offline_agent["id"].as_str().unwrap().to_string();
+    let offline_session: Value = http
+        .post(format!("{base_url}/api/v1/chat/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "agent_id": offline_agent_id,
+            "scope_kind": "workspace",
+            "title": "Offline Turn Check"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let offline_session_id = offline_session["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let offline_turn: Value = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{offline_session_id}/turns"
+        ))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "content": "Ping offline host" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let offline_turn_id = offline_turn["turn"]["id"].as_str().unwrap().to_string();
+    let mut offline_failed = false;
+    for _ in 0..40 {
+        let turns: Value = http
+            .get(format!(
+                "{base_url}/api/v1/chat/sessions/{offline_session_id}/turns"
+            ))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(t) = turns["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == offline_turn_id && t["status"] == "failed")
+        {
+            assert!(
+                t["error_summary"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .contains("offline"),
+                "offline turn error must clearly report host offline, got: {:?}",
+                t["error_summary"]
+            );
+            offline_failed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        offline_failed,
+        "chat turn against offline remote host must fail cleanly"
+    );
+
+    // Offline remote `skills/list` must NEVER fall through to server-local skills!
+    let offline_skills: Value = http
+        .get(format!(
+            "{base_url}/api/v1/chat/skills?session_id={offline_session_id}"
+        ))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(offline_skills["skills"].as_array().unwrap().len(), 0);
+    assert!(!offline_skills["commands"].as_array().unwrap().is_empty());
 
     let _ = shutdown_tx.send(true);
     server_handle.abort();

@@ -7,18 +7,20 @@ pub mod remote_provider;
 pub mod service;
 
 use std::fmt;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, PRAGMA};
+use axum::http::header::{CACHE_CONTROL, PRAGMA};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use dispatch_core::{AgentId, HostId, OrgId, RuntimeKind};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 use utoipa::ToSchema;
 
 use crate::AppState;
@@ -31,9 +33,9 @@ use crate::runtime::ProviderAuthSessionSnapshot;
 pub use dispatch_core::LOCAL_HOST_ID;
 pub use protocol::{
     DEFAULT_HEARTBEAT_INTERVAL_SECS, HostRpcErrorCode, HostRpcRequest, HostRpcResponse,
-    HostRpcResult, InstalledRuntimesSummary, MAX_TUNNEL_MESSAGE_BYTES, RemoteMcpBridgePayload,
-    RemoteTurnOutput, RemoteTurnStartPayload, TunnelFrame, decode_tunnel_frame,
-    encode_tunnel_frame,
+    HostRpcResult, InstalledRuntimesSummary, MAX_TUNNEL_MESSAGE_BYTES, RemoteCancelApprovalOutcome,
+    RemoteMcpBridgePayload, RemoteTurnOutput, RemoteTurnStartPayload, TunnelFrame,
+    decode_tunnel_frame, encode_tunnel_frame,
 };
 pub use registry::{
     HostRegistry, HostRegistryError, InboundTurnApprovalMessage, LiveHostMetadata,
@@ -42,9 +44,10 @@ pub use registry::{
 pub use remote_provider::{RemoteHostHarnessProvider, RemoteHostProviderConfig};
 pub use service::{
     AgentHostAuthSummary, DEFAULT_PAIRING_TOKEN_TTL_SECS, HOST_BEARER_TOKEN_PREFIX,
-    HOST_PAIRING_TOKEN_PREFIX, HostService, StoredAgentHarnessConfigJson, agent_auth_scope_key,
-    agent_isolated_home_dir, detect_machine_hostname, effective_agent_host_id,
-    hash_host_bearer_token, hash_pairing_token, run_isolated_cli_logout,
+    HOST_PAIRING_TOKEN_PREFIX, HostService, ResolvedAgentHarness, StoredAgentHarnessConfigJson,
+    agent_auth_scope_key, agent_isolated_home_dir, clear_isolated_home_contents,
+    detect_machine_hostname, effective_agent_host_id, hash_host_bearer_token, hash_pairing_token,
+    run_isolated_cli_logout,
 };
 
 /// Whether a host is the control plane's built-in Local Host or a linked Remote Host.
@@ -161,7 +164,7 @@ impl fmt::Debug for LinkHostRequest {
     }
 }
 
-/// One-time response returned by `POST /api/v1/hosts/link` with durable `dhost_...` credentials.
+/// One-time response returned by `POST /api/v1/hosts/link` with durable host credentials.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct LinkHostResponse {
     pub host_id: HostId,
@@ -384,7 +387,7 @@ pub async fn list_hosts(
     Ok(no_store_json(StatusCode::OK, resp))
 }
 
-/// `POST /api/v1/hosts/pairing-tokens` — mints a short-lived single-use `dpair_...` pairing token.
+/// `POST /api/v1/hosts/pairing-tokens` — mints a short-lived single-use pairing token.
 #[utoipa::path(
     post,
     path = "/api/v1/hosts/pairing-tokens",
@@ -414,7 +417,7 @@ pub async fn create_host_pairing_token(
     Ok(no_store_json(StatusCode::CREATED, resp))
 }
 
-/// `POST /api/v1/hosts/link` — exchanges a one-time `dpair_...` token for durable `dhost_...` credentials.
+/// `POST /api/v1/hosts/link` — exchanges a one-time pairing token for durable host credentials.
 #[utoipa::path(
     post,
     path = "/api/v1/hosts/link",
@@ -440,6 +443,7 @@ pub async fn link_host(
     get,
     path = "/api/v1/hosts/ws",
     tag = "hosts",
+    security(("host_bearer" = [])),
     responses(
         (status = 101, description = "Upgraded to authenticated host tunnel WebSocket"),
         (status = 401, description = "Invalid or revoked host bearer token", body = ErrorResponse)
@@ -450,25 +454,17 @@ pub async fn ws_host_tunnel(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, OwnerError> {
-    let raw_auth = headers
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .ok_or(OwnerError::Unauthorized("missing Authorization header"))?;
-    let bearer = raw_auth
-        .strip_prefix("Bearer ")
-        .or_else(|| raw_auth.strip_prefix("bearer "))
-        .ok_or(OwnerError::Unauthorized(
-            "Authorization header must use Bearer scheme",
-        ))?;
+    let bearer = crate::auth::extractors::extract_single_bearer_token(&headers)
+        .map_err(|_| OwnerError::Unauthorized("missing or invalid Bearer Authorization header"))?;
 
     let host_record = state
         .hosts
-        .authenticate_host_ws_token(&state.owner, bearer)
+        .authenticate_host_ws_token(&state.owner, &bearer)
         .await?;
     let host_id = host_record.id.clone();
     let org_id = host_record.org_id.clone();
     let initial_meta = LiveHostMetadata {
-        org_id,
+        org_id: org_id.clone(),
         hostname: host_record.hostname.clone(),
         os: host_record.os.clone(),
         arch: host_record.arch.clone(),
@@ -483,11 +479,14 @@ pub async fn ws_host_tunnel(
     Ok(ws
         .max_message_size(MAX_TUNNEL_MESSAGE_BYTES)
         .max_frame_size(MAX_TUNNEL_MESSAGE_BYTES)
-        .on_upgrade(move |socket| run_host_tunnel_connection(state, host_id, initial_meta, socket)))
+        .on_upgrade(move |socket| {
+            run_host_tunnel_connection(state, org_id, host_id, initial_meta, socket)
+        }))
 }
 
 async fn run_host_tunnel_connection(
     state: AppState,
+    org_id: OrgId,
     host_id: HostId,
     initial_meta: LiveHostMetadata,
     socket: WebSocket,
@@ -500,109 +499,179 @@ async fn run_host_tunnel_connection(
     let mut outbound_rx = registered.outbound_rx;
     let mut shutdown_rx = registered.shutdown_rx;
 
-    let (mut ws_tx, mut ws_rx) = socket.split();
+    // Close the WS-upgrade vs host-revocation TOCTOU window: re-verify `status == 'active'`
+    // immediately after registering so a concurrent `DELETE /api/v1/hosts/{id}` can never leave
+    // a newly upgraded socket registered.
+    let still_active = matches!(
+        state.owner.backend().get_linked_host(&org_id, &host_id).await,
+        Ok(Some(rec)) if rec.status == "active" && rec.kind == "remote"
+    );
+    if !still_active {
+        state
+            .hosts
+            .registry()
+            .unregister_connection(&host_id, connection_id);
+        let (mut ws_tx, _) = socket.split();
+        let _ = ws_tx.send(WsMessage::Close(None)).await;
+        return;
+    }
 
-    loop {
-        tokio::select! {
-            _ = &mut shutdown_rx => {
-                let _ = ws_tx.send(WsMessage::Close(None)).await;
-                break;
-            }
-            maybe_out = outbound_rx.recv() => {
-                let Some(frame) = maybe_out else {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (ws_pong_tx, mut ws_pong_rx) = mpsc::channel::<axum::body::Bytes>(16);
+    let (writer_stop_tx, mut writer_stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+    // Dedicated writer task decouples outbound backpressure from inbound WebSocket reads.
+    let writer_host_id = host_id.clone();
+    let writer_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => {
+                    let _ = ws_tx.send(WsMessage::Close(None)).await;
                     break;
-                };
-                match encode_tunnel_frame(&frame) {
-                    Ok(text) => {
-                        if ws_tx.send(WsMessage::Text(text.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(host_id = %host_id, error = %err, "dropping oversized outbound host tunnel frame");
-                    }
                 }
-            }
-            maybe_in = ws_rx.next() => {
-                match maybe_in {
-                    Some(Ok(WsMessage::Text(txt))) => {
-                        match decode_tunnel_frame(txt.as_str()) {
-                            Ok(TunnelFrame::Hello {
-                                host_id: claimed_id,
-                                hostname,
-                                os,
-                                arch,
-                                daemon_version,
-                                installed_runtimes,
-                            }) => {
-                                if claimed_id != host_id {
-                                    tracing::warn!(
-                                        authenticated_host_id = %host_id,
-                                        claimed_host_id = %claimed_id,
-                                        "host tunnel Hello host_id mismatch; closing connection"
-                                    );
-                                    break;
-                                }
-                                let presence = registry::HostPresenceUpdate {
-                                    hostname,
-                                    os,
-                                    arch,
-                                    daemon_version,
-                                    installed_runtimes,
-                                };
-                                state.hosts.registry().update_metadata(
-                                    &host_id,
-                                    connection_id,
-                                    presence.clone(),
-                                );
-                                state
-                                    .hosts
-                                    .persist_host_presence(&state.owner, &host_id, presence)
-                                    .await;
-                                let ack = TunnelFrame::HelloAck {
-                                    server_version: env!("CARGO_PKG_VERSION").to_string(),
-                                    heartbeat_interval_secs: DEFAULT_HEARTBEAT_INTERVAL_SECS,
-                                };
-                                if let Ok(text) = encode_tunnel_frame(&ack)
-                                    && ws_tx.send(WsMessage::Text(text.into())).await.is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Ok(frame) => {
-                                state
-                                    .hosts
-                                    .registry()
-                                    .handle_inbound_frame(&host_id, connection_id, frame)
-                                    .await;
-                            }
-                            Err(err) => {
-                                tracing::warn!(host_id = %host_id, error = %err, "ignoring invalid host tunnel frame");
-                            }
-                        }
-                    }
-                    Some(Ok(WsMessage::Ping(payload))) => {
-                        state.hosts.registry().touch_heartbeat(&host_id, connection_id);
-                        if ws_tx.send(WsMessage::Pong(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(WsMessage::Pong(_))) => {
-                        state.hosts.registry().touch_heartbeat(&host_id, connection_id);
-                    }
-                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => {
+                _ = &mut writer_stop_rx => {
+                    let _ = ws_tx.send(WsMessage::Close(None)).await;
+                    break;
+                }
+                maybe_pong = ws_pong_rx.recv() => {
+                    if let Some(payload) = maybe_pong
+                        && ws_tx.send(WsMessage::Pong(payload)).await.is_err()
+                    {
                         break;
                     }
-                    Some(Ok(WsMessage::Binary(_))) => {}
+                }
+                maybe_out = outbound_rx.recv() => {
+                    let Some(frame) = maybe_out else {
+                        break;
+                    };
+                    match encode_tunnel_frame(&frame) {
+                        Ok(text) => {
+                            if ws_tx.send(WsMessage::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                host_id = %writer_host_id,
+                                error = %err,
+                                "dropping oversized outbound host tunnel frame"
+                            );
+                        }
+                    }
                 }
             }
         }
+    });
+
+    // Enforce bounded inbound liveness (~2.5x heartbeat interval) so half-open TCP drops fail
+    // fast instead of leaving ghost online hosts.
+    let liveness_timeout =
+        Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL_SECS.saturating_mul(5) / 2)
+            .max(Duration::from_secs(30));
+
+    loop {
+        let next_in = tokio::time::timeout(liveness_timeout, ws_rx.next()).await;
+        let maybe_in = match next_in {
+            Ok(item) => item,
+            Err(_) => {
+                tracing::warn!(
+                    host_id = %host_id,
+                    "host tunnel inbound liveness timeout exceeded; closing connection"
+                );
+                break;
+            }
+        };
+        match maybe_in {
+            Some(Ok(WsMessage::Text(txt))) => match decode_tunnel_frame(txt.as_str()) {
+                Ok(TunnelFrame::Hello {
+                    host_id: claimed_id,
+                    hostname,
+                    os,
+                    arch,
+                    daemon_version,
+                    installed_runtimes,
+                }) => {
+                    if claimed_id != host_id {
+                        tracing::warn!(
+                            authenticated_host_id = %host_id,
+                            claimed_host_id = %claimed_id,
+                            "host tunnel Hello host_id mismatch; closing connection"
+                        );
+                        break;
+                    }
+                    let presence = registry::HostPresenceUpdate {
+                        hostname,
+                        os,
+                        arch,
+                        daemon_version,
+                        installed_runtimes,
+                    };
+                    state.hosts.registry().update_metadata(
+                        &host_id,
+                        connection_id,
+                        presence.clone(),
+                    );
+                    if !state
+                        .hosts
+                        .persist_host_presence(&state.owner, &host_id, presence)
+                        .await
+                    {
+                        tracing::warn!(
+                            host_id = %host_id,
+                            "host revoked while handling Hello; closing tunnel"
+                        );
+                        break;
+                    }
+                    let ack = TunnelFrame::HelloAck {
+                        server_version: env!("CARGO_PKG_VERSION").to_string(),
+                        heartbeat_interval_secs: DEFAULT_HEARTBEAT_INTERVAL_SECS,
+                    };
+                    if state
+                        .hosts
+                        .registry()
+                        .try_send_frame_on_connection(&host_id, connection_id, ack)
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(frame) => {
+                    state
+                        .hosts
+                        .registry()
+                        .handle_inbound_frame(&host_id, connection_id, frame)
+                        .await;
+                }
+                Err(err) => {
+                    tracing::warn!(host_id = %host_id, error = %err, "ignoring invalid host tunnel frame");
+                }
+            },
+            Some(Ok(WsMessage::Ping(payload))) => {
+                state
+                    .hosts
+                    .registry()
+                    .touch_heartbeat(&host_id, connection_id);
+                let _ = ws_pong_tx.try_send(payload);
+            }
+            Some(Ok(WsMessage::Pong(_))) => {
+                state
+                    .hosts
+                    .registry()
+                    .touch_heartbeat(&host_id, connection_id);
+            }
+            Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => {
+                break;
+            }
+            Some(Ok(WsMessage::Binary(_))) => {}
+        }
     }
 
+    let _ = writer_stop_tx.send(());
     state
         .hosts
         .registry()
         .unregister_connection(&host_id, connection_id);
+    let _ = writer_task.await;
 }
 
 /// `PATCH /api/v1/hosts/{host_id}` — renames a linked remote host.

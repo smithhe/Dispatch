@@ -56,8 +56,10 @@ import type {
   ChatTurnListResponse,
   OwnerAgentDetail,
 } from "../types";
-import { formatAgentAuthStatusLabel } from "./AgentHarnessAuthCard";
-import { formatProviderStatusLabel } from "./ProviderSetupPanel";
+import {
+  formatAgentAuthStatusLabel,
+  formatProviderStatusLabel,
+} from "../lib/agentAuth";
 import { SafeMarkdown } from "./SafeMarkdown";
 
 const INITIAL_CHAT_HISTORY_PAGE_SIZE = 30;
@@ -961,9 +963,16 @@ export function AgentChatPanel({
     retry: false,
   });
 
+  const needsLegacyProviderFallback =
+    agentsQuery.isSuccess &&
+    (agentsQuery.data?.agents ?? []).some(
+      (a) => a.harness_auth_status === undefined,
+    );
+
   const providersQuery = useQuery({
     queryKey: orgId ? ["providers", orgId] : ["providers"],
     queryFn: ({ signal }) => api.listProviders(orgId, signal),
+    enabled: needsLegacyProviderFallback,
     staleTime: 10_000,
     retry: false,
   });
@@ -2799,14 +2808,19 @@ export function AgentChatPanel({
       (activeAgentAuthStatus === "host_offline" ||
         activeSessionAgent?.host_status === "offline"),
   );
+  const useLegacyGlobalProviderFallback =
+    agentsQuery.isSuccess &&
+    activeSessionAgent !== undefined &&
+    activeAgentAuthStatus === undefined;
   const isProviderDisconnected = Boolean(
     activeSession &&
       !isActiveHostOffline &&
       (activeAgentAuthStatus !== undefined
         ? activeAgentAuthStatus !== "connected"
-        : (activeRuntimeProvider &&
+        : useLegacyGlobalProviderFallback &&
+          ((activeRuntimeProvider &&
             activeRuntimeProvider.status !== "connected") ||
-          (activeChatProvider && !activeChatProvider.configured)),
+            (activeChatProvider && !activeChatProvider.configured))),
   );
   const disconnectedProviderStatusText = useMemo(() => {
     if (activeAgentAuthStatus && activeAgentAuthStatus !== "connected") {

@@ -37,6 +37,7 @@ cookie = "0.18"
 dotenvy = "0.15"
 futures-util = "0.3"
 http = "1"
+libc = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 object_store = { version = "0.13", default-features = false, features = ["fs", "aws", "tls-webpki-roots"] }
 openidconnect = { version = "4.1", default-features = false, features = ["reqwest", "rustls-tls"] }

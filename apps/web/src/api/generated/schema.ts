@@ -765,7 +765,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** `POST /api/v1/hosts/link` — exchanges a one-time `dpair_...` token for durable `dhost_...` credentials. */
+        /** `POST /api/v1/hosts/link` — exchanges a one-time pairing token for durable host credentials. */
         post: operations["link_host"];
         delete?: never;
         options?: never;
@@ -782,7 +782,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** `POST /api/v1/hosts/pairing-tokens` — mints a short-lived single-use `dpair_...` pairing token. */
+        /** `POST /api/v1/hosts/pairing-tokens` — mints a short-lived single-use pairing token. */
         post: operations["create_host_pairing_token"];
         delete?: never;
         options?: never;
@@ -2437,7 +2437,7 @@ export interface components {
             os?: string | null;
             token: string;
         };
-        /** @description One-time response returned by `POST /api/v1/hosts/link` with durable `dhost_...` credentials. */
+        /** @description One-time response returned by `POST /api/v1/hosts/link` with durable host credentials. */
         LinkHostResponse: {
             host_id: components["schemas"]["HostId"];
             host_token: string;

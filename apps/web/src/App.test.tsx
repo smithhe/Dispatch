@@ -5849,4 +5849,183 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     });
     settingsRender.unmount();
   });
+
+  it("blocks unsafe javascript: OAuth URLs, supports Codex device-code copy, revoked-host reassignment, and Chat Hub host_offline vs unauth banners", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    // 1. Revoked host synthetic option allows cleanly reassigning an agent back to Local Host,
+    // AND unsafe `javascript:` OAuth URL is blocked while Codex device code can be copied.
+    const baseRoster = await client.listAgentsAndTeams();
+    vi.mocked(client.listAgentsAndTeams).mockResolvedValue({
+      ...baseRoster,
+      agents: baseRoster.agents.map((a) =>
+        a.id === "agent_codex"
+          ? {
+              ...a,
+              active_execution: undefined,
+              presence: "idle" as const,
+              host_id: "host_revoked_99",
+              host_name: "Retired Box",
+              host_kind: "remote" as const,
+              host_status: "offline" as const,
+              harness_auth_status: "host_offline" as const,
+            }
+          : a,
+      ),
+    });
+
+    const writeTextMock = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    const agentsHistory = createMemoryHistory({ initialEntries: ["/agents"] });
+    const agentsView = render(
+      <App apiClient={client} history={agentsHistory} />,
+    );
+    const codexCard = await within(agentsView.container).findByLabelText(
+      "Agent Codex Builder",
+    );
+    await user.click(
+      within(codexCard).getByRole("button", { name: "Agent Settings" }),
+    );
+    const hostSelect = within(codexCard).getByLabelText("Assigned Host");
+    expect(
+      within(hostSelect).getByRole("option", {
+        name: /Retired Box \(Offline \/ Revoked\)/i,
+      }),
+    ).toBeInTheDocument();
+    await user.selectOptions(hostSelect, "host_local");
+    await user.click(
+      within(codexCard).getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_codex",
+        expect.objectContaining({ host_id: "host_local" }),
+      );
+    });
+    agentsView.unmount();
+
+    // 2. Unsafe `javascript:` URL blocked + Codex device code copy works in Browser OAuth modal.
+    const { client: oauthClient } = createMockClient();
+    vi.mocked(oauthClient.startAgentAuth).mockResolvedValue({
+      session_id: "asess_unsafe_1",
+      runtime_kind: "codex",
+      status: "awaiting_browser",
+      auth_url: "javascript:alert(1)",
+      device_code: "ABCD-EFGH",
+      needs_code_input: false,
+      started_at: "2026-12-13T18:00:00Z",
+      updated_at: "2026-12-13T18:00:00Z",
+      expires_at: "2026-12-13T18:10:00Z",
+    });
+    const oauthRender = render(
+      <App
+        apiClient={oauthClient}
+        history={createMemoryHistory({
+          initialEntries: ["/agents?agentId=agent_codex"],
+        })}
+      />,
+    );
+    const oauthCodexCard = await within(oauthRender.container).findByLabelText(
+      "Agent Codex Builder",
+    );
+    const authPanel = await within(oauthCodexCard).findByLabelText(
+      "Single-Harness Authentication for Codex Builder",
+    );
+    await user.click(
+      within(authPanel).getByRole("button", { name: /Sign In with Browser/i }),
+    );
+    const modal = await screen.findByRole("dialog");
+    expect(
+      within(modal).getByText(/blocked it for security/i),
+    ).toBeInTheDocument();
+    expect(
+      within(modal).queryByRole("link", { name: "Open in Browser" }),
+    ).not.toBeInTheDocument();
+    expect(within(modal).getByText("ABCD-EFGH")).toBeInTheDocument();
+    await user.click(within(modal).getByRole("button", { name: "Copy Code" }));
+    expect(writeTextMock).toHaveBeenCalledWith("ABCD-EFGH");
+    oauthRender.unmount();
+
+    // 3. Chat Hub renders distinct `host_offline` banner (links to Settings -> Hosts) vs
+    // unauthenticated banner (links to Agent Settings `/agents?agentId=...`).
+    const { client: hubClient } = createMockClient();
+    const hubRoster = await hubClient.listAgentsAndTeams();
+    vi.mocked(hubClient.listAgentsAndTeams).mockResolvedValue({
+      ...hubRoster,
+      agents: hubRoster.agents.map((a) =>
+        a.id === "agent_codex"
+          ? {
+              ...a,
+              host_id: "host_remote_1",
+              host_name: "Worker Node A",
+              host_kind: "remote" as const,
+              host_status: "offline" as const,
+              harness_auth_status: "host_offline" as const,
+            }
+          : a,
+      ),
+    });
+    const hubHistory = createMemoryHistory({
+      initialEntries: ["/chat"],
+    });
+    const hubRender = render(
+      <App apiClient={hubClient} history={hubHistory} />,
+    );
+    expect(
+      await within(hubRender.container).findByText(/is currently offline\./i),
+    ).toBeInTheDocument();
+    expect(
+      within(hubRender.container).getByText("Worker Node A"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(hubRender.container).getByRole("button", {
+        name: /Open Settings → Hosts/i,
+      }),
+    );
+    await waitFor(() => {
+      expect(hubHistory.location.pathname).toBe("/settings");
+      expect(hubHistory.location.search).toContain("tab=hosts");
+    });
+    hubRender.unmount();
+
+    // 4. Unauthenticated agent on an online host renders Agent Settings banner linking to `/agents?agentId=...`.
+    const { client: unauthHubClient } = createMockClient();
+    const unauthRoster = await unauthHubClient.listAgentsAndTeams();
+    vi.mocked(unauthHubClient.listAgentsAndTeams).mockResolvedValue({
+      ...unauthRoster,
+      agents: unauthRoster.agents.map((a) =>
+        a.id === "agent_codex"
+          ? {
+              ...a,
+              host_id: "host_local",
+              host_name: "Local Host",
+              host_kind: "local" as const,
+              host_status: "online" as const,
+              harness_auth_status: "auth_required" as const,
+            }
+          : a,
+      ),
+    });
+    const unauthHubHistory = createMemoryHistory({
+      initialEntries: ["/chat"],
+    });
+    const unauthHubRender = render(
+      <App apiClient={unauthHubClient} history={unauthHubHistory} />,
+    );
+    await user.click(
+      await within(unauthHubRender.container).findByRole("button", {
+        name: /Open Agent Settings/i,
+      }),
+    );
+    await waitFor(() => {
+      expect(unauthHubHistory.location.pathname).toBe("/agents");
+      expect(unauthHubHistory.location.search).toContain("agentId=agent_codex");
+    });
+    unauthHubRender.unmount();
+  });
 });

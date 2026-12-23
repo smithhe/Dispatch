@@ -8,51 +8,20 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
+import {
+  agentAuthStatusPillClass,
+  formatAgentAuthStatusLabel,
+  isSafeHttpsUrl,
+} from "../lib/agentAuth";
 import { formatRelativeTime } from "../lib/format";
 import type {
   AgentHarnessAuthItem,
-  AgentHarnessAuthStatus,
   OwnerAgentDetail,
   ProviderAuthSessionSnapshot,
   RuntimeKind,
 } from "../types";
-import { isSafeHttpsUrl } from "./ProviderSetupPanel";
 
-export function formatAgentAuthStatusLabel(
-  status: AgentHarnessAuthStatus,
-): string {
-  switch (status) {
-    case "connected":
-      return "Connected";
-    case "auth_required":
-      return "Auth Required";
-    case "binary_missing":
-      return "CLI Not Found";
-    case "host_offline":
-      return "Host Offline";
-    case "unconfigured":
-      return "Not Configured";
-    case "error":
-      return "Error";
-  }
-}
-
-export function agentAuthStatusPillClass(
-  status: AgentHarnessAuthStatus,
-): string {
-  switch (status) {
-    case "connected":
-      return "pill pill-done";
-    case "auth_required":
-      return "pill pill-blocked";
-    case "host_offline":
-    case "binary_missing":
-    case "error":
-      return "pill pill-stopped";
-    case "unconfigured":
-      return "pill";
-  }
-}
+export { agentAuthStatusPillClass, formatAgentAuthStatusLabel };
 
 function formatModeLabel(runtimeKind: RuntimeKind, mode: string): string {
   if (runtimeKind === "codex") {
@@ -585,6 +554,23 @@ export function AgentHarnessAuthCard({
   const [authStartError, setAuthStartError] = useState<string | null>(null);
   const startRequestSeqRef = useRef(0);
   const cancelledBeforeStartRef = useRef(false);
+
+  // Cancel any in-flight startAgentAuth request and reset transient modal/form state
+  // whenever the card unmounts or switches to a different agent/runtime/host.
+  useEffect(() => {
+    setModalOpen(false);
+    setAuthSession(null);
+    setAuthStartPending(false);
+    setAuthStartError(null);
+    setFeedback(null);
+    setSecretDraft("");
+    setAdvancedOpen(false);
+    setBinaryTouched(false);
+    return () => {
+      startRequestSeqRef.current += 1;
+      cancelledBeforeStartRef.current = true;
+    };
+  }, [agent.id, agent.runtime, agent.host_id]);
 
   useEffect(() => {
     if (!authItem) return;

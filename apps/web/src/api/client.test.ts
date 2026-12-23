@@ -1081,4 +1081,127 @@ describe("createApiClient", () => {
       new Headers(compactCall?.[1]?.headers).get("x-dispatch-csrf"),
     ).toBe("csrf_tok_1");
   });
+
+  it("wires all linked-host and per-agent harness auth endpoints with strict ID validation and CSRF", async () => {
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, _init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/v1/auth/csrf")) {
+          return jsonResponse({ csrf_token: "csrf_hosts_1" });
+        }
+        return jsonResponse({ ok: true });
+      },
+    );
+
+    const client = createApiClient({
+      baseUrl: "https://dispatch.example.test",
+      fetchImpl: fetchMock,
+    });
+
+    await client.listHosts("org_1");
+    await client.createHostPairingToken({ label: "Worker 1" }, { orgId: "org_1" });
+    await client.renameHost("host_1", { name: "Renamed Worker" }, { orgId: "org_1" });
+    await client.unlinkHost("host_1", { orgId: "org_1" });
+    await client.getAgentAuth("agt_1", "org_1");
+    await client.updateAgentAuth("agt_1", { mode: "managed_local" }, { orgId: "org_1" });
+    await client.startAgentAuth("agt_1", { orgId: "org_1" });
+    await client.getAgentAuthStatus("agt_1", "org_1");
+    await client.submitAgentAuthCode("agt_1", { code: "oauth-code" }, { orgId: "org_1" });
+    await client.cancelAgentAuth("agt_1", { orgId: "org_1", sessionId: "asess_1" });
+    await client.testAgentAuth("agt_1", { orgId: "org_1" });
+    await client.signOutAgentAuth("agt_1", { orgId: "org_1" });
+
+    const calls = fetchMock.mock.calls.map(([url, init]) => ({
+      url: String(url),
+      method: init?.method ?? "GET",
+      csrf: new Headers(init?.headers).get(CSRF_HEADER_NAME),
+    }));
+
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/hosts?org_id=org_1",
+        method: "GET",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/hosts/pairing-tokens?org_id=org_1",
+        method: "POST",
+        csrf: "csrf_hosts_1",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/hosts/host_1?org_id=org_1",
+        method: "PATCH",
+        csrf: "csrf_hosts_1",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/hosts/host_1?org_id=org_1",
+        method: "DELETE",
+        csrf: "csrf_hosts_1",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/agents/agt_1/auth?org_id=org_1",
+        method: "GET",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/agents/agt_1/auth?org_id=org_1",
+        method: "PUT",
+        csrf: "csrf_hosts_1",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/agents/agt_1/auth/start?org_id=org_1",
+        method: "POST",
+        csrf: "csrf_hosts_1",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/agents/agt_1/auth/status?org_id=org_1",
+        method: "GET",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/agents/agt_1/auth/submit-code?org_id=org_1",
+        method: "POST",
+        csrf: "csrf_hosts_1",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/agents/agt_1/auth/cancel?org_id=org_1&session_id=asess_1",
+        method: "POST",
+        csrf: "csrf_hosts_1",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/agents/agt_1/auth/test?org_id=org_1",
+        method: "POST",
+        csrf: "csrf_hosts_1",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/agents/agt_1/auth?org_id=org_1",
+        method: "DELETE",
+        csrf: "csrf_hosts_1",
+      }),
+    );
+
+    await expect(client.renameHost("../bad", { name: "x" })).rejects.toThrow(
+      TypeError,
+    );
+    await expect(client.getAgentAuth("../bad")).rejects.toThrow(TypeError);
+  });
 });

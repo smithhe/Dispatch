@@ -4,12 +4,12 @@ import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { AgentChatPanel } from "../components/AgentChatPanel";
+import { AgentHarnessAuthCard } from "../components/AgentHarnessAuthCard";
+import { formatRuntimeChips } from "../components/HostsPanel";
 import {
-  AgentHarnessAuthCard,
   agentAuthStatusPillClass,
   formatAgentAuthStatusLabel,
-} from "../components/AgentHarnessAuthCard";
-import { formatRuntimeChips } from "../components/HostsPanel";
+} from "../lib/agentAuth";
 import {
   CHAT_AUTONOMY_MODES,
   formatAutonomyModeLabel,
@@ -23,6 +23,7 @@ import {
 import { useWorkspacePreferences } from "../lib/preferences";
 import {
   ALL_RUNTIMES,
+  type AgentsTeamsResponse,
   type ChatAutonomyMode,
   type HostItem,
   type OwnerAgentDetail,
@@ -392,20 +393,35 @@ export function AgentsTeamsView({
       body: Parameters<typeof api.createAgent>[0];
     }) => api.createAgent(payload.body),
     onSuccess: (res, variables) => {
+      queryClient.setQueryData<AgentsTeamsResponse>(
+        ["agents-teams"],
+        (prev) => {
+          if (!prev) return prev;
+          if (prev.agents.some((a) => a.id === res.id)) return prev;
+          return {
+            ...prev,
+            agents: [...prev.agents, res],
+          };
+        },
+      );
       if (hireSessionRef.current === variables.sessionId) {
         setHireModalOpen(false);
         setHireError(null);
         setHireName("");
         setHireModel("");
         setHireProfile("");
+        setHireBanner({
+          name: res.name,
+          hostName:
+            res.host_name ??
+            (res.host_id === LOCAL_HOST_ID
+              ? "Local Host"
+              : (res.host_id ?? "Local Host")),
+        });
+        // Immediately open Agent Settings for the newly hired agent so the operator can
+        // authenticate its single harness on its assigned host right away.
+        startEditing(res);
       }
-      setHireBanner({
-        name: res.name,
-        hostName: res.host_name ?? (res.host_id === LOCAL_HOST_ID ? "Local Host" : res.host_id ?? "Local Host"),
-      });
-      // Immediately open Agent Settings for the newly hired agent so the operator can
-      // authenticate its single harness on its assigned host right away.
-      startEditing(res);
       void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
       void queryClient.invalidateQueries({ queryKey: ["hosts"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
@@ -1093,6 +1109,14 @@ export function AgentsTeamsView({
                                       setEditHostId(e.target.value)
                                     }
                                   >
+                                    {editHostId &&
+                                    editHostId !== LOCAL_HOST_ID &&
+                                    !hostsById.has(editHostId) ? (
+                                      <option value={editHostId}>
+                                        {agent.host_name ?? editHostId} (Offline
+                                        / Revoked)
+                                      </option>
+                                    ) : null}
                                     {hosts.length > 0 ? (
                                       hosts.map((h) => (
                                         <option key={h.id} value={h.id}>
@@ -1114,8 +1138,8 @@ export function AgentsTeamsView({
 
                               {agent.active_execution ? (
                                 <p className="roster-lock-hint">
-                                  Team, runtime, and Host ID are locked while an
-                                  execution is active or on hold. Name,
+                                  Team, Harness, and Assigned Host are locked
+                                  while an execution is active or on hold. Name,
                                   availability, model, and profile can still be
                                   updated.
                                 </p>
@@ -1202,6 +1226,14 @@ export function AgentsTeamsView({
                                       agent.active_execution,
                                     );
                                     const trimmedHost = editHostId.trim();
+                                    const prevEffectiveHost =
+                                      agent.host_id ?? LOCAL_HOST_ID;
+                                    const nextEffectiveHost =
+                                      trimmedHost || LOCAL_HOST_ID;
+                                    const hostChanged =
+                                      nextEffectiveHost !== prevEffectiveHost;
+                                    const runtimeChanged =
+                                      editRuntime !== agent.runtime;
                                     const trimmedModel = editModel.trim();
                                     const trimmedProfile = editProfile.trim();
                                     updateAgentMutation.mutate({
@@ -1222,15 +1254,19 @@ export function AgentsTeamsView({
                                         editTeamId !== agent.team_id
                                           ? editTeamId
                                           : undefined,
-                                      runtime_kind: hasActiveExec
-                                        ? undefined
-                                        : editRuntime,
+                                      runtime_kind:
+                                        !hasActiveExec && runtimeChanged
+                                          ? editRuntime
+                                          : undefined,
                                       host_id:
-                                        !hasActiveExec && trimmedHost.length > 0
+                                        !hasActiveExec &&
+                                        hostChanged &&
+                                        trimmedHost.length > 0
                                           ? trimmedHost
                                           : undefined,
                                       clear_host_id:
                                         !hasActiveExec &&
+                                        hostChanged &&
                                         trimmedHost.length === 0 &&
                                         Boolean(agent.host_id),
                                       availability: editAvailability,

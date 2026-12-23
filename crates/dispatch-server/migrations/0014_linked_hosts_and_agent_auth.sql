@@ -2,7 +2,7 @@
 -- All statements are unqualified so isolated test schemas and custom search_path work cleanly.
 
 CREATE TABLE linked_hosts (
-    id TEXT PRIMARY KEY,
+    id TEXT PRIMARY KEY CHECK (btrim(id) <> ''),
     org_id TEXT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
     name TEXT NOT NULL CHECK (btrim(name) <> ''),
     kind TEXT NOT NULL CHECK (kind IN ('local', 'remote')),
@@ -16,26 +16,30 @@ CREATE TABLE linked_hosts (
     last_seen_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (org_id, id)
+    UNIQUE (org_id, id),
+    CHECK (kind <> 'remote' OR (token_hash IS NOT NULL AND btrim(token_hash) <> ''))
 );
 
 CREATE INDEX idx_linked_hosts_org_status ON linked_hosts (org_id, status);
+CREATE INDEX idx_agents_org_host ON agents (org_id, host_id) WHERE host_id IS NOT NULL;
 
 CREATE TABLE host_pairing_tokens (
-    id TEXT PRIMARY KEY,
+    id TEXT PRIMARY KEY CHECK (btrim(id) <> ''),
     org_id TEXT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
-    token_hash TEXT NOT NULL UNIQUE,
+    token_hash TEXT NOT NULL UNIQUE CHECK (btrim(token_hash) <> ''),
     label TEXT,
     expires_at TIMESTAMPTZ NOT NULL,
     consumed_at TIMESTAMPTZ,
     consumed_host_id TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK ((consumed_at IS NULL) = (consumed_host_id IS NULL)),
+    CHECK (consumed_host_id IS NULL OR btrim(consumed_host_id) <> '')
 );
 
 CREATE INDEX idx_host_pairing_tokens_org_expires ON host_pairing_tokens (org_id, expires_at);
 
 CREATE TABLE agent_harness_auth (
-    agent_id TEXT PRIMARY KEY,
+    agent_id TEXT PRIMARY KEY CHECK (btrim(agent_id) <> ''),
     org_id TEXT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
     runtime_kind TEXT NOT NULL CHECK (runtime_kind IN ('codex', 'cursor_cloud', 'antigravity')),
     mode TEXT NOT NULL CHECK (btrim(mode) <> ''),

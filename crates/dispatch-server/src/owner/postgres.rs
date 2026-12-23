@@ -1020,9 +1020,17 @@ impl OwnerBackend for PostgresOwnerBackend {
             Some(opt) => opt.as_ref().map(HostId::as_str),
             None => current_host.as_deref(),
         };
+        let prev_effective_host = current_host
+            .as_deref()
+            .unwrap_or(dispatch_core::LOCAL_HOST_ID);
+        let next_effective_host = next_host.unwrap_or(dispatch_core::LOCAL_HOST_ID);
         let team_changes = next_team_str != current_team.as_str();
-        let host_changes = next_host != current_host.as_deref();
+        let host_changes = next_effective_host != prev_effective_host;
         let runtime_changes = next_runtime_str != current_runtime.as_str();
+        let next_status_str = mutation
+            .status
+            .map(agent_status_to_str)
+            .unwrap_or(current_status.as_str());
 
         if team_changes || host_changes || runtime_changes {
             let has_active_run = sqlx::query(
@@ -1047,7 +1055,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             }
         }
 
-        if host_changes
+        let reenabling_from_disabled =
+            current_status == "disabled" && matches!(next_status_str, "active" | "paused");
+        if (host_changes || reenabling_from_disabled)
             && let Some(requested_host) = next_host
             && requested_host != dispatch_core::LOCAL_HOST_ID
         {
@@ -1068,10 +1078,6 @@ impl OwnerBackend for PostgresOwnerBackend {
 
         let next_name: &str = mutation.name.as_deref().unwrap_or(current_name.as_str());
         let next_role: &str = mutation.role.as_deref().unwrap_or(current_role.as_str());
-        let next_status_str = mutation
-            .status
-            .map(agent_status_to_str)
-            .unwrap_or(current_status.as_str());
         let next_model: Option<&str> = match &mutation.model {
             Some(opt) => opt.as_deref(),
             None => current_model.as_deref(),
@@ -5214,7 +5220,14 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(record.updated_at)
         .fetch_optional(self.repos.pool())
         .await
-        .map_err(|e| map_db_err(map_write_error(e)))?;
+        .map_err(|e| {
+            if let sqlx::Error::Database(ref db_err) = e
+                && db_err.code().as_deref() == Some("23503")
+            {
+                return OwnerError::NotFound("agent not found in organization");
+            }
+            map_db_err(map_write_error(e))
+        })?;
 
         let Some(row) = row else {
             return Err(OwnerError::NotFound("agent not found in organization"));

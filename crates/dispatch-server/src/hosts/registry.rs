@@ -23,10 +23,12 @@ use crate::runtime::ChatTurnEvent;
 
 use super::protocol::{
     HostRpcErrorCode, HostRpcRequest, HostRpcResponse, HostRpcResult, InstalledRuntimesSummary,
-    TunnelFrame,
+    TunnelFrame, encode_tunnel_frame,
 };
 
 const HOST_OUTBOUND_CHANNEL_CAPACITY: usize = 256;
+const TURN_EVENT_DELIVERY_TIMEOUT: Duration = Duration::from_millis(250);
+const TURN_APPROVAL_DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Live metadata tracked for an active remote host tunnel connection.
 #[derive(Debug, Clone)]
@@ -334,6 +336,50 @@ impl HostRegistry {
             .map_err(|_| HostRegistryError::HostOffline)
     }
 
+    /// Sends a one-way frame scoped strictly to `expected_connection_id`.
+    pub async fn send_frame_on_connection(
+        &self,
+        host_id: &HostId,
+        expected_connection_id: u64,
+        frame: TunnelFrame,
+    ) -> Result<(), HostRegistryError> {
+        let tx = {
+            let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(host_id)
+                .filter(|c| c.connection_id == expected_connection_id)
+                .map(|c| c.outbound_tx.clone())
+        }
+        .ok_or(HostRegistryError::HostOffline)?;
+
+        tx.send(frame)
+            .await
+            .map_err(|_| HostRegistryError::HostOffline)
+    }
+
+    /// Non-blocking enqueue of a one-way frame scoped to `expected_connection_id` (safe to call
+    /// from the WebSocket reader path without risk of outbound backpressure deadlock).
+    pub fn try_send_frame_on_connection(
+        &self,
+        host_id: &HostId,
+        expected_connection_id: u64,
+        frame: TunnelFrame,
+    ) -> Result<(), HostRegistryError> {
+        let tx = {
+            let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(host_id)
+                .filter(|c| c.connection_id == expected_connection_id)
+                .map(|c| c.outbound_tx.clone())
+        }
+        .ok_or(HostRegistryError::HostOffline)?;
+
+        tx.try_send(frame).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                HostRegistryError::Transport("host outbound tunnel queue full".to_string())
+            }
+            mpsc::error::TrySendError::Closed(_) => HostRegistryError::HostOffline,
+        })
+    }
+
     /// Dispatches a typed RPC request to `host_id` and awaits the bounded response.
     pub async fn call_rpc(
         &self,
@@ -341,38 +387,75 @@ impl HostRegistry {
         payload: HostRpcRequest,
         rpc_timeout: Duration,
     ) -> Result<HostRpcResponse, HostRegistryError> {
+        self.call_rpc_inner(host_id, None, payload, rpc_timeout)
+            .await
+    }
+
+    /// Dispatches a typed RPC request pinned strictly to `expected_connection_id` so a
+    /// reconnection race between registering turn channels and sending `TurnStart` fails fast.
+    pub async fn call_rpc_on_connection(
+        &self,
+        host_id: &HostId,
+        expected_connection_id: u64,
+        payload: HostRpcRequest,
+        rpc_timeout: Duration,
+    ) -> Result<HostRpcResponse, HostRegistryError> {
+        self.call_rpc_inner(host_id, Some(expected_connection_id), payload, rpc_timeout)
+            .await
+    }
+
+    async fn call_rpc_inner(
+        &self,
+        host_id: &HostId,
+        expected_connection_id: Option<u64>,
+        payload: HostRpcRequest,
+        rpc_timeout: Duration,
+    ) -> Result<HostRpcResponse, HostRegistryError> {
         let request_id = generate_public_id("hrpc_", 12)
             .map_err(|_| HostRegistryError::Transport("CSPRNG unavailable".to_string()))?;
-        let (resp_tx, resp_rx) = oneshot::channel();
+        let frame = TunnelFrame::RpcRequest {
+            request_id: request_id.clone(),
+            payload,
+        };
+        // Pre-validate serialized size against `MAX_TUNNEL_MESSAGE_BYTES` before registering a
+        // waiter so oversized requests fail fast instead of waiting for `rpc_timeout`.
+        if let Err(err) = encode_tunnel_frame(&frame) {
+            return Err(HostRegistryError::Transport(format!(
+                "outbound RPC frame rejected: {err}"
+            )));
+        }
 
+        let (resp_tx, resp_rx) = oneshot::channel();
         let (connection_id, outbound_tx) = {
             let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(conn) = map.get_mut(host_id) else {
                 return Err(HostRegistryError::HostOffline);
             };
+            if let Some(expected) = expected_connection_id
+                && conn.connection_id != expected
+            {
+                return Err(HostRegistryError::HostOffline);
+            }
             conn.pending_rpcs.insert(request_id.clone(), resp_tx);
             (conn.connection_id, conn.outbound_tx.clone())
         };
 
-        if outbound_tx
-            .send(TunnelFrame::RpcRequest {
-                request_id: request_id.clone(),
-                payload,
-            })
-            .await
-            .is_err()
-        {
-            self.remove_pending_rpc(host_id, connection_id, &request_id);
+        // RAII guard ensures cancelled `call_rpc` futures never leak `pending_rpcs` entries.
+        let _rpc_guard = PendingRpcGuard {
+            registry: self.clone(),
+            host_id: host_id.clone(),
+            connection_id,
+            request_id: request_id.clone(),
+        };
+
+        if outbound_tx.send(frame).await.is_err() {
             return Err(HostRegistryError::HostOffline);
         }
 
         match timeout(rpc_timeout, resp_rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(HostRegistryError::HostOffline),
-            Err(_) => {
-                self.remove_pending_rpc(host_id, connection_id, &request_id);
-                Err(HostRegistryError::Timeout)
-            }
+            Err(_) => Err(HostRegistryError::Timeout),
         }
     }
 
@@ -386,6 +469,9 @@ impl HostRegistry {
     }
 
     /// Routes an inbound tunnel frame received from `host_id` on `connection_id`.
+    ///
+    /// Guarantees the WebSocket reader path never self-deadlocks on outbound backpressure
+    /// or blocks indefinitely on slow per-turn consumers.
     pub async fn handle_inbound_frame(
         &self,
         host_id: &HostId,
@@ -427,7 +513,22 @@ impl HostRegistry {
                         .map(|ch| ch.event_tx.clone())
                 };
                 if let Some(event_tx) = tx {
-                    let _ = event_tx.send(event).await;
+                    match event_tx.try_send(event) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(ev)) => {
+                            if timeout(TURN_EVENT_DELIVERY_TIMEOUT, event_tx.send(ev))
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!(
+                                    host_id = %host_id,
+                                    turn_id = %turn_id,
+                                    "dropped remote TurnEvent due to slow turn consumer"
+                                );
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {}
+                    }
                 }
             }
             TunnelFrame::TurnApprovalRequest {
@@ -445,14 +546,16 @@ impl HostRegistry {
                         .map(|ch| ch.approval_tx.clone())
                 };
                 if let Some(approval_tx) = tx {
-                    let _ = approval_tx
-                        .send(InboundTurnApprovalMessage::Request {
+                    let _ = timeout(
+                        TURN_APPROVAL_DELIVERY_TIMEOUT,
+                        approval_tx.send(InboundTurnApprovalMessage::Request {
                             approval_id,
                             action,
                             summary,
                             repository,
-                        })
-                        .await;
+                        }),
+                    )
+                    .await;
                 }
             }
             TunnelFrame::TurnApprovalCancel {
@@ -475,19 +578,25 @@ impl HostRegistry {
                         .unwrap_or_default()
                 };
                 for tx in senders {
-                    let _ = tx
-                        .send(InboundTurnApprovalMessage::Cancel {
+                    let _ = timeout(
+                        TURN_APPROVAL_DELIVERY_TIMEOUT,
+                        tx.send(InboundTurnApprovalMessage::Cancel {
                             approval_id: approval_id.clone(),
                             decision_card_id: decision_card_id.clone(),
                             resolution: resolution.clone(),
                             reason: reason.clone(),
-                        })
-                        .await;
+                        }),
+                    )
+                    .await;
                 }
             }
             TunnelFrame::Ping { ts_ms } => {
                 self.touch_heartbeat(host_id, connection_id);
-                let _ = self.send_frame(host_id, TunnelFrame::Pong { ts_ms }).await;
+                let _ = self.try_send_frame_on_connection(
+                    host_id,
+                    connection_id,
+                    TunnelFrame::Pong { ts_ms },
+                );
             }
             TunnelFrame::Pong { .. } => {
                 self.touch_heartbeat(host_id, connection_id);
@@ -495,8 +604,24 @@ impl HostRegistry {
             TunnelFrame::Hello { .. }
             | TunnelFrame::HelloAck { .. }
             | TunnelFrame::RpcRequest { .. }
-            | TunnelFrame::TurnApprovalResponse { .. } => {}
+            | TunnelFrame::TurnApprovalRegistered { .. }
+            | TunnelFrame::TurnApprovalResponse { .. }
+            | TunnelFrame::TurnApprovalCancelAck { .. } => {}
         }
+    }
+}
+
+struct PendingRpcGuard {
+    registry: HostRegistry,
+    host_id: HostId,
+    connection_id: u64,
+    request_id: String,
+}
+
+impl Drop for PendingRpcGuard {
+    fn drop(&mut self) {
+        self.registry
+            .remove_pending_rpc(&self.host_id, self.connection_id, &self.request_id);
     }
 }
 
