@@ -148,6 +148,10 @@
       "AgentChatSessionDetailResponse": {
         "description": "Session metadata paired with its ordered message transcript returned by\n`POST /api/v1/chat/sessions` and `GET /api/v1/chat/sessions/{session_id}`.",
         "properties": {
+          "context_usage": {
+            "$ref": "#/components/schemas/ChatContextUsage",
+            "description": "Optional context-window token telemetry folded from session events."
+          },
           "has_more": {
             "description": "`true` when older messages exist prior to `oldest_seq`.",
             "type": "boolean"
@@ -165,6 +169,13 @@
           },
           "session": {
             "$ref": "#/components/schemas/AgentChatSessionSummary"
+          },
+          "sub_agents": {
+            "description": "Sub-agent activity entries folded from session events.",
+            "items": {
+              "$ref": "#/components/schemas/ChatSubAgentItem"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -238,6 +249,12 @@
           },
           "org_id": {
             "$ref": "#/components/schemas/OrgId"
+          },
+          "pending_approval_count": {
+            "description": "Number of unresolved pending approval/decision cards linked to this chat session.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           },
           "pinned": {
             "type": "boolean"
@@ -617,6 +634,35 @@
         ],
         "type": "string"
       },
+      "ChatContextUsage": {
+        "description": "Current context-window token telemetry for a chat session.",
+        "properties": {
+          "compacted_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "max_tokens": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "percent_used": {
+            "format": "float",
+            "type": "number"
+          },
+          "used_tokens": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "used_tokens",
+          "max_tokens",
+          "percent_used"
+        ],
+        "type": "object"
+      },
       "ChatEventsListResponse": {
         "description": "Response returned by `GET /api/v1/chat/sessions/{session_id}/events`.",
         "properties": {
@@ -724,6 +770,114 @@
         ],
         "type": "string"
       },
+      "ChatSkillSource": {
+        "description": "Source category for a discovered `SKILL.md` skill entry.",
+        "enum": [
+          "configured",
+          "workspace",
+          "user"
+        ],
+        "type": "string"
+      },
+      "ChatSkillSummary": {
+        "description": "Secret-free skill descriptor discovered from `SKILL.md` frontmatter.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/ChatSkillSource"
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "source"
+        ],
+        "type": "object"
+      },
+      "ChatSkillsCatalogResponse": {
+        "description": "Response returned by `GET /api/v1/chat/skills`.",
+        "properties": {
+          "commands": {
+            "items": {
+              "$ref": "#/components/schemas/ChatSlashCommandSummary"
+            },
+            "type": "array"
+          },
+          "skills": {
+            "items": {
+              "$ref": "#/components/schemas/ChatSkillSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "commands",
+          "skills"
+        ],
+        "type": "object"
+      },
+      "ChatSlashCommandSummary": {
+        "description": "Built-in slash command descriptor returned by `GET /api/v1/chat/skills`.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "description"
+        ],
+        "type": "object"
+      },
+      "ChatSubAgentItem": {
+        "description": "Sub-agent activity entry folded from `sub_agent_updated` chat events.",
+        "properties": {
+          "completed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ChatSubAgentStatus"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "role",
+          "status",
+          "started_at"
+        ],
+        "type": "object"
+      },
+      "ChatSubAgentStatus": {
+        "description": "Execution status of a sub-agent delegated within a chat session.",
+        "enum": [
+          "running",
+          "completed",
+          "failed"
+        ],
+        "type": "string"
+      },
       "ChatTurnDiffResponse": {
         "description": "Bounded, secret-redacted unified diff for a turn checkpoint returned by\n`GET /api/v1/chat/sessions/{session_id}/turns/{turn_id}/diff`.",
         "properties": {
@@ -774,6 +928,9 @@
           "approval_requested",
           "approval_resolved",
           "checkpoint_created",
+          "context_usage_updated",
+          "context_compacted",
+          "sub_agent_updated",
           "turn_completed",
           "turn_interrupted",
           "turn_failed"
@@ -834,6 +991,22 @@
           "unavailable"
         ],
         "type": "string"
+      },
+      "CompactChatSessionResponse": {
+        "description": "Response returned by `POST /api/v1/chat/sessions/{session_id}/compact`.",
+        "properties": {
+          "context_usage": {
+            "$ref": "#/components/schemas/ChatContextUsage"
+          },
+          "session": {
+            "$ref": "#/components/schemas/AgentChatSessionSummary"
+          }
+        },
+        "required": [
+          "session",
+          "context_usage"
+        ],
+        "type": "object"
       },
       "CreateAgentRequest": {
         "additionalProperties": false,
@@ -2534,6 +2707,13 @@
       "OrgChatStreamEvent": {
         "description": "Org-level chat thread status / attention / unread update emitted over `GET /api/v1/chat/stream`.",
         "properties": {
+          "active_turn_ids": {
+            "description": "All currently active (`running` and `queued`) turn identifiers for this session\n(populated on `session_snapshot` hydration).",
+            "items": {
+              "$ref": "#/components/schemas/ChatTurnId"
+            },
+            "type": "array"
+          },
           "kind": {
             "type": "string"
           },
@@ -2550,6 +2730,12 @@
           },
           "org_id": {
             "$ref": "#/components/schemas/OrgId"
+          },
+          "pending_approval_count": {
+            "description": "Number of unresolved pending approval/decision cards linked to this chat session.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           },
           "session_id": {
             "$ref": "#/components/schemas/ChatSessionId"
@@ -8152,6 +8338,106 @@
         ]
       }
     },
+    "/api/v1/chat/sessions/{session_id}/compact": {
+      "post": {
+        "operationId": "compact_chat_session",
+        "parameters": [
+          {
+            "description": "Interactive chat session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatSessionId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompactChatSessionResponse"
+                }
+              }
+            },
+            "description": "Chat session context compacted"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid session_id or org_id parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Session is archived or has an active running/queued turn"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/chat/sessions/{session_id}/compact` — compacts conversation context on an idle\nactive chat session and emits a durable `context_compacted` event.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
     "/api/v1/chat/sessions/{session_id}/events": {
       "get": {
         "operationId": "list_chat_events",
@@ -9210,6 +9496,45 @@
           }
         ],
         "summary": "`GET /api/v1/chat/sessions/{session_id}/ws` — authenticated WebSocket stream with identical\n`since_seq` replay and live event frames as the SSE stream.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/chat/skills": {
+      "get": {
+        "operationId": "list_chat_skills",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatSkillsCatalogResponse"
+                }
+              }
+            },
+            "description": "Available chat slash commands and discovered skills"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/chat/skills` — returns built-in chat slash commands and secret-free read-only\nmetadata discovered from installed `SKILL.md` frontmatter.",
         "tags": [
           "owner"
         ]

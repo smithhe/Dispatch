@@ -937,6 +937,7 @@ pub struct AgentChatSessionRecord {
     pub last_read_seq: i64,
     pub latest_event_seq: i64,
     pub needs_attention: bool,
+    pub pending_approval_count: u32,
     pub repository: Option<String>,
     pub base_ref: Option<String>,
     pub worktree_path: Option<String>,
@@ -1566,6 +1567,9 @@ pub fn resolve_locked_decision_card(
     // Derive `should_unblock` strictly from the actual resolution outcome: rejections and
     // `RequestChanges` never unblock a linked ticket.
     let should_unblock = input.action != InboxResolutionAction::RequestChanges
+        && !chosen_option
+            .as_deref()
+            .is_some_and(|opt| option_is_rejection(inbox_metadata, opt))
         && matches!(
             next_card.resolution().map(|r| &r.resolution),
             Some(

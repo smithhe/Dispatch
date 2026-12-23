@@ -787,6 +787,48 @@ function createChatHubMockClient() {
         return { close };
       },
     ),
+    listChatSkills: vi.fn(async () => ({
+      commands: [
+        {
+          name: "compact",
+          description: "Compact conversation context window to free up space",
+        },
+        {
+          name: "skills",
+          description: "Browse available skills and slash commands",
+        },
+      ],
+      skills: [
+        {
+          name: "code-review",
+          description: "Audit a pull request for bugs and security issues",
+          source: "workspace" as const,
+        },
+        {
+          name: "triage-bug",
+          description: "Reproduce and isolate a failing test case",
+          source: "user" as const,
+        },
+      ],
+    })),
+    compactChatSession: vi.fn(async (sessionId: string) => {
+      const session = sessions.find((s) => s.id === sessionId)!;
+      const compactedAt = new Date().toISOString();
+      const updated = {
+        ...session,
+        updated_at: compactedAt,
+      };
+      sessions = sessions.map((s) => (s.id === sessionId ? updated : s));
+      return {
+        session: updated,
+        context_usage: {
+          used_tokens: 18000,
+          max_tokens: 200000,
+          percent_used: 9,
+          compacted_at: compactedAt,
+        },
+      };
+    }),
     openGlobalChatStream: vi.fn((opts: GlobalChatStreamOptions) => {
       const close = vi.fn();
       globalStreams.push({ opts, close });
@@ -1890,5 +1932,252 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
         name: "Load earlier messages",
       }),
     ).not.toBeInTheDocument();
+  });
+
+  it("keeps Input needed active on pending approvals until resolved, supports slash palette /compact & skills, context ring, sub-agents strip, and isolates out-of-window historical events", async () => {
+    const user = userEvent.setup();
+    const mock = createChatHubMockClient();
+
+    // Mark chat_attn_1 as having an unresolved pending approval (pending_approval_count: 1)
+    // and ensure markChatSessionRead preserves needs_attention while pending_approval_count > 0.
+    let pendingCount = 1;
+    let currentContextUsage: {
+      used_tokens: number;
+      max_tokens: number;
+      percent_used: number;
+      compacted_at?: string;
+    } = {
+      used_tokens: 150_000,
+      max_tokens: 200_000,
+      percent_used: 75,
+    };
+    const baseList = mock.client.listChatSessions;
+    mock.client.listChatSessions = vi.fn(async (params) => {
+      const res = await baseList(params);
+      return {
+        ...res,
+        sessions: res.sessions.map((s) =>
+          s.id === "chat_attn_1"
+            ? {
+                ...s,
+                pending_approval_count: pendingCount,
+                needs_attention: pendingCount > 0 ? true : s.needs_attention,
+              }
+            : s,
+        ),
+      };
+    });
+    const baseDetail = mock.client.getChatSession;
+    mock.client.getChatSession = vi.fn(async (sessionId, opts) => {
+      const res = await baseDetail(sessionId, opts);
+      if (sessionId !== "chat_attn_1") return res;
+      return {
+        ...res,
+        session: {
+          ...res.session,
+          pending_approval_count: pendingCount,
+          needs_attention: pendingCount > 0 ? true : res.session.needs_attention,
+        },
+        context_usage: currentContextUsage,
+        sub_agents: [
+          {
+            id: "sa_explorer",
+            role: "Codebase Researcher",
+            status: "running" as const,
+            summary: "Inspecting chat engine",
+            started_at: mock.nowIso,
+          },
+        ],
+      };
+    });
+    const baseCompact = mock.client.compactChatSession;
+    mock.client.compactChatSession = vi.fn(async (sessionId, opts) => {
+      const res = await baseCompact(sessionId, opts);
+      currentContextUsage = res.context_usage;
+      return res;
+    });
+    mock.client.markChatSessionRead = vi.fn(async (sessionId) => {
+      const listRes = await mock.client.listChatSessions();
+      const existing = listRes.sessions.find((s) => s.id === sessionId)!;
+      return {
+        session: {
+          ...existing,
+          last_read_seq: existing.latest_event_seq ?? 0,
+          unread_count: 0,
+          needs_attention: (existing.pending_approval_count ?? 0) > 0,
+        },
+      };
+    });
+    // Include an out-of-window historical tool_call_started event whose turn is NOT loaded in turns,
+    // plus an active pending approval card.
+    mock.client.listChatEvents = vi.fn(async (sessionId) => {
+      if (sessionId !== "chat_attn_1") {
+        return { session_id: sessionId, events: [], latest_seq: 0 };
+      }
+      return {
+        session_id: sessionId,
+        events: [
+          {
+            org_id: "org_demo",
+            session_id: "chat_attn_1",
+            seq: 1,
+            turn_id: "turn_unloaded_old",
+            event_type: "tool_call_started",
+            payload: {
+              call_id: "call_old_unloaded",
+              tool_name: "legacy_hidden_tool",
+              summary: "Should not leak at bottom",
+            },
+            created_at: mock.nowIso,
+          },
+          {
+            org_id: "org_demo",
+            session_id: "chat_attn_1",
+            seq: 2,
+            turn_id: "turn_old_pending_approval",
+            event_type: "approval_requested",
+            payload: {
+              decision_card_id: "card_persist_1",
+              action: "run_tests",
+              summary: "Run local repository tests",
+            },
+            created_at: mock.nowIso,
+          },
+        ],
+        latest_seq: 2,
+      };
+    });
+
+    const history = createMemoryHistory({
+      initialEntries: ["/chat?session=chat_attn_1"],
+    });
+    render(<App apiClient={mock.client} history={history} />);
+
+    const hubSidebar = await screen.findByLabelText("Chat threads hub");
+    const mainPane = await screen.findByLabelText("Active chat thread");
+    const transcript = await within(mainPane).findByRole("log", {
+      name: "Transcript for Live Build & Review",
+    });
+
+    // 1. Out-of-window historical tool call does NOT leak at the bottom, while pending approval stays visible!
+    expect(
+      within(transcript).queryByText("legacy_hidden_tool"),
+    ).not.toBeInTheDocument();
+    const pendingCard = await within(transcript).findByRole("region", {
+      name: /Approval request: run tests/i,
+    });
+    expect(pendingCard).toBeInTheDocument();
+
+    // 2. Clicking / viewing the thread marks messages read, yet Input needed persists while approval is pending!
+    const attnRowBtn = within(hubSidebar)
+      .getByText("Live Build & Review")
+      .closest("button")!;
+    await waitFor(() => {
+      expect(mock.client.markChatSessionRead).toHaveBeenCalledWith(
+        "chat_attn_1",
+        expect.anything(),
+        expect.anything(),
+      );
+    });
+    expect(within(attnRowBtn).getByText("Input needed")).toBeInTheDocument();
+
+    // 3. Context window ring meter shows initial 75% (150k / 200k).
+    expect(
+      within(mainPane).getByLabelText(/Context window 75% · 150k \/ 200k/i),
+    ).toBeInTheDocument();
+
+    // 4. Collapsible sub-agents strip shows 1 running sub-agent and expands on click.
+    const subAgentsBtn = within(mainPane).getByRole("button", {
+      name: /Sub-agents \(1\)/i,
+    });
+    expect(subAgentsBtn).toHaveAttribute("aria-expanded", "false");
+    await user.click(subAgentsBtn);
+    expect(subAgentsBtn).toHaveAttribute("aria-expanded", "true");
+    expect(within(mainPane).getByText("Codebase Researcher")).toBeInTheDocument();
+    expect(
+      within(mainPane).getByText("Inspecting chat engine"),
+    ).toBeInTheDocument();
+
+    // 5. Approving the pending card + receiving turn_completed & org SSE approval_resolved
+    //    clears Input needed immediately and settles the turn to idle!
+    pendingCount = 0;
+    await user.click(within(pendingCard).getByRole("button", { name: "Approve" }));
+    await waitFor(() => {
+      expect(mock.client.resolveInboxCard).toHaveBeenCalledWith(
+        "card_persist_1",
+        { action: "accept" },
+        { orgId: undefined },
+      );
+    });
+    act(() => {
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 3,
+        turn_id: "turn_old_pending_approval",
+        event_type: "approval_resolved",
+        payload: {
+          decision_card_id: "card_persist_1",
+          approved: true,
+        },
+        created_at: mock.nowIso,
+      });
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 4,
+        turn_id: "turn_old_pending_approval",
+        event_type: "turn_completed",
+        payload: {
+          final_text: "Tests passed.",
+        },
+        created_at: mock.nowIso,
+      });
+      mock.emitGlobalEvent({
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        kind: "approval_resolved",
+        needs_attention: false,
+        pending_approval_count: 0,
+        last_read_seq: 6,
+        latest_event_seq: 6,
+        unread_count: 0,
+        timestamp: new Date(Date.now() + 5_000).toISOString(),
+      });
+    });
+    await waitFor(() => {
+      expect(
+        within(attnRowBtn).queryByText("Input needed"),
+      ).not.toBeInTheDocument();
+    });
+
+    // 6. Slash command palette: typing `/` opens commands + skills; filtering + Enter inserts skill.
+    const composer = within(mainPane).getByLabelText(
+      /Message Codex Builder/i,
+    );
+    await user.type(composer, "/code");
+    const palette = await within(mainPane).findByRole("listbox", {
+      name: "Slash commands and skills",
+    });
+    expect(within(palette).getByText("/code-review")).toBeInTheDocument();
+    await user.keyboard("{Enter}");
+    expect(composer).toHaveValue("/code-review ");
+
+    // 7. Selecting `/compact` on the now-idle session triggers compactChatSession and updates context ring to 9%.
+    await user.clear(composer);
+    await user.type(composer, "/comp");
+    await within(mainPane).findByRole("listbox", {
+      name: "Slash commands and skills",
+    });
+    await user.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(mock.client.compactChatSession).toHaveBeenCalledWith(
+        "chat_attn_1",
+        { orgId: undefined },
+      );
+    });
+    expect(
+      await within(mainPane).findByLabelText(/Context window 9% · 18k \/ 200k/i),
+    ).toBeInTheDocument();
   });
 });

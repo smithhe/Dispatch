@@ -2405,7 +2405,8 @@ impl OwnerBackend for PostgresOwnerBackend {
                 s.last_message_at,
                 COALESCE(stats.message_count, 0) AS message_count,
                 last_msg.content AS last_message_content,
-                COALESCE(ev_stats.latest_event_seq, 0) AS latest_event_seq
+                COALESCE(ev_stats.latest_event_seq, 0) AS latest_event_seq,
+                COALESCE(pending_appr.pending_approval_count, 0) AS pending_approval_count
             FROM agent_chat_sessions s
             LEFT JOIN LATERAL (
                 SELECT COUNT(*)::BIGINT AS message_count
@@ -2424,6 +2425,13 @@ impl OwnerBackend for PostgresOwnerBackend {
                 FROM agent_chat_events e
                 WHERE e.org_id = s.org_id AND e.session_id = s.id
             ) ev_stats ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT COUNT(*)::BIGINT AS pending_approval_count
+                FROM decision_cards dc
+                WHERE dc.org_id = s.org_id
+                  AND dc.resolution IS NULL
+                  AND dc.inbox_metadata -> 'chat_approval' ->> 'session_id' = s.id
+            ) pending_appr ON TRUE
             WHERE s.org_id = $1
             ORDER BY s.pinned DESC, s.last_message_at DESC, s.id DESC
             "#,
@@ -2469,7 +2477,8 @@ impl OwnerBackend for PostgresOwnerBackend {
                 s.last_message_at,
                 COALESCE(stats.message_count, 0) AS message_count,
                 last_msg.content AS last_message_content,
-                COALESCE(ev_stats.latest_event_seq, 0) AS latest_event_seq
+                COALESCE(ev_stats.latest_event_seq, 0) AS latest_event_seq,
+                COALESCE(pending_appr.pending_approval_count, 0) AS pending_approval_count
             FROM agent_chat_sessions s
             LEFT JOIN LATERAL (
                 SELECT COUNT(*)::BIGINT AS message_count
@@ -2488,6 +2497,13 @@ impl OwnerBackend for PostgresOwnerBackend {
                 FROM agent_chat_events e
                 WHERE e.org_id = s.org_id AND e.session_id = s.id
             ) ev_stats ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT COUNT(*)::BIGINT AS pending_approval_count
+                FROM decision_cards dc
+                WHERE dc.org_id = s.org_id
+                  AND dc.resolution IS NULL
+                  AND dc.inbox_metadata -> 'chat_approval' ->> 'session_id' = s.id
+            ) pending_appr ON TRUE
             WHERE s.org_id = $1 AND s.id = $2
             "#,
         )
@@ -2825,6 +2841,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             last_read_seq: 0,
             latest_event_seq: 0,
             needs_attention: false,
+            pending_approval_count: 0,
             repository: repo_str,
             base_ref: validated_base_ref,
             worktree_path: None,
@@ -4232,17 +4249,37 @@ impl OwnerBackend for PostgresOwnerBackend {
             .try_get("latest_seq")
             .map_err(|e| map_db_err(e.into()))?;
 
+        let pending_approvals: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)::BIGINT
+            FROM decision_cards
+            WHERE org_id = $1
+              AND resolution IS NULL
+              AND inbox_metadata -> 'chat_approval' ->> 'session_id' = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
         let target = read_seq.unwrap_or(latest_seq).clamp(0, latest_seq);
         let next_read = current_read.max(target);
-        let clear_attention = next_read >= latest_seq;
+        let clear_attention = next_read >= latest_seq && pending_approvals == 0;
+        let force_attention = pending_approvals > 0;
         let now = Utc::now();
 
         sqlx::query(
             r#"
             UPDATE agent_chat_sessions
             SET last_read_seq = $3,
-                needs_attention = CASE WHEN $4 THEN FALSE ELSE needs_attention END,
-                updated_at = $5
+                needs_attention = CASE
+                    WHEN $4 THEN FALSE
+                    WHEN $5 THEN TRUE
+                    ELSE needs_attention
+                END,
+                updated_at = $6
             WHERE org_id = $1 AND id = $2
             "#,
         )
@@ -4250,6 +4287,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(session_id.as_str())
         .bind(next_read)
         .bind(clear_attention)
+        .bind(force_attention)
         .bind(now)
         .execute(&mut *tx)
         .await
@@ -4617,7 +4655,8 @@ async fn fetch_chat_session_in_tx(
             s.last_message_at,
             COALESCE(stats.message_count, 0) AS message_count,
             last_msg.content AS last_message_content,
-            COALESCE(ev_stats.latest_event_seq, 0) AS latest_event_seq
+            COALESCE(ev_stats.latest_event_seq, 0) AS latest_event_seq,
+            COALESCE(pending_appr.pending_approval_count, 0) AS pending_approval_count
         FROM agent_chat_sessions s
         LEFT JOIN LATERAL (
             SELECT COUNT(*)::BIGINT AS message_count
@@ -4636,6 +4675,13 @@ async fn fetch_chat_session_in_tx(
             FROM agent_chat_events e
             WHERE e.org_id = s.org_id AND e.session_id = s.id
         ) ev_stats ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT COUNT(*)::BIGINT AS pending_approval_count
+            FROM decision_cards dc
+            WHERE dc.org_id = s.org_id
+              AND dc.resolution IS NULL
+              AND dc.inbox_metadata -> 'chat_approval' ->> 'session_id' = s.id
+        ) pending_appr ON TRUE
         WHERE s.org_id = $1 AND s.id = $2
         "#,
     )
@@ -4677,6 +4723,8 @@ fn map_chat_session_row(row: &sqlx::postgres::PgRow) -> Result<AgentChatSessionR
     let last_read_seq: i64 = row.try_get("last_read_seq")?;
     let latest_event_seq: i64 = row.try_get("latest_event_seq")?;
     let needs_attention: bool = row.try_get("needs_attention")?;
+    let pending_approval_raw: i64 = row.try_get("pending_approval_count")?;
+    let pending_approval_count = u32::try_from(pending_approval_raw.max(0)).unwrap_or(u32::MAX);
     let repository: Option<String> = row.try_get("repository")?;
     let base_ref: Option<String> = row.try_get("base_ref")?;
     let worktree_path: Option<String> = row.try_get("worktree_path")?;
@@ -4712,6 +4760,7 @@ fn map_chat_session_row(row: &sqlx::postgres::PgRow) -> Result<AgentChatSessionR
         last_read_seq,
         latest_event_seq,
         needs_attention,
+        pending_approval_count,
         repository,
         base_ref,
         worktree_path,

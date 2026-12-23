@@ -1636,6 +1636,32 @@ function createMockClient() {
     openChatSessionStream: vi.fn<DispatchApiClient["openChatSessionStream"]>(
       () => ({ close: vi.fn() }),
     ),
+    listChatSkills: vi.fn<DispatchApiClient["listChatSkills"]>(async () => ({
+      commands: [
+        {
+          name: "compact",
+          description: "Compact conversation context window to free up space",
+        },
+        {
+          name: "skills",
+          description: "Browse available skills and slash commands",
+        },
+      ],
+      skills: [],
+    })),
+    compactChatSession: vi.fn<DispatchApiClient["compactChatSession"]>(
+      async (sessionId) => ({
+        session:
+          chatSessionsState.find((s) => s.id === sessionId) ??
+          chatSessionsState[0]!,
+        context_usage: {
+          used_tokens: 12000,
+          max_tokens: 200000,
+          percent_used: 6,
+          compacted_at: now,
+        },
+      }),
+    ),
     openGlobalChatStream: vi.fn<DispatchApiClient["openGlobalChatStream"]>(
       () => ({ close: vi.fn() }),
     ),

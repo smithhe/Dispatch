@@ -1608,6 +1608,9 @@ pub struct AgentChatSessionSummary {
     pub unread_count: u64,
     #[serde(default)]
     pub needs_attention: bool,
+    /// Number of unresolved pending approval/decision cards linked to this chat session.
+    #[serde(default)]
+    pub pending_approval_count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub repository: Option<String>,
@@ -1696,9 +1699,82 @@ pub struct ChatSessionDetailQuery {
     pub before_seq: Option<i64>,
 }
 
+/// Current context-window token telemetry for a chat session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ChatContextUsage {
+    pub used_tokens: u64,
+    pub max_tokens: u64,
+    pub percent_used: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub compacted_at: Option<DateTime<Utc>>,
+}
+
+/// Execution status of a sub-agent delegated within a chat session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatSubAgentStatus {
+    Running,
+    Completed,
+    Failed,
+}
+
+/// Sub-agent activity entry folded from `sub_agent_updated` chat events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ChatSubAgentItem {
+    pub id: String,
+    pub role: String,
+    pub status: ChatSubAgentStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub summary: Option<String>,
+    pub started_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// Built-in slash command descriptor returned by `GET /api/v1/chat/skills`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ChatSlashCommandSummary {
+    pub name: String,
+    pub description: String,
+}
+
+/// Source category for a discovered `SKILL.md` skill entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatSkillSource {
+    Configured,
+    Workspace,
+    User,
+}
+
+/// Secret-free skill descriptor discovered from `SKILL.md` frontmatter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ChatSkillSummary {
+    pub name: String,
+    pub description: String,
+    pub source: ChatSkillSource,
+}
+
+/// Response returned by `GET /api/v1/chat/skills`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ChatSkillsCatalogResponse {
+    pub commands: Vec<ChatSlashCommandSummary>,
+    pub skills: Vec<ChatSkillSummary>,
+}
+
+/// Response returned by `POST /api/v1/chat/sessions/{session_id}/compact`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CompactChatSessionResponse {
+    pub session: AgentChatSessionSummary,
+    pub context_usage: ChatContextUsage,
+}
+
 /// Session metadata paired with its ordered message transcript returned by
 /// `POST /api/v1/chat/sessions` and `GET /api/v1/chat/sessions/{session_id}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct AgentChatSessionDetailResponse {
     pub session: AgentChatSessionSummary,
     pub messages: Vec<AgentChatMessageItem>,
@@ -1709,6 +1785,13 @@ pub struct AgentChatSessionDetailResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub oldest_seq: Option<i64>,
+    /// Optional context-window token telemetry folded from session events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub context_usage: Option<ChatContextUsage>,
+    /// Sub-agent activity entries folded from session events.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_agents: Vec<ChatSubAgentItem>,
 }
 
 /// Request body for `PATCH /api/v1/chat/sessions/{session_id}`.
@@ -1968,6 +2051,9 @@ pub struct OrgChatStreamEvent {
     pub session_id: ChatSessionId,
     pub kind: String,
     pub needs_attention: bool,
+    /// Number of unresolved pending approval/decision cards linked to this chat session.
+    #[serde(default)]
+    pub pending_approval_count: u32,
     pub last_read_seq: i64,
     pub latest_event_seq: i64,
     #[serde(default)]
@@ -1981,5 +2067,9 @@ pub struct OrgChatStreamEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub turn_status: Option<ChatTurnStatus>,
+    /// All currently active (`running` and `queued`) turn identifiers for this session
+    /// (populated on `session_snapshot` hydration).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_turn_ids: Vec<ChatTurnId>,
     pub timestamp: DateTime<Utc>,
 }

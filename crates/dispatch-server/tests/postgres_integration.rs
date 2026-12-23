@@ -8127,5 +8127,77 @@ async fn postgres_chat_pagination_and_exclude_historical_deltas() {
             .any(|e| e.event_type == "delta_text" && e.turn_id.as_ref() == Some(&t2))
     );
 
+    // Pending approval cards keep `needs_attention = true` across `mark_chat_session_read`
+    // and clear cleanly once resolved.
+    let prod_id = ProductId::new("prod_pg_chat_page").unwrap();
+    repos
+        .policy()
+        .upsert_product(&sample_product(&org_id, &prod_id))
+        .await
+        .unwrap();
+    let approval_card_id = DecisionCardId::new("card_pg_chat_pend").unwrap();
+    let approval_card = DecisionCard::new(
+        approval_card_id.clone(),
+        org_id.clone(),
+        prod_id.clone(),
+        "Approve local check",
+        DecisionCardKind::ClarificationQuestion {
+            question: "Run local check?".into(),
+            options: vec!["Approve action".into(), "Reject action".into()],
+        },
+    )
+    .unwrap();
+    backend
+        .create_decision_card_with_metadata(
+            &approval_card,
+            &serde_json::json!({
+                "chat_approval": {
+                    "session_id": sid.as_str(),
+                    "turn_id": t2.as_str(),
+                    "action": "run_tests"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+    let read_while_pending = backend
+        .mark_chat_session_read(&org_id, &sid, Some(active_delta.seq))
+        .await
+        .unwrap()
+        .expect("session exists");
+    assert_eq!(read_while_pending.last_read_seq, active_delta.seq);
+    assert_eq!(read_while_pending.pending_approval_count, 1);
+    assert!(
+        read_while_pending.needs_attention,
+        "mark_chat_session_read must preserve needs_attention while pending_approval_count > 0"
+    );
+
+    backend
+        .resolve_decision_card_atomic(
+            &org_id,
+            &approval_card_id,
+            &dispatch_server::owner::backend::ResolveDecisionCardInput {
+                action: dispatch_server::owner::InboxResolutionAction::Accept,
+                selected_option: Some("Approve action".into()),
+                note: None,
+                terminal_outcome: None,
+                operator_id: "owner".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let read_after_resolve = backend
+        .mark_chat_session_read(&org_id, &sid, Some(active_delta.seq))
+        .await
+        .unwrap()
+        .expect("session exists");
+    assert_eq!(read_after_resolve.pending_approval_count, 0);
+    assert!(
+        !read_after_resolve.needs_attention,
+        "mark_chat_session_read must clear needs_attention once pending approvals are resolved"
+    );
+
     db.cleanup().await;
 }

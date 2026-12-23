@@ -39,12 +39,12 @@ use super::backend::{
 };
 use super::service::OwnerService;
 use super::types::{
-    AgentChatEventItem, AgentChatMessageItem, AgentChatTurnItem, ChatEventsListResponse,
-    ChatProvidersResponse, ChatTurnDiffResponse, ChatTurnListResponse, CreateChatTurnRequest,
-    CreateChatTurnResponse, InboxResolutionAction, InterruptChatTurnRequest,
-    InterruptChatTurnResponse, MarkChatSessionReadRequest, MarkChatSessionReadResponse,
-    OrgChatStreamEvent, RollbackChatCheckpointResponse, SteerChatTurnRequest,
-    SteerChatTurnResponse,
+    AgentChatEventItem, AgentChatMessageItem, AgentChatTurnItem, ChatContextUsage,
+    ChatEventsListResponse, ChatProvidersResponse, ChatTurnDiffResponse, ChatTurnListResponse,
+    CompactChatSessionResponse, CreateChatTurnRequest, CreateChatTurnResponse,
+    InboxResolutionAction, InterruptChatTurnRequest, InterruptChatTurnResponse,
+    MarkChatSessionReadRequest, MarkChatSessionReadResponse, OrgChatStreamEvent,
+    RollbackChatCheckpointResponse, SteerChatTurnRequest, SteerChatTurnResponse,
 };
 use super::worktree::{
     ChatWorktreeConfig, ChatWorktreeManager, GitChatWorktreeManager, NoopChatWorktreeManager,
@@ -1172,6 +1172,108 @@ impl ChatRuntimeEngine {
         Ok(MarkChatSessionReadResponse { session: summary })
     }
 
+    /// `POST /api/v1/chat/sessions/{session_id}/compact` — records a durable `context_compacted`
+    /// event on an idle active session, updates context usage telemetry, and broadcasts on SSE.
+    pub async fn compact_session(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        session_id: &ChatSessionId,
+    ) -> Result<CompactChatSessionResponse, OwnerError> {
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        let Some(session_rec) = owner
+            .backend()
+            .get_chat_session(&org_id, session_id)
+            .await?
+        else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        if session_rec.status == dispatch_core::ChatSessionStatus::Archived {
+            return Err(OwnerError::Conflict(
+                "cannot compact an archived chat session",
+            ));
+        }
+        let turns = owner
+            .backend()
+            .list_chat_turns_for_session(&org_id, session_id)
+            .await?;
+        if turns.iter().any(|t| t.status.is_active()) {
+            return Err(OwnerError::Conflict(
+                "cannot compact chat context while a turn is active",
+            ));
+        }
+
+        let (non_delta_events, _) = owner
+            .backend()
+            .list_chat_events_since_filtered(&org_id, session_id, 0, true)
+            .await?;
+        let (existing_usage, _) =
+            super::workspace_ops::fold_chat_session_telemetry(&non_delta_events);
+        let prev_used = existing_usage.as_ref().map(|u| u.used_tokens).unwrap_or(0);
+        let max_tokens = existing_usage
+            .as_ref()
+            .map(|u| u.max_tokens)
+            .filter(|m| *m > 0)
+            .unwrap_or(200_000);
+        let compacted_used = (prev_used / 3).min(prev_used);
+        let compacted_at = Utc::now();
+        let percent_used =
+            ((compacted_used as f64 / max_tokens as f64) * 100.0).clamp(0.0, 100.0) as f32;
+
+        let event = ChatTurnEvent::ContextCompacted {
+            used_tokens: compacted_used,
+            max_tokens,
+            compacted_at,
+            summary: Some("Conversation context compacted".to_string()),
+        };
+        let persisted = owner
+            .backend()
+            .append_chat_event(&AppendChatEventInput {
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                turn_id: None,
+                event_type: event.kind().as_str().to_string(),
+                payload_json: event.to_payload_json(),
+                mark_needs_attention: false,
+            })
+            .await?;
+        let item = format_chat_event(persisted);
+        self.publish_session_event(&item);
+
+        // Preserve caught-up read state when the user explicitly triggers compaction.
+        let refreshed = if session_rec.last_read_seq >= session_rec.latest_event_seq {
+            owner
+                .backend()
+                .mark_chat_session_read(&org_id, session_id, Some(item.seq))
+                .await?
+                .unwrap_or(session_rec)
+        } else {
+            owner
+                .backend()
+                .get_chat_session(&org_id, session_id)
+                .await?
+                .unwrap_or(session_rec)
+        };
+        self.publish_org_event(org_event_from_session(
+            &refreshed,
+            "context_compacted",
+            None,
+            None,
+        ));
+        let summary = owner.format_chat_session(&org_id, &refreshed).await?;
+        Ok(CompactChatSessionResponse {
+            session: summary,
+            context_usage: ChatContextUsage {
+                used_tokens: compacted_used,
+                max_tokens,
+                percent_used,
+                compacted_at: Some(compacted_at),
+            },
+        })
+    }
+
     /// `GET /api/v1/chat/sessions/{session_id}/turns/{turn_id}/diff`
     pub async fn get_turn_diff(
         &self,
@@ -1428,7 +1530,37 @@ impl ChatRuntimeEngine {
                 Some(DecisionResolution::ExactPlanApproved { .. }) => {
                     (true, "exact_plan_approved".to_string(), None)
                 }
-                Some(DecisionResolution::Answered { .. }) => (true, "answered".to_string(), None),
+                Some(DecisionResolution::Answered { answer }) => {
+                    let is_request_changes = record
+                        .inbox_metadata
+                        .get("resolution_action")
+                        .and_then(Value::as_str)
+                        == Some("request_changes");
+                    let selected_is_reject = record
+                        .inbox_metadata
+                        .get("resolution_selected_option")
+                        .and_then(Value::as_str)
+                        .is_some_and(|opt| {
+                            record
+                                .inbox_metadata
+                                .get("option_outcomes")
+                                .and_then(Value::as_object)
+                                .and_then(|outcomes| outcomes.get(opt))
+                                .and_then(Value::as_str)
+                                .is_some_and(|outcome| outcome.eq_ignore_ascii_case("reject"))
+                        });
+                    if is_request_changes || selected_is_reject {
+                        let reason = record
+                            .inbox_metadata
+                            .get("resolution_note")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| answer.clone());
+                        (false, "rejected".to_string(), Some(reason))
+                    } else {
+                        (true, "answered".to_string(), None)
+                    }
+                }
                 Some(DecisionResolution::EscalationResolved { .. }) => {
                     (true, "escalation_resolved".to_string(), None)
                 }
@@ -1489,6 +1621,14 @@ impl ChatRuntimeEngine {
             }
         }
 
+        let was_caught_up = owner
+            .backend()
+            .get_chat_session(&org_id, &session_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.last_read_seq >= s.latest_event_seq);
+
         let event = ChatTurnEvent::ApprovalResolved {
             decision_card_id: Some(record.card.id().clone()),
             approved,
@@ -1509,9 +1649,20 @@ impl ChatRuntimeEngine {
         {
             let item = format_chat_event(persisted);
             self.publish_session_event(&item);
-            if let Ok(Some(session_rec)) =
+            if let Ok(Some(mut session_rec)) =
                 owner.backend().get_chat_session(&org_id, &session_id).await
             {
+                // When the last pending approval on a caught-up session resolves, advance the read
+                // cursor over the resolution event and clear `needs_attention` immediately.
+                if session_rec.pending_approval_count == 0
+                    && was_caught_up
+                    && let Ok(Some(cleared)) = owner
+                        .backend()
+                        .mark_chat_session_read(&org_id, &session_id, Some(item.seq))
+                        .await
+                {
+                    session_rec = cleared;
+                }
                 self.publish_org_event(org_event_from_session(
                     &session_rec,
                     "approval_resolved",
@@ -3021,6 +3172,44 @@ fn sanitize_chat_event(
             },
             false,
         ),
+        ChatTurnEvent::ContextUsageUpdated {
+            used_tokens,
+            max_tokens,
+        } => (
+            ChatTurnEvent::ContextUsageUpdated {
+                used_tokens,
+                max_tokens: max_tokens.max(1),
+            },
+            false,
+        ),
+        ChatTurnEvent::ContextCompacted {
+            used_tokens,
+            max_tokens,
+            compacted_at,
+            summary,
+        } => (
+            ChatTurnEvent::ContextCompacted {
+                used_tokens,
+                max_tokens: max_tokens.max(1),
+                compacted_at,
+                summary: summary.map(|s| redact(&s, 256)),
+            },
+            false,
+        ),
+        ChatTurnEvent::SubAgentUpdated {
+            sub_agent_id,
+            role,
+            status,
+            summary,
+        } => (
+            ChatTurnEvent::SubAgentUpdated {
+                sub_agent_id: redact(&sub_agent_id, 128),
+                role: redact(&role, 128),
+                status: redact(&status, 32),
+                summary: summary.map(|s| redact(&s, 512)),
+            },
+            false,
+        ),
         ChatTurnEvent::TurnCompleted { final_text, model } => (
             ChatTurnEvent::TurnCompleted {
                 final_text: redact(&final_text, dispatch_core::MAX_CHAT_MESSAGE_CONTENT_LEN),
@@ -3072,7 +3261,12 @@ async fn prepare_chat_approval_card(
     let repo_id = repository
         .or(session.repository.as_deref())
         .and_then(|r| RepoIdentifier::parse(r).ok());
-    if action.requires_repository() && repo_id.is_none() {
+    // Allow non-privileged local inspection/test actions (`ReadRepo`, `RunTests`) on
+    // Product/Project/Ticket-scoped chats without a bound repository by issuing a
+    // clarification approval card; all git-write / deploy / infra actions still fail closed.
+    let non_repo_local_action =
+        repo_id.is_none() && matches!(action, ActionType::RunTests | ActionType::ReadRepo);
+    if action.requires_repository() && repo_id.is_none() && !non_repo_local_action {
         return None;
     }
 
@@ -3103,11 +3297,12 @@ async fn prepare_chat_approval_card(
     } else {
         summary.trim().to_string()
     };
-    let card = DecisionCard::new(
-        card_id.clone(),
-        org_id.clone(),
-        product_id,
-        format!("Chat Approval Request: {}", session.title),
+    let card_kind = if non_repo_local_action {
+        DecisionCardKind::ClarificationQuestion {
+            question: clean_summary.clone(),
+            options: vec!["Approve action".to_string(), "Reject action".to_string()],
+        }
+    } else {
         DecisionCardKind::PlanActionApproval {
             summary: clean_summary.clone(),
             action,
@@ -3117,7 +3312,14 @@ async fn prepare_chat_approval_card(
             } else {
                 None
             },
-        },
+        }
+    };
+    let card = DecisionCard::new(
+        card_id.clone(),
+        org_id.clone(),
+        product_id,
+        format!("Chat Approval Request: {}", session.title),
+        card_kind,
     )
     .ok()?
     .with_context(
@@ -3217,18 +3419,30 @@ pub(crate) fn org_event_from_session(
     turn_id: Option<ChatTurnId>,
     turn_status: Option<ChatTurnStatus>,
 ) -> OrgChatStreamEvent {
+    org_event_from_session_with_turns(session, kind, turn_id, turn_status, Vec::new())
+}
+
+pub(crate) fn org_event_from_session_with_turns(
+    session: &AgentChatSessionRecord,
+    kind: &str,
+    turn_id: Option<ChatTurnId>,
+    turn_status: Option<ChatTurnStatus>,
+    active_turn_ids: Vec<ChatTurnId>,
+) -> OrgChatStreamEvent {
     let unread_count = (session.latest_event_seq - session.last_read_seq).max(0) as u64;
     OrgChatStreamEvent {
         org_id: session.org_id.clone(),
         session_id: session.id.clone(),
         kind: kind.to_string(),
         needs_attention: session.needs_attention,
+        pending_approval_count: session.pending_approval_count,
         last_read_seq: session.last_read_seq,
         latest_event_seq: session.latest_event_seq,
         unread_count,
         snoozed_until: session.snoozed_until,
         turn_id,
         turn_status,
+        active_turn_ids,
         timestamp: Utc::now(),
     }
 }

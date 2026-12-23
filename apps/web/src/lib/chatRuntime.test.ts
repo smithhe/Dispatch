@@ -7,6 +7,8 @@ import type {
 } from "../types";
 import {
   deriveChatRuntimeState,
+  formatCompactTokens,
+  isSessionAttentionOrUnread,
   mergeOrgStreamEvent,
   mergeSessionSummary,
   parseCustomSnoozeIso,
@@ -453,5 +455,95 @@ describe("chatRuntime state machine & helpers", () => {
     expect(mergedStale.latest_event_seq).toBe(12);
     expect(mergedStale.last_read_seq).toBe(12);
     expect(mergedStale.unread_count).toBe(0);
+
+    // (h) pending_approval_count persists Input needed even when unread_count is 0.
+    const withPendingApproval: AgentChatSessionSummary = {
+      ...base,
+      latest_event_seq: 12,
+      last_read_seq: 12,
+      unread_count: 0,
+      needs_attention: false,
+      pending_approval_count: 1,
+      updated_at: "2026-12-20T12:16:00.000Z",
+    };
+    expect(isSessionAttentionOrUnread(withPendingApproval)).toBe(true);
+    const resolvedOrgEvent: OrgChatStreamEvent = {
+      org_id: "org_demo",
+      session_id: "chat_1",
+      kind: "approval_resolved",
+      needs_attention: false,
+      pending_approval_count: 0,
+      last_read_seq: 13,
+      latest_event_seq: 13,
+      unread_count: 0,
+      timestamp: "2026-12-20T12:17:00.000Z",
+    };
+    const afterResolve = reconcileOrgChatEvent(
+      withPendingApproval,
+      resolvedOrgEvent,
+    );
+    expect(afterResolve.pending_approval_count).toBe(0);
+    expect(afterResolve.needs_attention).toBe(false);
+    expect(isSessionAttentionOrUnread(afterResolve)).toBe(false);
+  });
+
+  it("formats compact token counts and folds context_usage_updated, context_compacted, and sub_agent_updated events", () => {
+    expect(formatCompactTokens(850)).toBe("850");
+    expect(formatCompactTokens(84_200)).toBe("84k");
+    expect(formatCompactTokens(1_250_000)).toBe("1.3M");
+
+    const state = deriveChatRuntimeState(
+      [],
+      [
+        makeEvent(
+          1,
+          "context_usage_updated",
+          { used_tokens: 84_000, max_tokens: 200_000, percent_used: 42 },
+          "turn_1",
+        ),
+        makeEvent(
+          2,
+          "sub_agent_updated",
+          {
+            sub_agent_id: "sa_1",
+            role: "Codebase Explorer",
+            status: "running",
+            summary: "Scanning router modules",
+          },
+          "turn_1",
+        ),
+        makeEvent(
+          3,
+          "sub_agent_updated",
+          {
+            sub_agent_id: "sa_1",
+            role: "Codebase Explorer",
+            status: "completed",
+            summary: "Found 4 route files",
+          },
+          "turn_1",
+        ),
+        makeEvent(4, "context_compacted", {
+          used_tokens: 22_000,
+          max_tokens: 200_000,
+          percent_used: 11,
+          compacted_at: "2026-12-20T12:05:00Z",
+        }),
+      ],
+    );
+
+    expect(state.contextUsage).toEqual({
+      used_tokens: 22_000,
+      max_tokens: 200_000,
+      percent_used: 11,
+      compacted_at: "2026-12-20T12:05:00Z",
+    });
+    expect(state.subAgents).toHaveLength(1);
+    expect(state.subAgents[0]).toMatchObject({
+      id: "sa_1",
+      role: "Codebase Explorer",
+      status: "completed",
+      summary: "Found 4 route files",
+    });
   });
 });

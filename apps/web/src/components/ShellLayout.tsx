@@ -219,13 +219,18 @@ export function ShellLayout() {
           let effectiveRunning = nextRunning;
           const sid = event.session_id;
           if (event.kind === "session_snapshot") {
-            if (
-              nextRunning &&
-              event.turn_id &&
-              (event.turn_status === "queued" ||
-                event.turn_status === "running")
-            ) {
-              activeTurnIdsBySessionRef.current[sid] = new Set([event.turn_id]);
+            const snapshotTurnIds =
+              event.active_turn_ids && event.active_turn_ids.length > 0
+                ? event.active_turn_ids
+                : nextRunning &&
+                    event.turn_id &&
+                    (event.turn_status === "queued" ||
+                      event.turn_status === "running")
+                  ? [event.turn_id]
+                  : [];
+            if (snapshotTurnIds.length > 0) {
+              activeTurnIdsBySessionRef.current[sid] = new Set(snapshotTurnIds);
+              effectiveRunning = true;
             } else {
               delete activeTurnIdsBySessionRef.current[sid];
             }
@@ -390,7 +395,12 @@ export function ShellLayout() {
       const unread =
         live.unread_count ??
         Math.max(0, live.latest_event_seq - live.last_read_seq);
-      if (!snoozed && (live.needs_attention || unread > 0)) {
+      if (
+        !snoozed &&
+        (live.needs_attention ||
+          (live.pending_approval_count ?? 0) > 0 ||
+          unread > 0)
+      ) {
         count += 1;
       }
     }

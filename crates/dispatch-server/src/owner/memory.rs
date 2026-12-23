@@ -1818,7 +1818,11 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .chat_sessions
             .iter()
             .filter(|((s_org, _), _)| s_org == org_id)
-            .map(|(_, session)| session.clone())
+            .map(|(_, session)| {
+                let mut rec = session.clone();
+                rec.pending_approval_count = count_pending_chat_approvals(&guard, org_id, &rec.id);
+                rec
+            })
             .collect();
         sessions.sort_by(|a, b| {
             b.pinned
@@ -1838,7 +1842,12 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(guard
             .chat_sessions
             .get(&(org_id.clone(), session_id.clone()))
-            .cloned())
+            .cloned()
+            .map(|mut rec| {
+                rec.pending_approval_count =
+                    count_pending_chat_approvals(&guard, org_id, session_id);
+                rec
+            }))
     }
 
     async fn list_chat_messages_for_session(
@@ -2037,6 +2046,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             last_read_seq: 0,
             latest_event_seq: 0,
             needs_attention: false,
+            pending_approval_count: 0,
             repository: parsed_repo.map(|r| r.as_str().to_string()),
             base_ref: validated_base_ref,
             worktree_path: None,
@@ -2120,7 +2130,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
             session.autonomy_override = autonomy_override;
         }
         session.updated_at = Utc::now();
-        Ok(Some(session.clone()))
+        let mut updated = session.clone();
+        updated.pending_approval_count = count_pending_chat_approvals(&guard, org_id, session_id);
+        Ok(Some(updated))
     }
 
     async fn append_owner_chat_message(
@@ -2204,7 +2216,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
         session.last_message_preview = format_chat_message_preview(&content);
         session.last_message_at = session.last_message_at.max(now);
         session.updated_at = now;
-        let updated_session = session.clone();
+        let mut updated_session = session.clone();
+        updated_session.pending_approval_count =
+            count_pending_chat_approvals(&guard, &input.org_id, &input.session_id);
 
         Ok((updated_session, msg))
     }
@@ -2263,7 +2277,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
         session.last_message_preview = format_chat_message_preview(&content);
         session.last_message_at = session.last_message_at.max(now);
         session.updated_at = now;
-        let updated_session = session.clone();
+        let mut updated_session = session.clone();
+        updated_session.pending_approval_count =
+            count_pending_chat_approvals(&guard, &input.org_id, &input.session_id);
 
         Ok((updated_session, msg))
     }
@@ -2380,7 +2396,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
         session.last_message_preview = format_chat_message_preview(&content);
         session.last_message_at = session.last_message_at.max(now);
         session.updated_at = now;
-        let updated_session = session.clone();
+        let mut updated_session = session.clone();
+        updated_session.pending_approval_count =
+            count_pending_chat_approvals(&guard, &input.org_id, &input.session_id);
 
         Ok((updated_session, owner_msg, turn))
     }
@@ -2663,7 +2681,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
             session.needs_attention = true;
         }
         session.updated_at = now;
-        let updated_session = session.clone();
+        let mut updated_session = session.clone();
+        updated_session.pending_approval_count =
+            count_pending_chat_approvals(&guard, &input.org_id, &input.session_id);
 
         Ok((updated_session, updated_turn, inserted_msg))
     }
@@ -2868,6 +2888,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .get(&key)
             .and_then(|ev| ev.last().map(|e| e.seq))
             .unwrap_or(0);
+        let pending_approvals = count_pending_chat_approvals(&guard, org_id, session_id);
         let Some(session) = guard.chat_sessions.get_mut(&key) else {
             return Ok(None);
         };
@@ -2876,11 +2897,16 @@ impl OwnerBackend for InMemoryOwnerBackend {
             session.last_read_seq = target;
         }
         session.latest_event_seq = latest_seq;
-        if session.last_read_seq >= latest_seq {
+        session.pending_approval_count = pending_approvals;
+        if pending_approvals > 0 {
+            session.needs_attention = true;
+        } else if session.last_read_seq >= latest_seq {
             session.needs_attention = false;
         }
         session.updated_at = Utc::now();
-        Ok(Some(session.clone()))
+        let mut updated = session.clone();
+        updated.pending_approval_count = count_pending_chat_approvals(&guard, org_id, session_id);
+        Ok(Some(updated))
     }
 
     async fn set_chat_session_worktree_path(
@@ -3002,4 +3028,26 @@ const fn runtime_kind_sort_key(kind: RuntimeKind) -> &'static str {
         RuntimeKind::CursorCloud => "cursor_cloud",
         RuntimeKind::Antigravity => "antigravity",
     }
+}
+
+fn count_pending_chat_approvals(
+    state: &MemoryOwnerState,
+    org_id: &OrgId,
+    session_id: &ChatSessionId,
+) -> u32 {
+    let count = state
+        .decision_cards
+        .values()
+        .filter(|rec| {
+            rec.card.org_id() == org_id
+                && rec.card.is_pending()
+                && rec
+                    .inbox_metadata
+                    .get("chat_approval")
+                    .and_then(|v| v.get("session_id"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(session_id.as_str())
+        })
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
 }

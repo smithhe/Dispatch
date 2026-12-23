@@ -730,6 +730,15 @@ export interface DispatchApiClient {
     orgId?: string,
     signal?: AbortSignal,
   ): Promise<JsonResponse<"/api/v1/chat/providers", "get">>;
+  listChatSkills(
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/chat/skills", "get">>;
+  compactChatSession(
+    sessionId: components["schemas"]["ChatSessionId"],
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<
+    JsonResponse<"/api/v1/chat/sessions/{session_id}/compact", "post">
+  >;
   createChatTurn(
     sessionId: components["schemas"]["ChatSessionId"],
     body: JsonRequestBody<"/api/v1/chat/sessions/{session_id}/turns", "post">,
@@ -1856,6 +1865,26 @@ export function createApiClient(
         auth: "owner",
         signal,
       });
+    },
+    listChatSkills(signal) {
+      return requestJson("/api/v1/chat/skills", {
+        method: "GET",
+        auth: "owner",
+        signal,
+      });
+    },
+    async compactChatSession(sessionId, opts) {
+      assertValidDomainId(sessionId, "sessionId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/compact${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
     },
     async createChatTurn(sessionId, body, opts) {
       assertValidDomainId(sessionId, "sessionId");

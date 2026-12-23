@@ -102,14 +102,19 @@ function getRowStatusIndicator(
     (!session.last_message_at ||
       (!Number.isNaN(lastMessageTs) && lastMessageTs <= snoozeTs));
 
+  const hasPendingApproval = (session.pending_approval_count ?? 0) > 0;
   if (
     session.status === "active" &&
     snoozeExpiredUnsuperseded &&
-    (Boolean(session.needs_attention) || unreadCount > 0)
+    (hasPendingApproval || Boolean(session.needs_attention) || unreadCount > 0)
   ) {
     return { label: "Woke up", tone: "attention" };
   }
-  if (session.status === "active" && !snoozed && session.needs_attention) {
+  if (
+    session.status === "active" &&
+    !snoozed &&
+    (hasPendingApproval || session.needs_attention)
+  ) {
     return { label: "Input needed", tone: "attention" };
   }
   if (session.status === "active" && !snoozed && unreadCount > 0) {

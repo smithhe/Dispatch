@@ -116,6 +116,24 @@ pub enum ChatTurnEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
     },
+    ContextUsageUpdated {
+        used_tokens: u64,
+        max_tokens: u64,
+    },
+    ContextCompacted {
+        used_tokens: u64,
+        max_tokens: u64,
+        compacted_at: chrono::DateTime<chrono::Utc>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    SubAgentUpdated {
+        sub_agent_id: String,
+        role: String,
+        status: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
     TurnCompleted {
         final_text: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -143,6 +161,9 @@ impl ChatTurnEvent {
             Self::ApprovalRequested { .. } => ChatTurnEventKind::ApprovalRequested,
             Self::ApprovalResolved { .. } => ChatTurnEventKind::ApprovalResolved,
             Self::CheckpointCreated { .. } => ChatTurnEventKind::CheckpointCreated,
+            Self::ContextUsageUpdated { .. } => ChatTurnEventKind::ContextUsageUpdated,
+            Self::ContextCompacted { .. } => ChatTurnEventKind::ContextCompacted,
+            Self::SubAgentUpdated { .. } => ChatTurnEventKind::SubAgentUpdated,
             Self::TurnCompleted { .. } => ChatTurnEventKind::TurnCompleted,
             Self::TurnInterrupted { .. } => ChatTurnEventKind::TurnInterrupted,
             Self::TurnFailed { .. } => ChatTurnEventKind::TurnFailed,
@@ -895,6 +916,8 @@ fn classify_approval_action(method_or_kind: &str, summary: &str) -> ActionType {
         || lower_kind.contains("write")
         || lower_kind.contains("delete")
         || lower_kind.contains("move")
+        || combined.contains("git push")
+        || combined.contains("push_code")
     {
         return ActionType::PushCode;
     }
@@ -6193,6 +6216,52 @@ pub fn normalize_codex_notification(method: &str, params: &Value) -> Option<Chat
                 summary,
             })
         }
+        "thread/tokenUsage/updated" => {
+            let usage_obj = params
+                .get("tokenUsage")
+                .or_else(|| params.get("token_usage"))
+                .unwrap_or(params);
+            let used_tokens = usage_obj
+                .get("last")
+                .and_then(|l| l.get("totalTokens").or_else(|| l.get("total_tokens")))
+                .or_else(|| {
+                    usage_obj
+                        .get("total")
+                        .and_then(|t| t.get("totalTokens").or_else(|| t.get("total_tokens")))
+                })
+                .or_else(|| usage_obj.get("usedTokens"))
+                .or_else(|| usage_obj.get("used_tokens"))
+                .or_else(|| usage_obj.get("totalTokens"))
+                .or_else(|| usage_obj.get("total_tokens"))
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    let input = usage_obj
+                        .get("inputTokens")
+                        .or_else(|| usage_obj.get("input_tokens"))
+                        .and_then(Value::as_u64)?;
+                    let output = usage_obj
+                        .get("outputTokens")
+                        .or_else(|| usage_obj.get("output_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    Some(input.saturating_add(output))
+                })?;
+            let max_tokens = usage_obj
+                .get("modelContextWindow")
+                .or_else(|| usage_obj.get("model_context_window"))
+                .or_else(|| params.get("modelContextWindow"))
+                .or_else(|| params.get("model_context_window"))
+                .or_else(|| usage_obj.get("maxContextTokens"))
+                .or_else(|| usage_obj.get("max_tokens"))
+                .or_else(|| usage_obj.get("contextWindow"))
+                .and_then(Value::as_u64)
+                .filter(|v| *v > 0)
+                .unwrap_or(200_000);
+            Some(ChatTurnEvent::ContextUsageUpdated {
+                used_tokens,
+                max_tokens,
+            })
+        }
         "turn/completed" => {
             let status = params
                 .get("turn")
@@ -7736,6 +7805,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(failed.kind(), ChatTurnEventKind::TurnFailed);
+
+        let usage = normalize_codex_notification(
+            "thread/tokenUsage/updated",
+            &json!({
+                "tokenUsage": {
+                    "last": { "totalTokens": 84_000 },
+                    "modelContextWindow": 200_000
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(usage.kind(), ChatTurnEventKind::ContextUsageUpdated);
+        let usage_payload = usage.to_payload_json();
+        assert_eq!(usage_payload["used_tokens"], 84_000);
+        assert_eq!(usage_payload["max_tokens"], 200_000);
     }
 
     #[tokio::test]

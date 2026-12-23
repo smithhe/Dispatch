@@ -30,7 +30,9 @@ use crate::db::runtime_kind_from_str;
 use crate::runtime::ProviderAuthSessionSnapshot;
 
 use super::OwnerError;
-use super::chat_engine::{SessionBusSubscription, format_chat_event, org_event_from_session};
+use super::chat_engine::{
+    SessionBusSubscription, format_chat_event, org_event_from_session_with_turns,
+};
 use super::providers::{
     ProviderAuthStatusResponse, RuntimeProviderItem, RuntimeProvidersListResponse,
     SubmitProviderAuthCodeRequest, UpdateRuntimeProviderRequest,
@@ -39,11 +41,12 @@ use super::types::{
     AgentChatSessionDetailResponse, AgentChatSessionSummary, AgentsTeamsResponse,
     CancelProviderAuthQuery, ChatEventsListQuery, ChatEventsListResponse, ChatEventsQuery,
     ChatProvidersResponse, ChatSessionDetailQuery, ChatSessionListQuery, ChatSessionListResponse,
-    ChatTurnDiffResponse, ChatTurnListQuery, ChatTurnListResponse, CreateAgentRequest,
-    CreateChatSessionRequest, CreateChatTurnRequest, CreateChatTurnResponse, CreateProductRequest,
-    CreateProjectRequest, CreateRosterRequest, CreateRosterRequestResponse, CreateRoutineRequest,
-    CreateSavedViewRequest, CreateTicketRequest, DashboardResponse, DeleteSavedViewResponse,
-    InboxListQuery, InboxListResponse, InterruptChatTurnRequest, InterruptChatTurnResponse,
+    ChatSkillsCatalogResponse, ChatTurnDiffResponse, ChatTurnListQuery, ChatTurnListResponse,
+    CompactChatSessionResponse, CreateAgentRequest, CreateChatSessionRequest,
+    CreateChatTurnRequest, CreateChatTurnResponse, CreateProductRequest, CreateProjectRequest,
+    CreateRosterRequest, CreateRosterRequestResponse, CreateRoutineRequest, CreateSavedViewRequest,
+    CreateTicketRequest, DashboardResponse, DeleteSavedViewResponse, InboxListQuery,
+    InboxListResponse, InterruptChatTurnRequest, InterruptChatTurnResponse,
     MarkChatSessionReadRequest, MarkChatSessionReadResponse, OrgScopeQuery, OwnerAgentDetail,
     OwnerProductDetail, OwnerProjectDetail, OwnerRoutineItem, OwnerSettingsResponse,
     OwnerTicketDetailResponse, OwnerTicketSummary, PostChatMessageRequest, PostChatMessageResponse,
@@ -2274,27 +2277,45 @@ pub async fn stream_org_chat_events(
     let initial_active_turns = state.owner.backend().list_active_chat_turns().await?;
     let backend = std::sync::Arc::clone(state.owner.backend());
 
-    fn active_turn_by_session(
+    fn active_turns_by_session(
         org_id: &dispatch_core::OrgId,
         turns: &[super::backend::AgentChatTurnRecord],
     ) -> std::collections::HashMap<
         ChatSessionId,
-        (dispatch_core::ChatTurnId, dispatch_core::ChatTurnStatus),
+        (
+            dispatch_core::ChatTurnId,
+            dispatch_core::ChatTurnStatus,
+            Vec<dispatch_core::ChatTurnId>,
+        ),
     > {
         let mut map: std::collections::HashMap<
             ChatSessionId,
-            (dispatch_core::ChatTurnId, dispatch_core::ChatTurnStatus),
+            (
+                dispatch_core::ChatTurnId,
+                dispatch_core::ChatTurnStatus,
+                Vec<dispatch_core::ChatTurnId>,
+            ),
         > = std::collections::HashMap::new();
         for turn in turns {
             if turn.org_id != *org_id || !turn.status.is_active() {
                 continue;
             }
-            match map.get(&turn.session_id) {
-                // Prefer an actively Running turn over a Queued turn for the session snapshot.
-                Some((_, existing_status))
-                    if *existing_status == dispatch_core::ChatTurnStatus::Running => {}
-                _ => {
-                    map.insert(turn.session_id.clone(), (turn.id.clone(), turn.status));
+            match map.get_mut(&turn.session_id) {
+                Some((primary_id, primary_status, all_ids)) => {
+                    all_ids.push(turn.id.clone());
+                    // Prefer an actively Running turn as the primary turn_id/turn_status.
+                    if *primary_status != dispatch_core::ChatTurnStatus::Running
+                        && turn.status == dispatch_core::ChatTurnStatus::Running
+                    {
+                        *primary_id = turn.id.clone();
+                        *primary_status = turn.status;
+                    }
+                }
+                None => {
+                    map.insert(
+                        turn.session_id.clone(),
+                        (turn.id.clone(), turn.status, vec![turn.id.clone()]),
+                    );
                 }
             }
         }
@@ -2305,13 +2326,19 @@ pub async fn stream_org_chat_events(
     let target_org = org_id.clone();
     tokio::spawn(async move {
         let _permit = stream_permit;
-        let initial_active_map = active_turn_by_session(&target_org, &initial_active_turns);
+        let initial_active_map = active_turns_by_session(&target_org, &initial_active_turns);
         for rec in initial_sessions {
-            let (turn_id, turn_status) = initial_active_map
+            let (turn_id, turn_status, active_turn_ids) = initial_active_map
                 .get(&rec.id)
-                .map(|(tid, status)| (Some(tid.clone()), Some(*status)))
-                .unwrap_or((None, None));
-            let ev_payload = org_event_from_session(&rec, "session_snapshot", turn_id, turn_status);
+                .map(|(tid, status, all)| (Some(tid.clone()), Some(*status), all.clone()))
+                .unwrap_or((None, None, Vec::new()));
+            let ev_payload = org_event_from_session_with_turns(
+                &rec,
+                "session_snapshot",
+                turn_id,
+                turn_status,
+                active_turn_ids,
+            );
             if let Ok(ev) = SseEvent::default()
                 .event("session_snapshot")
                 .json_data(&ev_payload)
@@ -2346,14 +2373,21 @@ pub async fn stream_org_chat_events(
                     let Ok(refreshed_turns) = backend.list_active_chat_turns().await else {
                         break;
                     };
-                    let active_map = active_turn_by_session(&target_org, &refreshed_turns);
+                    let active_map = active_turns_by_session(&target_org, &refreshed_turns);
                     for rec in refreshed {
-                        let (turn_id, turn_status) = active_map
+                        let (turn_id, turn_status, active_turn_ids) = active_map
                             .get(&rec.id)
-                            .map(|(tid, status)| (Some(tid.clone()), Some(*status)))
-                            .unwrap_or((None, None));
-                        let ev_payload =
-                            org_event_from_session(&rec, "session_snapshot", turn_id, turn_status);
+                            .map(|(tid, status, all)| {
+                                (Some(tid.clone()), Some(*status), all.clone())
+                            })
+                            .unwrap_or((None, None, Vec::new()));
+                        let ev_payload = org_event_from_session_with_turns(
+                            &rec,
+                            "session_snapshot",
+                            turn_id,
+                            turn_status,
+                            active_turn_ids,
+                        );
                         if let Ok(ev) = SseEvent::default()
                             .event("session_snapshot")
                             .json_data(&ev_payload)
@@ -2410,6 +2444,66 @@ pub async fn mark_chat_session_read(
     let response = state
         .chat_runtime
         .mark_session_read(&state.owner, query.org_id.as_deref(), &session_id, body)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `GET /api/v1/chat/skills` — returns built-in chat slash commands and secret-free read-only
+/// metadata discovered from installed `SKILL.md` frontmatter.
+#[utoipa::path(
+    get,
+    path = "/api/v1/chat/skills",
+    tag = "owner",
+    security(
+        ("owner_cookie" = []),
+        ("owner_bearer" = [])
+    ),
+    responses(
+        (status = 200, description = "Available chat slash commands and discovered skills", body = ChatSkillsCatalogResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse)
+    )
+)]
+pub async fn list_chat_skills(_owner: OwnerPrincipal) -> Result<Response, OwnerError> {
+    let catalog = tokio::task::spawn_blocking(super::skills::discover_chat_skills_catalog)
+        .await
+        .map_err(|_| OwnerError::Internal)?;
+    Ok(no_store_json(StatusCode::OK, catalog))
+}
+
+/// `POST /api/v1/chat/sessions/{session_id}/compact` — compacts conversation context on an idle
+/// active chat session and emits a durable `context_compacted` event.
+#[utoipa::path(
+    post,
+    path = "/api/v1/chat/sessions/{session_id}/compact",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
+        OrgScopeQuery
+    ),
+    responses(
+        (status = 200, description = "Chat session context compacted", body = CompactChatSessionResponse),
+        (status = 400, description = "Invalid session_id or org_id parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Chat session or organization not found", body = ErrorResponse),
+        (status = 409, description = "Session is archived or has an active running/queued turn", body = ErrorResponse)
+    )
+)]
+pub async fn compact_chat_session(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let session_id = parse_chat_session_id(path)?;
+    let query = parse_query(query)?;
+    let response = state
+        .chat_runtime
+        .compact_session(&state.owner, query.org_id.as_deref(), &session_id)
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }

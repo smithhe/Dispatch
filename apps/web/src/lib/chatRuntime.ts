@@ -3,6 +3,9 @@ import type {
   AgentChatSessionSummary,
   AgentChatTurnItem,
   ChatAutonomyMode,
+  ChatContextUsage,
+  ChatSubAgentItem,
+  ChatSubAgentStatus,
   ChatTurnStatus,
   OrgChatStreamEvent,
 } from "../types";
@@ -166,7 +169,11 @@ export function isSessionAttentionOrUnread(
   if (session.status !== "active" || isSessionSnoozed(session, nowMs)) {
     return false;
   }
-  return Boolean(session.needs_attention) || getSessionUnreadCount(session) > 0;
+  return (
+    Boolean(session.needs_attention) ||
+    (session.pending_approval_count ?? 0) > 0 ||
+    getSessionUnreadCount(session) > 0
+  );
 }
 
 export function classifySessionBucket(
@@ -287,6 +294,9 @@ export function reconcileOrgChatEvent(
       needs_attention: tsAtLeastAsFresh
         ? event.needs_attention
         : session.needs_attention,
+      pending_approval_count: tsAtLeastAsFresh
+        ? (event.pending_approval_count ?? session.pending_approval_count ?? 0)
+        : (session.pending_approval_count ?? 0),
       snoozed_until: tsAtLeastAsFresh
         ? event.snoozed_until
         : session.snoozed_until,
@@ -300,6 +310,8 @@ export function reconcileOrgChatEvent(
       last_read_seq: mergedRead,
       unread_count: unreadCount,
       needs_attention: event.needs_attention,
+      pending_approval_count:
+        event.pending_approval_count ?? session.pending_approval_count ?? 0,
       snoozed_until: event.snoozed_until,
     };
   }
@@ -349,11 +361,21 @@ export function mergeSessionSummary(
     (prevIsFresher && incLatest > prevLatest) ||
     (!prevIsFresher && prevLatest > incLatest);
 
-  const nextAttention = isSkewed
+  const prevPending = prev.pending_approval_count ?? 0;
+  const incPending = incoming.pending_approval_count ?? 0;
+  const nextPendingApprovals = isSkewed
+    ? Math.max(prevPending, incPending)
+    : prevIsFresher
+      ? prevPending
+      : incPending;
+
+  const baseAttention = isSkewed
     ? Boolean(prev.needs_attention) || Boolean(incoming.needs_attention)
     : prevIsFresher
       ? prev.needs_attention
       : incoming.needs_attention;
+  const nextAttention =
+    nextPendingApprovals > 0 ? true : baseAttention;
 
   return {
     ...base,
@@ -361,7 +383,22 @@ export function mergeSessionSummary(
     last_read_seq: nextRead,
     unread_count: nextUnread,
     needs_attention: nextAttention,
+    pending_approval_count: nextPendingApprovals,
   };
+}
+
+/**
+ * Formats a token count compactly for the composer context window meter (`84k`, `1.2M`, `950`).
+ */
+export function formatCompactTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
+  if (tokens >= 1_000_000) {
+    return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  }
+  if (tokens >= 1_000) {
+    return `${Math.round(tokens / 1_000)}k`;
+  }
+  return String(Math.round(tokens));
 }
 
 /**
@@ -446,6 +483,8 @@ export interface DerivedChatRuntimeState {
   } | null;
   queuedTurns: AgentChatTurnItem[];
   latestEventSeq: number;
+  contextUsage: ChatContextUsage | null;
+  subAgents: ChatSubAgentItem[];
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -463,9 +502,19 @@ function asBool(value: unknown): boolean | undefined {
   return typeof value === "boolean" ? value : undefined;
 }
 
+function asFiniteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value
+    : undefined;
+}
+
 export function deriveChatRuntimeState(
   turns: readonly AgentChatTurnItem[],
   events: readonly AgentChatEventItem[],
+  initialTelemetry?: {
+    contextUsage?: ChatContextUsage | null;
+    subAgents?: readonly ChatSubAgentItem[];
+  },
 ): DerivedChatRuntimeState {
   const turnStatuses = new Map<string, DerivedTurnStatus>();
   const streamingTextByTurn = new Map<string, string>();
@@ -503,6 +552,15 @@ export function deriveChatRuntimeState(
   const toolCallOrder: string[] = [];
   const approvalsByKey = new Map<string, ChatApprovalCardState>();
   const approvalOrder: string[] = [];
+
+  let contextUsage: ChatContextUsage | null =
+    initialTelemetry?.contextUsage ?? null;
+  const subAgentsById = new Map<string, ChatSubAgentItem>();
+  const subAgentOrder: string[] = [];
+  for (const sa of initialTelemetry?.subAgents ?? []) {
+    subAgentOrder.push(sa.id);
+    subAgentsById.set(sa.id, sa);
+  }
 
   let latestEventSeq = 0;
 
@@ -694,6 +752,66 @@ export function deriveChatRuntimeState(
         }
         break;
       }
+      case "context_usage_updated": {
+        const used = asFiniteNumber(payload.used_tokens);
+        const max = asFiniteNumber(payload.max_tokens);
+        if (used !== undefined && max !== undefined && max > 0) {
+          contextUsage = {
+            used_tokens: Math.max(0, Math.round(used)),
+            max_tokens: Math.round(max),
+            percent_used: Math.min(100, Math.max(0, (used / max) * 100)),
+            compacted_at: contextUsage?.compacted_at,
+          };
+        }
+        break;
+      }
+      case "context_compacted": {
+        const used = asFiniteNumber(payload.used_tokens) ?? 0;
+        const max = asFiniteNumber(payload.max_tokens) ?? 200_000;
+        const safeMax = max > 0 ? Math.round(max) : 200_000;
+        contextUsage = {
+          used_tokens: Math.max(0, Math.round(used)),
+          max_tokens: safeMax,
+          percent_used: Math.min(100, Math.max(0, (used / safeMax) * 100)),
+          compacted_at: asString(payload.compacted_at) ?? ev.created_at,
+        };
+        break;
+      }
+      case "sub_agent_updated": {
+        const id = asString(payload.sub_agent_id)?.trim();
+        if (!id) break;
+        const role = asString(payload.role)?.trim() || "Sub-agent";
+        const rawStatus = asString(payload.status) ?? "running";
+        const status: ChatSubAgentStatus =
+          rawStatus === "completed"
+            ? "completed"
+            : rawStatus === "failed"
+              ? "failed"
+              : "running";
+        const summary = asString(payload.summary)?.trim() || undefined;
+        const existing = subAgentsById.get(id);
+        if (existing) {
+          subAgentsById.set(id, {
+            ...existing,
+            role,
+            status,
+            summary: summary ?? existing.summary,
+            completed_at:
+              status === "running" ? existing.completed_at : ev.created_at,
+          });
+        } else {
+          subAgentOrder.push(id);
+          subAgentsById.set(id, {
+            id,
+            role,
+            status,
+            summary,
+            started_at: ev.created_at,
+            completed_at: status === "running" ? undefined : ev.created_at,
+          });
+        }
+        break;
+      }
       default:
         break;
     }
@@ -775,5 +893,7 @@ export function deriveChatRuntimeState(
     activeTurn,
     queuedTurns,
     latestEventSeq,
+    contextUsage,
+    subAgents: subAgentOrder.map((id) => subAgentsById.get(id)!),
   };
 }

@@ -597,8 +597,18 @@ define_api_routes!(
     ),
     (
         get,
+        "/api/v1/chat/skills",
+        owner::handlers::list_chat_skills
+    ),
+    (
+        get,
         "/api/v1/chat/stream",
         owner::handlers::stream_org_chat_events
+    ),
+    (
+        post,
+        "/api/v1/chat/sessions/{session_id}/compact",
+        owner::handlers::compact_chat_session
     ),
     (
         post,

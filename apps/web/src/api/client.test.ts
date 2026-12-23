@@ -1029,4 +1029,48 @@ describe("createApiClient", () => {
       "https://dispatch.example.test/api/v1/chat/sessions/chat_pg_1/events?org_id=org_1&since_seq=5&exclude_deltas=true",
     );
   });
+
+  it("wires listChatSkills and compactChatSession with strict ID validation and CSRF token", async () => {
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, _init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/v1/auth/csrf")) {
+          return new Response(JSON.stringify({ csrf_token: "csrf_tok_1" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    );
+
+    const client = createApiClient({
+      baseUrl: "https://dispatch.example.test",
+      fetchImpl: fetchMock,
+    });
+
+    await client.listChatSkills();
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/skills",
+    );
+
+    await expect(client.compactChatSession("../bad")).rejects.toThrow(
+      TypeError,
+    );
+
+    await client.compactChatSession("chat_cmp_1", { orgId: "org_1" });
+    const compactCall = fetchMock.mock.calls.find((c) =>
+      String(c[0]).includes("/compact"),
+    );
+    expect(String(compactCall?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/sessions/chat_cmp_1/compact?org_id=org_1",
+    );
+    expect(compactCall?.[1]?.method).toBe("POST");
+    expect(
+      new Headers(compactCall?.[1]?.headers).get("x-dispatch-csrf"),
+    ).toBe("csrf_tok_1");
+  });
 });

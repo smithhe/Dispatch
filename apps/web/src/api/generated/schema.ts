@@ -368,6 +368,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/chat/sessions/{session_id}/compact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/chat/sessions/{session_id}/compact` — compacts conversation context on an idle
+         *     active chat session and emits a durable `context_compacted` event.
+         */
+        post: operations["compact_chat_session"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/chat/sessions/{session_id}/events": {
         parameters: {
             query?: never;
@@ -546,6 +566,26 @@ export interface paths {
          *     `since_seq` replay and live event frames as the SSE stream.
          */
         get: operations["ws_chat_session_events"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chat/skills": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/chat/skills` — returns built-in chat slash commands and secret-free read-only
+         *     metadata discovered from installed `SKILL.md` frontmatter.
+         */
+        get: operations["list_chat_skills"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1360,6 +1400,8 @@ export interface components {
          *     `POST /api/v1/chat/sessions` and `GET /api/v1/chat/sessions/{session_id}`.
          */
         AgentChatSessionDetailResponse: {
+            /** @description Optional context-window token telemetry folded from session events. */
+            context_usage?: components["schemas"]["ChatContextUsage"];
             /** @description `true` when older messages exist prior to `oldest_seq`. */
             has_more?: boolean;
             messages: components["schemas"]["AgentChatMessageItem"][];
@@ -1369,6 +1411,8 @@ export interface components {
              */
             oldest_seq?: number;
             session: components["schemas"]["AgentChatSessionSummary"];
+            /** @description Sub-agent activity entries folded from session events. */
+            sub_agents?: components["schemas"]["ChatSubAgentItem"][];
         };
         /** @description Summary metadata for a persistent interactive agent chat session. */
         AgentChatSessionSummary: {
@@ -1396,6 +1440,11 @@ export interface components {
             message_count: number;
             needs_attention?: boolean;
             org_id: components["schemas"]["OrgId"];
+            /**
+             * Format: int32
+             * @description Number of unresolved pending approval/decision cards linked to this chat session.
+             */
+            pending_approval_count?: number;
             pinned: boolean;
             product_id?: components["schemas"]["ProductId"];
             product_name?: string;
@@ -1530,6 +1579,17 @@ export interface components {
          * @enum {string}
          */
         ChatAutonomyMode: "plan_read_only" | "approval_required" | "auto_edit";
+        /** @description Current context-window token telemetry for a chat session. */
+        ChatContextUsage: {
+            /** Format: date-time */
+            compacted_at?: string;
+            /** Format: int64 */
+            max_tokens: number;
+            /** Format: float */
+            percent_used: number;
+            /** Format: int64 */
+            used_tokens: number;
+        };
         /** @description Response returned by `GET /api/v1/chat/sessions/{session_id}/events`. */
         ChatEventsListResponse: {
             events: components["schemas"]["AgentChatEventItem"][];
@@ -1571,6 +1631,43 @@ export interface components {
          */
         ChatSessionStatus: "active" | "archived";
         /**
+         * @description Source category for a discovered `SKILL.md` skill entry.
+         * @enum {string}
+         */
+        ChatSkillSource: "configured" | "workspace" | "user";
+        /** @description Secret-free skill descriptor discovered from `SKILL.md` frontmatter. */
+        ChatSkillSummary: {
+            description: string;
+            name: string;
+            source: components["schemas"]["ChatSkillSource"];
+        };
+        /** @description Response returned by `GET /api/v1/chat/skills`. */
+        ChatSkillsCatalogResponse: {
+            commands: components["schemas"]["ChatSlashCommandSummary"][];
+            skills: components["schemas"]["ChatSkillSummary"][];
+        };
+        /** @description Built-in slash command descriptor returned by `GET /api/v1/chat/skills`. */
+        ChatSlashCommandSummary: {
+            description: string;
+            name: string;
+        };
+        /** @description Sub-agent activity entry folded from `sub_agent_updated` chat events. */
+        ChatSubAgentItem: {
+            /** Format: date-time */
+            completed_at?: string;
+            id: string;
+            role: string;
+            /** Format: date-time */
+            started_at: string;
+            status: components["schemas"]["ChatSubAgentStatus"];
+            summary?: string;
+        };
+        /**
+         * @description Execution status of a sub-agent delegated within a chat session.
+         * @enum {string}
+         */
+        ChatSubAgentStatus: "running" | "completed" | "failed";
+        /**
          * @description Bounded, secret-redacted unified diff for a turn checkpoint returned by
          *     `GET /api/v1/chat/sessions/{session_id}/turns/{turn_id}/diff`.
          */
@@ -1589,7 +1686,7 @@ export interface components {
          *     `agent_chat_events`.
          * @enum {string}
          */
-        ChatTurnEventKind: "turn_started" | "delta_text" | "tool_call_started" | "tool_call_completed" | "approval_requested" | "approval_resolved" | "checkpoint_created" | "turn_completed" | "turn_interrupted" | "turn_failed";
+        ChatTurnEventKind: "turn_started" | "delta_text" | "tool_call_started" | "tool_call_completed" | "approval_requested" | "approval_resolved" | "checkpoint_created" | "context_usage_updated" | "context_compacted" | "sub_agent_updated" | "turn_completed" | "turn_interrupted" | "turn_failed";
         /** @description Strongly typed interactive agent chat turn identifier. */
         ChatTurnId: string;
         /** @description Response returned by `GET /api/v1/chat/sessions/{session_id}/turns`. */
@@ -1614,6 +1711,11 @@ export interface components {
          * @enum {string}
          */
         ChatTurnStatus: "queued" | "running" | "completed" | "interrupted" | "failed" | "unavailable";
+        /** @description Response returned by `POST /api/v1/chat/sessions/{session_id}/compact`. */
+        CompactChatSessionResponse: {
+            context_usage: components["schemas"]["ChatContextUsage"];
+            session: components["schemas"]["AgentChatSessionSummary"];
+        };
         /** @description Request body for `POST /api/v1/agents`. */
         CreateAgentRequest: {
             /** @description Per-agent hire-time chat autonomy ceiling (defaults to `approval_required`). */
@@ -2083,6 +2185,11 @@ export interface components {
         };
         /** @description Org-level chat thread status / attention / unread update emitted over `GET /api/v1/chat/stream`. */
         OrgChatStreamEvent: {
+            /**
+             * @description All currently active (`running` and `queued`) turn identifiers for this session
+             *     (populated on `session_snapshot` hydration).
+             */
+            active_turn_ids?: components["schemas"]["ChatTurnId"][];
             kind: string;
             /** Format: int64 */
             last_read_seq: number;
@@ -2090,6 +2197,11 @@ export interface components {
             latest_event_seq: number;
             needs_attention: boolean;
             org_id: components["schemas"]["OrgId"];
+            /**
+             * Format: int32
+             * @description Number of unresolved pending approval/decision cards linked to this chat session.
+             */
+            pending_approval_count?: number;
             session_id: components["schemas"]["ChatSessionId"];
             /** Format: date-time */
             snoozed_until?: string;
@@ -4452,6 +4564,77 @@ export interface operations {
             };
         };
     };
+    compact_chat_session: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Interactive chat session identifier */
+                session_id: components["schemas"]["ChatSessionId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Chat session context compacted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompactChatSessionResponse"];
+                };
+            };
+            /** @description Invalid session_id or org_id parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Chat session or organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Session is archived or has an active running/queued turn */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     list_chat_events: {
         parameters: {
             query?: {
@@ -5127,6 +5310,35 @@ export interface operations {
             };
             /** @description Live chat stream capacity exceeded */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_chat_skills: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Available chat slash commands and discovered skills */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatSkillsCatalogResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
