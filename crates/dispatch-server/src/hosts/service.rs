@@ -250,31 +250,36 @@ pub enum ResolvedAgentHarness {
 }
 
 /// Snapshot of an agent's auth config captured when a probe or browser-login session starts,
-/// used by [`HostService::persist_agent_auth_probe_status`] to guard against stale-mode,
-/// stale-config, or post-mutation overwrites.
+/// used by [`HostService::persist_agent_auth_probe_status`] to guard against stale-host,
+/// stale-mode, stale-config, deleted-row, or post-mutation overwrites without blocking routine
+/// probes during an in-flight OAuth flow.
 #[derive(Clone)]
 struct AgentAuthProbeContext {
+    expected_host_id: HostId,
     expected_mode: String,
     expected_config_json: serde_json::Value,
-    expected_updated_at: Option<chrono::DateTime<Utc>>,
-    probe_started_at: chrono::DateTime<Utc>,
+    expected_mutation_epoch: u64,
+    had_existing_row: bool,
 }
 
 impl AgentAuthProbeContext {
     fn from_snapshot(
+        expected_host_id: HostId,
         mode: &str,
         cfg: &StoredAgentHarnessConfigJson,
         existing: Option<&AgentHarnessAuthRecord>,
+        expected_mutation_epoch: u64,
     ) -> Self {
         let expected_config_json = existing
             .map(|r| r.config_json.clone())
             .or_else(|| serde_json::to_value(cfg).ok())
             .unwrap_or_else(|| serde_json::json!({}));
         Self {
+            expected_host_id,
             expected_mode: mode.to_string(),
             expected_config_json,
-            expected_updated_at: existing.map(|r| r.updated_at),
-            probe_started_at: Utc::now(),
+            expected_mutation_epoch,
+            had_existing_row: existing.is_some(),
         }
     }
 }
@@ -297,6 +302,7 @@ pub struct HostService {
     managed_codex_agents: Arc<StdMutex<HashMap<AgentId, Arc<ManagedCodexSupervisor>>>>,
     active_managed_ports: Arc<StdMutex<HashMap<u16, usize>>>,
     op_locks: Arc<StdMutex<HashMap<AgentId, Arc<AsyncMutex<()>>>>>,
+    auth_mutation_epochs: Arc<StdMutex<HashMap<AgentId, u64>>>,
 }
 
 impl fmt::Debug for HostService {
@@ -332,6 +338,7 @@ impl HostService {
             managed_codex_agents: Arc::new(StdMutex::new(HashMap::new())),
             active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
             op_locks: Arc::new(StdMutex::new(HashMap::new())),
+            auth_mutation_epochs: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -439,6 +446,7 @@ impl HostService {
     /// Cancels active local auth sessions and shuts down any per-agent managed Codex supervisor
     /// when an agent changes host or harness.
     pub async fn cleanup_agent_runtime(&self, agent_id: &AgentId) {
+        self.bump_agent_auth_mutation_epoch(agent_id);
         let scope = agent_auth_scope_key(agent_id);
         for kind in RuntimeKind::ALL {
             let _ = self.auth_manager.cancel_scoped(&scope, kind, None).await;
@@ -453,6 +461,25 @@ impl HostService {
         if let Some(sup) = sup {
             sup.shutdown().await;
         }
+    }
+
+    fn agent_auth_mutation_epoch(&self, agent_id: &AgentId) -> u64 {
+        self.auth_mutation_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_agent_auth_mutation_epoch(&self, agent_id: &AgentId) -> u64 {
+        let mut map = self
+            .auth_mutation_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(agent_id.clone()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
     }
 
     fn lock_for_agent(&self, agent_id: &AgentId) -> Arc<AsyncMutex<()>> {
@@ -856,6 +883,7 @@ impl HostService {
         requested_org_id: Option<&str>,
         agent_id: &AgentId,
     ) -> Result<AgentHarnessAuthItem, OwnerError> {
+        let mutation_epoch = self.agent_auth_mutation_epoch(agent_id);
         let (org_id, agent, host_id, host_name, host_kind, host_status) = self
             .resolve_agent_and_host(owner, requested_org_id, agent_id)
             .await?;
@@ -917,7 +945,13 @@ impl HostService {
         // For remote hosts that are online and using browser OAuth CLI mode, query live status
         // directly from the remote host (ZERO tokens transmitted!).
         if host_kind == HostKind::Remote && supports_browser {
-            let probe_ctx = AgentAuthProbeContext::from_snapshot(&mode, &cfg, existing.as_ref());
+            let probe_ctx = AgentAuthProbeContext::from_snapshot(
+                host_id.clone(),
+                &mode,
+                &cfg,
+                existing.as_ref(),
+                mutation_epoch,
+            );
             match self
                 .registry
                 .call_rpc(
@@ -1303,6 +1337,7 @@ impl HostService {
             updated_at: now,
         };
         owner.backend().upsert_agent_harness_auth(&record).await?;
+        self.bump_agent_auth_mutation_epoch(agent_id);
         drop(_guard);
         if mode_changed || binary_changed {
             self.cleanup_agent_runtime(agent_id).await;
@@ -1320,6 +1355,7 @@ impl HostService {
         requested_org_id: Option<&str>,
         agent_id: &AgentId,
     ) -> Result<ProviderAuthSessionSnapshot, OwnerError> {
+        let mutation_epoch = self.agent_auth_mutation_epoch(agent_id);
         let (org_id, agent, host_id, _host_name, host_kind, host_status) = self
             .resolve_agent_and_host(owner, requested_org_id, agent_id)
             .await?;
@@ -1390,7 +1426,13 @@ impl HostService {
         let owner_clone = owner.clone();
         let org_clone = org_id.clone();
         let agent_clone = agent_id.clone();
-        let login_probe_ctx = AgentAuthProbeContext::from_snapshot(&mode, &cfg, existing.as_ref());
+        let login_probe_ctx = AgentAuthProbeContext::from_snapshot(
+            host_id.clone(),
+            &mode,
+            &cfg,
+            existing.as_ref(),
+            mutation_epoch,
+        );
 
         let on_completed: OnScopedAuthCompletedCallback = Arc::new(move |_scope, done_kind| {
             let svc = svc.clone();
@@ -1435,6 +1477,7 @@ impl HostService {
         requested_org_id: Option<&str>,
         agent_id: &AgentId,
     ) -> Result<AgentAuthStatusResponse, OwnerError> {
+        let mutation_epoch = self.agent_auth_mutation_epoch(agent_id);
         let (org_id, agent, host_id, _host_name, host_kind, host_status) = self
             .resolve_agent_and_host(owner, requested_org_id, agent_id)
             .await?;
@@ -1467,8 +1510,13 @@ impl HostService {
                     session: None,
                 });
             }
-            let status_probe_ctx =
-                AgentAuthProbeContext::from_snapshot(&mode, &cfg, existing.as_ref());
+            let status_probe_ctx = AgentAuthProbeContext::from_snapshot(
+                host_id.clone(),
+                &mode,
+                &cfg,
+                existing.as_ref(),
+                mutation_epoch,
+            );
             let res = self
                 .registry
                 .call_rpc(
@@ -1666,6 +1714,7 @@ impl HostService {
         requested_org_id: Option<&str>,
         agent_id: &AgentId,
     ) -> Result<AgentHarnessAuthItem, OwnerError> {
+        let mutation_epoch = self.agent_auth_mutation_epoch(agent_id);
         let (org_id, agent, host_id, host_name, host_kind, host_status) = self
             .resolve_agent_and_host(owner, requested_org_id, agent_id)
             .await?;
@@ -1685,7 +1734,13 @@ impl HostService {
             .as_ref()
             .map(|r| r.mode.clone())
             .unwrap_or_else(|| default_mode_for(runtime_kind).to_string());
-        let probe_ctx = AgentAuthProbeContext::from_snapshot(&mode, &cfg, existing.as_ref());
+        let probe_ctx = AgentAuthProbeContext::from_snapshot(
+            host_id.clone(),
+            &mode,
+            &cfg,
+            existing.as_ref(),
+            mutation_epoch,
+        );
 
         if host_kind == HostKind::Remote && host_status == HostConnectionStatus::Offline {
             let offline_err = Some(format!("Host `{host_name}` is currently offline."));
@@ -1997,6 +2052,7 @@ impl HostService {
             updated_at: now,
         };
         let saved = owner.backend().upsert_agent_harness_auth(&record).await?;
+        self.bump_agent_auth_mutation_epoch(agent_id);
         drop(_guard);
 
         Ok(self.build_agent_auth_item_from_state(
@@ -2089,14 +2145,21 @@ impl HostService {
     ) -> Option<AgentHarnessAuthRecord> {
         let lock = self.lock_for_agent(agent_id);
         let _guard = lock.lock().await;
-        // Verify the agent still exists and has not switched runtime_kind while probing.
+        // Verify the agent still exists and has not switched runtime_kind or host_id while probing.
         let current_agent = owner
             .backend()
             .get_agent(org_id, agent_id)
             .await
             .ok()
             .flatten()?;
-        if current_agent.runtime() != runtime_kind {
+        if current_agent.runtime() != runtime_kind
+            || effective_agent_host_id(&current_agent) != probe_ctx.expected_host_id
+        {
+            return None;
+        }
+        // Guard against explicit auth mutations (`PUT /auth`, `DELETE /auth`, or host/runtime
+        // reassignment cleanup) without letting routine probes clobber an in-flight OAuth login.
+        if self.agent_auth_mutation_epoch(agent_id) != probe_ctx.expected_mutation_epoch {
             return None;
         }
         let existing = owner
@@ -2106,21 +2169,14 @@ impl HostService {
             .ok()
             .flatten()
             .filter(|r| r.runtime_kind == runtime_kind);
-        // Guard against stale-mode, stale-config, or post-mutation overwrites from slow probes
-        // or background login callbacks racing with concurrent `PUT`/`DELETE /auth` mutations.
-        if let Some(ref cur) = existing {
-            if cur.mode != probe_ctx.expected_mode
-                || cur.config_json != probe_ctx.expected_config_json
-            {
-                return None;
-            }
-            let mutated_since_start = match probe_ctx.expected_updated_at {
-                Some(expected_ts) => cur.updated_at > expected_ts,
-                None => cur.updated_at >= probe_ctx.probe_started_at,
-            };
-            if mutated_since_start {
-                return None;
-            }
+        if probe_ctx.had_existing_row && existing.is_none() {
+            return None;
+        }
+        if let Some(ref cur) = existing
+            && (cur.mode != probe_ctx.expected_mode
+                || cur.config_json != probe_ctx.expected_config_json)
+        {
+            return None;
         }
         let now = Utc::now();
         let effective_cfg_json = existing
@@ -2736,4 +2792,199 @@ fn map_host_rpc_err(err: HostRegistryError) -> OwnerError {
 #[allow(dead_code)]
 fn _local_host_id_const_check() -> &'static str {
     LOCAL_HOST_ID
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::AuthService;
+    use crate::owner::memory::InMemoryOwnerBackend;
+    use crate::owner::types::UpdateAgentConfigRequest;
+    use dispatch_core::{Organization, ServerConfig, Team, TeamId};
+
+    async fn seeded_local_agent() -> (OwnerService, AuthService, HostService, OrgId, AgentId) {
+        let backend = Arc::new(InMemoryOwnerBackend::new());
+        let org_id = OrgId::new("org_probe_guard").unwrap();
+        backend
+            .seed_organization(
+                Organization::new(org_id.clone(), "Probe Guard Org", "probe-guard-org").unwrap(),
+            )
+            .await
+            .unwrap();
+        let team_id = TeamId::new("team_probe_guard").unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Eng", "ENG").unwrap())
+            .await
+            .unwrap();
+        let agent_id = AgentId::new("agent_probe_guard").unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_id.clone(),
+                    org_id.clone(),
+                    team_id,
+                    "Builder",
+                    "Engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend, Arc::clone(&cfg));
+        let auth = AuthService::in_memory(cfg);
+        let hosts = HostService::in_memory_default();
+        (owner, auth, hosts, org_id, agent_id)
+    }
+
+    #[tokio::test]
+    async fn routine_test_probe_does_not_block_in_flight_oauth_while_mutations_and_host_reassignment_do()
+     {
+        let (owner, auth, hosts, org_id, agent_id) = seeded_local_agent().await;
+        let agent = owner
+            .backend()
+            .get_agent(&org_id, &agent_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let runtime_kind = agent.runtime();
+        let host_id = effective_agent_host_id(&agent);
+        let mode = default_mode_for(runtime_kind).to_string();
+        let cfg = StoredAgentHarnessConfigJson::default();
+
+        // Snapshot taken when browser OAuth sign-in starts (no existing row yet).
+        let oauth_epoch = hosts.agent_auth_mutation_epoch(&agent_id);
+        let oauth_ctx =
+            AgentAuthProbeContext::from_snapshot(host_id.clone(), &mode, &cfg, None, oauth_epoch);
+
+        // Routine `POST /auth/test` runs while browser OAuth is still in flight; this writes a
+        // probe row (`updated_at` advances) without bumping `auth_mutation_epochs`.
+        let _ = hosts
+            .test_agent_auth(&owner, Some(org_id.as_str()), &agent_id)
+            .await
+            .unwrap();
+
+        // The completing OAuth callback MUST still persist `Connected`.
+        let persisted = hosts
+            .persist_agent_auth_probe_status(
+                &owner,
+                &org_id,
+                &agent_id,
+                runtime_kind,
+                &oauth_ctx,
+                AgentHarnessAuthStatus::Connected,
+                Some("dev@example.com".to_string()),
+                None,
+            )
+            .await
+            .expect("routine probe must not block completing OAuth login");
+        assert_eq!(persisted.last_status.as_deref(), Some("connected"));
+        assert_eq!(persisted.account_hint.as_deref(), Some("dev@example.com"));
+
+        // Now capture a probe snapshot, perform an explicit sign-out mutation, and confirm the
+        // stale probe is rejected by the mutation epoch.
+        let existing_before_signout = owner
+            .backend()
+            .get_agent_harness_auth(&org_id, &agent_id)
+            .await
+            .unwrap();
+        let pre_signout_ctx = AgentAuthProbeContext::from_snapshot(
+            host_id.clone(),
+            &mode,
+            &cfg,
+            existing_before_signout.as_ref(),
+            hosts.agent_auth_mutation_epoch(&agent_id),
+        );
+        let _ = hosts
+            .sign_out_agent_auth(&owner, Some(org_id.as_str()), &agent_id)
+            .await
+            .unwrap();
+        let blocked_after_signout = hosts
+            .persist_agent_auth_probe_status(
+                &owner,
+                &org_id,
+                &agent_id,
+                runtime_kind,
+                &pre_signout_ctx,
+                AgentHarnessAuthStatus::Connected,
+                Some("stale@example.com".to_string()),
+                None,
+            )
+            .await;
+        assert!(
+            blocked_after_signout.is_none(),
+            "stale probe captured before sign-out must not overwrite auth state"
+        );
+
+        // Now link a remote host, capture a probe snapshot on Local Host, reassign the agent to
+        // the remote host WITHOUT calling `cleanup_agent_runtime`, and verify the `host_id` +
+        // deleted-row checks block the stale probe write.
+        let pairing = hosts
+            .create_pairing_token(
+                &owner,
+                Some(org_id.as_str()),
+                CreateHostPairingTokenRequest {
+                    org_id: Some(org_id.clone()),
+                    label: Some("Worker A".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        let linked = hosts
+            .link_host(
+                &owner,
+                LinkHostRequest {
+                    token: pairing.token,
+                    name: Some("Worker A".to_string()),
+                    hostname: Some("worker-a".to_string()),
+                    os: Some("linux".to_string()),
+                    arch: Some("x86_64".to_string()),
+                    daemon_version: Some("0.1.0".to_string()),
+                    installed_runtimes: InstalledRuntimesSummary::default(),
+                },
+            )
+            .await
+            .unwrap();
+        let existing_before_reassign = owner
+            .backend()
+            .get_agent_harness_auth(&org_id, &agent_id)
+            .await
+            .unwrap();
+        let pre_reassign_ctx = AgentAuthProbeContext::from_snapshot(
+            host_id,
+            &mode,
+            &cfg,
+            existing_before_reassign.as_ref(),
+            hosts.agent_auth_mutation_epoch(&agent_id),
+        );
+        owner
+            .update_agent_config(
+                &auth,
+                Some(org_id.as_str()),
+                &agent_id,
+                UpdateAgentConfigRequest {
+                    host_id: Some(linked.host_id.clone()),
+                    ..UpdateAgentConfigRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let blocked_after_reassign = hosts
+            .persist_agent_auth_probe_status(
+                &owner,
+                &org_id,
+                &agent_id,
+                runtime_kind,
+                &pre_reassign_ctx,
+                AgentHarnessAuthStatus::Connected,
+                Some("wrong-host@example.com".to_string()),
+                None,
+            )
+            .await;
+        assert!(
+            blocked_after_reassign.is_none(),
+            "stale Local Host probe must not persist after agent is reassigned to a remote host"
+        );
+    }
 }
