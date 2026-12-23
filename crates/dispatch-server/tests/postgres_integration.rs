@@ -6928,6 +6928,68 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
         stepped_down.autonomy_override,
         Some(ChatAutonomyMode::AutoEdit)
     );
+    // Concurrency regression: exercise concurrent `mutate_agent_config` (Codex -> Antigravity
+    // runtime flip updating `agent_chat_sessions`) alongside `mutate_chat_session` and
+    // `enqueue_chat_turn` / `claim_next_queued_chat_turn` to verify canonical lock ordering
+    // (`products -> agents -> agent_chat_sessions`) produces zero AB-BA deadlocks.
+    backend
+        .mutate_agent_config(
+            &org_a,
+            &agent_a,
+            &AgentConfigMutation {
+                runtime_kind: Some(RuntimeKind::Codex),
+                chat_autonomy_mode: Some(ChatAutonomyMode::FullAccess),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    backend
+        .mutate_chat_session(
+            &org_a,
+            &sess_auto_approve,
+            &ChatSessionMutation {
+                autonomy_override: Some(Some(ChatAutonomyMode::AutoApprove)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let flip_mutation = AgentConfigMutation {
+        runtime_kind: Some(RuntimeKind::Antigravity),
+        ..Default::default()
+    };
+    let sess_mutation = ChatSessionMutation {
+        title: Some("Concurrent Session Update".to_string()),
+        autonomy_override: Some(Some(ChatAutonomyMode::AutoEdit)),
+        ..Default::default()
+    };
+    let turn_input = EnqueueChatTurnInput {
+        org_id: org_a.clone(),
+        session_id: sess_auto_approve.clone(),
+        turn_id: ChatTurnId::new("cturn_pg_lock_order").unwrap(),
+        owner_message_id: ChatMessageId::new("cmsg_pg_lock_order").unwrap(),
+        mode: ChatTurnMode::Send,
+        initial_status: ChatTurnStatus::Queued,
+        content: "Concurrent turn submission".to_string(),
+    };
+    let (res_agent_flip, res_sess_mut, res_turn_enq) = tokio::join!(
+        backend.mutate_agent_config(&org_a, &agent_a, &flip_mutation),
+        backend.mutate_chat_session(&org_a, &sess_auto_approve, &sess_mutation),
+        backend.enqueue_chat_turn(&turn_input),
+    );
+    res_agent_flip.expect("concurrent runtime flip must succeed without deadlock");
+    res_sess_mut.expect("concurrent session mutation must succeed without deadlock");
+    res_turn_enq.expect("concurrent turn submission must succeed without deadlock");
+    let post_concurrent_sess = backend
+        .get_chat_session(&org_a, &sess_auto_approve)
+        .await
+        .unwrap()
+        .expect("session exists");
+    assert_eq!(
+        post_concurrent_sess.autonomy_override,
+        Some(ChatAutonomyMode::AutoEdit)
+    );
     // Reset to Codex + ApprovalRequired so we can verify monotonic attenuation below.
     backend
         .mutate_agent_config(

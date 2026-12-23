@@ -2958,15 +2958,17 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
-        // Discover parent product_id without locking, then lock `products FOR SHARE` FIRST
-        // to preserve top-down lock order (`products` -> `agent_chat_sessions`).
-        let lookup =
-            sqlx::query("SELECT product_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2")
-                .bind(org_id.as_str())
-                .bind(session_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(e.into()))?;
+        // Discover parent product_id and agent_id without locking, then acquire locks in strict
+        // canonical order (`products FOR SHARE` -> `agents FOR SHARE` -> `agent_chat_sessions FOR UPDATE`)
+        // to eliminate AB-BA deadlocks with `mutate_agent_config`.
+        let lookup = sqlx::query(
+            "SELECT product_id, agent_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2",
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
         let Some(lookup) = lookup else {
             return Ok(None);
         };
@@ -2975,6 +2977,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?
             .map(ProductId::new)
             .transpose()
+            .map_err(|e| map_db_err(e.into()))?;
+        let lookup_agent_id: String = lookup
+            .try_get("agent_id")
             .map_err(|e| map_db_err(e.into()))?;
 
         if let Some(ref pid) = lookup_product_id {
@@ -2991,6 +2996,34 @@ impl OwnerBackend for PostgresOwnerBackend {
                 ));
             }
         }
+
+        let agent_autonomy_check = if mutation.autonomy_override.is_some_and(|ov| ov.is_some()) {
+            let agent_row = sqlx::query(
+                "SELECT runtime_kind, chat_autonomy_mode FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE",
+            )
+            .bind(org_id.as_str())
+            .bind(&lookup_agent_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            let Some(agent_row) = agent_row else {
+                return Err(OwnerError::NotFound("agent not found in organization"));
+            };
+            let agent_runtime_raw: String = agent_row
+                .try_get("runtime_kind")
+                .map_err(|e| map_db_err(e.into()))?;
+            let agent_runtime = runtime_kind_from_str(&agent_runtime_raw).map_err(map_db_err)?;
+            let agent_autonomy: ChatAutonomyMode = agent_row
+                .try_get::<String, _>("chat_autonomy_mode")
+                .map_err(|e| map_db_err(e.into()))?
+                .parse()
+                .map_err(|e: dispatch_core::ChatError| {
+                    map_db_err(DbError::InvalidData(e.to_string()))
+                })?;
+            Some((agent_runtime, agent_autonomy))
+        } else {
+            None
+        };
 
         let existing = sqlx::query(
             r#"
@@ -3021,29 +3054,14 @@ impl OwnerBackend for PostgresOwnerBackend {
         let agent_id_raw: String = existing
             .try_get("agent_id")
             .map_err(|e| map_db_err(e.into()))?;
-        if let Some(Some(requested_override)) = mutation.autonomy_override {
-            let agent_row = sqlx::query(
-                "SELECT runtime_kind, chat_autonomy_mode FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE",
-            )
-            .bind(org_id.as_str())
-            .bind(&agent_id_raw)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| map_db_err(e.into()))?;
-            let Some(agent_row) = agent_row else {
-                return Err(OwnerError::NotFound("agent not found in organization"));
-            };
-            let agent_runtime_raw: String = agent_row
-                .try_get("runtime_kind")
-                .map_err(|e| map_db_err(e.into()))?;
-            let agent_runtime = runtime_kind_from_str(&agent_runtime_raw).map_err(map_db_err)?;
-            let agent_autonomy: ChatAutonomyMode = agent_row
-                .try_get::<String, _>("chat_autonomy_mode")
-                .map_err(|e| map_db_err(e.into()))?
-                .parse()
-                .map_err(|e: dispatch_core::ChatError| {
-                    map_db_err(DbError::InvalidData(e.to_string()))
-                })?;
+        if agent_id_raw != lookup_agent_id {
+            return Err(OwnerError::Conflict(
+                "chat session agent binding changed concurrently",
+            ));
+        }
+        if let (Some(Some(requested_override)), Some((agent_runtime, agent_autonomy))) =
+            (mutation.autonomy_override, agent_autonomy_check)
+        {
             super::validate_runtime_chat_autonomy(agent_runtime, requested_override)?;
             validate_session_autonomy_override(agent_autonomy, requested_override).map_err(
                 |_| {
@@ -3141,15 +3159,16 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
-        // Discover parent product_id without locking, then lock `products FOR SHARE` FIRST
-        // to preserve strict top-down lock order (`products` -> `agent_chat_sessions` -> `agents`).
-        let lookup =
-            sqlx::query("SELECT product_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2")
-                .bind(input.org_id.as_str())
-                .bind(input.session_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(e.into()))?;
+        // Discover parent product_id and agent_id without locking, then acquire locks in strict
+        // canonical order (`products FOR SHARE` -> `agents FOR SHARE` -> `agent_chat_sessions FOR UPDATE`).
+        let lookup = sqlx::query(
+            "SELECT product_id, agent_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2",
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.session_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
         let Some(lookup) = lookup else {
             return Err(OwnerError::NotFound("chat session not found"));
         };
@@ -3158,6 +3177,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?
             .map(ProductId::new)
             .transpose()
+            .map_err(|e| map_db_err(e.into()))?;
+        let lookup_agent_id: String = lookup
+            .try_get("agent_id")
             .map_err(|e| map_db_err(e.into()))?;
 
         if let Some(ref pid) = lookup_product_id {
@@ -3174,6 +3196,14 @@ impl OwnerBackend for PostgresOwnerBackend {
                 ));
             }
         }
+
+        let agent_row =
+            sqlx::query("SELECT status FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
+                .bind(input.org_id.as_str())
+                .bind(&lookup_agent_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
 
         let session_row = sqlx::query(
             r#"
@@ -3217,13 +3247,11 @@ impl OwnerBackend for PostgresOwnerBackend {
         let agent_id_raw: String = session_row
             .try_get("agent_id")
             .map_err(|e| map_db_err(e.into()))?;
-        let agent_row =
-            sqlx::query("SELECT status FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
-                .bind(input.org_id.as_str())
-                .bind(&agent_id_raw)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(e.into()))?;
+        if agent_id_raw != lookup_agent_id {
+            return Err(OwnerError::Conflict(
+                "chat session agent binding changed concurrently",
+            ));
+        }
         let Some(agent_row) = agent_row else {
             return Err(OwnerError::NotFound("agent not found in organization"));
         };
@@ -3299,15 +3327,16 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
-        // Strict top-down lock order: `products FOR SHARE` -> `agent_chat_sessions FOR UPDATE`
-        // -> `agent_chat_messages`/`agent_chat_turns` -> `agents FOR SHARE`.
-        let lookup =
-            sqlx::query("SELECT product_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2")
-                .bind(input.org_id.as_str())
-                .bind(input.session_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(e.into()))?;
+        // Strict canonical lock order: `products FOR SHARE` -> `agents FOR SHARE`
+        // -> `agent_chat_sessions FOR UPDATE` -> `agent_chat_messages`/`agent_chat_turns`.
+        let lookup = sqlx::query(
+            "SELECT product_id, agent_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2",
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.session_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
         let Some(lookup) = lookup else {
             return Err(OwnerError::NotFound("chat session not found"));
         };
@@ -3316,6 +3345,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?
             .map(ProductId::new)
             .transpose()
+            .map_err(|e| map_db_err(e.into()))?;
+        let lookup_agent_id: String = lookup
+            .try_get("agent_id")
             .map_err(|e| map_db_err(e.into()))?;
 
         if let Some(ref pid) = lookup_product_id {
@@ -3332,6 +3364,14 @@ impl OwnerBackend for PostgresOwnerBackend {
                 ));
             }
         }
+
+        let agent_row =
+            sqlx::query("SELECT status FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
+                .bind(input.org_id.as_str())
+                .bind(&lookup_agent_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
 
         let session_row = sqlx::query(
             r#"
@@ -3375,13 +3415,11 @@ impl OwnerBackend for PostgresOwnerBackend {
         let agent_id_raw: String = session_row
             .try_get("agent_id")
             .map_err(|e| map_db_err(e.into()))?;
-        let agent_row =
-            sqlx::query("SELECT status FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
-                .bind(input.org_id.as_str())
-                .bind(&agent_id_raw)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(e.into()))?;
+        if agent_id_raw != lookup_agent_id {
+            return Err(OwnerError::Conflict(
+                "chat session agent binding changed concurrently",
+            ));
+        }
         let Some(agent_row) = agent_row else {
             return Err(OwnerError::NotFound("agent not found in organization"));
         };
@@ -3619,20 +3657,25 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
-        // Read immutable `product_id` before locking so we strictly preserve top-down lock order:
-        // `products FOR SHARE` -> `agent_chat_sessions FOR UPDATE` -> `agents FOR SHARE` -> `agent_chat_turns FOR UPDATE`.
-        let pre_row =
-            sqlx::query("SELECT product_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2")
-                .bind(org_id.as_str())
-                .bind(session_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(e.into()))?;
+        // Read immutable `product_id` and `agent_id` before locking so we strictly preserve
+        // canonical lock order: `products FOR SHARE` -> `agents FOR SHARE`
+        // -> `agent_chat_sessions FOR UPDATE` -> `agent_chat_turns FOR UPDATE`.
+        let pre_row = sqlx::query(
+            "SELECT product_id, agent_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2",
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
         let Some(pre_row) = pre_row else {
             return Ok(ClaimNextChatTurnResult::default());
         };
         let pre_product_id: Option<String> = pre_row
             .try_get("product_id")
+            .map_err(|e| map_db_err(e.into()))?;
+        let pre_agent_id: String = pre_row
+            .try_get("agent_id")
             .map_err(|e| map_db_err(e.into()))?;
 
         let mut blocked_reason: Option<&'static str> = None;
@@ -3653,6 +3696,17 @@ impl OwnerBackend for PostgresOwnerBackend {
             }
         }
 
+        let agent_row = if blocked_reason.is_none() {
+            sqlx::query("SELECT status FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
+                .bind(org_id.as_str())
+                .bind(&pre_agent_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?
+        } else {
+            None
+        };
+
         let session_row = sqlx::query(
             "SELECT status, agent_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2 FOR UPDATE",
         )
@@ -3670,18 +3724,16 @@ impl OwnerBackend for PostgresOwnerBackend {
         let agent_id_str: String = session_row
             .try_get("agent_id")
             .map_err(|e| map_db_err(e.into()))?;
+        if agent_id_str != pre_agent_id {
+            return Err(OwnerError::Conflict(
+                "chat session agent binding changed concurrently",
+            ));
+        }
         if blocked_reason.is_none() && status_str != "active" {
             blocked_reason = Some("cannot execute queued turn on an archived chat session");
         }
 
         if blocked_reason.is_none() {
-            let agent_row =
-                sqlx::query("SELECT status FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
-                    .bind(org_id.as_str())
-                    .bind(&agent_id_str)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|e| map_db_err(e.into()))?;
             match agent_row {
                 Some(row) => {
                     let agent_status: String =

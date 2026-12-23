@@ -1875,6 +1875,49 @@ fn codex_file_change_paths_confined(params: &Value, workspace_root: Option<&str>
     verify_paths_and_cwds_confined(&paths, &raw_cwds, ws)
 }
 
+fn is_codex_file_mutation_method(lower_method: &str) -> bool {
+    [
+        "filechange",
+        "file_change",
+        "patch",
+        "edit",
+        "write",
+        "delete",
+        "move",
+    ]
+    .iter()
+    .any(|token| lower_method.contains(token))
+}
+
+/// Verifies that any declared `cwd` or target paths in a non-file-mutation Codex approval
+/// request are well-formed (no whitespace-padded keys or malformed structures) and strictly
+/// confined within `workspace_root`. Unlike [`codex_file_change_paths_confined`], a command
+/// approval payload with no explicit path fields is permitted once any declared `cwd` is verified
+/// confined.
+fn codex_command_paths_confined(params: &Value, workspace_root: Option<&str>) -> bool {
+    let Some(ws_str) = workspace_root else {
+        return false;
+    };
+    let ws = Path::new(ws_str);
+    let mut paths = Vec::new();
+    let mut raw_cwds = Vec::new();
+    if collect_codex_target_paths_and_cwds(params, &mut paths, &mut raw_cwds).is_err() {
+        return false;
+    }
+    let mut resolved_cwds = Vec::with_capacity(raw_cwds.len());
+    for raw_cwd in &raw_cwds {
+        let Some(resolved) = resolve_confined_cwd(raw_cwd, ws) else {
+            return false;
+        };
+        resolved_cwds.push(resolved);
+    }
+    if paths.is_empty() {
+        true
+    } else {
+        all_paths_confined_under_workspace_and_cwds(&paths, ws, &resolved_cwds)
+    }
+}
+
 /// Normalizes ACP `toolCall.rawInput` into zero or more JSON objects (handling inline objects,
 /// stringified JSON objects, and merged arrays from whitespace-padded key collisions). Returns
 /// `(raw_objs, had_error)` where `had_error` is `true` for non-null, non-empty inputs that are
@@ -5100,12 +5143,18 @@ fn codex_autonomy_params(
             }
         }
         ChatAutonomyMode::AutoApprove => {
+            // Use `on-request` even under `AutoApprove` so Codex emits approval callbacks for
+            // non-trivial commands/edits: Dispatch's callback handler auto-accepts confined
+            // workspace operations while still escalating privileged/deploy actions, `grantRoot`,
+            // and out-of-workspace paths to `approval_bridge`.
             if has_worktree {
-                ("workspace-write", "never")
+                ("workspace-write", "on-request")
             } else {
                 ("read-only", "on-request")
             }
         }
+        // Unrestricted Full Access: Codex executes with `danger-full-access` and `never`
+        // (no interactive approval RPCs).
         ChatAutonomyMode::FullAccess => ("danger-full-access", "never"),
     }
 }
@@ -5701,11 +5750,17 @@ impl HarnessProvider for CodexChatProvider {
                                 if !has_grant_root
                                     && !is_privileged_or_deploy_action(action)
                                     && req.working_directory.is_some()
-                                    && (!lower_method.contains("filechange")
-                                        || codex_file_change_paths_confined(
+                                    && if is_codex_file_mutation_method(&lower_method) {
+                                        codex_file_change_paths_confined(
                                             &params,
                                             req.working_directory.as_deref(),
-                                        )) =>
+                                        )
+                                    } else {
+                                        codex_command_paths_confined(
+                                            &params,
+                                            req.working_directory.as_deref(),
+                                        )
+                                    } =>
                             {
                                 let _ = event_tx
                                     .send(ChatTurnEvent::ApprovalResolved {
@@ -10155,9 +10210,12 @@ done
 
     #[tokio::test]
     async fn codex_auto_approve_and_full_access_and_acp_full_access_modes() {
+        // Codex AutoApprove uses `workspace-write` + `on-request` when a workspace/worktree is
+        // bound so Dispatch's approval handler can auto-accept workspace-confined operations while
+        // still escalating privileged/deploy actions and out-of-workspace paths.
         assert_eq!(
             codex_autonomy_params(ChatAutonomyMode::AutoApprove, true),
-            ("workspace-write", "never")
+            ("workspace-write", "on-request")
         );
         // Without a bound workspace/worktree, AutoApprove MUST downgrade to read-only + on-request
         // so unbound Local Host sessions cannot execute promptless writes in server cwd.
@@ -10174,13 +10232,130 @@ done
             ("danger-full-access", "never")
         );
 
-        // Codex WS end-to-end under FullAccess: sends `danger-full-access` + `never`, auto-approves
-        // non-privileged shell/tool requests, and still routes privileged deploy/infra actions to
-        // the approval bridge (declined when no bridge is attached).
+        // 1. Codex WS end-to-end under AutoApprove (`workspace-write` + `on-request`):
+        //    - confined commandExecution (`cargo test`) -> accept
+        //    - confined fileChange (`src/main.rs`) -> accept
+        //    - applyPatchApproval targeting `/etc/hosts` -> decline (escalated)
+        //    - commandExecution with `cwd: "/etc"` -> decline (escalated)
+        //    - privileged production deploy (`terraform apply`) -> decline (escalated)
+        let aa_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let aa_addr = aa_listener.local_addr().unwrap();
+        let aa_decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let aa_dec_clone = Arc::clone(&aa_decisions);
+        let aa_server = tokio::spawn(async move {
+            let (stream, _) = aa_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/start") => {
+                        assert_eq!(val["params"]["sandbox"], "workspace-write");
+                        assert_eq!(val["params"]["approvalPolicy"], "on-request");
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "thread": { "id": "thr_aa" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "turn": { "id": "rt_aa" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        let prompts = [
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 611,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": { "reason": "run tests", "command": ["cargo", "test"] }
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 612,
+                                "method": "item/fileChange/requestApproval",
+                                "params": { "changes": [{ "path": "src/main.rs" }] }
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 613,
+                                "method": "applyPatchApproval",
+                                "params": { "changes": { "/etc/hosts": { "kind": "update" } } }
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 614,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": { "reason": "inspect etc", "cwd": "/etc", "command": ["ls"] }
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 615,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": { "reason": "deploy to production", "command": ["terraform", "apply"] }
+                            }),
+                        ];
+                        for prompt in prompts {
+                            ws.send(Message::Text(prompt.to_string().into()))
+                                .await
+                                .unwrap();
+                            if let Some(Ok(Message::Text(reply))) = ws.next().await {
+                                let v: Value = serde_json::from_str(&reply).unwrap();
+                                aa_dec_clone
+                                    .lock()
+                                    .unwrap()
+                                    .push(v["result"]["decision"].as_str().unwrap().to_string());
+                            }
+                        }
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "status": "completed", "finalText": "AutoApprove verified" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let aa_codex = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{aa_addr}")))
+            .expect("valid codex");
+        let aa_req = sample_turn_request("turn_aa", 1, ChatAutonomyMode::AutoApprove);
+        let (aa_tx, _aa_rx) = mpsc::channel(16);
+        let aa_out = aa_codex
+            .run_turn(aa_req, aa_tx)
+            .await
+            .expect("codex auto_approve");
+        assert_eq!(aa_out.final_text.as_deref(), Some("AutoApprove verified"));
+        aa_server.await.unwrap();
+        assert_eq!(
+            *aa_decisions.lock().unwrap(),
+            vec!["accept", "accept", "decline", "decline", "decline"]
+        );
+
+        // 2. Codex WS end-to-end under FullAccess: sends `danger-full-access` + `never`
+        //    (Codex runs unrestricted without interactive approval RPCs under `"never"`).
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
-        let dec_clone = Arc::clone(&decisions);
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -10215,46 +10390,6 @@ done
                         ))
                         .await
                         .unwrap();
-                        // 1. Regular shell command -> auto-approved under FullAccess.
-                        ws.send(Message::Text(
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": 601,
-                                "method": "item/commandExecution/requestApproval",
-                                "params": { "reason": "run checks", "command": ["echo", "ok"], "grantRoot": "/etc" }
-                            })
-                            .to_string()
-                            .into(),
-                        ))
-                        .await
-                        .unwrap();
-                        if let Some(Ok(Message::Text(r1))) = ws.next().await {
-                            let v: Value = serde_json::from_str(&r1).unwrap();
-                            dec_clone
-                                .lock()
-                                .unwrap()
-                                .push(v["result"]["decision"].as_str().unwrap().to_string());
-                        }
-                        // 2. Privileged production deploy / infra mutation -> MUST NOT auto-approve!
-                        ws.send(Message::Text(
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": 602,
-                                "method": "item/commandExecution/requestApproval",
-                                "params": { "reason": "deploy to production", "command": ["terraform", "apply"] }
-                            })
-                            .to_string()
-                            .into(),
-                        ))
-                        .await
-                        .unwrap();
-                        if let Some(Ok(Message::Text(r2))) = ws.next().await {
-                            let v: Value = serde_json::from_str(&r2).unwrap();
-                            dec_clone
-                                .lock()
-                                .unwrap()
-                                .push(v["result"]["decision"].as_str().unwrap().to_string());
-                        }
                         ws.send(Message::Text(
                             json!({
                                 "jsonrpc": "2.0",
@@ -10275,31 +10410,13 @@ done
         let codex = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
             .expect("valid codex");
         let req = sample_turn_request("turn_fa", 1, ChatAutonomyMode::FullAccess);
-        let (tx, mut rx) = mpsc::channel(16);
+        let (tx, _rx) = mpsc::channel(16);
         let out = codex.run_turn(req, tx).await.expect("codex full_access");
         assert_eq!(out.final_text.as_deref(), Some("FullAccess verified"));
         server.await.unwrap();
-        assert_eq!(*decisions.lock().unwrap(), vec!["accept", "decline"]);
-        let mut saw_full_access_resolution = false;
-        while let Ok(ev) = rx.try_recv() {
-            if let ChatTurnEvent::ApprovalResolved {
-                approved,
-                resolution,
-                ..
-            } = ev
-                && approved
-                && resolution == "auto_approved_full_access"
-            {
-                saw_full_access_resolution = true;
-            }
-        }
-        assert!(
-            saw_full_access_resolution,
-            "Codex FullAccess must emit auto_approved_full_access resolution"
-        );
 
-        // ACP FullAccess: regular `execute` command auto-approves, while privileged `terraform apply`
-        // (ModifyInfrastructure / DeployProduction) MUST NOT bypass approval!
+        // 3. ACP FullAccess: regular `execute` command auto-approves, while privileged `terraform apply`
+        //    (ModifyInfrastructure / DeployProduction) MUST NOT bypass approval!
         let transport = Arc::new(ScriptedAcpTransport::new());
         let acp_opts = Arc::new(StdMutex::new(Vec::<String>::new()));
         let acp_opts_c = Arc::clone(&acp_opts);
