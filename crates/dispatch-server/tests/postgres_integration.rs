@@ -8135,6 +8135,11 @@ async fn postgres_chat_pagination_and_exclude_historical_deltas() {
         .upsert_product(&sample_product(&org_id, &prod_id))
         .await
         .unwrap();
+    repos
+        .policy()
+        .upsert_product_policy(&sample_product_policy(&org_id, &prod_id))
+        .await
+        .unwrap();
     let approval_card_id = DecisionCardId::new("card_pg_chat_pend").unwrap();
     let approval_card = DecisionCard::new(
         approval_card_id.clone(),
