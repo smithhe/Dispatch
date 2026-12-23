@@ -2499,8 +2499,12 @@ export function AgentChatPanel({
   );
   const selectedAgentIsEligible = selectedNewAgent !== null;
   const allowedStepDownOptions = useMemo(
-    () => allowedAutonomyStepDownOptions(selectedNewAgent?.chat_autonomy_mode),
-    [selectedNewAgent?.chat_autonomy_mode],
+    () =>
+      allowedAutonomyStepDownOptions(
+        selectedNewAgent?.chat_autonomy_mode,
+        selectedNewAgent?.runtime,
+      ),
+    [selectedNewAgent?.chat_autonomy_mode, selectedNewAgent?.runtime],
   );
 
   function handleCreateSubmit(event: FormEvent) {

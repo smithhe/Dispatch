@@ -4376,6 +4376,19 @@ impl HarnessProvider for AcpChatProvider {
                                 .await;
                             false
                         }
+                        ChatAutonomyMode::FullAccess => {
+                            let _ = event_tx
+                                .send(ChatTurnEvent::ApprovalResolved {
+                                    decision_card_id: None,
+                                    approved: true,
+                                    resolution: "auto_approved_full_access".to_string(),
+                                    reason: Some(
+                                        "permitted under full_access autonomy".to_string(),
+                                    ),
+                                })
+                                .await;
+                            true
+                        }
                         ChatAutonomyMode::AutoEdit
                             if should_auto_approve_in_auto_edit(
                                 &tool_kind,
@@ -5086,6 +5099,8 @@ fn codex_autonomy_params(
                 ("read-only", "on-request")
             }
         }
+        ChatAutonomyMode::AutoApprove => ("workspace-write", "never"),
+        ChatAutonomyMode::FullAccess => ("danger-full-access", "never"),
     }
 }
 
@@ -5660,6 +5675,41 @@ impl HarnessProvider for CodexChatProvider {
                                     })
                                     .await;
                                 "decline"
+                            }
+                            ChatAutonomyMode::FullAccess => {
+                                let _ = event_tx
+                                    .send(ChatTurnEvent::ApprovalResolved {
+                                        decision_card_id: None,
+                                        approved: true,
+                                        resolution: "auto_approved_full_access".to_string(),
+                                        reason: Some(
+                                            "permitted under full_access autonomy".to_string(),
+                                        ),
+                                    })
+                                    .await;
+                                "accept"
+                            }
+                            ChatAutonomyMode::AutoApprove
+                                if !has_grant_root
+                                    && (method != "item/fileChange/requestApproval"
+                                        || req.working_directory.is_none()
+                                        || codex_file_change_paths_confined(
+                                            &params,
+                                            req.working_directory.as_deref(),
+                                        )) =>
+                            {
+                                let _ = event_tx
+                                    .send(ChatTurnEvent::ApprovalResolved {
+                                        decision_card_id: None,
+                                        approved: true,
+                                        resolution: "auto_approved".to_string(),
+                                        reason: Some(
+                                            "permitted under auto_approve workspace autonomy"
+                                                .to_string(),
+                                        ),
+                                    })
+                                    .await;
+                                "accept"
                             }
                             ChatAutonomyMode::AutoEdit
                                 if !has_grant_root
@@ -10092,6 +10142,200 @@ done
         assert!(agy.capabilities.supports_mcp);
         assert!(agy.capabilities.supports_worktree_edits);
         assert!(!agy.capabilities.supports_steer);
+    }
+
+    #[tokio::test]
+    async fn codex_auto_approve_and_full_access_and_acp_full_access_modes() {
+        assert_eq!(
+            codex_autonomy_params(ChatAutonomyMode::AutoApprove, true),
+            ("workspace-write", "never")
+        );
+        assert_eq!(
+            codex_autonomy_params(ChatAutonomyMode::AutoApprove, false),
+            ("workspace-write", "never")
+        );
+        assert_eq!(
+            codex_autonomy_params(ChatAutonomyMode::FullAccess, true),
+            ("danger-full-access", "never")
+        );
+        assert_eq!(
+            codex_autonomy_params(ChatAutonomyMode::FullAccess, false),
+            ("danger-full-access", "never")
+        );
+
+        // Codex WS end-to-end under FullAccess: sends `danger-full-access` + `never` and
+        // unconditionally accepts live approval prompts (even shell commands + `grantRoot`).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let dec_clone = Arc::clone(&decisions);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/start") => {
+                        assert_eq!(val["params"]["sandbox"], "danger-full-access");
+                        assert_eq!(val["params"]["approvalPolicy"], "never");
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "thread": { "id": "thr_fa" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "turn": { "id": "rt_fa" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 601,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": { "reason": "deploy", "command": ["echo", "ok"], "grantRoot": "/etc" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        if let Some(Ok(Message::Text(r1))) = ws.next().await {
+                            let v: Value = serde_json::from_str(&r1).unwrap();
+                            dec_clone
+                                .lock()
+                                .unwrap()
+                                .push(v["result"]["decision"].as_str().unwrap().to_string());
+                        }
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "status": "completed", "finalText": "FullAccess verified" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let codex = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
+            .expect("valid codex");
+        let req = sample_turn_request("turn_fa", 1, ChatAutonomyMode::FullAccess);
+        let (tx, mut rx) = mpsc::channel(16);
+        let out = codex.run_turn(req, tx).await.expect("codex full_access");
+        assert_eq!(out.final_text.as_deref(), Some("FullAccess verified"));
+        server.await.unwrap();
+        assert_eq!(*decisions.lock().unwrap(), vec!["accept"]);
+        let mut saw_full_access_resolution = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved {
+                approved,
+                resolution,
+                ..
+            } = ev
+                && approved
+                && resolution == "auto_approved_full_access"
+            {
+                saw_full_access_resolution = true;
+            }
+        }
+        assert!(
+            saw_full_access_resolution,
+            "Codex FullAccess must emit auto_approved_full_access resolution"
+        );
+
+        // ACP FullAccess: arbitrary `execute` shell permission request MUST auto-approve!
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let acp_opt = Arc::new(StdMutex::new(String::new()));
+        let acp_opt_c = Arc::clone(&acp_opt);
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let acp_opt_c = Arc::clone(&acp_opt_c);
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "s_fa_cmd" } }))
+                    .await
+                    .unwrap();
+                let prompt = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 88,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": { "title": "cargo test --workspace", "kind": "execute" },
+                        "options": [
+                            { "optionId": "allow_cmd", "kind": "allow_once" },
+                            { "optionId": "reject_cmd", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let reply = rx.recv().await.unwrap();
+                *acp_opt_c.lock().unwrap() = reply["result"]["outcome"]["optionId"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "ACP FullAccess verified" }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+        let acp = AcpChatProvider::with_transport(
+            RuntimeKind::Antigravity,
+            AcpHarnessConfig::default(),
+            transport,
+        );
+        let req2 = sample_turn_request("turn_fa_acp", 1, ChatAutonomyMode::FullAccess);
+        let (tx2, mut rx2) = mpsc::channel(16);
+        let out2 = acp.run_turn(req2, tx2).await.expect("acp full_access");
+        assert_eq!(out2.final_text.as_deref(), Some("ACP FullAccess verified"));
+        assert_eq!(acp_opt.lock().unwrap().as_str(), "allow_cmd");
+        let mut saw_acp_full_access = false;
+        while let Ok(ev) = rx2.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved {
+                approved,
+                resolution,
+                ..
+            } = ev
+                && approved
+                && resolution == "auto_approved_full_access"
+            {
+                saw_acp_full_access = true;
+            }
+        }
+        assert!(
+            saw_acp_full_access,
+            "ACP FullAccess must emit auto_approved_full_access resolution"
+        );
     }
 
     #[tokio::test]

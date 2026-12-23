@@ -67,6 +67,29 @@ pub enum OwnerError {
     Internal,
 }
 
+/// Validates that a requested [`dispatch_core::ChatAutonomyMode`] is supported by the target
+/// [`dispatch_core::RuntimeKind`] harness. Fails closed with `400 BadRequest` when
+/// `auto_approve` is requested on a harness that does not support it.
+pub(crate) fn validate_runtime_chat_autonomy(
+    runtime: dispatch_core::RuntimeKind,
+    mode: dispatch_core::ChatAutonomyMode,
+) -> Result<(), OwnerError> {
+    if mode == dispatch_core::ChatAutonomyMode::AutoApprove && !runtime.supports_auto_approve() {
+        return Err(OwnerError::BadRequest(match runtime {
+            dispatch_core::RuntimeKind::Antigravity => {
+                "auto_approve autonomy mode is not supported by antigravity"
+            }
+            dispatch_core::RuntimeKind::CursorCloud => {
+                "auto_approve autonomy mode is not supported by cursor_cloud"
+            }
+            dispatch_core::RuntimeKind::Codex => {
+                "auto_approve autonomy mode is not supported by codex"
+            }
+        }));
+    }
+    Ok(())
+}
+
 impl IntoResponse for OwnerError {
     fn into_response(self) -> Response {
         let (status, code, message) = match self {

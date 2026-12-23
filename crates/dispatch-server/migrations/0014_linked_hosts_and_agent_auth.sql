@@ -67,3 +67,28 @@ CREATE TABLE agent_harness_auth (
 );
 
 CREATE INDEX idx_agent_harness_auth_org ON agent_harness_auth (org_id);
+
+-- Widen chat autonomy mode CHECK constraints from 0012 to include harness-gated `auto_approve`
+-- and `full_access`.
+ALTER TABLE agents DROP CONSTRAINT agents_chat_autonomy_mode_check;
+ALTER TABLE agents ADD CONSTRAINT agents_chat_autonomy_mode_check CHECK (
+    chat_autonomy_mode IN (
+        'plan_read_only',
+        'approval_required',
+        'auto_edit',
+        'auto_approve',
+        'full_access'
+    )
+);
+
+ALTER TABLE agent_chat_sessions DROP CONSTRAINT agent_chat_sessions_autonomy_override_check;
+ALTER TABLE agent_chat_sessions ADD CONSTRAINT agent_chat_sessions_autonomy_override_check CHECK (
+    autonomy_override IS NULL
+    OR autonomy_override IN (
+        'plan_read_only',
+        'approval_required',
+        'auto_edit',
+        'auto_approve',
+        'full_access'
+    )
+);

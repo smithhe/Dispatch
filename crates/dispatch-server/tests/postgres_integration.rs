@@ -6804,6 +6804,97 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
         updated_agent.chat_autonomy_mode(),
         ChatAutonomyMode::AutoEdit
     );
+    // Verify 0014 widened CHECK constraints persist `auto_approve` (Codex) and `full_access` on
+    // both `agents` and `agent_chat_sessions`, while rejecting `auto_approve` on non-Codex runtimes.
+    assert!(
+        backend
+            .mutate_agent_config(
+                &org_a,
+                &agent_a,
+                &AgentConfigMutation {
+                    chat_autonomy_mode: Some(ChatAutonomyMode::AutoApprove),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("Codex agent persists auto_approve")
+    );
+    assert_eq!(
+        backend
+            .get_agent(&org_a, &agent_a)
+            .await
+            .unwrap()
+            .expect("agent exists")
+            .chat_autonomy_mode(),
+        ChatAutonomyMode::AutoApprove
+    );
+    let sess_auto_approve = ChatSessionId::new("chat_lcr_auto_approve").unwrap();
+    let created_auto_approve = backend
+        .create_chat_session(&NewChatSessionInput {
+            id: sess_auto_approve.clone(),
+            org_id: org_a.clone(),
+            agent_id: agent_a.clone(),
+            scope_kind: ChatScopeKind::Workspace,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            title: "AutoApprove Session".into(),
+            pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: Some(ChatAutonomyMode::AutoApprove),
+        })
+        .await
+        .expect("Codex session persists auto_approve");
+    assert_eq!(
+        created_auto_approve.autonomy_override,
+        Some(ChatAutonomyMode::AutoApprove)
+    );
+    assert!(
+        backend
+            .mutate_agent_config(
+                &org_a,
+                &agent_a,
+                &AgentConfigMutation {
+                    chat_autonomy_mode: Some(ChatAutonomyMode::FullAccess),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("agent persists full_access")
+    );
+    let updated_full_access = backend
+        .mutate_chat_session(
+            &org_a,
+            &sess_auto_approve,
+            &ChatSessionMutation {
+                autonomy_override: Some(Some(ChatAutonomyMode::FullAccess)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("session persists full_access")
+        .expect("session exists");
+    assert_eq!(
+        updated_full_access.autonomy_override,
+        Some(ChatAutonomyMode::FullAccess)
+    );
+    let non_codex_auto_approve_err = backend
+        .mutate_agent_config(
+            &org_a,
+            &agent_a,
+            &AgentConfigMutation {
+                runtime_kind: Some(RuntimeKind::Antigravity),
+                chat_autonomy_mode: Some(ChatAutonomyMode::AutoApprove),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("non-Codex runtime must reject auto_approve");
+    assert!(matches!(
+        non_codex_auto_approve_err,
+        OwnerError::BadRequest(_)
+    ));
     // Reset to ApprovalRequired so we can verify monotonic attenuation below.
     backend
         .mutate_agent_config(

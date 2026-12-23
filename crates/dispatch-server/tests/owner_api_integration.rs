@@ -9485,3 +9485,143 @@ async fn chat_persistent_input_needed_and_non_repo_product_local_approvals() {
     let got = decisions.lock().unwrap().clone();
     assert_eq!(got, vec!["accept", "decline", "decline"]);
 }
+
+#[tokio::test]
+async fn harness_gated_auto_approve_and_full_access_validation() {
+    let h = setup_harness().await;
+
+    // 1. Hiring with `auto_approve` on Antigravity or Cursor Cloud MUST fail with 400 BadRequest.
+    for (runtime, expected_msg) in [
+        (
+            "antigravity",
+            "auto_approve autonomy mode is not supported by antigravity",
+        ),
+        (
+            "cursor_cloud",
+            "auto_approve autonomy mode is not supported by cursor_cloud",
+        ),
+    ] {
+        let (status, body) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/v1/agents",
+            Some(&h.owner_bearer),
+            Some(json!({
+                "org_id": h.org_a,
+                "team_id": h.team_a,
+                "name": format!("Bad {runtime}"),
+                "role": "Engineer",
+                "runtime_kind": runtime,
+                "chat_autonomy_mode": "auto_approve"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], expected_msg);
+    }
+
+    // 2. Hiring with `auto_approve` on Codex succeeds, and switching that agent to Antigravity
+    //    without stepping down autonomy fails closed with 400 BadRequest.
+    let (codex_st, codex_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a,
+            "team_id": h.team_a,
+            "name": "Codex AutoApprove",
+            "role": "Engineer",
+            "runtime_kind": "codex",
+            "chat_autonomy_mode": "auto_approve"
+        })),
+    )
+    .await;
+    assert_eq!(codex_st, StatusCode::CREATED);
+    assert_eq!(codex_body["chat_autonomy_mode"], "auto_approve");
+    let codex_id = codex_body["id"].as_str().unwrap().to_string();
+
+    let (switch_err_st, switch_err_body) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{codex_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "runtime_kind": "antigravity" })),
+    )
+    .await;
+    assert_eq!(switch_err_st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        switch_err_body["message"],
+        "auto_approve autonomy mode is not supported by antigravity"
+    );
+
+    // 3. Hiring with `full_access` on Antigravity succeeds, while creating or mutating a chat
+    //    session with `autonomy_override: "auto_approve"` on that Antigravity agent returns 400.
+    let (agy_st, agy_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a,
+            "team_id": h.team_a,
+            "name": "Antigravity FullAccess",
+            "role": "Engineer",
+            "runtime_kind": "antigravity",
+            "chat_autonomy_mode": "full_access"
+        })),
+    )
+    .await;
+    assert_eq!(agy_st, StatusCode::CREATED);
+    assert_eq!(agy_body["chat_autonomy_mode"], "full_access");
+    let agy_id = agy_body["id"].as_str().unwrap().to_string();
+
+    let (bad_sess_st, bad_sess_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a,
+            "agent_id": agy_id,
+            "scope_kind": "workspace",
+            "autonomy_override": "auto_approve"
+        })),
+    )
+    .await;
+    assert_eq!(bad_sess_st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_sess_body["message"],
+        "auto_approve autonomy mode is not supported by antigravity"
+    );
+
+    let (ok_sess_st, ok_sess_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a,
+            "agent_id": agy_id,
+            "scope_kind": "workspace",
+            "autonomy_override": "full_access"
+        })),
+    )
+    .await;
+    assert_eq!(ok_sess_st, StatusCode::CREATED);
+    let sess_id = ok_sess_body["session"]["id"].as_str().unwrap().to_string();
+
+    let (patch_bad_st, patch_bad_body) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/chat/sessions/{sess_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "autonomy_override": "auto_approve" })),
+    )
+    .await;
+    assert_eq!(patch_bad_st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        patch_bad_body["message"],
+        "auto_approve autonomy mode is not supported by antigravity"
+    );
+}

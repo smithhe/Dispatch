@@ -1179,7 +1179,7 @@ impl HostService {
         agent_id: &AgentId,
         req: UpdateAgentHarnessAuthRequest,
     ) -> Result<AgentHarnessAuthItem, OwnerError> {
-        let (org_id, agent, _host_id, _host_name, host_kind, _host_status) = self
+        let (org_id, agent, host_id, _host_name, host_kind, _host_status) = self
             .resolve_agent_and_host(owner, requested_org_id, agent_id)
             .await?;
         let runtime_kind = agent.runtime();
@@ -1266,6 +1266,21 @@ impl HostService {
 
         let lock = self.lock_for_agent(agent_id);
         let _guard = lock.lock().await;
+
+        // Re-read agent under `lock_for_agent` so concurrent host or runtime reassignment fails
+        // closed with `409 Conflict` instead of writing auth under a stale binding.
+        let current_agent = owner
+            .backend()
+            .get_agent(&org_id, agent_id)
+            .await?
+            .ok_or(OwnerError::NotFound("agent not found"))?;
+        if current_agent.runtime() != runtime_kind
+            || effective_agent_host_id(&current_agent) != host_id
+        {
+            return Err(OwnerError::Conflict(
+                "agent runtime or host assignment changed concurrently; retry",
+            ));
+        }
 
         let existing = owner
             .backend()
@@ -1555,14 +1570,14 @@ impl HostService {
                     session: None,
                 });
             }
-            let status_probe_ctx = AgentAuthProbeContext::from_snapshot(
+            let mut status_probe_ctx = AgentAuthProbeContext::from_snapshot(
                 host_id.clone(),
                 &mode,
                 &cfg,
                 existing.as_ref(),
                 mutation_epoch,
                 probe_epoch,
-                true,
+                false,
             );
             let res = self
                 .registry
@@ -1583,13 +1598,14 @@ impl HostService {
                     authenticated,
                     account_hint,
                 }) => {
+                    let oauth_completed = matches!(
+                        snapshot,
+                        Some(ref s) if s.status == ProviderAuthSessionState::Completed
+                    );
+                    status_probe_ctx.is_oauth_completion = oauth_completed;
                     let status = if !binary_found {
                         AgentHarnessAuthStatus::BinaryMissing
-                    } else if authenticated
-                        || snapshot
-                            .as_ref()
-                            .is_some_and(|s| s.status == ProviderAuthSessionState::Completed)
-                    {
+                    } else if authenticated || oauth_completed {
                         AgentHarnessAuthStatus::Connected
                     } else {
                         AgentHarnessAuthStatus::AuthRequired
@@ -1996,6 +2012,21 @@ impl HostService {
 
         let lock = self.lock_for_agent(agent_id);
         let _guard = lock.lock().await;
+
+        // Re-read agent under `lock_for_agent` so concurrent host or runtime reassignment fails
+        // closed with `409 Conflict` instead of signing out under a stale binding.
+        let current_agent = owner
+            .backend()
+            .get_agent(&org_id, agent_id)
+            .await?
+            .ok_or(OwnerError::NotFound("agent not found"))?;
+        if current_agent.runtime() != runtime_kind
+            || effective_agent_host_id(&current_agent) != host_id
+        {
+            return Err(OwnerError::Conflict(
+                "agent runtime or host assignment changed concurrently; retry",
+            ));
+        }
 
         let existing = owner
             .backend()

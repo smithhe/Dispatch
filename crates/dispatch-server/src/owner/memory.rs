@@ -1003,6 +1003,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         if !guard.organizations.contains_key(agent.org_id()) {
             return Err(OwnerError::NotFound("organization not found"));
         }
+        super::validate_runtime_chat_autonomy(agent.runtime(), agent.chat_autonomy_mode())?;
         if !guard
             .teams
             .contains_key(&(agent.org_id().clone(), agent.team_id().clone()))
@@ -1131,6 +1132,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         let next_autonomy = mutation
             .chat_autonomy_mode
             .unwrap_or_else(|| existing.chat_autonomy_mode());
+        super::validate_runtime_chat_autonomy(next_runtime, next_autonomy)?;
 
         let mut rebuilt = match next_host {
             Some(host) => Agent::new_with_host(
@@ -2027,6 +2029,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             ));
         }
         if let Some(requested_override) = input.autonomy_override {
+            super::validate_runtime_chat_autonomy(agent.runtime(), requested_override)?;
             validate_session_autonomy_override(agent.chat_autonomy_mode(), requested_override)
                 .map_err(|_| {
                     OwnerError::Forbidden(
@@ -2150,6 +2153,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             let Some(agent) = guard.agents.get(&(org_id.clone(), agent_id)) else {
                 return Err(OwnerError::NotFound("agent not found in organization"));
             };
+            super::validate_runtime_chat_autonomy(agent.runtime(), requested_override)?;
             validate_session_autonomy_override(agent.chat_autonomy_mode(), requested_override)
                 .map_err(|_| {
                     OwnerError::Forbidden(

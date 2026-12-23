@@ -823,6 +823,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         model: Option<&str>,
         profile: Option<&str>,
     ) -> Result<(), OwnerError> {
+        super::validate_runtime_chat_autonomy(agent.runtime(), agent.chat_autonomy_mode())?;
         let mut tx = self
             .repos
             .pool()
@@ -1090,6 +1091,14 @@ impl OwnerBackend for PostgresOwnerBackend {
             .chat_autonomy_mode
             .map(ChatAutonomyMode::as_str)
             .unwrap_or(current_autonomy.as_str());
+        let parsed_next_runtime = runtime_kind_from_str(next_runtime_str).map_err(map_db_err)?;
+        let parsed_next_autonomy: ChatAutonomyMode =
+            next_autonomy
+                .parse()
+                .map_err(|e: dispatch_core::ChatError| {
+                    map_db_err(DbError::InvalidData(e.to_string()))
+                })?;
+        super::validate_runtime_chat_autonomy(parsed_next_runtime, parsed_next_autonomy)?;
 
         sqlx::query(
             r#"
@@ -2800,7 +2809,7 @@ impl OwnerBackend for PostgresOwnerBackend {
 
         // Validate target agent exists in org_id, is not disabled, and permits any autonomy override.
         let agent_row = sqlx::query(
-            "SELECT status, chat_autonomy_mode FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE",
+            "SELECT status, runtime_kind, chat_autonomy_mode FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE",
         )
         .bind(input.org_id.as_str())
         .bind(input.agent_id.as_str())
@@ -2819,6 +2828,10 @@ impl OwnerBackend for PostgresOwnerBackend {
                 "cannot create chat session with a disabled agent",
             ));
         }
+        let agent_runtime_raw: String = agent_row
+            .try_get("runtime_kind")
+            .map_err(|e| map_db_err(e.into()))?;
+        let agent_runtime = runtime_kind_from_str(&agent_runtime_raw).map_err(map_db_err)?;
         let agent_autonomy: ChatAutonomyMode = agent_row
             .try_get::<String, _>("chat_autonomy_mode")
             .map_err(|e| map_db_err(e.into()))?
@@ -2827,6 +2840,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                 map_db_err(DbError::InvalidData(e.to_string()))
             })?;
         if let Some(requested_override) = input.autonomy_override {
+            super::validate_runtime_chat_autonomy(agent_runtime, requested_override)?;
             validate_session_autonomy_override(agent_autonomy, requested_override).map_err(
                 |_| {
                     OwnerError::Forbidden(
@@ -2994,7 +3008,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?;
         if let Some(Some(requested_override)) = mutation.autonomy_override {
             let agent_row = sqlx::query(
-                "SELECT chat_autonomy_mode FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE",
+                "SELECT runtime_kind, chat_autonomy_mode FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE",
             )
             .bind(org_id.as_str())
             .bind(&agent_id_raw)
@@ -3004,6 +3018,10 @@ impl OwnerBackend for PostgresOwnerBackend {
             let Some(agent_row) = agent_row else {
                 return Err(OwnerError::NotFound("agent not found in organization"));
             };
+            let agent_runtime_raw: String = agent_row
+                .try_get("runtime_kind")
+                .map_err(|e| map_db_err(e.into()))?;
+            let agent_runtime = runtime_kind_from_str(&agent_runtime_raw).map_err(map_db_err)?;
             let agent_autonomy: ChatAutonomyMode = agent_row
                 .try_get::<String, _>("chat_autonomy_mode")
                 .map_err(|e| map_db_err(e.into()))?
@@ -3011,6 +3029,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                 .map_err(|e: dispatch_core::ChatError| {
                     map_db_err(DbError::InvalidData(e.to_string()))
                 })?;
+            super::validate_runtime_chat_autonomy(agent_runtime, requested_override)?;
             validate_session_autonomy_override(agent_autonomy, requested_override).map_err(
                 |_| {
                     OwnerError::Forbidden(

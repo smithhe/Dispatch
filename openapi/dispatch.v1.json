@@ -765,11 +765,13 @@
         "type": "string"
       },
       "ChatAutonomyMode": {
-        "description": "Per-agent hire-time chat autonomy mode with monotonic attenuation semantics:\n`PlanReadOnly < ApprovalRequired < AutoEdit`.\n\nEffective chat session autonomy is strictly capped by `agent.chat_autonomy_mode` AND any\nattached [`ProductPolicy`]. An individual chat session may optionally step down via\n`autonomy_override`, but can never escalate above the hired agent's mode or product policy.",
+        "description": "Per-agent hire-time chat autonomy mode with monotonic attenuation semantics:\n`PlanReadOnly < ApprovalRequired < AutoEdit < AutoApprove < FullAccess`.\n\nEffective chat session autonomy is strictly capped by `agent.chat_autonomy_mode` AND any\nattached [`ProductPolicy`]. An individual chat session may optionally step down via\n`autonomy_override`, but can never escalate above the hired agent's mode or product policy.\n`AutoApprove` is harness-capability-gated (currently supported on Codex only).",
         "enum": [
           "plan_read_only",
           "approval_required",
-          "auto_edit"
+          "auto_edit",
+          "auto_approve",
+          "full_access"
         ],
         "type": "string"
       },

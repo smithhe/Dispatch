@@ -531,6 +531,7 @@ impl OwnerService {
 
         let agent_id =
             AgentId::new(generate_random_hex_id("agent_")?).map_err(|_| OwnerError::Internal)?;
+        super::validate_runtime_chat_autonomy(req.runtime_kind, req.chat_autonomy_mode)?;
         let assigned_host_id = req.host_id.unwrap_or_else(dispatch_core::HostId::local);
         let mut agent = Agent::new_with_host(
             agent_id.clone(),
@@ -2568,6 +2569,9 @@ impl OwnerService {
             .get_agent(&org_id, &req.agent_id)
             .await?
             .ok_or(OwnerError::NotFound("agent not found in organization"))?;
+        if let Some(requested_override) = req.autonomy_override {
+            super::validate_runtime_chat_autonomy(agent.runtime(), requested_override)?;
+        }
 
         let scope_label = match req.scope_kind {
             ChatScopeKind::Workspace => None,

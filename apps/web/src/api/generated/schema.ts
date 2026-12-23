@@ -1803,14 +1803,15 @@ export interface components {
         BoardLayoutMode: "board" | "list";
         /**
          * @description Per-agent hire-time chat autonomy mode with monotonic attenuation semantics:
-         *     `PlanReadOnly < ApprovalRequired < AutoEdit`.
+         *     `PlanReadOnly < ApprovalRequired < AutoEdit < AutoApprove < FullAccess`.
          *
          *     Effective chat session autonomy is strictly capped by `agent.chat_autonomy_mode` AND any
          *     attached [`ProductPolicy`]. An individual chat session may optionally step down via
          *     `autonomy_override`, but can never escalate above the hired agent's mode or product policy.
+         *     `AutoApprove` is harness-capability-gated (currently supported on Codex only).
          * @enum {string}
          */
-        ChatAutonomyMode: "plan_read_only" | "approval_required" | "auto_edit";
+        ChatAutonomyMode: "plan_read_only" | "approval_required" | "auto_edit" | "auto_approve" | "full_access";
         /** @description Current context-window token telemetry for a chat session. */
         ChatContextUsage: {
             /** Format: date-time */

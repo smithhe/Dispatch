@@ -5,14 +5,14 @@ import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { AgentChatPanel } from "../components/AgentChatPanel";
 import { AgentHarnessAuthCard } from "../components/AgentHarnessAuthCard";
-import { formatRuntimeChips } from "../components/HostsPanel";
 import {
   agentAuthStatusPillClass,
   formatAgentAuthStatusLabel,
 } from "../lib/agentAuth";
 import {
-  CHAT_AUTONOMY_MODES,
   formatAutonomyModeLabel,
+  getSupportedAutonomyModes,
+  supportsAutoApproveForRuntime,
 } from "../lib/chatRuntime";
 import {
   formatAgentInitials,
@@ -148,7 +148,6 @@ export function AgentsTeamsView({
   const [editChatAutonomyMode, setEditChatAutonomyMode] =
     useState<ChatAutonomyMode>("approval_required");
   const [editModel, setEditModel] = useState<string>("");
-  const [editProfile, setEditProfile] = useState<string>("");
   const [editError, setEditError] = useState<string | null>(null);
   const editingAgentIdRef = useRef<string | null>(null);
   const editingSessionRef = useRef(0);
@@ -179,8 +178,6 @@ export function AgentsTeamsView({
   const [hireRuntime, setHireRuntime] = useState<RuntimeKind>("codex");
   const [hireChatAutonomyMode, setHireChatAutonomyMode] =
     useState<ChatAutonomyMode>("approval_required");
-  const [hireModel, setHireModel] = useState<string>("");
-  const [hireProfile, setHireProfile] = useState<string>("");
   const [hireError, setHireError] = useState<string | null>(null);
   const [hireBanner, setHireBanner] = useState<{
     name: string;
@@ -241,7 +238,6 @@ export function AgentsTeamsView({
     setEditAvailability(agent.status);
     setEditChatAutonomyMode(agent.chat_autonomy_mode ?? "approval_required");
     setEditModel(agent.model ?? "");
-    setEditProfile(agent.profile ?? "");
     setEditError(null);
   }
 
@@ -266,8 +262,6 @@ export function AgentsTeamsView({
       chat_autonomy_mode?: ChatAutonomyMode;
       model?: string;
       clear_model: boolean;
-      profile?: string;
-      clear_profile: boolean;
     }) =>
       api.updateAgentConfig(payload.agent.id, {
         name: payload.name,
@@ -280,8 +274,6 @@ export function AgentsTeamsView({
         chat_autonomy_mode: payload.chat_autonomy_mode,
         model: payload.model,
         clear_model: payload.clear_model,
-        profile: payload.profile,
-        clear_profile: payload.clear_profile,
       }),
     onSuccess: (_res, variables) => {
       if (
@@ -408,8 +400,6 @@ export function AgentsTeamsView({
         setHireModalOpen(false);
         setHireError(null);
         setHireName("");
-        setHireModel("");
-        setHireProfile("");
         setHireBanner({
           name: res.name,
           hostName:
@@ -478,8 +468,6 @@ export function AgentsTeamsView({
       setHireError("Create a team before hiring an agent.");
       return;
     }
-    const trimmedModel = hireModel.trim();
-    const trimmedProfile = hireProfile.trim();
     hireMutation.mutate({
       sessionId: hireSessionRef.current,
       body: {
@@ -490,8 +478,6 @@ export function AgentsTeamsView({
         runtime_kind: hireRuntime,
         host_id: hireHostId || LOCAL_HOST_ID,
         chat_autonomy_mode: hireChatAutonomyMode,
-        model: trimmedModel || undefined,
-        profile: trimmedProfile || undefined,
       },
     });
   }
@@ -567,8 +553,6 @@ export function AgentsTeamsView({
               setHireHostId(LOCAL_HOST_ID);
               setHireRuntime("codex");
               setHireChatAutonomyMode("approval_required");
-              setHireModel("");
-              setHireProfile("");
               setHireError(null);
               setHireModalOpen(true);
             }}
@@ -1025,11 +1009,22 @@ export function AgentsTeamsView({
                                     className="field-select inbox-field-control"
                                     value={editRuntime}
                                     disabled={Boolean(agent.active_execution)}
-                                    onChange={(e) =>
-                                      setEditRuntime(
-                                        e.target.value as RuntimeKind,
-                                      )
-                                    }
+                                    onChange={(e) => {
+                                      const nextRuntime = e.target
+                                        .value as RuntimeKind;
+                                      setEditRuntime(nextRuntime);
+                                      if (
+                                        editChatAutonomyMode ===
+                                          "auto_approve" &&
+                                        !supportsAutoApproveForRuntime(
+                                          nextRuntime,
+                                        )
+                                      ) {
+                                        setEditChatAutonomyMode(
+                                          "approval_required",
+                                        );
+                                      }
+                                    }}
                                   >
                                     {ALL_RUNTIMES.map((rt) => (
                                       <option key={rt} value={rt}>
@@ -1140,40 +1135,21 @@ export function AgentsTeamsView({
                                 <p className="roster-lock-hint">
                                   Team, Harness, and Assigned Host are locked
                                   while an execution is active or on hold. Name,
-                                  availability, model, and profile can still be
-                                  updated.
+                                  availability, and model can still be updated.
                                 </p>
                               ) : null}
 
-                              <div className="form-row-2">
-                                <div className="form-field">
-                                  <label htmlFor={`model-${agent.id}`}>
-                                    Model
-                                  </label>
-                                  <input
-                                    id={`model-${agent.id}`}
-                                    className="field-input inbox-field-control"
-                                    value={editModel}
-                                    onChange={(e) =>
-                                      setEditModel(e.target.value)
-                                    }
-                                    placeholder="default"
-                                  />
-                                </div>
-                                <div className="form-field">
-                                  <label htmlFor={`profile-${agent.id}`}>
-                                    Profile
-                                  </label>
-                                  <input
-                                    id={`profile-${agent.id}`}
-                                    className="field-input inbox-field-control"
-                                    value={editProfile}
-                                    onChange={(e) =>
-                                      setEditProfile(e.target.value)
-                                    }
-                                    placeholder="standard"
-                                  />
-                                </div>
+                              <div className="form-field">
+                                <label htmlFor={`model-${agent.id}`}>
+                                  Model
+                                </label>
+                                <input
+                                  id={`model-${agent.id}`}
+                                  className="field-input inbox-field-control"
+                                  value={editModel}
+                                  onChange={(e) => setEditModel(e.target.value)}
+                                  placeholder="default"
+                                />
                               </div>
 
                               <div className="form-field">
@@ -1190,11 +1166,13 @@ export function AgentsTeamsView({
                                     )
                                   }
                                 >
-                                  {CHAT_AUTONOMY_MODES.map((opt) => (
-                                    <option key={opt.value} value={opt.value}>
-                                      {opt.label}
-                                    </option>
-                                  ))}
+                                  {getSupportedAutonomyModes(editRuntime).map(
+                                    (opt) => (
+                                      <option key={opt.value} value={opt.value}>
+                                        {opt.label}
+                                      </option>
+                                    ),
+                                  )}
                                 </select>
                                 <span className="chat-hub-field-hint">
                                   Product safety policies and Review-vs-Trust
@@ -1235,7 +1213,6 @@ export function AgentsTeamsView({
                                     const runtimeChanged =
                                       editRuntime !== agent.runtime;
                                     const trimmedModel = editModel.trim();
-                                    const trimmedProfile = editProfile.trim();
                                     updateAgentMutation.mutate({
                                       agent,
                                       sessionId: editingSessionRef.current,
@@ -1278,13 +1255,6 @@ export function AgentsTeamsView({
                                       clear_model:
                                         trimmedModel.length === 0 &&
                                         Boolean(agent.model),
-                                      profile:
-                                        trimmedProfile.length > 0
-                                          ? trimmedProfile
-                                          : undefined,
-                                      clear_profile:
-                                        trimmedProfile.length === 0 &&
-                                        Boolean(agent.profile),
                                     });
                                   }}
                                 >
@@ -1599,9 +1569,16 @@ export function AgentsTeamsView({
                   id="hire-runtime"
                   className="field-select inbox-field-control"
                   value={hireRuntime}
-                  onChange={(e) =>
-                    setHireRuntime(e.target.value as RuntimeKind)
-                  }
+                  onChange={(e) => {
+                    const nextRuntime = e.target.value as RuntimeKind;
+                    setHireRuntime(nextRuntime);
+                    if (
+                      hireChatAutonomyMode === "auto_approve" &&
+                      !supportsAutoApproveForRuntime(nextRuntime)
+                    ) {
+                      setHireChatAutonomyMode("approval_required");
+                    }
+                  }}
                 >
                   {ALL_RUNTIMES.map((rt) => {
                     const selectedHost = hostsById.get(hireHostId);
@@ -1624,9 +1601,6 @@ export function AgentsTeamsView({
               {(() => {
                 const selectedHost = hostsById.get(hireHostId);
                 if (!selectedHost) return null;
-                const chips = formatRuntimeChips(
-                  selectedHost.installed_runtimes,
-                );
                 const selectedInstalled = isRuntimeInstalledOnHost(
                   selectedHost,
                   hireRuntime,
@@ -1634,20 +1608,7 @@ export function AgentsTeamsView({
                 const hostOffline =
                   selectedHost.connection_status === "offline";
                 return (
-                  <div
-                    className="provider-readiness-box"
-                    aria-label={`Installed harnesses on ${selectedHost.name}`}
-                  >
-                    <div className="provider-cap-chips">
-                      {chips.map((c) => (
-                        <span
-                          key={c.key}
-                          className={`provider-cap-chip${c.installed ? " is-supported" : " is-unsupported"}`}
-                        >
-                          {c.label}
-                        </span>
-                      ))}
-                    </div>
+                  <div className="provider-readiness-box">
                     {hostOffline ? (
                       <div className="provider-readiness-callout" role="status">
                         <span>
@@ -1690,29 +1651,6 @@ export function AgentsTeamsView({
                 );
               })()}
 
-              <div className="form-row-2">
-                <div className="form-field">
-                  <label htmlFor="hire-model">Model (optional)</label>
-                  <input
-                    id="hire-model"
-                    className="field-input inbox-field-control mono-ref"
-                    value={hireModel}
-                    onChange={(e) => setHireModel(e.target.value)}
-                    placeholder="Default runtime model"
-                  />
-                </div>
-                <div className="form-field">
-                  <label htmlFor="hire-profile">Profile (optional)</label>
-                  <input
-                    id="hire-profile"
-                    className="field-input inbox-field-control mono-ref"
-                    value={hireProfile}
-                    onChange={(e) => setHireProfile(e.target.value)}
-                    placeholder="Optional runtime profile"
-                  />
-                </div>
-              </div>
-
               <div className="form-field">
                 <label htmlFor="hire-autonomy">Chat Autonomy Mode</label>
                 <select
@@ -1723,7 +1661,7 @@ export function AgentsTeamsView({
                     setHireChatAutonomyMode(e.target.value as ChatAutonomyMode)
                   }
                 >
-                  {CHAT_AUTONOMY_MODES.map((opt) => (
+                  {getSupportedAutonomyModes(hireRuntime).map((opt) => (
                     <option key={opt.value} value={opt.value}>
                       {opt.label}
                     </option>

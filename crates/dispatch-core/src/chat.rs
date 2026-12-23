@@ -265,11 +265,12 @@ impl FromStr for ChatMessageStatus {
 }
 
 /// Per-agent hire-time chat autonomy mode with monotonic attenuation semantics:
-/// `PlanReadOnly < ApprovalRequired < AutoEdit`.
+/// `PlanReadOnly < ApprovalRequired < AutoEdit < AutoApprove < FullAccess`.
 ///
 /// Effective chat session autonomy is strictly capped by `agent.chat_autonomy_mode` AND any
 /// attached [`ProductPolicy`]. An individual chat session may optionally step down via
 /// `autonomy_override`, but can never escalate above the hired agent's mode or product policy.
+/// `AutoApprove` is harness-capability-gated (currently supported on Codex only).
 #[derive(
     Debug,
     Clone,
@@ -290,25 +291,38 @@ pub enum ChatAutonomyMode {
     #[default]
     ApprovalRequired,
     AutoEdit,
+    AutoApprove,
+    FullAccess,
 }
 
 impl ChatAutonomyMode {
-    pub const ALL: [Self; 3] = [Self::PlanReadOnly, Self::ApprovalRequired, Self::AutoEdit];
+    pub const ALL: [Self; 5] = [
+        Self::PlanReadOnly,
+        Self::ApprovalRequired,
+        Self::AutoEdit,
+        Self::AutoApprove,
+        Self::FullAccess,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::PlanReadOnly => "plan_read_only",
             Self::ApprovalRequired => "approval_required",
             Self::AutoEdit => "auto_edit",
+            Self::AutoApprove => "auto_approve",
+            Self::FullAccess => "full_access",
         }
     }
 
-    /// Monotonic privilege rank (`0` = read-only, `1` = approval-required, `2` = auto-edit).
+    /// Monotonic privilege rank (`0` = read-only, `1` = approval-required, `2` = auto-edit,
+    /// `3` = auto-approve, `4` = full-access).
     pub const fn rank(self) -> u8 {
         match self {
             Self::PlanReadOnly => 0,
             Self::ApprovalRequired => 1,
             Self::AutoEdit => 2,
+            Self::AutoApprove => 3,
+            Self::FullAccess => 4,
         }
     }
 
@@ -341,6 +355,8 @@ impl FromStr for ChatAutonomyMode {
             "plan_read_only" => Ok(Self::PlanReadOnly),
             "approval_required" => Ok(Self::ApprovalRequired),
             "auto_edit" => Ok(Self::AutoEdit),
+            "auto_approve" => Ok(Self::AutoApprove),
+            "full_access" => Ok(Self::FullAccess),
             other => Err(ChatError::InvalidAutonomyMode(other.to_string())),
         }
     }
@@ -412,7 +428,7 @@ pub fn compute_effective_chat_autonomy(
         let policy_ceiling = if actions.contains(&ActionType::PushCode)
             || actions.contains(&ActionType::CreateBranch)
         {
-            ChatAutonomyMode::AutoEdit
+            ChatAutonomyMode::FullAccess
         } else if actions.iter().any(|a| a.is_mutating()) {
             ChatAutonomyMode::ApprovalRequired
         } else {
@@ -426,7 +442,7 @@ pub fn compute_effective_chat_autonomy(
         effective_mode = next;
     }
 
-    can_auto_merge = can_auto_merge && effective_mode == ChatAutonomyMode::AutoEdit;
+    can_auto_merge = can_auto_merge && effective_mode.rank() >= ChatAutonomyMode::AutoEdit.rank();
 
     EffectiveChatAutonomy {
         agent_mode,
@@ -982,6 +998,8 @@ mod tests {
             ChatAutonomyMode::default(),
             ChatAutonomyMode::ApprovalRequired
         );
+        assert!(ChatAutonomyMode::FullAccess.allows_step_down_to(ChatAutonomyMode::AutoApprove));
+        assert!(ChatAutonomyMode::AutoApprove.allows_step_down_to(ChatAutonomyMode::AutoEdit));
         assert!(ChatAutonomyMode::AutoEdit.allows_step_down_to(ChatAutonomyMode::PlanReadOnly));
         assert!(
             ChatAutonomyMode::ApprovalRequired.allows_step_down_to(ChatAutonomyMode::PlanReadOnly)
@@ -992,6 +1010,34 @@ mod tests {
         assert!(
             !ChatAutonomyMode::ApprovalRequired.allows_step_down_to(ChatAutonomyMode::AutoEdit)
         );
+        assert!(!ChatAutonomyMode::AutoEdit.allows_step_down_to(ChatAutonomyMode::AutoApprove));
+        assert!(!ChatAutonomyMode::AutoApprove.allows_step_down_to(ChatAutonomyMode::FullAccess));
+
+        // Verify harness-gated AutoApprove capability helpers.
+        assert!(crate::RuntimeKind::Codex.supports_auto_approve());
+        assert!(!crate::RuntimeKind::Antigravity.supports_auto_approve());
+        assert!(!crate::RuntimeKind::CursorCloud.supports_auto_approve());
+        assert!(
+            crate::RuntimeKind::Codex
+                .supported_chat_autonomy_modes()
+                .contains(&ChatAutonomyMode::AutoApprove)
+        );
+        assert!(
+            !crate::RuntimeKind::Antigravity
+                .supported_chat_autonomy_modes()
+                .contains(&ChatAutonomyMode::AutoApprove)
+        );
+        assert!(
+            !crate::RuntimeKind::CursorCloud
+                .supported_chat_autonomy_modes()
+                .contains(&ChatAutonomyMode::AutoApprove)
+        );
+        for rt in crate::RuntimeKind::ALL {
+            assert!(
+                rt.supported_chat_autonomy_modes()
+                    .contains(&ChatAutonomyMode::FullAccess)
+            );
+        }
 
         assert!(
             validate_session_autonomy_override(
@@ -1052,6 +1098,45 @@ mod tests {
         assert_eq!(eff_allowed.effective_mode, ChatAutonomyMode::AutoEdit);
         assert!(!eff_allowed.capped_by_policy);
         assert!(eff_allowed.can_auto_merge);
+
+        // AutoApprove and FullAccess preserve their effective mode and enable auto-merge when
+        // product policy permits code mutations and auto-merge on the repo, while still capping
+        // down monotonically under read-only policies.
+        let eff_auto_approve = compute_effective_chat_autonomy(
+            ChatAutonomyMode::AutoApprove,
+            None,
+            Some(&edit_policy),
+            &["acme/app".to_string()],
+            Some(&repo),
+        );
+        assert_eq!(
+            eff_auto_approve.effective_mode,
+            ChatAutonomyMode::AutoApprove
+        );
+        assert!(!eff_auto_approve.capped_by_policy);
+        assert!(eff_auto_approve.can_auto_merge);
+
+        let eff_full_access = compute_effective_chat_autonomy(
+            ChatAutonomyMode::FullAccess,
+            None,
+            Some(&edit_policy),
+            &["acme/app".to_string()],
+            Some(&repo),
+        );
+        assert_eq!(eff_full_access.effective_mode, ChatAutonomyMode::FullAccess);
+        assert!(!eff_full_access.capped_by_policy);
+        assert!(eff_full_access.can_auto_merge);
+
+        let eff_full_ro = compute_effective_chat_autonomy(
+            ChatAutonomyMode::FullAccess,
+            None,
+            Some(&read_only_policy),
+            &["acme/app".to_string()],
+            Some(&repo),
+        );
+        assert_eq!(eff_full_ro.effective_mode, ChatAutonomyMode::PlanReadOnly);
+        assert!(eff_full_ro.capped_by_policy);
+        assert!(!eff_full_ro.can_auto_merge);
 
         // Step-down to PlanReadOnly or ApprovalRequired MUST disable auto-merge even when the
         // product policy allows MergePullRequest + auto_merge_repositories.

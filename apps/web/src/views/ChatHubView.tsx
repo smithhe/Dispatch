@@ -972,6 +972,7 @@ export function ChatHubView({
     : undefined;
   const modalAllowedAutonomyOptions = allowedAutonomyStepDownOptions(
     selectedModalAgent?.chat_autonomy_mode,
+    selectedModalAgent?.runtime,
   );
 
   // Scope-aware product resolution so repository suggestions populate for Product, Project, and Ticket scopes.

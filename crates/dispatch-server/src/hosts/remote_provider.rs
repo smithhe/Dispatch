@@ -1,7 +1,7 @@
 //! Remote [`HarnessProvider`] forwarding live chat turns, streaming events, bidirectional tool
 //! approvals, steer, interrupt, and session compaction over a linked `dispatch-host` tunnel.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -27,29 +27,48 @@ use super::registry::{HostRegistry, HostRegistryError, InboundTurnApprovalMessag
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const APPROVAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[allow(clippy::too_many_arguments)]
 async fn cancel_pending_approval_with_cas(
     bridge: &dyn ChatApprovalBridge,
     pending: &mut PendingChatApproval,
     card_id: &DecisionCardId,
     resolution: &str,
     reason: &str,
-) -> (CancelApprovalOutcome, Option<ChatApprovalDecision>) {
+    early_ack: Option<(&HostRegistry, &HostId, u64, &str)>,
+) -> (CancelApprovalOutcome, Option<ChatApprovalDecision>, bool) {
     // Use DB CAS (`bridge.cancel_approval`) as the single source of truth BEFORE calling
     // `pending.take_waiter()` so we never drop the waiter channel while `resolve_inbox_card`
     // has already committed a winning owner decision.
     let cancel_outcome = bridge.cancel_approval(card_id, resolution, reason).await;
     match cancel_outcome {
         CancelApprovalOutcome::AlreadyResolved => {
+            // Send `TurnApprovalCancelAck(AlreadyResolved)` BEFORE draining so the remote host
+            // immediately enters its own decision drain window.
+            let ack_sent = if let Some((registry, host_id, conn_id, ack_id)) = early_ack {
+                let _ = registry
+                    .send_frame_on_connection(
+                        host_id,
+                        conn_id,
+                        TunnelFrame::TurnApprovalCancelAck {
+                            approval_id: ack_id.to_string(),
+                            outcome: RemoteCancelApprovalOutcome::AlreadyResolved,
+                        },
+                    )
+                    .await;
+                true
+            } else {
+                false
+            };
             let decision = tokio::time::timeout(APPROVAL_DRAIN_TIMEOUT, pending.receiver_mut())
                 .await
                 .ok()
                 .and_then(Result::ok);
             let _ = pending.take_waiter();
-            (CancelApprovalOutcome::AlreadyResolved, decision)
+            (CancelApprovalOutcome::AlreadyResolved, decision, ack_sent)
         }
         CancelApprovalOutcome::Cancelled => {
             let _ = pending.take_waiter();
-            (CancelApprovalOutcome::Cancelled, None)
+            (CancelApprovalOutcome::Cancelled, None, false)
         }
         CancelApprovalOutcome::Failed => {
             let removed = pending.take_waiter();
@@ -59,10 +78,10 @@ async fn cancel_pending_approval_with_cas(
                     .ok()
                     .and_then(Result::ok);
                 if decision.is_some() {
-                    return (CancelApprovalOutcome::AlreadyResolved, decision);
+                    return (CancelApprovalOutcome::AlreadyResolved, decision, false);
                 }
             }
-            (CancelApprovalOutcome::Failed, None)
+            (CancelApprovalOutcome::Failed, None, false)
         }
     }
 }
@@ -223,8 +242,8 @@ impl HarnessProvider for RemoteHostHarnessProvider {
         struct ApprovalCoordinatorState {
             active_waiters: HashMap<String, WaiterEntry>,
             cancelled_ids: HashMap<String, (String, String)>,
-            resolved_ids: HashSet<String>,
-            resolved_cards: HashSet<DecisionCardId>,
+            resolved_ids: HashMap<String, RemoteCancelApprovalOutcome>,
+            resolved_cards: HashMap<DecisionCardId, RemoteCancelApprovalOutcome>,
             shutting_down: bool,
         }
         let coordinator = Arc::new(StdMutex::new(ApprovalCoordinatorState::default()));
@@ -376,20 +395,25 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                                 "cancelled".to_string(),
                                                 "Remote turn ended before approval registration".to_string(),
                                             ));
-                                        let (outcome, winning_decision) =
+                                        let (outcome, winning_decision, _) =
                                             cancel_pending_approval_with_cas(
                                                 bridge.as_ref(),
                                                 &mut pending,
                                                 &card_id,
                                                 &resolution,
                                                 &reason,
+                                                None,
                                             )
                                             .await;
-                                        if outcome == CancelApprovalOutcome::AlreadyResolved {
+                                        {
                                             let mut st =
                                                 coord.lock().unwrap_or_else(|e| e.into_inner());
-                                            st.resolved_ids.insert(approval_id.clone());
-                                            st.resolved_cards.insert(card_id.clone());
+                                            let remote_outcome: RemoteCancelApprovalOutcome =
+                                                outcome.into();
+                                            st.resolved_ids
+                                                .insert(approval_id.clone(), remote_outcome);
+                                            st.resolved_cards
+                                                .insert(card_id.clone(), remote_outcome);
                                         }
                                         let _ = registry
                                             .send_frame_on_connection(
@@ -439,33 +463,48 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                             let removed_self = {
                                                 let mut st = coord.lock().unwrap_or_else(|e| e.into_inner());
                                                 let removed = st.active_waiters.remove(&approval_id).is_some();
-                                                if res.is_ok() || removed {
-                                                    st.resolved_ids.insert(approval_id.clone());
-                                                    st.resolved_cards.insert(card_id.clone());
+                                                if res.is_ok() {
+                                                    st.resolved_ids.insert(
+                                                        approval_id.clone(),
+                                                        RemoteCancelApprovalOutcome::AlreadyResolved,
+                                                    );
+                                                    st.resolved_cards.insert(
+                                                        card_id.clone(),
+                                                        RemoteCancelApprovalOutcome::AlreadyResolved,
+                                                    );
                                                 }
                                                 removed
                                             };
                                             if !removed_self {
                                                 // The coordinator already removed our waiter and sent a
-                                                // Cancel signal right as `pending.receiver_mut()` resolved.
-                                                // Drain `cancel_rx` so the remote host always gets its ACK.
+                                                // signal on `cancel_tx` right as `pending.receiver_mut()`
+                                                // completed. Unpack `cancel_rx` unconditionally so shutdown
+                                                // paths also cancel pending DB cards, and only gate sending
+                                                // `TurnApprovalCancelAck` on `ack_approval_id`.
                                                 // Note: `pending.receiver_mut()` already completed, so do NOT
                                                 // poll it a second time.
-                                                if let Ok((resolution, reason, Some(ack_id))) = cancel_rx.await {
-                                                    let outcome = if res.is_ok() {
-                                                        CancelApprovalOutcome::AlreadyResolved
-                                                    } else {
-                                                        let o = bridge
-                                                            .cancel_approval(&card_id, &resolution, &reason)
-                                                            .await;
-                                                        let _ = pending.take_waiter();
-                                                        o
-                                                    };
-                                                    if outcome == CancelApprovalOutcome::AlreadyResolved {
-                                                        let mut st = coord.lock().unwrap_or_else(|e| e.into_inner());
-                                                        st.resolved_ids.insert(approval_id.clone());
-                                                        st.resolved_cards.insert(card_id.clone());
-                                                    }
+                                                let (resolution, reason, ack_approval_id) =
+                                                    cancel_rx.await.unwrap_or_else(|_| (
+                                                        "cancelled".to_string(),
+                                                        "Remote turn ended before approval resolution".to_string(),
+                                                        None,
+                                                    ));
+                                                let outcome = if res.is_ok() {
+                                                    CancelApprovalOutcome::AlreadyResolved
+                                                } else {
+                                                    let o = bridge
+                                                        .cancel_approval(&card_id, &resolution, &reason)
+                                                        .await;
+                                                    let _ = pending.take_waiter();
+                                                    o
+                                                };
+                                                {
+                                                    let mut st = coord.lock().unwrap_or_else(|e| e.into_inner());
+                                                    let remote_outcome: RemoteCancelApprovalOutcome = outcome.into();
+                                                    st.resolved_ids.insert(approval_id.clone(), remote_outcome);
+                                                    st.resolved_cards.insert(card_id.clone(), remote_outcome);
+                                                }
+                                                if let Some(ack_id) = ack_approval_id {
                                                     let _ = registry
                                                         .send_frame_on_connection(
                                                             &host_id,
@@ -478,10 +517,10 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                                         .await;
                                                 }
                                             } else if res.is_err() {
-                                                // Sender dropped without a decision: best-effort cancel
-                                                // any still-pending DB card; `resolved_ids`/`resolved_cards`
-                                                // are already populated so late Cancels ACK immediately.
-                                                let _ = bridge
+                                                // Sender dropped without a decision: run `bridge.cancel_approval`
+                                                // first and record the real returned outcome so any late Cancel
+                                                // receives an accurate ACK immediately.
+                                                let outcome = bridge
                                                     .cancel_approval(
                                                         &card_id,
                                                         "cancelled",
@@ -489,6 +528,31 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                                     )
                                                     .await;
                                                 let _ = pending.take_waiter();
+                                                let remote_outcome: RemoteCancelApprovalOutcome = outcome.into();
+                                                let late_cancel_ack_id = {
+                                                    let mut st = coord.lock().unwrap_or_else(|e| e.into_inner());
+                                                    st.resolved_ids.insert(approval_id.clone(), remote_outcome);
+                                                    st.resolved_cards.insert(card_id.clone(), remote_outcome);
+                                                    if st.cancelled_ids.remove(&approval_id).is_some() {
+                                                        Some(approval_id.clone())
+                                                    } else if st.cancelled_ids.remove(card_id.as_str()).is_some() {
+                                                        Some(card_id.as_str().to_string())
+                                                    } else {
+                                                        None
+                                                    }
+                                                };
+                                                if let Some(ack_id) = late_cancel_ack_id {
+                                                    let _ = registry
+                                                        .send_frame_on_connection(
+                                                            &host_id,
+                                                            conn_id,
+                                                            TunnelFrame::TurnApprovalCancelAck {
+                                                                approval_id: ack_id,
+                                                                outcome: remote_outcome,
+                                                            },
+                                                        )
+                                                        .await;
+                                                }
                                             }
                                             res.ok()
                                         }
@@ -502,21 +566,28 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                                 "Remote turn ended before approval resolution".to_string(),
                                                 None,
                                             ));
-                                            let (outcome, winning_decision) =
+                                            let early_ack = ack_approval_id
+                                                .as_deref()
+                                                .map(|ack_id| (&registry, &host_id, conn_id, ack_id));
+                                            let (outcome, winning_decision, ack_already_sent) =
                                                 cancel_pending_approval_with_cas(
                                                     bridge.as_ref(),
                                                     &mut pending,
                                                     &card_id,
                                                     &resolution,
                                                     &reason,
+                                                    early_ack,
                                                 )
                                                 .await;
-                                            if outcome == CancelApprovalOutcome::AlreadyResolved {
+                                            {
                                                 let mut st = coord.lock().unwrap_or_else(|e| e.into_inner());
-                                                st.resolved_ids.insert(approval_id.clone());
-                                                st.resolved_cards.insert(card_id.clone());
+                                                let remote_outcome: RemoteCancelApprovalOutcome = outcome.into();
+                                                st.resolved_ids.insert(approval_id.clone(), remote_outcome);
+                                                st.resolved_cards.insert(card_id.clone(), remote_outcome);
                                             }
-                                            if let Some(ack_id) = ack_approval_id {
+                                            if !ack_already_sent
+                                                && let Some(ack_id) = ack_approval_id
+                                            {
                                                 let _ = registry
                                                     .send_frame_on_connection(
                                                         &host_id,
@@ -548,7 +619,7 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                             } => {
                                 enum CancelAction {
                                     SignalWaiter(oneshot::Sender<CancelSignal>),
-                                    AlreadyResolved,
+                                    Resolved(RemoteCancelApprovalOutcome),
                                     Stashed,
                                 }
                                 let action = {
@@ -566,12 +637,17 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                     {
                                         // Defense-in-depth fallback matching by `decision_card_id`.
                                         CancelAction::SignalWaiter(cancel_tx)
-                                    } else if st.resolved_ids.contains(&approval_id)
-                                        || decision_card_id
-                                            .as_ref()
-                                            .is_some_and(|cid| st.resolved_cards.contains(cid))
+                                    } else if let Some(outcome) = st
+                                        .resolved_ids
+                                        .get(&approval_id)
+                                        .copied()
+                                        .or_else(|| {
+                                            decision_card_id
+                                                .as_ref()
+                                                .and_then(|cid| st.resolved_cards.get(cid).copied())
+                                        })
                                     {
-                                        CancelAction::AlreadyResolved
+                                        CancelAction::Resolved(outcome)
                                     } else {
                                         st.cancelled_ids.insert(approval_id.clone(), (resolution.clone(), reason.clone()));
                                         CancelAction::Stashed
@@ -581,14 +657,14 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                     CancelAction::SignalWaiter(cancel_tx) => {
                                         let _ = cancel_tx.send((resolution, reason, Some(approval_id)));
                                     }
-                                    CancelAction::AlreadyResolved => {
+                                    CancelAction::Resolved(outcome) => {
                                         let _ = registry_for_approvals
                                             .send_frame_on_connection(
                                                 &host_id_for_approvals,
                                                 conn_id,
                                                 TunnelFrame::TurnApprovalCancelAck {
                                                     approval_id,
-                                                    outcome: RemoteCancelApprovalOutcome::AlreadyResolved,
+                                                    outcome,
                                                 },
                                             )
                                             .await;

@@ -2895,10 +2895,6 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       "Release Verifier",
     );
     await user.selectOptions(within(hireDialog).getByLabelText("Role"), "QA");
-    await user.type(
-      within(hireDialog).getByLabelText("Model (optional)"),
-      "gpt-5.3-codex",
-    );
     await user.click(
       within(hireDialog).getByRole("button", { name: "Hire Agent" }),
     );
@@ -2908,8 +2904,6 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
           name: "Release Verifier",
           role: "QA",
           runtime_kind: "codex",
-          model: "gpt-5.3-codex",
-          profile: undefined,
         }),
       );
     });
@@ -3270,7 +3264,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(reconcileBtn).toBeEnabled();
     inboxRender.unmount();
 
-    // 2. Hire Agent modal omits blank optional model & profile fields on submit.
+    // 2. Hire Agent modal omits Model/Profile fields and submits cleanly.
     const agentsHistory = createMemoryHistory({ initialEntries: ["/agents"] });
     const agentsRender = render(
       <App apiClient={client} history={agentsHistory} />,
@@ -3281,15 +3275,13 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     const hireDialog = await screen.findByRole("dialog", {
       name: "Hire Agent",
     });
+    expect(
+      within(hireDialog).queryByLabelText("Model (optional)"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(hireDialog).queryByLabelText("Profile (optional)"),
+    ).not.toBeInTheDocument();
     await user.type(within(hireDialog).getByLabelText("Name"), "Docs Writer");
-    await user.type(
-      within(hireDialog).getByLabelText("Model (optional)"),
-      "   ",
-    );
-    await user.type(
-      within(hireDialog).getByLabelText("Profile (optional)"),
-      "   ",
-    );
     await user.click(
       within(hireDialog).getByRole("button", {
         name: "Hire Agent",
@@ -6027,5 +6019,130 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       expect(unauthHubHistory.location.search).toContain("agentId=agent_codex");
     });
     unauthHubRender.unmount();
+  });
+
+  it("gates Auto-Approve to Codex, exposes Full Access on all harnesses, and streamlines Hire Agent & Agent Settings", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const history = createMemoryHistory({ initialEntries: ["/agents"] });
+    render(<App apiClient={client} history={history} />);
+
+    // Open Hire Agent modal
+    await user.click(
+      await screen.findByRole("button", { name: "Hire Agent" }),
+    );
+    const hireDialog = await screen.findByRole("dialog", {
+      name: "Hire Agent",
+    });
+
+    // Model, Profile, and redundant harness detection pills are omitted; post-hire note stays.
+    expect(
+      within(hireDialog).queryByLabelText(/Model/i),
+    ).not.toBeInTheDocument();
+    expect(
+      within(hireDialog).queryByLabelText(/Profile/i),
+    ).not.toBeInTheDocument();
+    expect(
+      within(hireDialog).queryByLabelText(/Installed harnesses on/i),
+    ).not.toBeInTheDocument();
+    expect(
+      within(hireDialog).getByText(
+        /After hiring, Agent Settings will open immediately/i,
+      ),
+    ).toBeInTheDocument();
+
+    const hireRuntimeSelect = within(hireDialog).getByLabelText(
+      "Harness (1 per agent)",
+    );
+    const hireAutonomySelect = within(hireDialog).getByLabelText(
+      "Chat Autonomy Mode",
+    ) as HTMLSelectElement;
+
+    // Default harness is Codex: Auto-Approve and Full Access are both available.
+    expect(
+      within(hireAutonomySelect).getByRole("option", { name: "Auto-Approve" }),
+    ).toBeInTheDocument();
+    expect(
+      within(hireAutonomySelect).getByRole("option", { name: "Full Access" }),
+    ).toBeInTheDocument();
+
+    await user.selectOptions(hireAutonomySelect, "auto_approve");
+    expect(hireAutonomySelect.value).toBe("auto_approve");
+
+    // Switching harness to Antigravity hides Auto-Approve and steps down to Approval-Required,
+    // while keeping Full Access available.
+    await user.selectOptions(hireRuntimeSelect, "antigravity");
+    expect(
+      within(hireAutonomySelect).queryByRole("option", {
+        name: "Auto-Approve",
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(hireAutonomySelect).getByRole("option", { name: "Full Access" }),
+    ).toBeInTheDocument();
+    expect(hireAutonomySelect.value).toBe("approval_required");
+
+    // Switching harness to Cursor Cloud also hides Auto-Approve and keeps Full Access.
+    await user.selectOptions(hireRuntimeSelect, "cursor_cloud");
+    expect(
+      within(hireAutonomySelect).queryByRole("option", {
+        name: "Auto-Approve",
+      }),
+    ).not.toBeInTheDocument();
+    await user.selectOptions(hireAutonomySelect, "full_access");
+    expect(hireAutonomySelect.value).toBe("full_access");
+
+    await user.type(within(hireDialog).getByLabelText("Name"), "Full Access Bot");
+    await user.click(
+      within(hireDialog).getByRole("button", { name: "Hire Agent" }),
+    );
+    await waitFor(() => {
+      expect(client.createAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "Full Access Bot",
+          runtime_kind: "cursor_cloud",
+          chat_autonomy_mode: "full_access",
+        }),
+      );
+    });
+
+    // Open Agent Settings for an idle agent (`CursorCloud Reviewer`): Profile input is hidden,
+    // Auto-Approve is absent on Cursor Cloud, appears when switching Harness to Codex, steps
+    // down when switching to Antigravity, and Full Access saves cleanly.
+    const agentCard = await screen.findByLabelText("Agent CursorCloud Reviewer");
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+    );
+    expect(within(agentCard).queryByLabelText("Profile")).not.toBeInTheDocument();
+    const editHarness = within(agentCard).getByLabelText("Harness");
+    const editAutonomy = within(agentCard).getByLabelText(
+      "Chat Autonomy Mode",
+    ) as HTMLSelectElement;
+    expect(
+      within(editAutonomy).queryByRole("option", { name: "Auto-Approve" }),
+    ).not.toBeInTheDocument();
+    await user.selectOptions(editHarness, "codex");
+    expect(
+      within(editAutonomy).getByRole("option", { name: "Auto-Approve" }),
+    ).toBeInTheDocument();
+    await user.selectOptions(editAutonomy, "auto_approve");
+    await user.selectOptions(editHarness, "antigravity");
+    expect(
+      within(editAutonomy).queryByRole("option", { name: "Auto-Approve" }),
+    ).not.toBeInTheDocument();
+    expect(editAutonomy.value).toBe("approval_required");
+    await user.selectOptions(editAutonomy, "full_access");
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_cursor",
+        expect.objectContaining({
+          runtime_kind: "antigravity",
+          chat_autonomy_mode: "full_access",
+        }),
+      );
+    });
   });
 });
