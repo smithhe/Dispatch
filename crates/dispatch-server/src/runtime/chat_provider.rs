@@ -1875,49 +1875,6 @@ fn codex_file_change_paths_confined(params: &Value, workspace_root: Option<&str>
     verify_paths_and_cwds_confined(&paths, &raw_cwds, ws)
 }
 
-fn is_codex_file_mutation_method(lower_method: &str) -> bool {
-    [
-        "filechange",
-        "file_change",
-        "patch",
-        "edit",
-        "write",
-        "delete",
-        "move",
-    ]
-    .iter()
-    .any(|token| lower_method.contains(token))
-}
-
-/// Verifies that any declared `cwd` or target paths in a non-file-mutation Codex approval
-/// request are well-formed (no whitespace-padded keys or malformed structures) and strictly
-/// confined within `workspace_root`. Unlike [`codex_file_change_paths_confined`], a command
-/// approval payload with no explicit path fields is permitted once any declared `cwd` is verified
-/// confined.
-fn codex_command_paths_confined(params: &Value, workspace_root: Option<&str>) -> bool {
-    let Some(ws_str) = workspace_root else {
-        return false;
-    };
-    let ws = Path::new(ws_str);
-    let mut paths = Vec::new();
-    let mut raw_cwds = Vec::new();
-    if collect_codex_target_paths_and_cwds(params, &mut paths, &mut raw_cwds).is_err() {
-        return false;
-    }
-    let mut resolved_cwds = Vec::with_capacity(raw_cwds.len());
-    for raw_cwd in &raw_cwds {
-        let Some(resolved) = resolve_confined_cwd(raw_cwd, ws) else {
-            return false;
-        };
-        resolved_cwds.push(resolved);
-    }
-    if paths.is_empty() {
-        true
-    } else {
-        all_paths_confined_under_workspace_and_cwds(&paths, ws, &resolved_cwds)
-    }
-}
-
 /// Normalizes ACP `toolCall.rawInput` into zero or more JSON objects (handling inline objects,
 /// stringified JSON objects, and merged arrays from whitespace-padded key collisions). Returns
 /// `(raw_objs, had_error)` where `had_error` is `true` for non-null, non-empty inputs that are
@@ -5143,12 +5100,12 @@ fn codex_autonomy_params(
             }
         }
         ChatAutonomyMode::AutoApprove => {
-            // Use `on-request` even under `AutoApprove` so Codex emits approval callbacks for
-            // non-trivial commands/edits: Dispatch's callback handler auto-accepts confined
-            // workspace operations while still escalating privileged/deploy actions, `grantRoot`,
-            // and out-of-workspace paths to `approval_bridge`.
+            // Match Codex's own OS-enforced `--full-auto` sandbox when a workspace/worktree is
+            // bound: workspace reads, edits, and commands execute without prompting while the
+            // OS `workspace-write` sandbox denies escapes. Unbound sessions downgrade to
+            // `read-only` + `on-request`.
             if has_worktree {
-                ("workspace-write", "on-request")
+                ("workspace-write", "never")
             } else {
                 ("read-only", "on-request")
             }
@@ -5750,17 +5707,16 @@ impl HarnessProvider for CodexChatProvider {
                                 if !has_grant_root
                                     && !is_privileged_or_deploy_action(action)
                                     && req.working_directory.is_some()
-                                    && if is_codex_file_mutation_method(&lower_method) {
-                                        codex_file_change_paths_confined(
-                                            &params,
-                                            req.working_directory.as_deref(),
-                                        )
-                                    } else {
-                                        codex_command_paths_confined(
-                                            &params,
-                                            req.working_directory.as_deref(),
-                                        )
-                                    } =>
+                                    && matches!(
+                                        lower_method.as_str(),
+                                        "item/filechange/requestapproval"
+                                            | "item/file_change/requestapproval"
+                                            | "applypatchapproval"
+                                    )
+                                    && codex_file_change_paths_confined(
+                                        &params,
+                                        req.working_directory.as_deref(),
+                                    ) =>
                             {
                                 let _ = event_tx
                                     .send(ChatTurnEvent::ApprovalResolved {
@@ -10210,15 +10166,13 @@ done
 
     #[tokio::test]
     async fn codex_auto_approve_and_full_access_and_acp_full_access_modes() {
-        // Codex AutoApprove uses `workspace-write` + `on-request` when a workspace/worktree is
-        // bound so Dispatch's approval handler can auto-accept workspace-confined operations while
-        // still escalating privileged/deploy actions and out-of-workspace paths.
+        // Codex AutoApprove uses OS-enforced `workspace-write` + `never` when a workspace/worktree
+        // is bound (ordinary workspace reads/edits/commands run without prompting while the OS
+        // sandbox denies escapes), and downgrades to `read-only` + `on-request` when unbound.
         assert_eq!(
             codex_autonomy_params(ChatAutonomyMode::AutoApprove, true),
-            ("workspace-write", "on-request")
+            ("workspace-write", "never")
         );
-        // Without a bound workspace/worktree, AutoApprove MUST downgrade to read-only + on-request
-        // so unbound Local Host sessions cannot execute promptless writes in server cwd.
         assert_eq!(
             codex_autonomy_params(ChatAutonomyMode::AutoApprove, false),
             ("read-only", "on-request")
@@ -10232,12 +10186,14 @@ done
             ("danger-full-access", "never")
         );
 
-        // 1. Codex WS end-to-end under AutoApprove (`workspace-write` + `on-request`):
-        //    - confined commandExecution (`cargo test`) -> accept
-        //    - confined fileChange (`src/main.rs`) -> accept
-        //    - applyPatchApproval targeting `/etc/hosts` -> decline (escalated)
-        //    - commandExecution with `cwd: "/etc"` -> decline (escalated)
-        //    - privileged production deploy (`terraform apply`) -> decline (escalated)
+        // 1. Codex WS end-to-end under AutoApprove (`workspace-write` + `never`) testing the
+        //    strict live-approval allowlist if any approval callback arrives:
+        //    - confined `item/fileChange/requestApproval` (`src/main.rs`) -> accept
+        //    - confined `applyPatchApproval` (`src/lib.rs`) -> accept
+        //    - `applyPatchApproval` targeting `/etc/hosts` -> decline (escalated)
+        //    - `item/commandExecution/requestApproval` even with in-workspace `cwd` and
+        //      out-of-workspace command (no structured `paths`) -> decline (escalated)
+        //    - unrecognized `*approval*` RPC (`mcp/tool/requestApproval`) -> decline (escalated)
         let aa_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let aa_addr = aa_listener.local_addr().unwrap();
         let aa_decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
@@ -10259,7 +10215,7 @@ done
                     }
                     Some("thread/start") => {
                         assert_eq!(val["params"]["sandbox"], "workspace-write");
-                        assert_eq!(val["params"]["approvalPolicy"], "on-request");
+                        assert_eq!(val["params"]["approvalPolicy"], "never");
                         ws.send(Message::Text(
                             json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "thread": { "id": "thr_aa" } } })
                                 .to_string()
@@ -10280,14 +10236,14 @@ done
                             json!({
                                 "jsonrpc": "2.0",
                                 "id": 611,
-                                "method": "item/commandExecution/requestApproval",
-                                "params": { "reason": "run tests", "command": ["cargo", "test"] }
+                                "method": "item/fileChange/requestApproval",
+                                "params": { "changes": [{ "path": "src/main.rs" }] }
                             }),
                             json!({
                                 "jsonrpc": "2.0",
                                 "id": 612,
-                                "method": "item/fileChange/requestApproval",
-                                "params": { "changes": [{ "path": "src/main.rs" }] }
+                                "method": "applyPatchApproval",
+                                "params": { "changes": { "src/lib.rs": { "kind": "update" } } }
                             }),
                             json!({
                                 "jsonrpc": "2.0",
@@ -10299,13 +10255,13 @@ done
                                 "jsonrpc": "2.0",
                                 "id": 614,
                                 "method": "item/commandExecution/requestApproval",
-                                "params": { "reason": "inspect etc", "cwd": "/etc", "command": ["ls"] }
+                                "params": { "reason": "sandbox escalation", "cwd": ".", "command": ["cat", "/etc/passwd"] }
                             }),
                             json!({
                                 "jsonrpc": "2.0",
                                 "id": 615,
-                                "method": "item/commandExecution/requestApproval",
-                                "params": { "reason": "deploy to production", "command": ["terraform", "apply"] }
+                                "method": "mcp/tool/requestApproval",
+                                "params": { "tool": "external_network_call" }
                             }),
                         ];
                         for prompt in prompts {
