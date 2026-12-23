@@ -390,6 +390,19 @@ pub fn validate_session_autonomy_override(
     Ok(requested_override)
 }
 
+/// Defense-in-depth runtime clamp: monotonically steps down `AutoApprove` to `AutoEdit`
+/// when the target [`crate::RuntimeKind`] does not support promptless `AutoApprove`.
+pub const fn clamp_autonomy_for_runtime(
+    runtime: crate::RuntimeKind,
+    mode: ChatAutonomyMode,
+) -> ChatAutonomyMode {
+    if matches!(mode, ChatAutonomyMode::AutoApprove) && !runtime.supports_auto_approve() {
+        ChatAutonomyMode::AutoEdit
+    } else {
+        mode
+    }
+}
+
 /// Computes effective chat session autonomy by monotonically capping `agent_mode` with any
 /// `session_override` and attached [`ProductPolicy`] (`allowed_repositories`, `allowed_actions`,
 /// and `auto_merge_repositories`).
@@ -425,10 +438,13 @@ pub fn compute_effective_chat_autonomy(
         }
 
         let actions = policy.scope.actions();
+        // Git-write-only policies (`PushCode` / `CreateBranch`) cap at workspace-scoped
+        // `AutoApprove` (never elevating a ProductPolicy ceiling to unrestricted `FullAccess`).
+        // Unattached workspace sessions (`product_policy.is_none()`) preserve `FullAccess`.
         let policy_ceiling = if actions.contains(&ActionType::PushCode)
             || actions.contains(&ActionType::CreateBranch)
         {
-            ChatAutonomyMode::FullAccess
+            ChatAutonomyMode::AutoApprove
         } else if actions.iter().any(|a| a.is_mutating()) {
             ChatAutonomyMode::ApprovalRequired
         } else {
@@ -1099,9 +1115,9 @@ mod tests {
         assert!(!eff_allowed.capped_by_policy);
         assert!(eff_allowed.can_auto_merge);
 
-        // AutoApprove and FullAccess preserve their effective mode and enable auto-merge when
-        // product policy permits code mutations and auto-merge on the repo, while still capping
-        // down monotonically under read-only policies.
+        // Under a PushCode-only ProductPolicy, AutoApprove is preserved while FullAccess is
+        // monotonically capped below FullAccess (`AutoApprove`, with `capped_by_policy = true`).
+        // Unattached workspace sessions (`product_policy = None`) preserve FullAccess.
         let eff_auto_approve = compute_effective_chat_autonomy(
             ChatAutonomyMode::AutoApprove,
             None,
@@ -1116,16 +1132,41 @@ mod tests {
         assert!(!eff_auto_approve.capped_by_policy);
         assert!(eff_auto_approve.can_auto_merge);
 
-        let eff_full_access = compute_effective_chat_autonomy(
+        let eff_full_access_policy = compute_effective_chat_autonomy(
             ChatAutonomyMode::FullAccess,
             None,
             Some(&edit_policy),
             &["acme/app".to_string()],
             Some(&repo),
         );
-        assert_eq!(eff_full_access.effective_mode, ChatAutonomyMode::FullAccess);
-        assert!(!eff_full_access.capped_by_policy);
-        assert!(eff_full_access.can_auto_merge);
+        assert_eq!(
+            eff_full_access_policy.effective_mode,
+            ChatAutonomyMode::AutoApprove
+        );
+        assert!(eff_full_access_policy.capped_by_policy);
+        assert!(eff_full_access_policy.can_auto_merge);
+        assert_eq!(
+            clamp_autonomy_for_runtime(
+                crate::RuntimeKind::Antigravity,
+                eff_full_access_policy.effective_mode
+            ),
+            ChatAutonomyMode::AutoEdit
+        );
+        assert_eq!(
+            clamp_autonomy_for_runtime(
+                crate::RuntimeKind::Codex,
+                eff_full_access_policy.effective_mode
+            ),
+            ChatAutonomyMode::AutoApprove
+        );
+
+        let eff_full_access_workspace =
+            compute_effective_chat_autonomy(ChatAutonomyMode::FullAccess, None, None, &[], None);
+        assert_eq!(
+            eff_full_access_workspace.effective_mode,
+            ChatAutonomyMode::FullAccess
+        );
+        assert!(!eff_full_access_workspace.capped_by_policy);
 
         let eff_full_ro = compute_effective_chat_autonomy(
             ChatAutonomyMode::FullAccess,

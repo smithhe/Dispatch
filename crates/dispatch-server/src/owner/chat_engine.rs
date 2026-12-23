@@ -2279,13 +2279,17 @@ impl ChatRuntimeEngine {
             }
             _ => false,
         };
-        let effective = compute_effective_chat_autonomy(
+        let mut effective = compute_effective_chat_autonomy(
             agent.chat_autonomy_mode(),
-            session.autonomy_override,
+            session
+                .autonomy_override
+                .map(|ov| dispatch_core::clamp_autonomy_for_runtime(agent.runtime(), ov)),
             policy.as_ref(),
             &auto_merge_repos,
             parsed_repo.as_ref(),
         );
+        effective.effective_mode =
+            dispatch_core::clamp_autonomy_for_runtime(agent.runtime(), effective.effective_mode);
         let is_remote_host = !crate::hosts::effective_agent_host_id(&agent).is_local();
         let allow_worktree = !is_remote_host
             && repo_still_allowed

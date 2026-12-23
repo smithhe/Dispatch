@@ -1141,6 +1141,21 @@ impl OwnerBackend for PostgresOwnerBackend {
                 .map_err(|e| map_db_err(e.into()))?;
         }
 
+        if runtime_changes && !parsed_next_runtime.supports_auto_approve() {
+            sqlx::query(
+                r#"
+                UPDATE agent_chat_sessions
+                SET autonomy_override = 'auto_edit', updated_at = NOW()
+                WHERE org_id = $1 AND agent_id = $2 AND autonomy_override = 'auto_approve'
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(agent_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+        }
+
         tx.commit().await.map_err(|e| map_db_err(e.into()))?;
         Ok(true)
     }

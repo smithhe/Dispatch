@@ -1169,6 +1169,19 @@ impl OwnerBackend for InMemoryOwnerBackend {
         if runtime_changes || host_changes {
             guard.agent_harness_auth.remove(&key);
         }
+        if runtime_changes && !next_runtime.supports_auto_approve() {
+            let now = Utc::now();
+            for session in guard.chat_sessions.values_mut() {
+                if session.org_id == *org_id
+                    && session.agent_id == *agent_id
+                    && session.autonomy_override
+                        == Some(dispatch_core::ChatAutonomyMode::AutoApprove)
+                {
+                    session.autonomy_override = Some(dispatch_core::ChatAutonomyMode::AutoEdit);
+                    session.updated_at = now;
+                }
+            }
+        }
         let meta = guard.agent_metadata.entry(key).or_default();
         if let Some(ref model_opt) = mutation.model {
             meta.model = model_opt.clone();

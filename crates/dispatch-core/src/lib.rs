@@ -22,9 +22,9 @@ pub use chat::{
     ChatAutonomyMode, ChatError, ChatMessageRole, ChatMessageStatus, ChatScopeKind,
     ChatSessionStatus, ChatTurnEventKind, ChatTurnMode, ChatTurnStatus, EffectiveChatAutonomy,
     MAX_CHAT_BASE_REF_LEN, MAX_CHAT_MESSAGE_CONTENT_LEN, MAX_CHAT_SESSION_TITLE_LEN,
-    compute_effective_chat_autonomy, default_chat_session_title, validate_chat_base_ref,
-    validate_chat_message_content, validate_chat_scope_binding, validate_chat_session_title,
-    validate_session_autonomy_override,
+    clamp_autonomy_for_runtime, compute_effective_chat_autonomy, default_chat_session_title,
+    validate_chat_base_ref, validate_chat_message_content, validate_chat_scope_binding,
+    validate_chat_session_title, validate_session_autonomy_override,
 };
 pub use config::{ConfigError, ObjectStoreBackend, ObjectStoreConfig, OidcConfig, ServerConfig};
 pub use decision::{

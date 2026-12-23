@@ -6895,12 +6895,46 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
         non_codex_auto_approve_err,
         OwnerError::BadRequest(_)
     ));
-    // Reset to ApprovalRequired so we can verify monotonic attenuation below.
+    // Verify switching a FullAccess Codex agent with an `auto_approve` session override to
+    // Antigravity monotonically steps that session down to `auto_edit` inside the transaction.
+    backend
+        .mutate_chat_session(
+            &org_a,
+            &sess_auto_approve,
+            &ChatSessionMutation {
+                autonomy_override: Some(Some(ChatAutonomyMode::AutoApprove)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("re-pin session to auto_approve");
     backend
         .mutate_agent_config(
             &org_a,
             &agent_a,
             &AgentConfigMutation {
+                runtime_kind: Some(RuntimeKind::Antigravity),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("switch FullAccess Codex agent to Antigravity");
+    let stepped_down = backend
+        .get_chat_session(&org_a, &sess_auto_approve)
+        .await
+        .unwrap()
+        .expect("session exists");
+    assert_eq!(
+        stepped_down.autonomy_override,
+        Some(ChatAutonomyMode::AutoEdit)
+    );
+    // Reset to Codex + ApprovalRequired so we can verify monotonic attenuation below.
+    backend
+        .mutate_agent_config(
+            &org_a,
+            &agent_a,
+            &AgentConfigMutation {
+                runtime_kind: Some(RuntimeKind::Codex),
                 chat_autonomy_mode: Some(ChatAutonomyMode::ApprovalRequired),
                 ..Default::default()
             },

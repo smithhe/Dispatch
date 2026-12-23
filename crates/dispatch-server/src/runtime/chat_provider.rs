@@ -4376,7 +4376,7 @@ impl HarnessProvider for AcpChatProvider {
                                 .await;
                             false
                         }
-                        ChatAutonomyMode::FullAccess => {
+                        ChatAutonomyMode::FullAccess if !is_privileged_or_deploy_action(action) => {
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
                                     decision_card_id: None,
@@ -5099,7 +5099,13 @@ fn codex_autonomy_params(
                 ("read-only", "on-request")
             }
         }
-        ChatAutonomyMode::AutoApprove => ("workspace-write", "never"),
+        ChatAutonomyMode::AutoApprove => {
+            if has_worktree {
+                ("workspace-write", "never")
+            } else {
+                ("read-only", "on-request")
+            }
+        }
         ChatAutonomyMode::FullAccess => ("danger-full-access", "never"),
     }
 }
@@ -5676,7 +5682,9 @@ impl HarnessProvider for CodexChatProvider {
                                     .await;
                                 "decline"
                             }
-                            ChatAutonomyMode::FullAccess => {
+                            ChatAutonomyMode::FullAccess
+                                if !is_privileged_or_deploy_action(action) =>
+                            {
                                 let _ = event_tx
                                     .send(ChatTurnEvent::ApprovalResolved {
                                         decision_card_id: None,
@@ -5691,8 +5699,9 @@ impl HarnessProvider for CodexChatProvider {
                             }
                             ChatAutonomyMode::AutoApprove
                                 if !has_grant_root
-                                    && (method != "item/fileChange/requestApproval"
-                                        || req.working_directory.is_none()
+                                    && !is_privileged_or_deploy_action(action)
+                                    && req.working_directory.is_some()
+                                    && (!lower_method.contains("filechange")
                                         || codex_file_change_paths_confined(
                                             &params,
                                             req.working_directory.as_deref(),
@@ -10150,9 +10159,11 @@ done
             codex_autonomy_params(ChatAutonomyMode::AutoApprove, true),
             ("workspace-write", "never")
         );
+        // Without a bound workspace/worktree, AutoApprove MUST downgrade to read-only + on-request
+        // so unbound Local Host sessions cannot execute promptless writes in server cwd.
         assert_eq!(
             codex_autonomy_params(ChatAutonomyMode::AutoApprove, false),
-            ("workspace-write", "never")
+            ("read-only", "on-request")
         );
         assert_eq!(
             codex_autonomy_params(ChatAutonomyMode::FullAccess, true),
@@ -10163,8 +10174,9 @@ done
             ("danger-full-access", "never")
         );
 
-        // Codex WS end-to-end under FullAccess: sends `danger-full-access` + `never` and
-        // unconditionally accepts live approval prompts (even shell commands + `grantRoot`).
+        // Codex WS end-to-end under FullAccess: sends `danger-full-access` + `never`, auto-approves
+        // non-privileged shell/tool requests, and still routes privileged deploy/infra actions to
+        // the approval bridge (declined when no bridge is attached).
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
@@ -10203,12 +10215,13 @@ done
                         ))
                         .await
                         .unwrap();
+                        // 1. Regular shell command -> auto-approved under FullAccess.
                         ws.send(Message::Text(
                             json!({
                                 "jsonrpc": "2.0",
                                 "id": 601,
                                 "method": "item/commandExecution/requestApproval",
-                                "params": { "reason": "deploy", "command": ["echo", "ok"], "grantRoot": "/etc" }
+                                "params": { "reason": "run checks", "command": ["echo", "ok"], "grantRoot": "/etc" }
                             })
                             .to_string()
                             .into(),
@@ -10217,6 +10230,26 @@ done
                         .unwrap();
                         if let Some(Ok(Message::Text(r1))) = ws.next().await {
                             let v: Value = serde_json::from_str(&r1).unwrap();
+                            dec_clone
+                                .lock()
+                                .unwrap()
+                                .push(v["result"]["decision"].as_str().unwrap().to_string());
+                        }
+                        // 2. Privileged production deploy / infra mutation -> MUST NOT auto-approve!
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 602,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": { "reason": "deploy to production", "command": ["terraform", "apply"] }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        if let Some(Ok(Message::Text(r2))) = ws.next().await {
+                            let v: Value = serde_json::from_str(&r2).unwrap();
                             dec_clone
                                 .lock()
                                 .unwrap()
@@ -10246,7 +10279,7 @@ done
         let out = codex.run_turn(req, tx).await.expect("codex full_access");
         assert_eq!(out.final_text.as_deref(), Some("FullAccess verified"));
         server.await.unwrap();
-        assert_eq!(*decisions.lock().unwrap(), vec!["accept"]);
+        assert_eq!(*decisions.lock().unwrap(), vec!["accept", "decline"]);
         let mut saw_full_access_resolution = false;
         while let Ok(ev) = rx.try_recv() {
             if let ChatTurnEvent::ApprovalResolved {
@@ -10265,12 +10298,13 @@ done
             "Codex FullAccess must emit auto_approved_full_access resolution"
         );
 
-        // ACP FullAccess: arbitrary `execute` shell permission request MUST auto-approve!
+        // ACP FullAccess: regular `execute` command auto-approves, while privileged `terraform apply`
+        // (ModifyInfrastructure / DeployProduction) MUST NOT bypass approval!
         let transport = Arc::new(ScriptedAcpTransport::new());
-        let acp_opt = Arc::new(StdMutex::new(String::new()));
-        let acp_opt_c = Arc::clone(&acp_opt);
+        let acp_opts = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let acp_opts_c = Arc::clone(&acp_opts);
         transport.push_connection(move |_wd, mut rx, tx, _alive| {
-            let acp_opt_c = Arc::clone(&acp_opt_c);
+            let acp_opts_c = Arc::clone(&acp_opts_c);
             async move {
                 let init = rx.recv().await.unwrap();
                 tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
@@ -10281,6 +10315,7 @@ done
                     .await
                     .unwrap();
                 let prompt = rx.recv().await.unwrap();
+                // 1. Regular shell tool -> auto-approved.
                 tx.send(json!({
                     "jsonrpc": "2.0",
                     "id": 88,
@@ -10295,11 +10330,35 @@ done
                 }))
                 .await
                 .unwrap();
-                let reply = rx.recv().await.unwrap();
-                *acp_opt_c.lock().unwrap() = reply["result"]["outcome"]["optionId"]
-                    .as_str()
-                    .unwrap()
-                    .to_string();
+                let reply1 = rx.recv().await.unwrap();
+                acp_opts_c.lock().unwrap().push(
+                    reply1["result"]["outcome"]["optionId"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                );
+                // 2. Privileged infra/deploy tool -> routed to approval bridge (rejected without bridge).
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 89,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": { "title": "deploy to production with terraform apply", "kind": "execute" },
+                        "options": [
+                            { "optionId": "allow_prod", "kind": "allow_once" },
+                            { "optionId": "reject_prod", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let reply2 = rx.recv().await.unwrap();
+                acp_opts_c.lock().unwrap().push(
+                    reply2["result"]["outcome"]["optionId"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                );
                 tx.send(json!({
                     "jsonrpc": "2.0",
                     "id": prompt["id"],
@@ -10318,7 +10377,7 @@ done
         let (tx2, mut rx2) = mpsc::channel(16);
         let out2 = acp.run_turn(req2, tx2).await.expect("acp full_access");
         assert_eq!(out2.final_text.as_deref(), Some("ACP FullAccess verified"));
-        assert_eq!(acp_opt.lock().unwrap().as_str(), "allow_cmd");
+        assert_eq!(*acp_opts.lock().unwrap(), vec!["allow_cmd", "reject_prod"]);
         let mut saw_acp_full_access = false;
         while let Ok(ev) = rx2.try_recv() {
             if let ChatTurnEvent::ApprovalResolved {

@@ -9624,4 +9624,74 @@ async fn harness_gated_auto_approve_and_full_access_validation() {
         patch_bad_body["message"],
         "auto_approve autonomy mode is not supported by antigravity"
     );
+
+    // 4. Switching a FullAccess Codex agent (with a session pinned to `auto_approve`) to
+    //    Antigravity MUST monotonically step down that session's override to `auto_edit`
+    //    (NEVER clearing to NULL which would escalate back to `full_access`!).
+    let (codex_fa_st, codex_fa_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a,
+            "team_id": h.team_a,
+            "name": "Codex FullAccess",
+            "role": "Engineer",
+            "runtime_kind": "codex",
+            "chat_autonomy_mode": "full_access"
+        })),
+    )
+    .await;
+    assert_eq!(codex_fa_st, StatusCode::CREATED);
+    let codex_fa_id = codex_fa_body["id"].as_str().unwrap().to_string();
+
+    let (fa_sess_st, fa_sess_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a,
+            "agent_id": codex_fa_id,
+            "scope_kind": "workspace",
+            "autonomy_override": "auto_approve"
+        })),
+    )
+    .await;
+    assert_eq!(fa_sess_st, StatusCode::CREATED);
+    let fa_sess_id = fa_sess_body["session"]["id"].as_str().unwrap().to_string();
+    assert_eq!(fa_sess_body["session"]["autonomy_override"], "auto_approve");
+    assert_eq!(
+        fa_sess_body["session"]["effective_autonomy_mode"],
+        "auto_approve"
+    );
+
+    let (switch_fa_st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{codex_fa_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "runtime_kind": "antigravity" })),
+    )
+    .await;
+    assert_eq!(switch_fa_st, StatusCode::OK);
+
+    let (get_fa_sess_st, get_fa_sess_body) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{fa_sess_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(get_fa_sess_st, StatusCode::OK);
+    assert_eq!(
+        get_fa_sess_body["session"]["autonomy_override"],
+        "auto_edit"
+    );
+    assert_eq!(
+        get_fa_sess_body["session"]["effective_autonomy_mode"],
+        "auto_edit"
+    );
 }

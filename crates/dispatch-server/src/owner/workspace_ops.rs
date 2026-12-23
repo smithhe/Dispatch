@@ -3552,11 +3552,14 @@ impl ChatEnrichmentContext {
             .and_then(|r| RepoIdentifier::parse(r).ok());
         let effective = compute_effective_chat_autonomy(
             agent_chat_autonomy_mode,
-            rec.autonomy_override,
+            rec.autonomy_override
+                .map(|ov| dispatch_core::clamp_autonomy_for_runtime(agent_runtime_kind, ov)),
             policy,
             auto_merge,
             parsed_repo.as_ref(),
         );
+        let effective_mode =
+            dispatch_core::clamp_autonomy_for_runtime(agent_runtime_kind, effective.effective_mode);
         let agent_model = self
             .agent_metadata
             .get(&rec.agent_id)
@@ -3566,9 +3569,11 @@ impl ChatEnrichmentContext {
             .as_ref()
             .and_then(|pid| self.product_name_by_id.get(pid).cloned());
 
-        // Elide any stale override that now exceeds the agent's lowered hire-time ceiling.
+        // Elide any stale override that now exceeds the agent's lowered hire-time ceiling,
+        // and defensively clamp runtime-unsupported overrides.
         let visible_override = rec
             .autonomy_override
+            .map(|ov| dispatch_core::clamp_autonomy_for_runtime(agent_runtime_kind, ov))
             .filter(|ov| agent_chat_autonomy_mode.allows_step_down_to(*ov));
         let unread_count = (rec.latest_event_seq - rec.last_read_seq).max(0) as u64;
 
@@ -3582,7 +3587,7 @@ impl ChatEnrichmentContext {
             agent_status,
             agent_chat_autonomy_mode,
             autonomy_override: visible_override,
-            effective_autonomy_mode: effective.effective_mode,
+            effective_autonomy_mode: effective_mode,
             agent_model,
             scope_kind: rec.scope_kind,
             product_id: rec.product_id.clone(),
