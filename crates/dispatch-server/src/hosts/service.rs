@@ -259,7 +259,9 @@ struct AgentAuthProbeContext {
     expected_mode: String,
     expected_config_json: serde_json::Value,
     expected_mutation_epoch: u64,
+    expected_probe_epoch: u64,
     had_existing_row: bool,
+    is_oauth_completion: bool,
 }
 
 impl AgentAuthProbeContext {
@@ -269,6 +271,8 @@ impl AgentAuthProbeContext {
         cfg: &StoredAgentHarnessConfigJson,
         existing: Option<&AgentHarnessAuthRecord>,
         expected_mutation_epoch: u64,
+        expected_probe_epoch: u64,
+        is_oauth_completion: bool,
     ) -> Self {
         let expected_config_json = existing
             .map(|r| r.config_json.clone())
@@ -279,7 +283,9 @@ impl AgentAuthProbeContext {
             expected_mode: mode.to_string(),
             expected_config_json,
             expected_mutation_epoch,
+            expected_probe_epoch,
             had_existing_row: existing.is_some(),
+            is_oauth_completion,
         }
     }
 }
@@ -303,6 +309,7 @@ pub struct HostService {
     active_managed_ports: Arc<StdMutex<HashMap<u16, usize>>>,
     op_locks: Arc<StdMutex<HashMap<AgentId, Arc<AsyncMutex<()>>>>>,
     auth_mutation_epochs: Arc<StdMutex<HashMap<AgentId, u64>>>,
+    auth_probe_epochs: Arc<StdMutex<HashMap<AgentId, u64>>>,
 }
 
 impl fmt::Debug for HostService {
@@ -339,6 +346,7 @@ impl HostService {
             active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
             op_locks: Arc::new(StdMutex::new(HashMap::new())),
             auth_mutation_epochs: Arc::new(StdMutex::new(HashMap::new())),
+            auth_probe_epochs: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -444,8 +452,17 @@ impl HostService {
     }
 
     /// Cancels active local auth sessions and shuts down any per-agent managed Codex supervisor
-    /// when an agent changes host or harness.
+    /// when an agent changes host or harness. Acquires [`Self::lock_for_agent`] to serialize
+    /// with concurrent auth mutations and probes.
     pub async fn cleanup_agent_runtime(&self, agent_id: &AgentId) {
+        let lock = self.lock_for_agent(agent_id);
+        let _guard = lock.lock().await;
+        self.cleanup_agent_runtime_locked(agent_id).await;
+    }
+
+    /// Cancels active local auth sessions and shuts down any per-agent managed Codex supervisor
+    /// while the caller already holds [`Self::lock_for_agent`].
+    pub async fn cleanup_agent_runtime_locked(&self, agent_id: &AgentId) {
         self.bump_agent_auth_mutation_epoch(agent_id);
         let scope = agent_auth_scope_key(agent_id);
         for kind in RuntimeKind::ALL {
@@ -482,7 +499,28 @@ impl HostService {
         *entry
     }
 
-    fn lock_for_agent(&self, agent_id: &AgentId) -> Arc<AsyncMutex<()>> {
+    fn agent_auth_probe_epoch(&self, agent_id: &AgentId) -> u64 {
+        self.auth_probe_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_agent_auth_probe_epoch(&self, agent_id: &AgentId) -> u64 {
+        let mut map = self
+            .auth_probe_epochs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(agent_id.clone()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// Returns the per-agent async mutex used to serialize auth mutations, probes, and
+    /// host/runtime reassignment cleanup.
+    pub fn lock_for_agent(&self, agent_id: &AgentId) -> Arc<AsyncMutex<()>> {
         let mut map = self.op_locks.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
             map.entry(agent_id.clone())
@@ -884,6 +922,7 @@ impl HostService {
         agent_id: &AgentId,
     ) -> Result<AgentHarnessAuthItem, OwnerError> {
         let mutation_epoch = self.agent_auth_mutation_epoch(agent_id);
+        let probe_epoch = self.agent_auth_probe_epoch(agent_id);
         let (org_id, agent, host_id, host_name, host_kind, host_status) = self
             .resolve_agent_and_host(owner, requested_org_id, agent_id)
             .await?;
@@ -951,6 +990,8 @@ impl HostService {
                 &cfg,
                 existing.as_ref(),
                 mutation_epoch,
+                probe_epoch,
+                false,
             );
             match self
                 .registry
@@ -1338,10 +1379,10 @@ impl HostService {
         };
         owner.backend().upsert_agent_harness_auth(&record).await?;
         self.bump_agent_auth_mutation_epoch(agent_id);
-        drop(_guard);
         if mode_changed || binary_changed {
-            self.cleanup_agent_runtime(agent_id).await;
+            self.cleanup_agent_runtime_locked(agent_id).await;
         }
+        drop(_guard);
 
         self.get_agent_auth(owner, Some(org_id.as_str()), agent_id)
             .await
@@ -1356,6 +1397,7 @@ impl HostService {
         agent_id: &AgentId,
     ) -> Result<ProviderAuthSessionSnapshot, OwnerError> {
         let mutation_epoch = self.agent_auth_mutation_epoch(agent_id);
+        let probe_epoch = self.agent_auth_probe_epoch(agent_id);
         let (org_id, agent, host_id, _host_name, host_kind, host_status) = self
             .resolve_agent_and_host(owner, requested_org_id, agent_id)
             .await?;
@@ -1432,6 +1474,8 @@ impl HostService {
             &cfg,
             existing.as_ref(),
             mutation_epoch,
+            probe_epoch,
+            true,
         );
 
         let on_completed: OnScopedAuthCompletedCallback = Arc::new(move |_scope, done_kind| {
@@ -1478,6 +1522,7 @@ impl HostService {
         agent_id: &AgentId,
     ) -> Result<AgentAuthStatusResponse, OwnerError> {
         let mutation_epoch = self.agent_auth_mutation_epoch(agent_id);
+        let probe_epoch = self.agent_auth_probe_epoch(agent_id);
         let (org_id, agent, host_id, _host_name, host_kind, host_status) = self
             .resolve_agent_and_host(owner, requested_org_id, agent_id)
             .await?;
@@ -1516,6 +1561,8 @@ impl HostService {
                 &cfg,
                 existing.as_ref(),
                 mutation_epoch,
+                probe_epoch,
+                true,
             );
             let res = self
                 .registry
@@ -1715,6 +1762,7 @@ impl HostService {
         agent_id: &AgentId,
     ) -> Result<AgentHarnessAuthItem, OwnerError> {
         let mutation_epoch = self.agent_auth_mutation_epoch(agent_id);
+        let probe_epoch = self.agent_auth_probe_epoch(agent_id);
         let (org_id, agent, host_id, host_name, host_kind, host_status) = self
             .resolve_agent_and_host(owner, requested_org_id, agent_id)
             .await?;
@@ -1740,6 +1788,8 @@ impl HostService {
             &cfg,
             existing.as_ref(),
             mutation_epoch,
+            probe_epoch,
+            false,
         );
 
         if host_kind == HostKind::Remote && host_status == HostConnectionStatus::Offline {
@@ -2005,7 +2055,7 @@ impl HostService {
                 }
             }
         } else {
-            self.cleanup_agent_runtime(agent_id).await;
+            self.cleanup_agent_runtime_locked(agent_id).await;
             if mode_supports_browser_auth(runtime_kind, &mode) {
                 let binary = effective_agent_binary(runtime_kind, &cfg);
                 binary_found = self.cli_transport().binary_exists(&binary);
@@ -2162,6 +2212,13 @@ impl HostService {
         if self.agent_auth_mutation_epoch(agent_id) != probe_ctx.expected_mutation_epoch {
             return None;
         }
+        // Routine probes also check `auth_probe_epochs` so a slower earlier probe (e.g.
+        // `AuthRequired`) can never overwrite a completed OAuth `Connected` write or newer probe.
+        if !probe_ctx.is_oauth_completion
+            && self.agent_auth_probe_epoch(agent_id) != probe_ctx.expected_probe_epoch
+        {
+            return None;
+        }
         let existing = owner
             .backend()
             .get_agent_harness_auth(org_id, agent_id)
@@ -2216,11 +2273,13 @@ impl HostService {
             created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
             updated_at: now,
         };
-        owner
+        let saved = owner
             .backend()
             .upsert_agent_harness_auth(&record)
             .await
-            .ok()
+            .ok()?;
+        self.bump_agent_auth_probe_epoch(agent_id);
+        Some(saved)
     }
 
     // -----------------------------------------------------------------------
@@ -2855,17 +2914,41 @@ mod tests {
 
         // Snapshot taken when browser OAuth sign-in starts (no existing row yet).
         let oauth_epoch = hosts.agent_auth_mutation_epoch(&agent_id);
-        let oauth_ctx =
-            AgentAuthProbeContext::from_snapshot(host_id.clone(), &mode, &cfg, None, oauth_epoch);
+        let oauth_probe_epoch = hosts.agent_auth_probe_epoch(&agent_id);
+        let oauth_ctx = AgentAuthProbeContext::from_snapshot(
+            host_id.clone(),
+            &mode,
+            &cfg,
+            None,
+            oauth_epoch,
+            oauth_probe_epoch,
+            true,
+        );
 
-        // Routine `POST /auth/test` runs while browser OAuth is still in flight; this writes a
-        // probe row (`updated_at` advances) without bumping `auth_mutation_epochs`.
+        // Direction (a): routine `POST /auth/test` runs while browser OAuth is still in flight;
+        // this writes a probe row and bumps `auth_probe_epochs` without bumping `auth_mutation_epochs`.
         let _ = hosts
             .test_agent_auth(&owner, Some(org_id.as_str()), &agent_id)
             .await
             .unwrap();
 
-        // The completing OAuth callback MUST still persist `Connected`.
+        // Snapshot a slow routine probe BEFORE OAuth completes (same mutation_epoch).
+        let slow_routine_probe_ctx = AgentAuthProbeContext::from_snapshot(
+            host_id.clone(),
+            &mode,
+            &cfg,
+            owner
+                .backend()
+                .get_agent_harness_auth(&org_id, &agent_id)
+                .await
+                .unwrap()
+                .as_ref(),
+            hosts.agent_auth_mutation_epoch(&agent_id),
+            hosts.agent_auth_probe_epoch(&agent_id),
+            false,
+        );
+
+        // The completing OAuth callback MUST still persist `Connected` despite the intervening probe.
         let persisted = hosts
             .persist_agent_auth_probe_status(
                 &owner,
@@ -2882,6 +2965,37 @@ mod tests {
         assert_eq!(persisted.last_status.as_deref(), Some("connected"));
         assert_eq!(persisted.account_hint.as_deref(), Some("dev@example.com"));
 
+        // Direction (b): the slower same-mutation-epoch routine probe now finishes with
+        // `AuthRequired` — it MUST be rejected by `auth_probe_epochs` and leave `Connected`
+        // + `account_hint` intact!
+        let blocked_stale_probe = hosts
+            .persist_agent_auth_probe_status(
+                &owner,
+                &org_id,
+                &agent_id,
+                runtime_kind,
+                &slow_routine_probe_ctx,
+                AgentHarnessAuthStatus::AuthRequired,
+                None,
+                None,
+            )
+            .await;
+        assert!(
+            blocked_stale_probe.is_none(),
+            "stale routine probe started before OAuth completion must not overwrite Connected status"
+        );
+        let after_stale_probe = owner
+            .backend()
+            .get_agent_harness_auth(&org_id, &agent_id)
+            .await
+            .unwrap()
+            .expect("auth record must remain persisted");
+        assert_eq!(after_stale_probe.last_status.as_deref(), Some("connected"));
+        assert_eq!(
+            after_stale_probe.account_hint.as_deref(),
+            Some("dev@example.com")
+        );
+
         // Now capture a probe snapshot, perform an explicit sign-out mutation, and confirm the
         // stale probe is rejected by the mutation epoch.
         let existing_before_signout = owner
@@ -2895,6 +3009,8 @@ mod tests {
             &cfg,
             existing_before_signout.as_ref(),
             hosts.agent_auth_mutation_epoch(&agent_id),
+            hosts.agent_auth_probe_epoch(&agent_id),
+            true,
         );
         let _ = hosts
             .sign_out_agent_auth(&owner, Some(org_id.as_str()), &agent_id)
@@ -2957,6 +3073,8 @@ mod tests {
             &cfg,
             existing_before_reassign.as_ref(),
             hosts.agent_auth_mutation_epoch(&agent_id),
+            hosts.agent_auth_probe_epoch(&agent_id),
+            false,
         );
         owner
             .update_agent_config(

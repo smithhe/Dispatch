@@ -862,6 +862,14 @@ pub async fn update_agent_config(
     let agent_id = parse_agent_id(path)?;
     let query = parse_query(query)?;
     let body = parse_json(payload)?;
+    let may_change_binding =
+        body.runtime_kind.is_some() || body.host_id.is_some() || body.clear_host_id;
+    let _agent_lock_guard = if may_change_binding {
+        let lock = state.hosts.lock_for_agent(&agent_id);
+        Some(lock.lock_owned().await)
+    } else {
+        None
+    };
     let prev_binding: Option<(dispatch_core::RuntimeKind, dispatch_core::HostId)> =
         if let Ok(Some((resolved_org, _))) = state.owner.resolve_org(query.org_id.as_deref()).await
         {
@@ -888,8 +896,13 @@ pub async fn update_agent_config(
         prev_rt != response.runtime || prev_host != next_host_id
     });
     if binding_changed {
-        state.hosts.cleanup_agent_runtime(&agent_id).await;
+        if _agent_lock_guard.is_some() {
+            state.hosts.cleanup_agent_runtime_locked(&agent_id).await;
+        } else {
+            state.hosts.cleanup_agent_runtime(&agent_id).await;
+        }
     }
+    drop(_agent_lock_guard);
     let org_id = response.org_id.clone();
     enrich_agent_details_with_hosts(&state, &org_id, std::slice::from_mut(&mut response)).await;
     Ok(no_store_json(StatusCode::OK, response))
