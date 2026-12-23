@@ -7546,13 +7546,10 @@ async fn migration_0012_upgrades_populated_0011_database_cleanly() {
         .collect();
     entries.sort();
 
-    for path in entries.iter().filter(|p| {
-        !p.file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("0012_")
-    }) {
+    for path in entries
+        .iter()
+        .filter(|p| p.file_name().unwrap().to_str().unwrap() < "0012_")
+    {
         let sql = std::fs::read_to_string(path).expect("read sql");
         sqlx::raw_sql(&sql)
             .execute(&pool)
