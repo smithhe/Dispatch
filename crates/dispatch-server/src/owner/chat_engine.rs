@@ -1136,13 +1136,6 @@ impl ChatRuntimeEngine {
         else {
             return Err(OwnerError::NotFound("chat session not found"));
         };
-        if let Ok(Some(agent)) = owner.backend().get_agent(&org_id, &session.agent_id).await
-            && !crate::hosts::effective_agent_host_id(&agent).is_local()
-        {
-            return Err(OwnerError::Conflict(
-                "Repository-bound git diff is not supported for linked remote host sessions.",
-            ));
-        }
         let (raw_events, max_event_seq) = owner
             .backend()
             .list_chat_events_since_filtered(&org_id, session_id, since_seq, exclude_deltas)
@@ -1395,7 +1388,10 @@ impl ChatRuntimeEngine {
         else {
             return Err(OwnerError::NotFound("chat session not found"));
         };
-        if let Ok(Some(agent)) = owner.backend().get_agent(&org_id, &session.agent_id).await
+        if let Some(agent) = owner
+            .backend()
+            .get_agent(&org_id, &session.agent_id)
+            .await?
             && !crate::hosts::effective_agent_host_id(&agent).is_local()
         {
             return Err(OwnerError::Conflict(
@@ -1414,13 +1410,6 @@ impl ChatRuntimeEngine {
                 "chat session does not have an isolated Git worktree",
             ));
         };
-        if let Ok(Some(agent)) = owner.backend().get_agent(&org_id, &session.agent_id).await
-            && !crate::hosts::effective_agent_host_id(&agent).is_local()
-        {
-            return Err(OwnerError::Conflict(
-                "Repository-bound git rollback is not supported for linked remote host sessions.",
-            ));
-        }
         let Some(ref checkpoint_ref) = turn.checkpoint_ref else {
             return Err(OwnerError::Conflict(
                 "chat turn does not have a recorded Git checkpoint",
@@ -1484,11 +1473,14 @@ impl ChatRuntimeEngine {
         else {
             return Err(OwnerError::NotFound("chat session not found"));
         };
-        if let Ok(Some(agent)) = owner.backend().get_agent(&org_id, &session.agent_id).await
+        if let Some(agent) = owner
+            .backend()
+            .get_agent(&org_id, &session.agent_id)
+            .await?
             && !crate::hosts::effective_agent_host_id(&agent).is_local()
         {
             return Err(OwnerError::Conflict(
-                "Repository-bound git diff is not supported for linked remote host sessions.",
+                "Repository-bound git rollback is not supported for linked remote host sessions.",
             ));
         }
         if session.status.is_archived() {
@@ -1541,13 +1533,6 @@ impl ChatRuntimeEngine {
                 "chat session does not have an isolated Git worktree",
             ));
         };
-        if let Ok(Some(agent)) = owner.backend().get_agent(&org_id, &session.agent_id).await
-            && !crate::hosts::effective_agent_host_id(&agent).is_local()
-        {
-            return Err(OwnerError::Conflict(
-                "Repository-bound git rollback is not supported for linked remote host sessions.",
-            ));
-        }
         let Some(ref checkpoint_ref) = target_turn.checkpoint_ref else {
             return Err(OwnerError::Conflict(
                 "target turn does not have a recorded Git checkpoint",

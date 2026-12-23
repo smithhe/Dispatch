@@ -499,6 +499,10 @@ async fn run_host_tunnel_connection(
     let mut outbound_rx = registered.outbound_rx;
     let mut shutdown_rx = registered.shutdown_rx;
 
+    const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+    const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
+    const WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
     // Close the WS-upgrade vs host-revocation TOCTOU window: re-verify `status == 'active'`
     // immediately after registering so a concurrent `DELETE /api/v1/hosts/{id}` can never leave
     // a newly upgraded socket registered.
@@ -512,7 +516,8 @@ async fn run_host_tunnel_connection(
             .registry()
             .unregister_connection(&host_id, connection_id);
         let (mut ws_tx, _) = socket.split();
-        let _ = ws_tx.send(WsMessage::Close(None)).await;
+        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_tx.send(WsMessage::Close(None))).await;
+        let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_tx.close()).await;
         return;
     }
 
@@ -522,27 +527,34 @@ async fn run_host_tunnel_connection(
     let (reader_stop_tx, mut reader_stop_rx) = tokio::sync::oneshot::channel::<()>();
 
     // Dedicated writer task decouples outbound backpressure from inbound WebSocket reads.
-    // Signals `reader_stop_tx` whenever it exits (e.g. revocation via `shutdown_rx` or write
-    // error) so the reader half terminates immediately instead of waiting for `liveness_timeout`.
+    // Signals `reader_stop_tx` BEFORE the close handshake on every exit path (revocation via
+    // `shutdown_rx`, `writer_stop_rx`, `outbound_rx` close, or write error/timeout) so a stalled
+    // peer can never block reader cancellation.
     let writer_host_id = host_id.clone();
-    let writer_task = tokio::spawn(async move {
-        let _reader_stop_tx = reader_stop_tx;
+    let mut writer_task = tokio::spawn(async move {
+        let mut reader_stop_tx = Some(reader_stop_tx);
+        let mut send_close = true;
         loop {
             tokio::select! {
+                biased;
                 _ = &mut shutdown_rx => {
-                    let _ = ws_tx.send(WsMessage::Close(None)).await;
-                    let _ = ws_tx.close().await;
                     break;
                 }
                 _ = &mut writer_stop_rx => {
-                    let _ = ws_tx.send(WsMessage::Close(None)).await;
-                    let _ = ws_tx.close().await;
                     break;
                 }
                 maybe_pong = ws_pong_rx.recv() => {
                     if let Some(payload) = maybe_pong
-                        && ws_tx.send(WsMessage::Pong(payload)).await.is_err()
+                        && !matches!(
+                            tokio::time::timeout(
+                                WS_WRITE_TIMEOUT,
+                                ws_tx.send(WsMessage::Pong(payload)),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        )
                     {
+                        send_close = false;
                         break;
                     }
                 }
@@ -552,7 +564,15 @@ async fn run_host_tunnel_connection(
                     };
                     match encode_tunnel_frame(&frame) {
                         Ok(text) => {
-                            if ws_tx.send(WsMessage::Text(text.into())).await.is_err() {
+                            if !matches!(
+                                tokio::time::timeout(
+                                    WS_WRITE_TIMEOUT,
+                                    ws_tx.send(WsMessage::Text(text.into())),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
+                                send_close = false;
                                 break;
                             }
                         }
@@ -567,6 +587,16 @@ async fn run_host_tunnel_connection(
                 }
             }
         }
+        // Wake the reader loop immediately BEFORE sending the close frame so a stalled peer
+        // cannot delay reader shutdown.
+        if let Some(tx) = reader_stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if send_close {
+            let _ =
+                tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_tx.send(WsMessage::Close(None))).await;
+            let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, ws_tx.close()).await;
+        }
     });
 
     // Enforce bounded inbound liveness (~2.5x heartbeat interval) so half-open TCP drops fail
@@ -577,6 +607,7 @@ async fn run_host_tunnel_connection(
 
     loop {
         let maybe_in = tokio::select! {
+            biased;
             _ = &mut reader_stop_rx => {
                 break;
             }
@@ -683,7 +714,12 @@ async fn run_host_tunnel_connection(
         .hosts
         .registry()
         .unregister_connection(&host_id, connection_id);
-    let _ = writer_task.await;
+    if tokio::time::timeout(WRITER_JOIN_TIMEOUT, &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
 }
 
 /// `PATCH /api/v1/hosts/{host_id}` — renames a linked remote host.

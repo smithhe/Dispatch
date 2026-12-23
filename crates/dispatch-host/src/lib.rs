@@ -15,8 +15,8 @@ use anyhow::{Context, bail};
 use dispatch_core::{HostId, OrgId};
 use dispatch_server::auth::crypto::generate_public_id;
 use dispatch_server::hosts::{
-    DEFAULT_HEARTBEAT_INTERVAL_SECS, HostRpcErrorCode, HostRpcResult, LinkHostRequest,
-    LinkHostResponse, MAX_TUNNEL_MESSAGE_BYTES, TunnelFrame, decode_tunnel_frame,
+    DEFAULT_HEARTBEAT_INTERVAL_SECS, HostRpcErrorCode, HostRpcRequest, HostRpcResult,
+    LinkHostRequest, LinkHostResponse, MAX_TUNNEL_MESSAGE_BYTES, TunnelFrame, decode_tunnel_frame,
     detect_machine_hostname, encode_tunnel_frame,
 };
 use dispatch_server::runtime::ensure_persistent_restricted_dir_under;
@@ -35,7 +35,8 @@ use zeroize::Zeroize as _;
 pub use executor::{CustomHarnessFactory, HostRuntimeExecutor};
 
 const MAX_LINK_RESPONSE_BYTES: usize = 64 * 1024;
-const MAX_CONCURRENT_HOST_RPCS: usize = 32;
+const MAX_CONCURRENT_HOST_TURNS: usize = 32;
+const MAX_CONCURRENT_HOST_CONTROL_RPCS: usize = 64;
 const MIN_HEARTBEAT_INTERVAL_SECS: u64 = 5;
 const MAX_HEARTBEAT_INTERVAL_SECS: u64 = 120;
 
@@ -603,7 +604,10 @@ where
 {
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<TunnelFrame>(256);
-    let rpc_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HOST_RPCS));
+    // Dedicated semaphores prevent full concurrency of long-running `TurnStart` RPCs from
+    // starving lightweight control RPCs (`TurnInterrupt`, `TurnSteer`, `SessionCompact`, `Auth*`, `SkillsList`).
+    let turn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HOST_TURNS));
+    let control_rpc_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HOST_CONTROL_RPCS));
 
     let hello = TunnelFrame::Hello {
         host_id: creds.host_id.clone(),
@@ -713,7 +717,12 @@ where
                             }
                             Ok(TunnelFrame::Pong { .. }) => {}
                             Ok(TunnelFrame::RpcRequest { request_id, payload }) => {
-                                let Ok(permit) = Arc::clone(&rpc_semaphore).try_acquire_owned() else {
+                                let sem = if matches!(payload, HostRpcRequest::TurnStart { .. }) {
+                                    Arc::clone(&turn_semaphore)
+                                } else {
+                                    Arc::clone(&control_rpc_semaphore)
+                                };
+                                let Ok(permit) = sem.try_acquire_owned() else {
                                     let _ = outbound_tx.try_send(TunnelFrame::RpcResponse {
                                         request_id,
                                         result: HostRpcResult::Err {

@@ -1024,10 +1024,13 @@ impl HostRuntimeExecutor {
                 },
             );
         }
+        let turn_cards: Arc<StdMutex<Vec<DecisionCardId>>> = Arc::new(StdMutex::new(Vec::new()));
         let _active_turn_guard = ActiveTurnGuard {
             active_turns: Arc::clone(&self.active_turns),
             active_turn_count: Arc::clone(&self.active_turn_count),
             turns_drained_notify: Arc::clone(&self.turns_drained_notify),
+            card_to_approval: Arc::clone(&self.card_to_approval),
+            turn_cards: Arc::clone(&turn_cards),
             turn_id: turn_id.clone(),
         };
 
@@ -1056,6 +1059,7 @@ impl HostRuntimeExecutor {
             pending_approvals: Arc::clone(&self.pending_approvals),
             pending_cancel_acks: Arc::clone(&self.pending_cancel_acks),
             card_to_approval: Arc::clone(&self.card_to_approval),
+            turn_cards,
         });
 
         let mcp_bridge = req.mcp_bridge.map(|m| {
@@ -1211,6 +1215,8 @@ struct ActiveTurnGuard {
     active_turns: Arc<StdMutex<HashMap<ChatTurnId, ActiveRemoteTurn>>>,
     active_turn_count: Arc<AtomicUsize>,
     turns_drained_notify: Arc<Notify>,
+    card_to_approval: CardToApprovalMap,
+    turn_cards: Arc<StdMutex<Vec<DecisionCardId>>>,
     turn_id: ChatTurnId,
 }
 
@@ -1220,6 +1226,21 @@ impl Drop for ActiveTurnGuard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.turn_id);
+        let cards: Vec<DecisionCardId> = self
+            .turn_cards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        if !cards.is_empty() {
+            let mut map = self
+                .card_to_approval
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for cid in cards {
+                map.remove(&cid);
+            }
+        }
         if self.active_turn_count.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.turns_drained_notify.notify_waiters();
         }
@@ -1256,6 +1277,7 @@ struct TunnelChatApprovalBridge {
     pending_approvals: PendingApprovalMap,
     pending_cancel_acks: PendingCancelAckMap,
     card_to_approval: CardToApprovalMap,
+    turn_cards: Arc<StdMutex<Vec<DecisionCardId>>>,
 }
 
 #[async_trait]
@@ -1320,16 +1342,18 @@ impl ChatApprovalBridge for TunnelChatApprovalBridge {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(real_card_id.clone(), approval_id.clone());
+        self.turn_cards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(real_card_id.clone());
 
+        // Do NOT remove `card_to_approval` inside `on_drop`: providers like `AcpChatProvider`
+        // and `CodexChatProvider` drop `PendingChatApproval` *before* calling `cancel_approval`.
+        // `cancel_approval` removes the entry on cancel, and `ActiveTurnGuard::drop` prunes any
+        // remaining per-turn mappings once the turn completes.
         let waiters_for_drop = Arc::clone(&self.pending_approvals);
-        let cards_for_drop = Arc::clone(&self.card_to_approval);
         let key_for_drop = approval_id;
-        let card_for_drop = real_card_id.clone();
         let pending = PendingChatApproval::new(real_card_id, dec_rx, move || {
-            cards_for_drop
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&card_for_drop);
             waiters_for_drop
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

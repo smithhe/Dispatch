@@ -849,6 +849,28 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
             .any(|m| m["content"] == "Remote reply for: Please run NEED_APPROVAL now")
     );
 
+    // Verify `GET /api/v1/chat/sessions/{id}/events` returns 200 OK with persisted remote turn events!
+    let events_res = http
+        .get(format!(
+            "{base_url}/api/v1/chat/sessions/{session_id}/events"
+        ))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(events_res.status(), reqwest::StatusCode::OK);
+    let events_body: Value = events_res.json().await.unwrap();
+    let events_arr = events_body["events"].as_array().unwrap();
+    assert!(
+        events_arr
+            .iter()
+            .any(|e| e["event_type"] == "tool_call_started")
+            && events_arr
+                .iter()
+                .any(|e| e["event_type"] == "turn_completed"),
+        "GET /chat/sessions/{{id}}/events must return persisted remote turn events, got: {events_arr:?}"
+    );
+
     // 7b. Verify mid-turn approval rejection over the tunnel!
     let reject_turn_resp: Value = http
         .post(format!(

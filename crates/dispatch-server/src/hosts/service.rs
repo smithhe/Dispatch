@@ -249,6 +249,36 @@ pub enum ResolvedAgentHarness {
     LegacyFallback,
 }
 
+/// Snapshot of an agent's auth config captured when a probe or browser-login session starts,
+/// used by [`HostService::persist_agent_auth_probe_status`] to guard against stale-mode,
+/// stale-config, or post-mutation overwrites.
+#[derive(Clone)]
+struct AgentAuthProbeContext {
+    expected_mode: String,
+    expected_config_json: serde_json::Value,
+    expected_updated_at: Option<chrono::DateTime<Utc>>,
+    probe_started_at: chrono::DateTime<Utc>,
+}
+
+impl AgentAuthProbeContext {
+    fn from_snapshot(
+        mode: &str,
+        cfg: &StoredAgentHarnessConfigJson,
+        existing: Option<&AgentHarnessAuthRecord>,
+    ) -> Self {
+        let expected_config_json = existing
+            .map(|r| r.config_json.clone())
+            .or_else(|| serde_json::to_value(cfg).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        Self {
+            expected_mode: mode.to_string(),
+            expected_config_json,
+            expected_updated_at: existing.map(|r| r.updated_at),
+            probe_started_at: Utc::now(),
+        }
+    }
+}
+
 /// Coordinates linked remote hosts, live WebSocket tunnels, per-agent single-harness auth
 /// (for both `Local Host` and remote hosts), and per-agent live [`HarnessProvider`] resolution.
 #[derive(Clone)]
@@ -887,6 +917,7 @@ impl HostService {
         // For remote hosts that are online and using browser OAuth CLI mode, query live status
         // directly from the remote host (ZERO tokens transmitted!).
         if host_kind == HostKind::Remote && supports_browser {
+            let probe_ctx = AgentAuthProbeContext::from_snapshot(&mode, &cfg, existing.as_ref());
             match self
                 .registry
                 .call_rpc(
@@ -917,14 +948,13 @@ impl HostService {
                     let safe_remote_hint = sanitize_opt_meta(account_hint, 200);
                     let final_hint = safe_remote_hint
                         .or_else(|| existing.as_ref().and_then(|r| r.account_hint.clone()));
-                    // Persist fresh non-secret status summary when changed.
+                    // Persist fresh non-secret status summary when unchanged since probe start.
                     self.persist_agent_auth_probe_status(
                         owner,
                         &org_id,
                         agent_id,
                         runtime_kind,
-                        &mode,
-                        &cfg,
+                        &probe_ctx,
                         status,
                         final_hint.clone(),
                         None,
@@ -1360,16 +1390,14 @@ impl HostService {
         let owner_clone = owner.clone();
         let org_clone = org_id.clone();
         let agent_clone = agent_id.clone();
-        let mode_clone = mode.clone();
-        let cfg_clone = cfg.clone();
+        let login_probe_ctx = AgentAuthProbeContext::from_snapshot(&mode, &cfg, existing.as_ref());
 
         let on_completed: OnScopedAuthCompletedCallback = Arc::new(move |_scope, done_kind| {
             let svc = svc.clone();
             let owner_clone = owner_clone.clone();
             let org_clone = org_clone.clone();
             let agent_clone = agent_clone.clone();
-            let mode_clone = mode_clone.clone();
-            let cfg_clone = cfg_clone.clone();
+            let login_probe_ctx = login_probe_ctx.clone();
             let binary = binary.clone();
             let isolated_home = isolated_home.clone();
             Box::pin(async move {
@@ -1384,8 +1412,7 @@ impl HostService {
                     &org_clone,
                     &agent_clone,
                     done_kind,
-                    &mode_clone,
-                    &cfg_clone,
+                    &login_probe_ctx,
                     AgentHarnessAuthStatus::Connected,
                     account_hint,
                     None,
@@ -1440,6 +1467,8 @@ impl HostService {
                     session: None,
                 });
             }
+            let status_probe_ctx =
+                AgentAuthProbeContext::from_snapshot(&mode, &cfg, existing.as_ref());
             let res = self
                 .registry
                 .call_rpc(
@@ -1477,8 +1506,7 @@ impl HostService {
                             &org_id,
                             agent_id,
                             runtime_kind,
-                            &mode,
-                            &cfg,
+                            &status_probe_ctx,
                             AgentHarnessAuthStatus::Connected,
                             safe_hint.clone(),
                             None,
@@ -1657,6 +1685,7 @@ impl HostService {
             .as_ref()
             .map(|r| r.mode.clone())
             .unwrap_or_else(|| default_mode_for(runtime_kind).to_string());
+        let probe_ctx = AgentAuthProbeContext::from_snapshot(&mode, &cfg, existing.as_ref());
 
         if host_kind == HostKind::Remote && host_status == HostConnectionStatus::Offline {
             let offline_err = Some(format!("Host `{host_name}` is currently offline."));
@@ -1666,8 +1695,7 @@ impl HostService {
                     &org_id,
                     agent_id,
                     runtime_kind,
-                    &mode,
-                    &cfg,
+                    &probe_ctx,
                     AgentHarnessAuthStatus::HostOffline,
                     existing.as_ref().and_then(|r| r.account_hint.clone()),
                     offline_err.clone(),
@@ -1817,8 +1845,7 @@ impl HostService {
                 &org_id,
                 agent_id,
                 runtime_kind,
-                &mode,
-                &cfg,
+                &probe_ctx,
                 status,
                 account_hint,
                 last_error.clone(),
@@ -2055,8 +2082,7 @@ impl HostService {
         org_id: &OrgId,
         agent_id: &AgentId,
         runtime_kind: RuntimeKind,
-        mode: &str,
-        cfg: &StoredAgentHarnessConfigJson,
+        probe_ctx: &AgentAuthProbeContext,
         status: AgentHarnessAuthStatus,
         account_hint: Option<String>,
         last_error: Option<String>,
@@ -2080,16 +2106,31 @@ impl HostService {
             .ok()
             .flatten()
             .filter(|r| r.runtime_kind == runtime_kind);
+        // Guard against stale-mode, stale-config, or post-mutation overwrites from slow probes
+        // or background login callbacks racing with concurrent `PUT`/`DELETE /auth` mutations.
+        if let Some(ref cur) = existing {
+            if cur.mode != probe_ctx.expected_mode
+                || cur.config_json != probe_ctx.expected_config_json
+            {
+                return None;
+            }
+            let mutated_since_start = match probe_ctx.expected_updated_at {
+                Some(expected_ts) => cur.updated_at > expected_ts,
+                None => cur.updated_at >= probe_ctx.probe_started_at,
+            };
+            if mutated_since_start {
+                return None;
+            }
+        }
         let now = Utc::now();
         let effective_cfg_json = existing
             .as_ref()
             .map(|r| r.config_json.clone())
-            .or_else(|| serde_json::to_value(cfg).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
+            .unwrap_or_else(|| probe_ctx.expected_config_json.clone());
         let effective_mode = existing
             .as_ref()
             .map(|r| r.mode.clone())
-            .unwrap_or_else(|| mode.to_string());
+            .unwrap_or_else(|| probe_ctx.expected_mode.clone());
         let safe_hint = sanitize_opt_meta(account_hint, 200);
         let safe_error = last_error.map(|e| sanitize_msg(&e));
         let next_hint = match status {

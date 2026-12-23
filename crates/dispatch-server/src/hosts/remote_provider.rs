@@ -1,9 +1,8 @@
 //! Remote [`HarnessProvider`] forwarding live chat turns, streaming events, bidirectional tool
 //! approvals, steer, interrupt, and session compaction over a linked `dispatch-host` tunnel.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -147,22 +146,21 @@ impl HarnessProvider for RemoteHostHarnessProvider {
         // to `ChatRuntimeEngine`'s `ChatApprovalBridge` (creating real DecisionCards + SSE),
         // returning the real `DecisionCardId` via `TurnApprovalRegistered`, forwarding owner
         // resolutions via `TurnApprovalResponse`, and returning real CAS `CancelApprovalOutcome`
-        // via `TurnApprovalCancelAck`. All spawned approval tasks are managed in a `JoinSet`
-        // guarded by `shutting_down` + `cancelled_ids` so zero orphaned cards can outlive `run_turn`.
+        // via `TurnApprovalCancelAck`. All approval state is consolidated under a single mutex
+        // (`ApprovalCoordinatorState`) so Cancel vs registration and removal vs resolution are
+        // strictly atomic, and all spawned tasks are joined in a `JoinSet` before `run_turn` exits.
         let (stop_approvals_tx, mut stop_approvals_rx) = oneshot::channel::<()>();
         type WaiterEntry = (DecisionCardId, oneshot::Sender<(String, String, bool)>);
-        let active_waiters: Arc<StdMutex<HashMap<String, WaiterEntry>>> =
-            Arc::new(StdMutex::new(HashMap::new()));
-        let cancelled_ids: Arc<StdMutex<HashMap<String, (String, String)>>> =
-            Arc::new(StdMutex::new(HashMap::new()));
-        let resolved_ids: Arc<StdMutex<std::collections::HashSet<String>>> =
-            Arc::new(StdMutex::new(std::collections::HashSet::new()));
-        let shutting_down = Arc::new(AtomicBool::new(false));
-
-        let active_waiters_for_task = Arc::clone(&active_waiters);
-        let cancelled_ids_for_task = Arc::clone(&cancelled_ids);
-        let resolved_ids_for_task = Arc::clone(&resolved_ids);
-        let shutting_down_for_task = Arc::clone(&shutting_down);
+        #[derive(Default)]
+        struct ApprovalCoordinatorState {
+            active_waiters: HashMap<String, WaiterEntry>,
+            cancelled_ids: HashMap<String, (String, String)>,
+            resolved_ids: HashSet<String>,
+            resolved_cards: HashSet<DecisionCardId>,
+            shutting_down: bool,
+        }
+        let coordinator = Arc::new(StdMutex::new(ApprovalCoordinatorState::default()));
+        let coordinator_for_task = Arc::clone(&coordinator);
 
         let approval_task = tokio::spawn(async move {
             let mut join_set: JoinSet<()> = JoinSet::new();
@@ -182,13 +180,13 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                 summary,
                                 repository,
                             } => {
-                                let pre_cancelled = cancelled_ids_for_task
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&approval_id);
-                                if shutting_down_for_task.load(Ordering::SeqCst)
-                                    || pre_cancelled.is_some()
-                                {
+                                let (is_shutting_down, pre_cancelled) = {
+                                    let mut st = coordinator_for_task
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    (st.shutting_down, st.cancelled_ids.remove(&approval_id))
+                                };
+                                if is_shutting_down || pre_cancelled.is_some() {
                                     let _ = registry_for_approvals
                                         .send_frame_on_connection(
                                             &host_id_for_approvals,
@@ -243,13 +241,10 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                 let bridge = Arc::clone(bridge);
                                 let registry = registry_for_approvals.clone();
                                 let host_id = host_id_for_approvals.clone();
-                                let waiters_map = Arc::clone(&active_waiters_for_task);
-                                let cancelled_map = Arc::clone(&cancelled_ids_for_task);
-                                let resolved_set = Arc::clone(&resolved_ids_for_task);
-                                let shutdown_flag = Arc::clone(&shutting_down_for_task);
+                                let coord = Arc::clone(&coordinator_for_task);
 
                                 join_set.spawn(async move {
-                                    if shutdown_flag.load(Ordering::SeqCst) {
+                                    if coord.lock().unwrap_or_else(|e| e.into_inner()).shutting_down {
                                         return;
                                     }
                                     let pending = bridge
@@ -290,13 +285,23 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                     };
                                     let card_id = pending.decision_card_id().clone();
 
-                                    // Re-check shutdown & early-cancel AFTER DB insertion so a
-                                    // card inserted mid-shutdown/mid-cancel is never orphaned.
-                                    let early_cancel = cancelled_map
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .remove(&approval_id);
-                                    if shutdown_flag.load(Ordering::SeqCst) || early_cancel.is_some() {
+                                    // Atomically check shutdown / early-cancel AND register waiter
+                                    // under the single coordinator mutex so zero TOCTOU windows exist.
+                                    let (cancel_tx, mut cancel_rx) =
+                                        oneshot::channel::<(String, String, bool)>();
+                                    let early_abort = {
+                                        let mut st = coord.lock().unwrap_or_else(|e| e.into_inner());
+                                        let early_cancel = st.cancelled_ids.remove(&approval_id);
+                                        if st.shutting_down || early_cancel.is_some() {
+                                            Some(early_cancel)
+                                        } else {
+                                            st.active_waiters
+                                                .insert(approval_id.clone(), (card_id.clone(), cancel_tx));
+                                            None
+                                        }
+                                    };
+
+                                    if let Some(early_cancel) = early_abort {
                                         let (resolution, reason) = early_cancel
                                             .clone()
                                             .unwrap_or_else(|| (
@@ -333,26 +338,6 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                         return;
                                     }
 
-                                    let (cancel_tx, mut cancel_rx) =
-                                        oneshot::channel::<(String, String, bool)>();
-                                    {
-                                        let mut map = waiters_map.lock().unwrap_or_else(|e| e.into_inner());
-                                        if shutdown_flag.load(Ordering::SeqCst) {
-                                            drop(map);
-                                            if pending.take_waiter() {
-                                                let _ = bridge
-                                                    .cancel_approval(
-                                                        &card_id,
-                                                        "cancelled",
-                                                        "Remote turn ended before approval resolution",
-                                                    )
-                                                    .await;
-                                            }
-                                            return;
-                                        }
-                                        map.insert(approval_id.clone(), (card_id.clone(), cancel_tx));
-                                    }
-
                                     let _ = registry
                                         .send_frame_on_connection(
                                             &host_id,
@@ -366,12 +351,19 @@ impl HarnessProvider for RemoteHostHarnessProvider {
 
                                     let decision = tokio::select! {
                                         res = pending.receiver_mut() => {
-                                            waiters_map.lock().unwrap_or_else(|e| e.into_inner()).remove(&approval_id);
-                                            resolved_set.lock().unwrap_or_else(|e| e.into_inner()).insert(approval_id.clone());
+                                            {
+                                                let mut st = coord.lock().unwrap_or_else(|e| e.into_inner());
+                                                st.active_waiters.remove(&approval_id);
+                                                st.resolved_ids.insert(approval_id.clone());
+                                                st.resolved_cards.insert(card_id.clone());
+                                            }
                                             res.ok()
                                         }
                                         cancel = &mut cancel_rx => {
-                                            waiters_map.lock().unwrap_or_else(|e| e.into_inner()).remove(&approval_id);
+                                            {
+                                                let mut st = coord.lock().unwrap_or_else(|e| e.into_inner());
+                                                st.active_waiters.remove(&approval_id);
+                                            }
                                             let (resolution, reason, send_ack) = cancel.unwrap_or_else(|_| (
                                                 "cancelled".to_string(),
                                                 "Remote turn ended before approval resolution".to_string(),
@@ -384,10 +376,11 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                             };
                                             let mut winning_decision = None;
                                             if outcome == CancelApprovalOutcome::AlreadyResolved {
-                                                resolved_set
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner())
-                                                    .insert(approval_id.clone());
+                                                {
+                                                    let mut st = coord.lock().unwrap_or_else(|e| e.into_inner());
+                                                    st.resolved_ids.insert(approval_id.clone());
+                                                    st.resolved_cards.insert(card_id.clone());
+                                                }
                                                 // Owner won storage CAS concurrently: forward the
                                                 // winning decision if already ready.
                                                 if let Ok(Ok(dec)) = tokio::time::timeout(
@@ -447,52 +440,72 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                             }
                             InboundTurnApprovalMessage::Cancel {
                                 approval_id,
+                                decision_card_id,
                                 resolution,
                                 reason,
-                                ..
                             } => {
-                                let removed = active_waiters_for_task
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&approval_id);
-                                if let Some((_, cancel_tx)) = removed {
-                                    let _ = cancel_tx.send((resolution, reason, true));
-                                } else if resolved_ids_for_task
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .contains(&approval_id)
-                                {
-                                    let _ = registry_for_approvals
-                                        .send_frame_on_connection(
-                                            &host_id_for_approvals,
-                                            conn_id,
-                                            TunnelFrame::TurnApprovalCancelAck {
-                                                approval_id,
-                                                outcome: RemoteCancelApprovalOutcome::AlreadyResolved,
-                                            },
-                                        )
-                                        .await;
-                                } else {
-                                    // Cancel arrived before `request_approval` finished inserting;
-                                    // stash so the in-flight task cancels immediately on completion.
-                                    cancelled_ids_for_task
+                                enum CancelAction {
+                                    SignalWaiter(oneshot::Sender<(String, String, bool)>),
+                                    AlreadyResolved,
+                                    Stashed,
+                                }
+                                let action = {
+                                    let mut st = coordinator_for_task
                                         .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .insert(approval_id, (resolution, reason));
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if let Some((_, cancel_tx)) = st.active_waiters.remove(&approval_id) {
+                                        CancelAction::SignalWaiter(cancel_tx)
+                                    } else if let Some(ref cid) = decision_card_id
+                                        && let Some(matched_key) = st
+                                            .active_waiters
+                                            .iter()
+                                            .find_map(|(k, (c, _))| (c == cid).then(|| k.clone()))
+                                        && let Some((_, cancel_tx)) = st.active_waiters.remove(&matched_key)
+                                    {
+                                        // Defense-in-depth fallback matching by `decision_card_id`.
+                                        CancelAction::SignalWaiter(cancel_tx)
+                                    } else if st.resolved_ids.contains(&approval_id)
+                                        || decision_card_id
+                                            .as_ref()
+                                            .is_some_and(|cid| st.resolved_cards.contains(cid))
+                                    {
+                                        CancelAction::AlreadyResolved
+                                    } else {
+                                        st.cancelled_ids.insert(approval_id.clone(), (resolution.clone(), reason.clone()));
+                                        CancelAction::Stashed
+                                    }
+                                };
+                                match action {
+                                    CancelAction::SignalWaiter(cancel_tx) => {
+                                        let _ = cancel_tx.send((resolution, reason, true));
+                                    }
+                                    CancelAction::AlreadyResolved => {
+                                        let _ = registry_for_approvals
+                                            .send_frame_on_connection(
+                                                &host_id_for_approvals,
+                                                conn_id,
+                                                TunnelFrame::TurnApprovalCancelAck {
+                                                    approval_id,
+                                                    outcome: RemoteCancelApprovalOutcome::AlreadyResolved,
+                                                },
+                                            )
+                                            .await;
+                                    }
+                                    CancelAction::Stashed => {}
                                 }
                             }
                         }
                     }
                 }
             }
-            // Mark shutting_down first, then cancel every active waiter and join all spawned
-            // approval tasks so zero orphaned approval cards can outlive `run_turn`.
-            shutting_down_for_task.store(true, Ordering::SeqCst);
+            // Atomically mark `shutting_down` and drain all active waiters under the single
+            // coordinator mutex, then join all spawned approval tasks before returning.
             let remaining: Vec<oneshot::Sender<(String, String, bool)>> = {
-                let mut map = active_waiters_for_task
+                let mut st = coordinator_for_task
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                map.drain().map(|(_, (_, tx))| tx).collect()
+                st.shutting_down = true;
+                st.active_waiters.drain().map(|(_, (_, tx))| tx).collect()
             };
             for cancel_tx in remaining {
                 let _ = cancel_tx.send((
