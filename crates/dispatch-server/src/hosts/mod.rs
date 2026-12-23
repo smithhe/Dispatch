@@ -519,18 +519,24 @@ async fn run_host_tunnel_connection(
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (ws_pong_tx, mut ws_pong_rx) = mpsc::channel::<axum::body::Bytes>(16);
     let (writer_stop_tx, mut writer_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (reader_stop_tx, mut reader_stop_rx) = tokio::sync::oneshot::channel::<()>();
 
     // Dedicated writer task decouples outbound backpressure from inbound WebSocket reads.
+    // Signals `reader_stop_tx` whenever it exits (e.g. revocation via `shutdown_rx` or write
+    // error) so the reader half terminates immediately instead of waiting for `liveness_timeout`.
     let writer_host_id = host_id.clone();
     let writer_task = tokio::spawn(async move {
+        let _reader_stop_tx = reader_stop_tx;
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => {
                     let _ = ws_tx.send(WsMessage::Close(None)).await;
+                    let _ = ws_tx.close().await;
                     break;
                 }
                 _ = &mut writer_stop_rx => {
                     let _ = ws_tx.send(WsMessage::Close(None)).await;
+                    let _ = ws_tx.close().await;
                     break;
                 }
                 maybe_pong = ws_pong_rx.recv() => {
@@ -570,15 +576,21 @@ async fn run_host_tunnel_connection(
             .max(Duration::from_secs(30));
 
     loop {
-        let next_in = tokio::time::timeout(liveness_timeout, ws_rx.next()).await;
-        let maybe_in = match next_in {
-            Ok(item) => item,
-            Err(_) => {
-                tracing::warn!(
-                    host_id = %host_id,
-                    "host tunnel inbound liveness timeout exceeded; closing connection"
-                );
+        let maybe_in = tokio::select! {
+            _ = &mut reader_stop_rx => {
                 break;
+            }
+            next_in = tokio::time::timeout(liveness_timeout, ws_rx.next()) => {
+                match next_in {
+                    Ok(item) => item,
+                    Err(_) => {
+                        tracing::warn!(
+                            host_id = %host_id,
+                            "host tunnel inbound liveness timeout exceeded; closing connection"
+                        );
+                        break;
+                    }
+                }
             }
         };
         match maybe_in {

@@ -4364,8 +4364,8 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
 
     sqlx::query(
         r#"
-        INSERT INTO linked_hosts (id, org_id, name, kind, status, installed_runtimes_json)
-        VALUES ('pg-worker-hold', $1, 'PG Worker Hold', 'remote', 'active', '{"antigravity": true}'::jsonb)
+        INSERT INTO linked_hosts (id, org_id, name, kind, token_hash, status, installed_runtimes_json)
+        VALUES ('pg-worker-hold', $1, 'PG Worker Hold', 'remote', 'test-hash-pg-worker-hold', 'active', '{"antigravity": true}'::jsonb)
         "#,
     )
     .bind(org_id.as_str())

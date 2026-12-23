@@ -353,8 +353,14 @@ impl HostRuntimeExecutor {
         }
         if self.active_turn_count.load(Ordering::SeqCst) > 0 {
             let _ = tokio::time::timeout(SHUTDOWN_TURN_GRACE_WINDOW, async {
-                while self.active_turn_count.load(Ordering::SeqCst) > 0 {
-                    self.turns_drained_notify.notified().await;
+                loop {
+                    let notified = self.turns_drained_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.active_turn_count.load(Ordering::SeqCst) == 0 {
+                        break;
+                    }
+                    notified.await;
                 }
             })
             .await;
