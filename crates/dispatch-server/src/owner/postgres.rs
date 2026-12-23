@@ -4114,6 +4114,33 @@ impl OwnerBackend for PostgresOwnerBackend {
         Ok((events, max_seq))
     }
 
+    async fn list_chat_telemetry_events(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<Vec<AgentChatEventRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT org_id, session_id, seq, turn_id, event_type, payload_json, created_at
+            FROM agent_chat_events
+            WHERE org_id = $1
+              AND session_id = $2
+              AND event_type IN ('context_usage_updated', 'context_compacted', 'sub_agent_updated')
+            ORDER BY seq ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        rows.iter()
+            .map(map_chat_event_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
     async fn get_chat_runtime_handle(
         &self,
         org_id: &OrgId,

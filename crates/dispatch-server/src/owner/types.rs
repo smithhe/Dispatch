@@ -1699,6 +1699,18 @@ pub struct ChatSessionDetailQuery {
     pub before_seq: Option<i64>,
 }
 
+/// Query parameters for `GET /api/v1/chat/skills`.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ChatSkillsQuery {
+    /// Optional organization identifier. Defaults to the primary organization when omitted.
+    #[param(value_type = Option<String>)]
+    pub org_id: Option<String>,
+    /// Optional chat session identifier used to prioritize skills inside the session's worktree.
+    #[param(value_type = Option<String>)]
+    pub session_id: Option<String>,
+}
+
 /// Current context-window token telemetry for a chat session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ChatContextUsage {

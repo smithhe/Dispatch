@@ -126,6 +126,8 @@ pub enum ChatTurnEvent {
         compacted_at: chrono::DateTime<chrono::Utc>,
         #[serde(skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compacted_through_message_seq: Option<i64>,
     },
     SubAgentUpdated {
         sub_agent_id: String,
@@ -3059,6 +3061,24 @@ pub fn normalize_acp_notification(method: &str, params: &Value) -> Option<ChatTu
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let status = update.get("status").and_then(Value::as_str);
+            if is_subagent_descriptor(
+                update.get("kind").and_then(Value::as_str),
+                update.get("name").and_then(Value::as_str),
+                update.get("title").and_then(Value::as_str),
+            ) {
+                let role = extract_subagent_role(update, &tool_name);
+                let sub_status = match status {
+                    Some("failed" | "error" | "cancelled") => "failed",
+                    Some("completed" | "succeeded") => "completed",
+                    _ => "running",
+                };
+                return Some(ChatTurnEvent::SubAgentUpdated {
+                    sub_agent_id: call_id,
+                    role,
+                    status: sub_status.to_string(),
+                    summary,
+                });
+            }
             if matches!(
                 status,
                 Some("completed" | "succeeded" | "failed" | "error" | "cancelled")
@@ -3079,12 +3099,6 @@ pub fn normalize_acp_notification(method: &str, params: &Value) -> Option<ChatTu
         }
         "tool_call_update" => {
             let status = update.get("status").and_then(Value::as_str)?;
-            if !matches!(
-                status,
-                "completed" | "succeeded" | "failed" | "error" | "cancelled"
-            ) {
-                return None;
-            }
             let call_id = update
                 .get("toolCallId")
                 .or_else(|| update.get("id"))
@@ -3104,6 +3118,31 @@ pub fn normalize_acp_notification(method: &str, params: &Value) -> Option<ChatTu
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| update.get("content").and_then(extract_acp_content_text));
+            if is_subagent_descriptor(
+                update.get("kind").and_then(Value::as_str),
+                update.get("name").and_then(Value::as_str),
+                update.get("title").and_then(Value::as_str),
+            ) {
+                let role = extract_subagent_role(update, &tool_name);
+                let sub_status = match status {
+                    "failed" | "error" | "cancelled" => "failed",
+                    "completed" | "succeeded" => "completed",
+                    "running" | "in_progress" | "queued" | "started" => "running",
+                    _ => return None,
+                };
+                return Some(ChatTurnEvent::SubAgentUpdated {
+                    sub_agent_id: call_id,
+                    role,
+                    status: sub_status.to_string(),
+                    summary,
+                });
+            }
+            if !matches!(
+                status,
+                "completed" | "succeeded" | "failed" | "error" | "cancelled"
+            ) {
+                return None;
+            }
             Some(ChatTurnEvent::ToolCallCompleted {
                 call_id,
                 tool_name,
@@ -6151,6 +6190,43 @@ where
     }
 }
 
+fn is_subagent_descriptor(kind: Option<&str>, name: Option<&str>, title: Option<&str>) -> bool {
+    let matches_token = |raw: &str| {
+        let lower = raw.trim().to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "collabagenttoolcall"
+                | "collab_agent_tool_call"
+                | "subagent"
+                | "sub_agent"
+                | "sub-agent"
+                | "agent"
+                | "invoke_subagent"
+                | "spawn_agent"
+                | "delegate_task"
+        )
+    };
+    kind.is_some_and(matches_token)
+        || name.is_some_and(matches_token)
+        || title.is_some_and(matches_token)
+}
+
+fn extract_subagent_role(obj: &Value, fallback: &str) -> String {
+    obj.get("role")
+        .or_else(|| obj.get("agentRole"))
+        .or_else(|| obj.get("agent_role"))
+        .or_else(|| obj.get("receiverRole"))
+        .or_else(|| obj.get("receiver_role"))
+        .or_else(|| obj.get("subagentRole"))
+        .or_else(|| obj.get("title"))
+        .or_else(|| obj.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
 /// Normalizes a Codex `app-server` v2 JSON-RPC notification into a [`ChatTurnEvent`].
 pub fn normalize_codex_notification(method: &str, params: &Value) -> Option<ChatTurnEvent> {
     match method {
@@ -6179,8 +6255,21 @@ pub fn normalize_codex_notification(method: &str, params: &Value) -> Option<Chat
             let summary = item
                 .get("summary")
                 .or_else(|| item.get("command"))
+                .or_else(|| item.get("prompt"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            if is_subagent_descriptor(
+                item.get("type").and_then(Value::as_str),
+                item.get("name").and_then(Value::as_str),
+                None,
+            ) {
+                return Some(ChatTurnEvent::SubAgentUpdated {
+                    sub_agent_id: call_id,
+                    role: extract_subagent_role(item, "Sub-agent"),
+                    status: "running".to_string(),
+                    summary,
+                });
+            }
             Some(ChatTurnEvent::ToolCallStarted {
                 call_id,
                 tool_name,
@@ -6203,12 +6292,25 @@ pub fn normalize_codex_notification(method: &str, params: &Value) -> Option<Chat
             let succeeded = item
                 .get("status")
                 .and_then(Value::as_str)
-                .map(|s| !matches!(s, "failed" | "error"))
+                .map(|s| !matches!(s, "failed" | "error" | "cancelled"))
                 .unwrap_or(true);
             let summary = item
                 .get("summary")
+                .or_else(|| item.get("output"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            if is_subagent_descriptor(
+                item.get("type").and_then(Value::as_str),
+                item.get("name").and_then(Value::as_str),
+                None,
+            ) {
+                return Some(ChatTurnEvent::SubAgentUpdated {
+                    sub_agent_id: call_id,
+                    role: extract_subagent_role(item, "Sub-agent"),
+                    status: if succeeded { "completed" } else { "failed" }.to_string(),
+                    summary,
+                });
+            }
             Some(ChatTurnEvent::ToolCallCompleted {
                 call_id,
                 tool_name,
@@ -7820,6 +7922,78 @@ mod tests {
         let usage_payload = usage.to_payload_json();
         assert_eq!(usage_payload["used_tokens"], 84_000);
         assert_eq!(usage_payload["max_tokens"], 200_000);
+
+        // Codex collabAgentToolCall notifications normalize into SubAgentUpdated.
+        let sa_start = normalize_codex_notification(
+            "item/started",
+            &json!({
+                "item": {
+                    "id": "collab_1",
+                    "type": "collabAgentToolCall",
+                    "role": "Codebase Researcher",
+                    "prompt": "Audit router permissions"
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(sa_start.kind(), ChatTurnEventKind::SubAgentUpdated);
+        assert_eq!(sa_start.to_payload_json()["sub_agent_id"], "collab_1");
+        assert_eq!(sa_start.to_payload_json()["role"], "Codebase Researcher");
+        assert_eq!(sa_start.to_payload_json()["status"], "running");
+
+        let sa_done = normalize_codex_notification(
+            "item/completed",
+            &json!({
+                "item": {
+                    "id": "collab_1",
+                    "type": "collabAgentToolCall",
+                    "role": "Codebase Researcher",
+                    "status": "completed",
+                    "summary": "Verified 14 routes"
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(sa_done.kind(), ChatTurnEventKind::SubAgentUpdated);
+        assert_eq!(sa_done.to_payload_json()["status"], "completed");
+        assert_eq!(sa_done.to_payload_json()["summary"], "Verified 14 routes");
+
+        // ACP subagent tool_call & tool_call_update normalize into SubAgentUpdated.
+        let acp_sa_start = normalize_acp_notification(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "acp_sa_1",
+                    "kind": "subagent",
+                    "role": "Security Reviewer",
+                    "title": "Check CSRF guards",
+                    "status": "in_progress"
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(acp_sa_start.kind(), ChatTurnEventKind::SubAgentUpdated);
+        assert_eq!(acp_sa_start.to_payload_json()["sub_agent_id"], "acp_sa_1");
+        assert_eq!(acp_sa_start.to_payload_json()["role"], "Security Reviewer");
+        assert_eq!(acp_sa_start.to_payload_json()["status"], "running");
+
+        let acp_sa_fail = normalize_acp_notification(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_sa_1",
+                    "name": "invoke_subagent",
+                    "role": "Security Reviewer",
+                    "status": "failed",
+                    "summary": "Timed out waiting for subagent"
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(acp_sa_fail.kind(), ChatTurnEventKind::SubAgentUpdated);
+        assert_eq!(acp_sa_fail.to_payload_json()["status"], "failed");
     }
 
     #[tokio::test]

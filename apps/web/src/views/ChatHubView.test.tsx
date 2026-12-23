@@ -1583,6 +1583,12 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       markReadCountBeforeStream,
     );
 
+    const workSummaryBtn = within(transcript).getByRole("button", {
+      name: /Working · 1 tool call/i,
+    });
+    expect(workSummaryBtn).toHaveAttribute("aria-expanded", "false");
+    await user.click(workSummaryBtn);
+    expect(workSummaryBtn).toHaveAttribute("aria-expanded", "true");
     const toolCard = within(transcript).getByTestId("tool-card-call_test_1");
     await user.click(within(toolCard).getByRole("button", { name: "Details" }));
     expect(within(toolCard).getByText("42 passed, 0 failed")).toBeInTheDocument();
@@ -2179,5 +2185,45 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     expect(
       await within(mainPane).findByLabelText(/Context window 9% · 18k \/ 200k/i),
     ).toBeInTheDocument();
+
+    // 8. Clicking `/ Commands` opens & toggles off cleanly, and typing a normal message
+    //    auto-closes manual palette so Enter sends the message rather than triggering a command.
+    expect(mock.client.listChatSkills).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: "chat_attn_1" }),
+    );
+    const commandsBtn = within(mainPane).getByRole("button", {
+      name: "Commands and skills",
+    });
+    await user.click(commandsBtn);
+    expect(
+      await within(mainPane).findByRole("listbox", {
+        name: "Slash commands and skills",
+      }),
+    ).toBeInTheDocument();
+    await user.click(commandsBtn);
+    expect(
+      within(mainPane).queryByRole("listbox", {
+        name: "Slash commands and skills",
+      }),
+    ).not.toBeInTheDocument();
+
+    await user.click(commandsBtn);
+    await within(mainPane).findByRole("listbox", {
+      name: "Slash commands and skills",
+    });
+    await user.type(composer, "Normal follow-up message");
+    expect(
+      within(mainPane).queryByRole("listbox", {
+        name: "Slash commands and skills",
+      }),
+    ).not.toBeInTheDocument();
+    await user.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(mock.client.createChatTurn).toHaveBeenCalledWith(
+        "chat_attn_1",
+        { content: "Normal follow-up message", mode: "send" },
+        { orgId: undefined },
+      );
+    });
   });
 });

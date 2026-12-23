@@ -1172,8 +1172,9 @@ impl ChatRuntimeEngine {
         Ok(MarkChatSessionReadResponse { session: summary })
     }
 
-    /// `POST /api/v1/chat/sessions/{session_id}/compact` — records a durable `context_compacted`
-    /// event on an idle active session, updates context usage telemetry, and broadcasts on SSE.
+    /// `POST /api/v1/chat/sessions/{session_id}/compact` — acquires the exclusive per-session slot,
+    /// resets the persisted runtime handle + evicts any live pooled session, records a durable
+    /// `context_compacted` boundary event, and broadcasts updated context telemetry over SSE.
     pub async fn compact_session(
         &self,
         owner: &OwnerService,
@@ -1190,11 +1191,49 @@ impl ChatRuntimeEngine {
         else {
             return Err(OwnerError::NotFound("chat session not found"));
         };
-        if session_rec.status == dispatch_core::ChatSessionStatus::Archived {
+        if session_rec.status.is_archived() {
             return Err(OwnerError::Conflict(
                 "cannot compact an archived chat session",
             ));
         }
+        if let Some(ref pid) = session_rec.product_id
+            && let Some(prod) = owner.backend().get_product(&org_id, pid).await?
+            && prod.product.status().is_archived()
+        {
+            return Err(OwnerError::Conflict(
+                "cannot compact a chat session under an archived product",
+            ));
+        }
+        if let Some(agent) = owner
+            .backend()
+            .get_agent(&org_id, &session_rec.agent_id)
+            .await?
+            && agent.status() == dispatch_core::AgentStatus::Disabled
+        {
+            return Err(OwnerError::Conflict(
+                "cannot compact a chat session with a disabled agent",
+            ));
+        }
+
+        // Hold the exclusive non-draining per-session slot across compaction so no concurrent
+        // turn submission or session worker can run against a half-reset provider handle.
+        let key = (org_id.clone(), session_id.clone());
+        {
+            let mut slots = self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
+            if slots.contains_key(&key) {
+                return Err(OwnerError::Conflict(
+                    "cannot compact chat context while a session worker is active",
+                ));
+            }
+            slots.insert(key.clone(), SessionSlotKind::ExclusiveNonDraining);
+        }
+        let _compact_slot_guard = SessionWorkerGuard {
+            session_slots: Arc::clone(&self.session_slots),
+            slot_released: Arc::clone(&self.slot_released),
+            key,
+            released: false,
+        };
+
         let turns = owner
             .backend()
             .list_chat_turns_for_session(&org_id, session_id)
@@ -1205,12 +1244,12 @@ impl ChatRuntimeEngine {
             ));
         }
 
-        let (non_delta_events, _) = owner
+        let telemetry_events = owner
             .backend()
-            .list_chat_events_since_filtered(&org_id, session_id, 0, true)
+            .list_chat_telemetry_events(&org_id, session_id)
             .await?;
         let (existing_usage, _) =
-            super::workspace_ops::fold_chat_session_telemetry(&non_delta_events);
+            super::workspace_ops::fold_chat_session_telemetry(&telemetry_events);
         let prev_used = existing_usage.as_ref().map(|u| u.used_tokens).unwrap_or(0);
         let max_tokens = existing_usage
             .as_ref()
@@ -1222,11 +1261,29 @@ impl ChatRuntimeEngine {
         let percent_used =
             ((compacted_used as f64 / max_tokens as f64) * 100.0).clamp(0.0, 100.0) as f32;
 
+        // Capture the current message cursor so subsequent turns start from a bounded post-compaction
+        // history window rather than replaying the full pre-compaction transcript.
+        let (latest_msgs, _) = owner
+            .backend()
+            .list_chat_messages_page(&org_id, session_id, 1, None)
+            .await?;
+        let compacted_through_message_seq = latest_msgs.last().map(|m| m.seq);
+
+        // Perform real provider context reset BEFORE recording `context_compacted`:
+        // evict any live pooled provider process and delete the persisted runtime handle so the
+        // next turn begins with a fresh provider thread context.
+        self.evict_session_runtime(&org_id, session_id).await;
+        owner
+            .backend()
+            .delete_chat_runtime_handle(&org_id, session_id)
+            .await?;
+
         let event = ChatTurnEvent::ContextCompacted {
             used_tokens: compacted_used,
             max_tokens,
             compacted_at,
             summary: Some("Conversation context compacted".to_string()),
+            compacted_through_message_seq,
         };
         let persisted = owner
             .backend()
@@ -1599,6 +1656,16 @@ impl ChatRuntimeEngine {
             (!clean.is_empty()).then_some(clean)
         });
 
+        // Capture caught-up read state BEFORE waking the live provider turn so fast post-resume
+        // events (e.g. `delta_text` / `tool_call_started`) cannot race ahead and hide caught-up state.
+        let was_caught_up = owner
+            .backend()
+            .get_chat_session(&org_id, &session_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.last_read_seq >= s.latest_event_seq);
+
         // Wake the live provider turn BEFORE awaiting DB persistence so the provider receives
         // the owner's decision with zero DB-latency race. If the provider already dropped its
         // receiver (turn aborted/completed), bail out before appending a contradictory
@@ -1620,14 +1687,6 @@ impl ChatRuntimeEngine {
                 return;
             }
         }
-
-        let was_caught_up = owner
-            .backend()
-            .get_chat_session(&org_id, &session_id)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|s| s.last_read_seq >= s.latest_event_seq);
 
         let event = ChatTurnEvent::ApprovalResolved {
             decision_card_id: Some(record.card.id().clone()),
@@ -1653,15 +1712,46 @@ impl ChatRuntimeEngine {
                 owner.backend().get_chat_session(&org_id, &session_id).await
             {
                 // When the last pending approval on a caught-up session resolves, advance the read
-                // cursor over the resolution event and clear `needs_attention` immediately.
-                if session_rec.pending_approval_count == 0
-                    && was_caught_up
-                    && let Ok(Some(cleared)) = owner
+                // cursor over `item.seq` and clear `needs_attention` (provided no newer
+                // attention-requiring event arrived after `item.seq` from the resumed provider).
+                if session_rec.pending_approval_count == 0 && was_caught_up {
+                    if let Ok(Some(cleared)) = owner
                         .backend()
                         .mark_chat_session_read(&org_id, &session_id, Some(item.seq))
                         .await
-                {
-                    session_rec = cleared;
+                    {
+                        session_rec = cleared;
+                    }
+                    if session_rec.needs_attention && session_rec.pending_approval_count == 0 {
+                        let post_events = owner
+                            .backend()
+                            .list_chat_events_since(&org_id, &session_id, item.seq)
+                            .await
+                            .unwrap_or_default();
+                        let has_newer_attention = post_events.iter().any(|ev| {
+                            matches!(
+                                ev.event_type.as_str(),
+                                "approval_requested" | "turn_failed" | "turn_interrupted"
+                            ) || (ev.event_type == "approval_resolved"
+                                && ev.payload_json.get("approved").and_then(Value::as_bool)
+                                    == Some(false))
+                        });
+                        if !has_newer_attention
+                            && let Ok(Some(mutated)) = owner
+                                .backend()
+                                .mutate_chat_session(
+                                    &org_id,
+                                    &session_id,
+                                    &super::backend::ChatSessionMutation {
+                                        needs_attention: Some(false),
+                                        ..Default::default()
+                                    },
+                                )
+                                .await
+                        {
+                            session_rec = mutated;
+                        }
+                    }
                 }
                 self.publish_org_event(org_event_from_session(
                     &session_rec,
@@ -2205,12 +2295,49 @@ impl ChatRuntimeEngine {
             .map(|m| m.content.clone())
             .unwrap_or_else(|| "Continue.".to_string());
 
-        let history: Vec<(String, String)> = all_messages
+        // Bound conversation history from the latest `context_compacted` boundary (if any)
+        // so compacted turns are not replayed in full into a fresh provider context.
+        let latest_compaction = backend
+            .list_chat_telemetry_events(org_id, session_id)
+            .await
+            .ok()
+            .and_then(|evs| {
+                evs.into_iter()
+                    .rev()
+                    .find(|e| e.event_type == "context_compacted")
+            });
+        let compacted_through_seq = latest_compaction.as_ref().and_then(|ev| {
+            ev.payload_json
+                .get("compacted_through_message_seq")
+                .and_then(Value::as_i64)
+        });
+        let compacted_at_ts = latest_compaction.as_ref().map(|ev| ev.created_at);
+
+        let mut history: Vec<(String, String)> = Vec::new();
+        if let Some(boundary_seq) = compacted_through_seq {
+            history.push((
+                "system".to_string(),
+                format!(
+                    "Conversation context through message #{boundary_seq} was compacted. Continue cleanly from the most recent messages below."
+                ),
+            ));
+        } else if compacted_at_ts.is_some() {
+            history.push((
+                "system".to_string(),
+                "Earlier conversation context was compacted. Continue cleanly from the most recent messages below."
+                    .to_string(),
+            ));
+        }
+        let recent_history: Vec<(String, String)> = all_messages
             .iter()
             .filter(|m| {
                 m.seq < owner_msg_seq
                     && !(m.role == ChatMessageRole::Agent
                         && m.status != ChatMessageStatus::Completed)
+                    && match compacted_through_seq {
+                        Some(boundary) => m.seq > boundary,
+                        None => compacted_at_ts.is_none_or(|ts| m.created_at >= ts),
+                    }
             })
             .rev()
             .take(MAX_CHAT_HISTORY_TURNS)
@@ -2225,6 +2352,7 @@ impl ChatRuntimeEngine {
                 )
             })
             .collect();
+        history.extend(recent_history);
 
         let (persona, grounded_context) = match OwnerService::build_agent_chat_grounding(
             backend.as_ref(),
@@ -3187,12 +3315,14 @@ fn sanitize_chat_event(
             max_tokens,
             compacted_at,
             summary,
+            compacted_through_message_seq,
         } => (
             ChatTurnEvent::ContextCompacted {
                 used_tokens,
                 max_tokens: max_tokens.max(1),
                 compacted_at,
                 summary: summary.map(|s| redact(&s, 256)),
+                compacted_through_message_seq,
             },
             false,
         ),

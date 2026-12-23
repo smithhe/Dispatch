@@ -731,7 +731,9 @@ export interface DispatchApiClient {
     signal?: AbortSignal,
   ): Promise<JsonResponse<"/api/v1/chat/providers", "get">>;
   listChatSkills(
-    signal?: AbortSignal,
+    optionsOrSignal?:
+      | AbortSignal
+      | { orgId?: string; sessionId?: string; signal?: AbortSignal },
   ): Promise<JsonResponse<"/api/v1/chat/skills", "get">>;
   compactChatSession(
     sessionId: components["schemas"]["ChatSessionId"],
@@ -1866,11 +1868,22 @@ export function createApiClient(
         signal,
       });
     },
-    listChatSkills(signal) {
-      return requestJson("/api/v1/chat/skills", {
+    listChatSkills(optionsOrSignal) {
+      const opts =
+        optionsOrSignal && "aborted" in optionsOrSignal
+          ? { signal: optionsOrSignal }
+          : (optionsOrSignal ?? {});
+      if (opts.sessionId !== undefined) {
+        assertValidDomainId(opts.sessionId, "sessionId");
+      }
+      const qs = buildQueryString({
+        org_id: opts.orgId,
+        session_id: opts.sessionId,
+      });
+      return requestJson(`/api/v1/chat/skills${qs}`, {
         method: "GET",
         auth: "owner",
-        signal,
+        signal: opts.signal,
       });
     },
     async compactChatSession(sessionId, opts) {

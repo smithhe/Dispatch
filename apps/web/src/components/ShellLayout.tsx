@@ -536,7 +536,9 @@ export function ShellLayout() {
           </div>
         </aside>
 
-        <main className="main-pane">
+        <main
+          className={`main-pane${pathname === "/chat" ? " is-chat-hub" : ""}`}
+        >
           <GlobalChatStreamContext.Provider value={globalChatStreamValue}>
             <Outlet />
           </GlobalChatStreamContext.Provider>

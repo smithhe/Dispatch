@@ -8847,6 +8847,78 @@ async fn chat_skills_catalog_compact_subagents_and_multi_turn_snapshot() {
     assert_eq!(sub_agents[0]["role"], "Codebase Explorer");
     assert_eq!(sub_agents[0]["status"], "completed");
 
+    // `before_seq` history paging skips redundant telemetry folding.
+    let (paged_st, paged_body) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/sessions/{sid_idle}?org_id={}&limit=10&before_seq=10",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(paged_st, StatusCode::OK);
+    assert!(paged_body.get("context_usage").is_none());
+    assert!(paged_body.get("sub_agents").is_none());
+
+    // `GET /api/v1/chat/skills` validates `session_id` (200 valid, 400 malformed, 404 unknown).
+    let (sk_sess_st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/skills?org_id={}&session_id={sid_idle}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(sk_sess_st, StatusCode::OK);
+    let (sk_bad_st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/chat/skills?session_id=bad../id",
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(sk_bad_st, StatusCode::BAD_REQUEST);
+    let (sk_miss_st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/v1/chat/skills?org_id={}&session_id=chat_missing_1",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(sk_miss_st, StatusCode::NOT_FOUND);
+
+    // Persist a runtime handle before compaction and verify `POST /compact` resets it cleanly.
+    backend
+        .upsert_chat_runtime_handle(
+            &dispatch_server::owner::backend::AgentChatRuntimeHandleRecord {
+                org_id: h.org_a.clone(),
+                session_id: sid_idle.clone(),
+                runtime_kind: RuntimeKind::Codex,
+                handle_json: json!({ "thread_id": "thr_pre_compact" }),
+                updated_at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        backend
+            .get_chat_runtime_handle(&h.org_a, &sid_idle)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
     let (cmp_st, cmp_body) = send_json(
         &app,
         Method::POST,
@@ -8864,6 +8936,14 @@ async fn chat_skills_catalog_compact_subagents_and_multi_turn_snapshot() {
         "compaction should reduce reported token usage"
     );
     assert!(cmp_body["context_usage"]["compacted_at"].is_string());
+    assert!(
+        backend
+            .get_chat_runtime_handle(&h.org_a, &sid_idle)
+            .await
+            .unwrap()
+            .is_none(),
+        "POST /compact must delete persisted runtime handle so next turn starts fresh context"
+    );
 
     // Archived session returns 409 Conflict on /compact.
     let (arch_st, _) = send_json(

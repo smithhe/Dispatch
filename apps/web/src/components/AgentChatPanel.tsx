@@ -24,6 +24,7 @@ import {
   deriveChatRuntimeState,
   formatAutonomyModeLabel,
   formatCompactTokens,
+  formatTurnWorkDuration,
   getSessionUnreadCount,
   isSessionSnoozed,
   isTerminalTurnStatus,
@@ -498,11 +499,17 @@ export function AgentChatPanel({
 
   // Sticky-bottom transcript scroll & reverse-infinite history pagination state/refs
   const transcriptRef = useRef<HTMLDivElement | null>(null);
+  const transcriptContentRef = useRef<HTMLDivElement | null>(null);
   const topHistorySentinelRef = useRef<HTMLDivElement | null>(null);
   const isPinnedToBottomRef = useRef<boolean>(true);
+  const isProgrammaticScrollRef = useRef<boolean>(false);
+  const prevHasActiveTurnRef = useRef<boolean>(false);
   const lastScrolledSessionRef = useRef<string | null>(null);
   const [initialScrollReady, setInitialScrollReady] = useState(false);
   const [showJumpToBottom, setShowJumpToBottom] = useState(false);
+  const [expandedWorkGroups, setExpandedWorkGroups] = useState<
+    Record<string, boolean>
+  >({});
 
   const [loadedMessagesById, setLoadedMessagesById] = useState<
     Record<string, AgentChatMessageItem>
@@ -537,12 +544,20 @@ export function AgentChatPanel({
   const scrollTranscriptToBottom = useCallback(() => {
     const el = transcriptRef.current;
     if (!el) return;
+    isProgrammaticScrollRef.current = true;
     el.scrollTop = el.scrollHeight;
     isPinnedToBottomRef.current = true;
     setShowJumpToBottom(false);
+    queueMicrotask(() => {
+      isProgrammaticScrollRef.current = false;
+    });
   }, []);
 
   function handleTranscriptScroll() {
+    if (isProgrammaticScrollRef.current) {
+      isProgrammaticScrollRef.current = false;
+      return;
+    }
     const el = transcriptRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -774,7 +789,17 @@ export function AgentChatPanel({
     setSlashDismissedDraft(null);
     setSlashActiveIndex(0);
     setSubAgentsExpanded(false);
+    setExpandedWorkGroups({});
   }
+
+  // Auto-dismiss `Context compacted` confirmation banner after ~4.5s.
+  useEffect(() => {
+    if (!compactNotice) return;
+    const timerId = window.setTimeout(() => {
+      setCompactNotice(null);
+    }, 4500);
+    return () => window.clearTimeout(timerId);
+  }, [compactNotice]);
 
   const listFilterAgentId =
     filterByDefaultAgent && defaultAgentId ? defaultAgentId : undefined;
@@ -894,10 +919,14 @@ export function AgentChatPanel({
   });
 
   const skillsQuery = useQuery({
-    queryKey: ["chat-skills"],
+    queryKey: ["chat-skills", orgId ?? null, activeSessionId ?? null] as const,
     queryFn: ({ signal }) =>
       typeof api.listChatSkills === "function"
-        ? api.listChatSkills(signal)
+        ? api.listChatSkills({
+            orgId,
+            sessionId: activeSessionId ?? undefined,
+            signal,
+          })
         : Promise.resolve(FALLBACK_CHAT_SKILLS_CATALOG),
     staleTime: 60_000,
     retry: false,
@@ -1561,6 +1590,7 @@ export function AgentChatPanel({
       return undefined;
     }
     return {
+      asOfSeq: detailQuery.data.session.latest_event_seq ?? 0,
       contextUsage: detailQuery.data.context_usage,
       subAgents: detailQuery.data.sub_agents,
     };
@@ -2195,6 +2225,14 @@ export function AgentChatPanel({
           variables.requestOrgId,
         ],
       });
+      if (
+        activeSessionIdRef.current !== variables.sessionId ||
+        streamStateRef.current !== "open"
+      ) {
+        void queryClient.invalidateQueries({
+          queryKey: ["chat-events", variables.sessionId, variables.requestOrgId],
+        });
+      }
     },
     onError: (err, variables) => {
       if (
@@ -3162,6 +3200,11 @@ export function AgentChatPanel({
     el.scrollTop = pending.prevScrollTop + Math.max(0, delta);
   }, [scrollRestoreNonce]);
 
+  const turnsById = useMemo(
+    () => new Map(turns.map((t) => [t.id, t])),
+    [turns],
+  );
+
   // Jump to bottom on initial session load/switch and stay pinned during live updates
   // unless the operator manually scrolled up (> 80px from bottom).
   const transcriptToolCount = runtimeState.toolCalls.length;
@@ -3174,18 +3217,26 @@ export function AgentChatPanel({
     const el = transcriptRef.current;
     if (!el) return;
     if (lastScrolledSessionRef.current !== activeSessionId) {
+      isProgrammaticScrollRef.current = true;
       el.scrollTop = el.scrollHeight;
       isPinnedToBottomRef.current = true;
       lastScrolledSessionRef.current = activeSessionId;
       setShowJumpToBottom(false);
       setInitialScrollReady(true);
+      queueMicrotask(() => {
+        isProgrammaticScrollRef.current = false;
+      });
       return;
     }
     if (pendingScrollRestoreRef.current) {
       return;
     }
     if (isPinnedToBottomRef.current) {
+      isProgrammaticScrollRef.current = true;
       el.scrollTop = el.scrollHeight;
+      queueMicrotask(() => {
+        isProgrammaticScrollRef.current = false;
+      });
     }
   }, [
     activeSessionId,
@@ -3197,6 +3248,70 @@ export function AgentChatPanel({
     transcriptReconciledCount,
     transcriptToolCount,
   ]);
+
+  // Keep pinned transcript anchored to bottom across viewport resizes (e.g. composer growth,
+  // compactNotice mount/unmount) and async content growth (GFM tables, code, iframe previews).
+  useEffect(() => {
+    if (
+      !activeSessionId ||
+      detailSessionId !== activeSessionId ||
+      typeof ResizeObserver !== "function"
+    ) {
+      return;
+    }
+    const container = transcriptRef.current;
+    const content = transcriptContentRef.current;
+    if (!container) return;
+
+    const pinIfAtBottom = () => {
+      if (!isPinnedToBottomRef.current || pendingScrollRestoreRef.current) {
+        return;
+      }
+      isProgrammaticScrollRef.current = true;
+      container.scrollTop = container.scrollHeight;
+      queueMicrotask(() => {
+        isProgrammaticScrollRef.current = false;
+      });
+    };
+
+    const observer = new ResizeObserver(pinIfAtBottom);
+    observer.observe(container);
+    if (content) {
+      observer.observe(content);
+    }
+    return () => observer.disconnect();
+  }, [activeSessionId, detailSessionId]);
+
+  // Pin smoothly when an active turn settles into a terminal message while pinned.
+  useEffect(() => {
+    const wasActive = prevHasActiveTurnRef.current;
+    prevHasActiveTurnRef.current = hasActiveTurn;
+    if (
+      wasActive &&
+      !hasActiveTurn &&
+      isPinnedToBottomRef.current &&
+      !pendingScrollRestoreRef.current
+    ) {
+      const el = transcriptRef.current;
+      if (el) {
+        isProgrammaticScrollRef.current = true;
+        el.scrollTop = el.scrollHeight;
+        const rafId = window.requestAnimationFrame(() => {
+          if (isPinnedToBottomRef.current && !pendingScrollRestoreRef.current) {
+            isProgrammaticScrollRef.current = true;
+            el.scrollTop = el.scrollHeight;
+            queueMicrotask(() => {
+              isProgrammaticScrollRef.current = false;
+            });
+          } else {
+            isProgrammaticScrollRef.current = false;
+          }
+        });
+        return () => window.cancelAnimationFrame(rafId);
+      }
+    }
+    return undefined;
+  }, [hasActiveTurn]);
 
   // Reverse-infinite scroll: observe top sentinel ONLY after initial jump-to-bottom completes
   // and pause automatic retries whenever a load error is active until the operator clicks retry.
@@ -3249,16 +3364,96 @@ export function AgentChatPanel({
     setStreamReconnectNonce((n) => n + 1);
   }
 
+  function renderToolWorkGroup(
+    groupKey: string,
+    tools: readonly ChatToolCallCardState[],
+    turnId?: string,
+  ) {
+    if (tools.length === 0) return null;
+    const turn = turnId ? turnsById.get(turnId) : undefined;
+    const derivedStatus = turnId
+      ? (runtimeState.turnStatuses.get(turnId) ?? turn?.status)
+      : undefined;
+    const isGroupActive =
+      Boolean(turnId && activeTurn?.id === turnId) ||
+      derivedStatus === "running" ||
+      derivedStatus === "queued" ||
+      derivedStatus === "awaiting_approval" ||
+      tools.some((tc) => tc.status === "running");
+    const failedTools = tools.filter((tc) => tc.status === "failed");
+    const runningTool = tools.find((tc) => tc.status === "running");
+    const durationLabel = !isGroupActive
+      ? formatTurnWorkDuration(turn?.started_at, turn?.completed_at)
+      : null;
+    const countLabel = `${tools.length} tool ${tools.length === 1 ? "call" : "calls"}`;
+    const isExpanded = Boolean(expandedWorkGroups[groupKey]);
+    const summaryText = isGroupActive
+      ? `Working · ${countLabel}${runningTool ? ` · ${runningTool.toolName}` : ""}`
+      : `Worked${durationLabel ? ` for ${durationLabel}` : ""} · ${countLabel}`;
+
+    return (
+      <div
+        key={`work-group-${groupKey}`}
+        className={`chat-work-summary${isGroupActive ? " is-working" : ""}${failedTools.length > 0 ? " has-failed" : ""}`}
+      >
+        <button
+          type="button"
+          className="chat-work-summary-btn"
+          aria-expanded={isExpanded}
+          onClick={() =>
+            setExpandedWorkGroups((prev) => ({
+              ...prev,
+              [groupKey]: !prev[groupKey],
+            }))
+          }
+        >
+          <span
+            className={`chat-work-summary-chevron${isExpanded ? " is-open" : ""}`}
+            aria-hidden="true"
+          >
+            ▸
+          </span>
+          {isGroupActive ? (
+            <span className="chat-subagent-spinner" aria-hidden="true" />
+          ) : null}
+          <span className="chat-work-summary-label">{summaryText}</span>
+          {failedTools.length > 0 ? (
+            <span className="chat-work-summary-failed">
+              ({failedTools.length} failed)
+            </span>
+          ) : null}
+        </button>
+        {isExpanded ? (
+          <div className="chat-work-summary-cards">
+            {tools.map((toolCard) => (
+              <ToolCallCard key={toolCard.key} card={toolCard} />
+            ))}
+          </div>
+        ) : failedTools.length > 0 ? (
+          <div className="chat-work-summary-cards">
+            {failedTools.map((toolCard) => (
+              <ToolCallCard key={toolCard.key} card={toolCard} />
+            ))}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
   function renderTurnActivityCards(turnIds: readonly string[] | undefined) {
     if (!turnIds || turnIds.length === 0) return null;
-    const tools: ChatToolCallCardState[] = [];
+    const toolGroups: { groupKey: string; turnId: string; tools: ChatToolCallCardState[] }[] = [];
     const approvals: ChatApprovalCardState[] = [];
     for (const tid of turnIds) {
+      const turnTools: ChatToolCallCardState[] = [];
       for (const tc of toolCallsByTurnId.get(tid) ?? []) {
         if (!renderedToolCardKeys.has(tc.key)) {
           renderedToolCardKeys.add(tc.key);
-          tools.push(tc);
+          turnTools.push(tc);
         }
+      }
+      if (turnTools.length > 0) {
+        toolGroups.push({ groupKey: tid, turnId: tid, tools: turnTools });
       }
       for (const ap of approvalsByTurnId.get(tid) ?? []) {
         if (!renderedApprovalCardKeys.has(ap.key)) {
@@ -3267,12 +3462,12 @@ export function AgentChatPanel({
         }
       }
     }
-    if (tools.length === 0 && approvals.length === 0) return null;
+    if (toolGroups.length === 0 && approvals.length === 0) return null;
     return (
       <>
-        {tools.map((toolCard) => (
-          <ToolCallCard key={toolCard.key} card={toolCard} />
-        ))}
+        {toolGroups.map((group) =>
+          renderToolWorkGroup(group.groupKey, group.tools, group.turnId),
+        )}
         {approvals.map((approvalCard) => (
           <InlineApprovalCard
             key={approvalCard.key}
@@ -4013,6 +4208,10 @@ export function AgentChatPanel({
                   aria-label={`Transcript for ${activeSession.title}`}
                   onScroll={handleTranscriptScroll}
                 >
+                  <div
+                    ref={transcriptContentRef}
+                    className="agent-chat-transcript-inner"
+                  >
                 {detailQuery.isLoading && !detailQuery.data ? (
                   <div className="agent-chat-empty-thread">
                     Loading transcript...
@@ -4190,16 +4389,35 @@ export function AgentChatPanel({
                       );
                     })}
 
-                    {/* Unattached / in-flight tool-call & approval cards strictly scoped to the visible turn window */}
-                    {runtimeState.toolCalls
-                      .filter(
-                        (toolCard) =>
-                          !renderedToolCardKeys.has(toolCard.key) &&
-                          isTurnInVisibleWindow(toolCard.turnId),
-                      )
-                      .map((toolCard) => (
-                        <ToolCallCard key={toolCard.key} card={toolCard} />
-                      ))}
+                    {/* Unattached / in-flight tool-call groups strictly scoped to the visible turn window */}
+                    {(() => {
+                      const unattachedByTurn = new Map<
+                        string,
+                        ChatToolCallCardState[]
+                      >();
+                      const unattachedOrder: string[] = [];
+                      for (const toolCard of runtimeState.toolCalls) {
+                        if (
+                          renderedToolCardKeys.has(toolCard.key) ||
+                          !isTurnInVisibleWindow(toolCard.turnId)
+                        ) {
+                          continue;
+                        }
+                        const tid = toolCard.turnId ?? "unattached";
+                        if (!unattachedByTurn.has(tid)) {
+                          unattachedOrder.push(tid);
+                          unattachedByTurn.set(tid, []);
+                        }
+                        unattachedByTurn.get(tid)!.push(toolCard);
+                      }
+                      return unattachedOrder.map((tid) =>
+                        renderToolWorkGroup(
+                          `unattached:${tid}`,
+                          unattachedByTurn.get(tid)!,
+                          tid === "unattached" ? undefined : tid,
+                        ),
+                      );
+                    })()}
 
                     {effectiveApprovals
                       .filter(
@@ -4364,6 +4582,7 @@ export function AgentChatPanel({
                     </span>
                   </div>
                 ) : null}
+                  </div>
                 </div>
 
                 {showJumpToBottom ? (
@@ -4706,9 +4925,16 @@ export function AgentChatPanel({
                       value={messageDraft}
                       disabled={composerDisabled}
                       onChange={(e) => {
-                        setMessageDraft(e.target.value);
+                        const nextVal = e.target.value;
+                        setMessageDraft(nextVal);
                         if (slashDismissedDraft !== null) {
                           setSlashDismissedDraft(null);
+                        }
+                        if (
+                          slashPaletteManualOpen &&
+                          !/(?:^|\s)\/[a-zA-Z0-9_.:-]*$/.test(nextVal)
+                        ) {
+                          setSlashPaletteManualOpen(false);
                         }
                       }}
                       onKeyDown={handleComposerKeyDown}
@@ -4724,8 +4950,13 @@ export function AgentChatPanel({
                           title="Slash commands & skills (/)"
                           disabled={composerDisabled}
                           onClick={() => {
-                            setSlashDismissedDraft(null);
-                            setSlashPaletteManualOpen((open) => !open);
+                            if (slashPaletteOpen) {
+                              setSlashPaletteManualOpen(false);
+                              setSlashDismissedDraft(messageDraft);
+                            } else {
+                              setSlashDismissedDraft(null);
+                              setSlashPaletteManualOpen(true);
+                            }
                             composerTextareaRef.current?.focus();
                           }}
                         >

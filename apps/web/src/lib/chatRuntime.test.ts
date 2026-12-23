@@ -8,6 +8,7 @@ import type {
 import {
   deriveChatRuntimeState,
   formatCompactTokens,
+  formatTurnWorkDuration,
   isSessionAttentionOrUnread,
   mergeOrgStreamEvent,
   mergeSessionSummary,
@@ -545,5 +546,77 @@ describe("chatRuntime state machine & helpers", () => {
       status: "completed",
       summary: "Found 4 route files",
     });
+
+    // Watermark guard: stale telemetry events (`seq <= asOfSeq`) must NOT overwrite fresher
+    // `initialTelemetry`, while newer live events (`seq > asOfSeq`) apply cleanly.
+    const watermarked = deriveChatRuntimeState(
+      [],
+      [
+        makeEvent(
+          3,
+          "context_usage_updated",
+          { used_tokens: 180_000, max_tokens: 200_000 },
+          "turn_old",
+        ),
+        makeEvent(
+          6,
+          "context_usage_updated",
+          { used_tokens: 40_000, max_tokens: 200_000 },
+          "turn_new",
+        ),
+      ],
+      {
+        asOfSeq: 5,
+        contextUsage: {
+          used_tokens: 20_000,
+          max_tokens: 200_000,
+          percent_used: 10,
+          compacted_at: "2026-12-20T12:05:00Z",
+        },
+      },
+    );
+    expect(watermarked.contextUsage?.used_tokens).toBe(40_000);
+    expect(watermarked.contextUsage?.compacted_at).toBe("2026-12-20T12:05:00Z");
+
+    const watermarkedNoNewer = deriveChatRuntimeState(
+      [],
+      [
+        makeEvent(
+          4,
+          "context_usage_updated",
+          { used_tokens: 180_000, max_tokens: 200_000 },
+          "turn_old",
+        ),
+      ],
+      {
+        asOfSeq: 5,
+        contextUsage: {
+          used_tokens: 20_000,
+          max_tokens: 200_000,
+          percent_used: 10,
+        },
+      },
+    );
+    expect(watermarkedNoNewer.contextUsage?.used_tokens).toBe(20_000);
+
+    // Duration formatter for collapsible turn work summary.
+    expect(
+      formatTurnWorkDuration(
+        "2026-12-20T12:00:00.000Z",
+        "2026-12-20T12:00:04.200Z",
+      ),
+    ).toBe("4s");
+    expect(
+      formatTurnWorkDuration(
+        "2026-12-20T12:00:00.000Z",
+        "2026-12-20T12:01:12.000Z",
+      ),
+    ).toBe("1m 12s");
+    expect(
+      formatTurnWorkDuration(
+        "2026-12-20T12:00:00.000Z",
+        "2026-12-20T12:00:00.200Z",
+      ),
+    ).toBe("<1s");
   });
 });

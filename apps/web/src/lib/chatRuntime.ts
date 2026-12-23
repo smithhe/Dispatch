@@ -512,6 +512,7 @@ export function deriveChatRuntimeState(
   turns: readonly AgentChatTurnItem[],
   events: readonly AgentChatEventItem[],
   initialTelemetry?: {
+    asOfSeq?: number;
     contextUsage?: ChatContextUsage | null;
     subAgents?: readonly ChatSubAgentItem[];
   },
@@ -552,6 +553,12 @@ export function deriveChatRuntimeState(
   const toolCallOrder: string[] = [];
   const approvalsByKey = new Map<string, ChatApprovalCardState>();
   const approvalOrder: string[] = [];
+
+  const telemetryAsOfSeq =
+    initialTelemetry?.asOfSeq !== undefined &&
+    Number.isFinite(initialTelemetry.asOfSeq)
+      ? initialTelemetry.asOfSeq
+      : null;
 
   let contextUsage: ChatContextUsage | null =
     initialTelemetry?.contextUsage ?? null;
@@ -753,6 +760,9 @@ export function deriveChatRuntimeState(
         break;
       }
       case "context_usage_updated": {
+        if (telemetryAsOfSeq !== null && ev.seq <= telemetryAsOfSeq) {
+          break;
+        }
         const used = asFiniteNumber(payload.used_tokens);
         const max = asFiniteNumber(payload.max_tokens);
         if (used !== undefined && max !== undefined && max > 0) {
@@ -766,6 +776,9 @@ export function deriveChatRuntimeState(
         break;
       }
       case "context_compacted": {
+        if (telemetryAsOfSeq !== null && ev.seq <= telemetryAsOfSeq) {
+          break;
+        }
         const used = asFiniteNumber(payload.used_tokens) ?? 0;
         const max = asFiniteNumber(payload.max_tokens) ?? 200_000;
         const safeMax = max > 0 ? Math.round(max) : 200_000;
@@ -778,6 +791,9 @@ export function deriveChatRuntimeState(
         break;
       }
       case "sub_agent_updated": {
+        if (telemetryAsOfSeq !== null && ev.seq <= telemetryAsOfSeq) {
+          break;
+        }
         const id = asString(payload.sub_agent_id)?.trim();
         if (!id) break;
         const role = asString(payload.role)?.trim() || "Sub-agent";
@@ -896,4 +912,22 @@ export function deriveChatRuntimeState(
     contextUsage,
     subAgents: subAgentOrder.map((id) => subAgentsById.get(id)!),
   };
+}
+
+export function formatTurnWorkDuration(
+  startedAt?: string | null,
+  completedAt?: string | null,
+): string | null {
+  if (!startedAt || !completedAt) return null;
+  const startMs = Date.parse(startedAt);
+  const endMs = Date.parse(completedAt);
+  if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) {
+    return null;
+  }
+  const totalSeconds = Math.round((endMs - startMs) / 1000);
+  if (totalSeconds < 1) return "<1s";
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
 }

@@ -19,14 +19,37 @@ const MAX_DESCRIPTION_CHARS: usize = 240;
 /// Never returns raw filesystem paths or file contents. Skips symlinks escaping their
 /// configured root directory and bounds file sizes and entry counts.
 pub fn discover_chat_skills_catalog() -> ChatSkillsCatalogResponse {
+    discover_chat_skills_catalog_for_workspace(None)
+}
+
+/// Returns the built-in slash commands and read-only discovered `SKILL.md` metadata,
+/// prioritizing skills inside an active session's isolated `worktree_path` when provided.
+pub fn discover_chat_skills_catalog_for_workspace(
+    session_worktree: Option<&Path>,
+) -> ChatSkillsCatalogResponse {
     let env_dirs = std::env::var("DISPATCH_SKILLS_DIRS").ok();
     let cwd = std::env::current_dir().ok();
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    discover_chat_skills_catalog_from(env_dirs.as_deref(), cwd.as_deref(), home.as_deref())
+    discover_chat_skills_catalog_from_scoped(
+        session_worktree,
+        env_dirs.as_deref(),
+        cwd.as_deref(),
+        home.as_deref(),
+    )
 }
 
 /// Deterministic helper used by both production discovery and unit tests.
 pub fn discover_chat_skills_catalog_from(
+    configured_dirs_env: Option<&str>,
+    workspace_root: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> ChatSkillsCatalogResponse {
+    discover_chat_skills_catalog_from_scoped(None, configured_dirs_env, workspace_root, home_dir)
+}
+
+/// Deterministic helper supporting an optional session worktree root ahead of fallback roots.
+pub fn discover_chat_skills_catalog_from_scoped(
+    session_worktree: Option<&Path>,
     configured_dirs_env: Option<&str>,
     workspace_root: Option<&Path>,
     home_dir: Option<&Path>,
@@ -42,18 +65,35 @@ pub fn discover_chat_skills_catalog_from(
         },
     ];
 
-    let mut search_roots: Vec<(PathBuf, ChatSkillSource)> = Vec::new();
+    let mut search_roots: Vec<(PathBuf, Option<PathBuf>, ChatSkillSource)> = Vec::new();
+    if let Some(wt) = session_worktree
+        && let Ok(canonical_wt) = fs::canonicalize(wt)
+        && canonical_wt.is_dir()
+    {
+        for rel in [
+            ".agents/skills",
+            ".codex/skills",
+            ".cursor/skills",
+            ".gemini/config/skills",
+        ] {
+            search_roots.push((
+                canonical_wt.join(rel),
+                Some(canonical_wt.clone()),
+                ChatSkillSource::Workspace,
+            ));
+        }
+    }
     if let Some(raw_env) = configured_dirs_env {
         for entry in raw_env.split(':') {
             let trimmed = entry.trim();
             if !trimmed.is_empty() {
-                search_roots.push((PathBuf::from(trimmed), ChatSkillSource::Configured));
+                search_roots.push((PathBuf::from(trimmed), None, ChatSkillSource::Configured));
             }
         }
     }
     if let Some(ws) = workspace_root {
         for rel in [".agents/skills", ".codex/skills", ".cursor/skills"] {
-            search_roots.push((ws.join(rel), ChatSkillSource::Workspace));
+            search_roots.push((ws.join(rel), None, ChatSkillSource::Workspace));
         }
     }
     if let Some(home) = home_dir {
@@ -63,16 +103,16 @@ pub fn discover_chat_skills_catalog_from(
             ".gemini/config/skills",
             ".cursor/skills",
         ] {
-            search_roots.push((home.join(rel), ChatSkillSource::User));
+            search_roots.push((home.join(rel), None, ChatSkillSource::User));
         }
     }
 
     let mut by_key: HashMap<String, ChatSkillSummary> = HashMap::new();
-    for (root, source) in search_roots {
+    for (root, confinement_parent, source) in search_roots {
         if by_key.len() >= MAX_DISCOVERED_SKILLS {
             break;
         }
-        scan_skills_root(&root, source, &mut by_key);
+        scan_skills_root(&root, confinement_parent.as_deref(), source, &mut by_key);
     }
 
     let mut skills: Vec<ChatSkillSummary> = by_key.into_values().collect();
@@ -83,6 +123,7 @@ pub fn discover_chat_skills_catalog_from(
 
 fn scan_skills_root(
     root: &Path,
+    confinement_parent: Option<&Path>,
     source: ChatSkillSource,
     out: &mut HashMap<String, ChatSkillSummary>,
 ) {
@@ -90,6 +131,12 @@ fn scan_skills_root(
         return;
     };
     if !canonical_root.is_dir() {
+        return;
+    }
+    // When scanning inside an isolated session worktree, reject symlinks that escape the worktree.
+    if let Some(parent) = confinement_parent
+        && !canonical_root.starts_with(parent)
+    {
         return;
     }
     let Ok(entries) = fs::read_dir(&canonical_root) else {
@@ -106,6 +153,11 @@ fn scan_skills_root(
         };
         // Reject symlinks escaping outside the canonical root directory.
         if !canonical_entry.starts_with(&canonical_root) || !canonical_entry.is_dir() {
+            continue;
+        }
+        if let Some(parent) = confinement_parent
+            && !canonical_entry.starts_with(parent)
+        {
             continue;
         }
 
@@ -152,7 +204,7 @@ fn read_skill_frontmatter(
 
 fn parse_yaml_frontmatter(content: &str) -> Option<(String, String)> {
     let trimmed = content.trim_start_matches('\u{feff}');
-    let mut lines = trimmed.lines();
+    let mut lines = trimmed.lines().peekable();
     if lines.next()?.trim() != "---" {
         return None;
     }
@@ -160,21 +212,42 @@ fn parse_yaml_frontmatter(content: &str) -> Option<(String, String)> {
     let mut description: Option<String> = None;
     let mut closed = false;
 
-    for line in lines {
+    while let Some(line) = lines.next() {
         let t = line.trim();
-        if t == "---" || t == "..." {
+        if !line.starts_with([' ', '\t']) && (t == "---" || t == "...") {
             closed = true;
             break;
         }
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
-        if let Some((key, val)) = t.split_once(':') {
+        // Only parse top-level YAML keys; ignore indented nested keys (e.g., `metadata:\n  name:`).
+        if line.starts_with([' ', '\t']) {
+            continue;
+        }
+        if let Some((key, raw_val)) = line.split_once(':') {
             let k = key.trim().to_ascii_lowercase();
-            let v = unquote_yaml_scalar(val.trim());
+            let val_trimmed = raw_val.trim();
+            let resolved_val = if is_yaml_block_scalar_indicator(val_trimmed) {
+                let mut block_lines: Vec<String> = Vec::new();
+                while let Some(&next_line) = lines.peek() {
+                    let next_trimmed = next_line.trim();
+                    if !next_line.starts_with([' ', '\t']) && !next_trimmed.is_empty() {
+                        break;
+                    }
+                    let consumed = lines.next().unwrap_or_default();
+                    let trimmed_block = consumed.trim();
+                    if !trimmed_block.is_empty() {
+                        block_lines.push(trimmed_block.to_string());
+                    }
+                }
+                block_lines.join(" ")
+            } else {
+                unquote_yaml_scalar(val_trimmed)
+            };
             match k.as_str() {
-                "name" if !v.is_empty() => name = Some(v),
-                "description" if !v.is_empty() => description = Some(v),
+                "name" if !resolved_val.is_empty() => name = Some(resolved_val),
+                "description" if !resolved_val.is_empty() => description = Some(resolved_val),
                 _ => {}
             }
         }
@@ -184,6 +257,10 @@ fn parse_yaml_frontmatter(content: &str) -> Option<(String, String)> {
         return None;
     }
     Some((name?, description.unwrap_or_default()))
+}
+
+fn is_yaml_block_scalar_indicator(raw: &str) -> bool {
+    matches!(raw, "|" | ">" | "|-" | ">-" | "|+" | ">+")
 }
 
 fn unquote_yaml_scalar(raw: &str) -> String {
@@ -287,5 +364,68 @@ mod tests {
         assert_eq!(catalog.skills[1].name, "deploy-check");
         assert_eq!(catalog.skills[1].source, ChatSkillSource::Configured);
         assert_eq!(catalog.skills[1].description, "Configured deploy check");
+    }
+
+    #[test]
+    fn frontmatter_ignores_indented_nested_keys_and_folds_yaml_block_scalars() {
+        let folded = "---\nname: release-audit\nmetadata:\n  name: nested-should-be-ignored\n  description: nested-desc-ignored\ndescription: >-\n  Inspect release artifacts\n  and verify rollback safety.\n---\nBody\n";
+        let (name, desc) = parse_yaml_frontmatter(folded).expect("valid folded frontmatter");
+        assert_eq!(name, "release-audit");
+        assert_eq!(
+            desc,
+            "Inspect release artifacts and verify rollback safety."
+        );
+
+        let literal = "---\nname: lint-pass\ndescription: |\n  Run workspace format\n  and clippy checks.\n---\n";
+        let (name2, desc2) = parse_yaml_frontmatter(literal).expect("valid literal frontmatter");
+        assert_eq!(name2, "lint-pass");
+        assert_eq!(desc2, "Run workspace format and clippy checks.");
+    }
+
+    #[test]
+    fn session_worktree_skills_take_precedence_and_enforce_worktree_confinement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("wt");
+        let wt_skills = worktree.join(".gemini/config/skills/wt-skill");
+        let fallback_ws = tmp.path().join("ws");
+        let fallback_skills = fallback_ws.join(".agents/skills/wt-skill");
+        let outside = tmp.path().join("outside_escape");
+
+        fs::create_dir_all(&wt_skills).unwrap();
+        fs::create_dir_all(&fallback_skills).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        fs::write(
+            wt_skills.join("SKILL.md"),
+            "---\nname: wt-skill\ndescription: Worktree version wins\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            fallback_skills.join("SKILL.md"),
+            "---\nname: wt-skill\ndescription: Fallback version loses\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            outside.join("SKILL.md"),
+            "---\nname: escape-skill\ndescription: Escaped worktree\n---\n",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(worktree.join(".agents")).unwrap();
+            std::os::unix::fs::symlink(&outside, worktree.join(".agents/skills")).unwrap();
+        }
+
+        let catalog = discover_chat_skills_catalog_from_scoped(
+            Some(&worktree),
+            None,
+            Some(&fallback_ws),
+            None,
+        );
+        assert_eq!(catalog.skills.len(), 1);
+        assert_eq!(catalog.skills[0].name, "wt-skill");
+        assert_eq!(catalog.skills[0].description, "Worktree version wins");
+        assert_eq!(catalog.skills[0].source, ChatSkillSource::Workspace);
     }
 }

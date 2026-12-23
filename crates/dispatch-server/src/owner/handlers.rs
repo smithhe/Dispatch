@@ -41,8 +41,8 @@ use super::types::{
     AgentChatSessionDetailResponse, AgentChatSessionSummary, AgentsTeamsResponse,
     CancelProviderAuthQuery, ChatEventsListQuery, ChatEventsListResponse, ChatEventsQuery,
     ChatProvidersResponse, ChatSessionDetailQuery, ChatSessionListQuery, ChatSessionListResponse,
-    ChatSkillsCatalogResponse, ChatTurnDiffResponse, ChatTurnListQuery, ChatTurnListResponse,
-    CompactChatSessionResponse, CreateAgentRequest, CreateChatSessionRequest,
+    ChatSkillsCatalogResponse, ChatSkillsQuery, ChatTurnDiffResponse, ChatTurnListQuery,
+    ChatTurnListResponse, CompactChatSessionResponse, CreateAgentRequest, CreateChatSessionRequest,
     CreateChatTurnRequest, CreateChatTurnResponse, CreateProductRequest, CreateProjectRequest,
     CreateRosterRequest, CreateRosterRequestResponse, CreateRoutineRequest, CreateSavedViewRequest,
     CreateTicketRequest, DashboardResponse, DeleteSavedViewResponse, InboxListQuery,
@@ -2449,7 +2449,8 @@ pub async fn mark_chat_session_read(
 }
 
 /// `GET /api/v1/chat/skills` — returns built-in chat slash commands and secret-free read-only
-/// metadata discovered from installed `SKILL.md` frontmatter.
+/// metadata discovered from installed `SKILL.md` frontmatter (prioritizing an active session's
+/// isolated worktree when `session_id` is supplied).
 #[utoipa::path(
     get,
     path = "/api/v1/chat/skills",
@@ -2458,15 +2459,45 @@ pub async fn mark_chat_session_read(
         ("owner_cookie" = []),
         ("owner_bearer" = [])
     ),
+    params(ChatSkillsQuery),
     responses(
         (status = 200, description = "Available chat slash commands and discovered skills", body = ChatSkillsCatalogResponse),
-        (status = 401, description = "Owner authentication required", body = ErrorResponse)
+        (status = 400, description = "Invalid session_id or org_id parameter", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Chat session or organization not found", body = ErrorResponse)
     )
 )]
-pub async fn list_chat_skills(_owner: OwnerPrincipal) -> Result<Response, OwnerError> {
-    let catalog = tokio::task::spawn_blocking(super::skills::discover_chat_skills_catalog)
-        .await
-        .map_err(|_| OwnerError::Internal)?;
+pub async fn list_chat_skills(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    query: Result<Query<ChatSkillsQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let query = parse_query(query)?;
+    let session_worktree: Option<std::path::PathBuf> =
+        if let Some(raw_sid) = query.session_id.as_deref() {
+            let sid = ChatSessionId::new(raw_sid)
+                .map_err(|_| OwnerError::BadRequest("invalid chat session_id"))?;
+            let Some((org_id, _)) = state.owner.resolve_org(query.org_id.as_deref()).await? else {
+                return Err(OwnerError::NotFound("chat session not found"));
+            };
+            let Some(session_rec) = state
+                .owner
+                .backend()
+                .get_chat_session(&org_id, &sid)
+                .await?
+            else {
+                return Err(OwnerError::NotFound("chat session not found"));
+            };
+            session_rec.worktree_path.map(std::path::PathBuf::from)
+        } else {
+            None
+        };
+
+    let catalog = tokio::task::spawn_blocking(move || {
+        super::skills::discover_chat_skills_catalog_for_workspace(session_worktree.as_deref())
+    })
+    .await
+    .map_err(|_| OwnerError::Internal)?;
     Ok(no_store_json(StatusCode::OK, catalog))
 }
 

@@ -2833,6 +2833,31 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok((events, max_seq))
     }
 
+    async fn list_chat_telemetry_events(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<Vec<AgentChatEventRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut events: Vec<AgentChatEventRecord> = guard
+            .chat_events
+            .get(&(org_id.clone(), session_id.clone()))
+            .map(|list| {
+                list.iter()
+                    .filter(|e| {
+                        matches!(
+                            e.event_type.as_str(),
+                            "context_usage_updated" | "context_compacted" | "sub_agent_updated"
+                        )
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        events.sort_by_key(|e| e.seq);
+        Ok(events)
+    }
+
     async fn get_chat_runtime_handle(
         &self,
         org_id: &OrgId,

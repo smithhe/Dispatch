@@ -583,7 +583,8 @@ export interface paths {
         };
         /**
          * `GET /api/v1/chat/skills` — returns built-in chat slash commands and secret-free read-only
-         *     metadata discovered from installed `SKILL.md` frontmatter.
+         *     metadata discovered from installed `SKILL.md` frontmatter (prioritizing an active session's
+         *     isolated worktree when `session_id` is supplied).
          */
         get: operations["list_chat_skills"];
         put?: never;
@@ -5321,7 +5322,12 @@ export interface operations {
     };
     list_chat_skills: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+                /** @description Optional chat session identifier used to prioritize skills inside the session's worktree. */
+                session_id?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -5337,8 +5343,26 @@ export interface operations {
                     "application/json": components["schemas"]["ChatSkillsCatalogResponse"];
                 };
             };
+            /** @description Invalid session_id or org_id parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Owner authentication required */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Chat session or organization not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

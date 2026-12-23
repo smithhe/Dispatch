@@ -9504,6 +9504,26 @@
     "/api/v1/chat/skills": {
       "get": {
         "operationId": "list_chat_skills",
+        "parameters": [
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional chat session identifier used to prioritize skills inside the session's worktree.",
+            "in": "query",
+            "name": "session_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -9515,6 +9535,16 @@
             },
             "description": "Available chat slash commands and discovered skills"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid session_id or org_id parameter"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -9524,6 +9554,16 @@
               }
             },
             "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session or organization not found"
           }
         },
         "security": [
@@ -9534,7 +9574,7 @@
             "owner_bearer": []
           }
         ],
-        "summary": "`GET /api/v1/chat/skills` — returns built-in chat slash commands and secret-free read-only\nmetadata discovered from installed `SKILL.md` frontmatter.",
+        "summary": "`GET /api/v1/chat/skills` — returns built-in chat slash commands and secret-free read-only\nmetadata discovered from installed `SKILL.md` frontmatter (prioritizing an active session's\nisolated worktree when `session_id` is supplied).",
         "tags": [
           "owner"
         ]

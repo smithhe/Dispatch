@@ -2667,11 +2667,15 @@ impl OwnerService {
                 .await?;
             (all, false)
         };
-        let (non_delta_events, _) = self
-            .backend
-            .list_chat_events_since_filtered(&org_id, session_id, 0, true)
-            .await?;
-        let (context_usage, sub_agents) = fold_chat_session_telemetry(&non_delta_events);
+        let (context_usage, sub_agents) = if before_seq.is_some() {
+            (None, Vec::new())
+        } else {
+            let telemetry_events = self
+                .backend
+                .list_chat_telemetry_events(&org_id, session_id)
+                .await?;
+            fold_chat_session_telemetry(&telemetry_events)
+        };
         let enrichment = self.load_chat_enrichment(&org_id).await?;
         let messages: Vec<AgentChatMessageItem> =
             messages_raw.into_iter().map(format_chat_message).collect();

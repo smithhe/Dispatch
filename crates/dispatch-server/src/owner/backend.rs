@@ -736,6 +736,14 @@ pub trait OwnerBackend: Send + Sync {
         exclude_historical_deltas: bool,
     ) -> Result<(Vec<AgentChatEventRecord>, i64), OwnerError>;
 
+    /// Lists only session telemetry events (`context_usage_updated`, `context_compacted`,
+    /// `sub_agent_updated`) ordered chronologically by `seq` without scanning tool/delta history.
+    async fn list_chat_telemetry_events(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> Result<Vec<AgentChatEventRecord>, OwnerError>;
+
     async fn get_chat_runtime_handle(
         &self,
         org_id: &OrgId,

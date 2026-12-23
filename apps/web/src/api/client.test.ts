@@ -1057,6 +1057,14 @@ describe("createApiClient", () => {
       "https://dispatch.example.test/api/v1/chat/skills",
     );
 
+    await client.listChatSkills({ orgId: "org_1", sessionId: "chat_sk_1" });
+    expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/skills?org_id=org_1&session_id=chat_sk_1",
+    );
+    expect(() =>
+      client.listChatSkills({ sessionId: "../bad" }),
+    ).toThrow(TypeError);
+
     await expect(client.compactChatSession("../bad")).rejects.toThrow(
       TypeError,
     );
