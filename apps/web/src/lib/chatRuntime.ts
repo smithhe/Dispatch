@@ -513,6 +513,7 @@ export function deriveChatRuntimeState(
   events: readonly AgentChatEventItem[],
   initialTelemetry?: {
     asOfSeq?: number;
+    contextUsageAsOfSeq?: number;
     contextUsage?: ChatContextUsage | null;
     subAgents?: readonly ChatSubAgentItem[];
   },
@@ -559,6 +560,11 @@ export function deriveChatRuntimeState(
     Number.isFinite(initialTelemetry.asOfSeq)
       ? initialTelemetry.asOfSeq
       : null;
+  const contextUsageAsOfSeq =
+    initialTelemetry?.contextUsageAsOfSeq !== undefined &&
+    Number.isFinite(initialTelemetry.contextUsageAsOfSeq)
+      ? initialTelemetry.contextUsageAsOfSeq
+      : telemetryAsOfSeq;
 
   let contextUsage: ChatContextUsage | null =
     initialTelemetry?.contextUsage ?? null;
@@ -760,7 +766,7 @@ export function deriveChatRuntimeState(
         break;
       }
       case "context_usage_updated": {
-        if (telemetryAsOfSeq !== null && ev.seq <= telemetryAsOfSeq) {
+        if (contextUsageAsOfSeq !== null && ev.seq <= contextUsageAsOfSeq) {
           break;
         }
         const used = asFiniteNumber(payload.used_tokens);
@@ -776,7 +782,7 @@ export function deriveChatRuntimeState(
         break;
       }
       case "context_compacted": {
-        if (telemetryAsOfSeq !== null && ev.seq <= telemetryAsOfSeq) {
+        if (contextUsageAsOfSeq !== null && ev.seq <= contextUsageAsOfSeq) {
           break;
         }
         const used = asFiniteNumber(payload.used_tokens) ?? 0;

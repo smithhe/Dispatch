@@ -8898,6 +8898,27 @@ async fn chat_skills_catalog_compact_subagents_and_multi_turn_snapshot() {
     .await;
     assert_eq!(sk_miss_st, StatusCode::NOT_FOUND);
 
+    // Append 6 messages so compaction summarizes messages #1..#2 while keeping #3..#6 verbatim!
+    for i in 1..=6i64 {
+        let role = if i % 2 == 1 {
+            dispatch_core::ChatMessageRole::Owner
+        } else {
+            dispatch_core::ChatMessageRole::Agent
+        };
+        backend
+            .append_agent_chat_reply(&dispatch_server::owner::backend::AppendChatMessageInput {
+                id: ChatMessageId::new(format!("cmsg_cmp_{i}")).unwrap(),
+                org_id: h.org_a.clone(),
+                session_id: sid_idle.clone(),
+                role,
+                content: format!("Discussion message #{i} about auth architecture"),
+                model: None,
+                status: dispatch_core::ChatMessageStatus::Completed,
+            })
+            .await
+            .unwrap();
+    }
+
     // Persist a runtime handle before compaction and verify `POST /compact` resets it cleanly.
     backend
         .upsert_chat_runtime_handle(
@@ -8943,6 +8964,26 @@ async fn chat_skills_catalog_compact_subagents_and_multi_turn_snapshot() {
             .unwrap()
             .is_none(),
         "POST /compact must delete persisted runtime handle so next turn starts fresh context"
+    );
+    // Verify persisted `context_compacted` event holds substantive summary and retains trailing 4 messages.
+    let cmp_evs = backend
+        .list_chat_telemetry_events(&h.org_a, &sid_idle)
+        .await
+        .unwrap();
+    let cmp_ev = cmp_evs
+        .iter()
+        .rev()
+        .find(|e| e.event_type == "context_compacted")
+        .expect("context_compacted event");
+    assert_eq!(cmp_ev.payload_json["compacted_through_message_seq"], 2);
+    let summary_text = cmp_ev.payload_json["summary"].as_str().unwrap();
+    assert!(
+        summary_text.contains("Discussion message #1 about auth architecture"),
+        "compaction summary must capture earlier conversation highlights: {summary_text}"
+    );
+    assert!(
+        summary_text.contains("last 4 messages retained"),
+        "compaction summary must note retained trailing messages: {summary_text}"
     );
 
     // Archived session returns 409 Conflict on /compact.

@@ -4327,6 +4327,122 @@ impl OwnerBackend for PostgresOwnerBackend {
         Ok(updated)
     }
 
+    async fn clear_chat_session_attention_after_approval(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        baseline_seq: i64,
+        approval_resolved_seq: i64,
+    ) -> Result<Option<AgentChatSessionRecord>, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let existing = sqlx::query(
+            "SELECT last_read_seq FROM agent_chat_sessions WHERE org_id = $1 AND id = $2 FOR UPDATE",
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        let Some(existing) = existing else {
+            return Ok(None);
+        };
+        let current_read: i64 = existing
+            .try_get("last_read_seq")
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let latest_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0)::BIGINT FROM agent_chat_events WHERE org_id = $1 AND session_id = $2",
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let pending_approvals: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)::BIGINT
+            FROM decision_cards
+            WHERE org_id = $1
+              AND resolution IS NULL
+              AND inbox_metadata -> 'chat_approval' ->> 'session_id' = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let has_newer_attention: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM agent_chat_events
+                WHERE org_id = $1
+                  AND session_id = $2
+                  AND seq > $3
+                  AND seq <> $4
+                  AND (
+                      event_type IN ('approval_requested', 'turn_failed', 'turn_interrupted')
+                      OR (
+                          event_type = 'approval_resolved'
+                          AND COALESCE(payload_json ->> 'approved', '') = 'false'
+                      )
+                  )
+            )
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .bind(baseline_seq)
+        .bind(approval_resolved_seq)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let target = approval_resolved_seq.clamp(0, latest_seq);
+        let next_read = current_read.max(target);
+        let clear_attention = pending_approvals == 0 && !has_newer_attention;
+        let force_attention = pending_approvals > 0;
+        let now = Utc::now();
+
+        sqlx::query(
+            r#"
+            UPDATE agent_chat_sessions
+            SET last_read_seq = $3,
+                needs_attention = CASE
+                    WHEN $4 THEN FALSE
+                    WHEN $5 THEN TRUE
+                    ELSE needs_attention
+                END,
+                updated_at = $6
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .bind(next_read)
+        .bind(clear_attention)
+        .bind(force_attention)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        let updated = fetch_chat_session_in_tx(&mut tx, org_id, session_id)
+            .await
+            .map_err(map_db_err)?;
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(updated)
+    }
+
     async fn set_chat_session_worktree_path(
         &self,
         org_id: &OrgId,

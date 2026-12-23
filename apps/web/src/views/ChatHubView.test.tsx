@@ -2092,16 +2092,55 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       within(mainPane).getByLabelText(/Context window 75% · 150k \/ 200k/i),
     ).toBeInTheDocument();
 
-    // 4. Collapsible sub-agents strip shows 1 running sub-agent and expands on click.
+    // 4. Collapsible sub-agents strip shows 1 running sub-agent, expands on click,
+    //    and clicking the sub-agent row opens/collapses its inline detail inspector!
     const subAgentsBtn = within(mainPane).getByRole("button", {
       name: /Sub-agents \(1\)/i,
     });
     expect(subAgentsBtn).toHaveAttribute("aria-expanded", "false");
     await user.click(subAgentsBtn);
     expect(subAgentsBtn).toHaveAttribute("aria-expanded", "true");
-    expect(within(mainPane).getByText("Codebase Researcher")).toBeInTheDocument();
+    const saRowBtn = within(mainPane).getByRole("button", {
+      name: /Codebase Researcher/i,
+    });
+    expect(saRowBtn).toHaveAttribute("aria-expanded", "false");
+    await user.click(saRowBtn);
+    expect(saRowBtn).toHaveAttribute("aria-expanded", "true");
+    const saDetailRegion = within(mainPane).getByRole("region", {
+      name: "Details for sub-agent Codebase Researcher",
+    });
+    expect(within(saDetailRegion).getByText("sa_explorer")).toBeInTheDocument();
     expect(
-      within(mainPane).getByText("Inspecting chat engine"),
+      within(saDetailRegion).getByText("Inspecting chat engine"),
+    ).toBeInTheDocument();
+    await user.click(saRowBtn);
+    expect(saRowBtn).toHaveAttribute("aria-expanded", "false");
+
+    // 4b. Live sub_agent_updated SSE event after markChatSessionRead is NOT suppressed
+    //     by session-summary latest_event_seq patches (telemetry watermark stays decoupled).
+    act(() => {
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 5,
+        turn_id: "turn_old_pending_approval",
+        event_type: "sub_agent_updated",
+        payload: {
+          sub_agent_id: "sa_live_2",
+          role: "Security Auditor",
+          status: "running",
+          summary: "Checking CSRF headers",
+        },
+        created_at: mock.nowIso,
+      });
+    });
+    expect(
+      await within(mainPane).findByRole("button", {
+        name: /Sub-agents \(2\)/i,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(mainPane).getByRole("button", { name: /Security Auditor/i }),
     ).toBeInTheDocument();
 
     // 5. Approving the pending card + receiving turn_completed & org SSE approval_resolved
@@ -2195,10 +2234,11 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       name: "Commands and skills",
     });
     await user.click(commandsBtn);
+    const openedPalette = await within(mainPane).findByRole("listbox", {
+      name: "Slash commands and skills",
+    });
     expect(
-      await within(mainPane).findByRole("listbox", {
-        name: "Slash commands and skills",
-      }),
+      within(openedPalette).getByText("Commands & Skills (4)"),
     ).toBeInTheDocument();
     await user.click(commandsBtn);
     expect(

@@ -72,6 +72,7 @@ pub fn discover_chat_skills_catalog_from_scoped(
     {
         for rel in [
             ".agents/skills",
+            ".claude/skills",
             ".codex/skills",
             ".cursor/skills",
             ".gemini/config/skills",
@@ -92,13 +93,19 @@ pub fn discover_chat_skills_catalog_from_scoped(
         }
     }
     if let Some(ws) = workspace_root {
-        for rel in [".agents/skills", ".codex/skills", ".cursor/skills"] {
+        for rel in [
+            ".agents/skills",
+            ".claude/skills",
+            ".codex/skills",
+            ".cursor/skills",
+        ] {
             search_roots.push((ws.join(rel), None, ChatSkillSource::Workspace));
         }
     }
     if let Some(home) = home_dir {
         for rel in [
             ".agents/skills",
+            ".claude/skills",
             ".codex/skills",
             ".gemini/config/skills",
             ".cursor/skills",
@@ -427,5 +434,21 @@ mod tests {
         assert_eq!(catalog.skills[0].name, "wt-skill");
         assert_eq!(catalog.skills[0].description, "Worktree version wins");
         assert_eq!(catalog.skills[0].source, ChatSkillSource::Workspace);
+
+        // `.claude/skills` is also discovered cleanly in workspace/home roots.
+        let claude_skill = worktree.join(".claude/skills/claude-audit");
+        fs::create_dir_all(&claude_skill).unwrap();
+        fs::write(
+            claude_skill.join("SKILL.md"),
+            "---\nname: claude-audit\ndescription: Claude skill folder discovery\n---\n",
+        )
+        .unwrap();
+        let catalog2 = discover_chat_skills_catalog_from_scoped(
+            Some(&worktree),
+            None,
+            Some(&fallback_ws),
+            None,
+        );
+        assert!(catalog2.skills.iter().any(|s| s.name == "claude-audit"));
     }
 }

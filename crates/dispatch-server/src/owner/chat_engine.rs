@@ -1234,6 +1234,13 @@ impl ChatRuntimeEngine {
             released: false,
         };
 
+        // Read all messages BEFORE checking active turns so the compaction cursor and summary
+        // are captured consistently under the exclusive non-draining session slot.
+        let all_messages = owner
+            .backend()
+            .list_chat_messages_for_session(&org_id, session_id)
+            .await?;
+
         let turns = owner
             .backend()
             .list_chat_turns_for_session(&org_id, session_id)
@@ -1261,28 +1268,27 @@ impl ChatRuntimeEngine {
         let percent_used =
             ((compacted_used as f64 / max_tokens as f64) * 100.0).clamp(0.0, 100.0) as f32;
 
-        // Capture the current message cursor so subsequent turns start from a bounded post-compaction
-        // history window rather than replaying the full pre-compaction transcript.
-        let (latest_msgs, _) = owner
-            .backend()
-            .list_chat_messages_page(&org_id, session_id, 1, None)
-            .await?;
-        let compacted_through_message_seq = latest_msgs.last().map(|m| m.seq);
+        // Retain the last 4 messages verbatim while summarizing everything earlier into a
+        // bounded, secret-redacted compaction summary so subsequent turns keep continuity.
+        const COMPACT_RETAIN_TRAILING_MESSAGES: usize = 4;
+        let (to_compact, retained_count) = if all_messages.len() > COMPACT_RETAIN_TRAILING_MESSAGES
+        {
+            let split = all_messages.len() - COMPACT_RETAIN_TRAILING_MESSAGES;
+            (&all_messages[..split], COMPACT_RETAIN_TRAILING_MESSAGES)
+        } else {
+            (all_messages.as_slice(), 0)
+        };
+        let compacted_through_message_seq = to_compact.last().map(|m| m.seq);
+        let compaction_summary =
+            build_compaction_summary(to_compact, retained_count, compacted_through_message_seq);
 
-        // Perform real provider context reset BEFORE recording `context_compacted`:
-        // evict any live pooled provider process and delete the persisted runtime handle so the
-        // next turn begins with a fresh provider thread context.
-        self.evict_session_runtime(&org_id, session_id).await;
-        owner
-            .backend()
-            .delete_chat_runtime_handle(&org_id, session_id)
-            .await?;
-
+        // Persist `context_compacted` BEFORE evicting/deleting the runtime handle so a failed
+        // event append never destroys the live runtime handle without recording the boundary.
         let event = ChatTurnEvent::ContextCompacted {
             used_tokens: compacted_used,
             max_tokens,
             compacted_at,
-            summary: Some("Conversation context compacted".to_string()),
+            summary: Some(compaction_summary),
             compacted_through_message_seq,
         };
         let persisted = owner
@@ -1296,6 +1302,23 @@ impl ChatRuntimeEngine {
                 mark_needs_attention: false,
             })
             .await?;
+
+        // Reset the persisted runtime handle and evict any live pooled provider process so the
+        // next turn begins with a fresh provider thread context seeded by the compaction summary.
+        self.evict_session_runtime(&org_id, session_id).await;
+        if let Err(err) = owner
+            .backend()
+            .delete_chat_runtime_handle(&org_id, session_id)
+            .await
+        {
+            tracing::warn!(
+                org_id = %org_id,
+                session_id = %session_id,
+                error = ?err,
+                "failed to delete persisted runtime handle after recording context_compacted"
+            );
+        }
+
         let item = format_chat_event(persisted);
         self.publish_session_event(&item);
 
@@ -1656,15 +1679,16 @@ impl ChatRuntimeEngine {
             (!clean.is_empty()).then_some(clean)
         });
 
-        // Capture caught-up read state BEFORE waking the live provider turn so fast post-resume
-        // events (e.g. `delta_text` / `tool_call_started`) cannot race ahead and hide caught-up state.
-        let was_caught_up = owner
+        // Capture caught-up read state AND baseline event sequence BEFORE waking the live provider
+        // turn so fast post-resume events cannot race ahead of the atomic attention-clear check.
+        let (was_caught_up, baseline_seq) = owner
             .backend()
             .get_chat_session(&org_id, &session_id)
             .await
             .ok()
             .flatten()
-            .is_some_and(|s| s.last_read_seq >= s.latest_event_seq);
+            .map(|s| (s.last_read_seq >= s.latest_event_seq, s.latest_event_seq))
+            .unwrap_or((false, 0));
 
         // Wake the live provider turn BEFORE awaiting DB persistence so the provider receives
         // the owner's decision with zero DB-latency race. If the provider already dropped its
@@ -1708,51 +1732,34 @@ impl ChatRuntimeEngine {
         {
             let item = format_chat_event(persisted);
             self.publish_session_event(&item);
-            if let Ok(Some(mut session_rec)) =
-                owner.backend().get_chat_session(&org_id, &session_id).await
-            {
-                // When the last pending approval on a caught-up session resolves, advance the read
-                // cursor over `item.seq` and clear `needs_attention` (provided no newer
-                // attention-requiring event arrived after `item.seq` from the resumed provider).
-                if session_rec.pending_approval_count == 0 && was_caught_up {
-                    if let Ok(Some(cleared)) = owner
+            let refreshed = if was_caught_up {
+                match owner
+                    .backend()
+                    .clear_chat_session_attention_after_approval(
+                        &org_id,
+                        &session_id,
+                        baseline_seq,
+                        item.seq,
+                    )
+                    .await
+                {
+                    Ok(Some(cleared)) => Some(cleared),
+                    _ => owner
                         .backend()
-                        .mark_chat_session_read(&org_id, &session_id, Some(item.seq))
+                        .get_chat_session(&org_id, &session_id)
                         .await
-                    {
-                        session_rec = cleared;
-                    }
-                    if session_rec.needs_attention && session_rec.pending_approval_count == 0 {
-                        let post_events = owner
-                            .backend()
-                            .list_chat_events_since(&org_id, &session_id, item.seq)
-                            .await
-                            .unwrap_or_default();
-                        let has_newer_attention = post_events.iter().any(|ev| {
-                            matches!(
-                                ev.event_type.as_str(),
-                                "approval_requested" | "turn_failed" | "turn_interrupted"
-                            ) || (ev.event_type == "approval_resolved"
-                                && ev.payload_json.get("approved").and_then(Value::as_bool)
-                                    == Some(false))
-                        });
-                        if !has_newer_attention
-                            && let Ok(Some(mutated)) = owner
-                                .backend()
-                                .mutate_chat_session(
-                                    &org_id,
-                                    &session_id,
-                                    &super::backend::ChatSessionMutation {
-                                        needs_attention: Some(false),
-                                        ..Default::default()
-                                    },
-                                )
-                                .await
-                        {
-                            session_rec = mutated;
-                        }
-                    }
+                        .ok()
+                        .flatten(),
                 }
+            } else {
+                owner
+                    .backend()
+                    .get_chat_session(&org_id, &session_id)
+                    .await
+                    .ok()
+                    .flatten()
+            };
+            if let Some(session_rec) = refreshed {
                 self.publish_org_event(org_event_from_session(
                     &session_rec,
                     "approval_resolved",
@@ -2311,10 +2318,24 @@ impl ChatRuntimeEngine {
                 .get("compacted_through_message_seq")
                 .and_then(Value::as_i64)
         });
+        let compacted_summary = latest_compaction.as_ref().and_then(|ev| {
+            ev.payload_json
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
         let compacted_at_ts = latest_compaction.as_ref().map(|ev| ev.created_at);
 
         let mut history: Vec<(String, String)> = Vec::new();
-        if let Some(boundary_seq) = compacted_through_seq {
+        if let Some(summary_text) = compacted_summary {
+            let (safe_summary, _) = ai_service.redact_text(&summary_text);
+            history.push((
+                "system".to_string(),
+                truncate_utf8_bytes(&safe_summary, 2400),
+            ));
+        } else if let Some(boundary_seq) = compacted_through_seq {
             history.push((
                 "system".to_string(),
                 format!(
@@ -3321,7 +3342,7 @@ fn sanitize_chat_event(
                 used_tokens,
                 max_tokens: max_tokens.max(1),
                 compacted_at,
-                summary: summary.map(|s| redact(&s, 256)),
+                summary: summary.map(|s| redact(&s, 2400)),
                 compacted_through_message_seq,
             },
             false,
@@ -3632,6 +3653,90 @@ fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     input[..end].to_string()
+}
+
+/// Constructs a bounded, secret-redacted bulleted summary of compacted earlier messages
+/// so fresh post-compaction provider contexts preserve owner goals and assistant conclusions.
+fn build_compaction_summary(
+    compacted_messages: &[super::backend::AgentChatMessageRecord],
+    retained_trailing_count: usize,
+    compacted_through_seq: Option<i64>,
+) -> String {
+    const MAX_SUMMARY_BYTES: usize = 2400;
+    const MAX_BULLET_BYTES: usize = 220;
+    const MAX_BULLETS: usize = 8;
+
+    let usable: Vec<&super::backend::AgentChatMessageRecord> = compacted_messages
+        .iter()
+        .filter(|m| {
+            !(m.role == ChatMessageRole::Agent && m.status != ChatMessageStatus::Completed)
+                && !m.content.trim().is_empty()
+        })
+        .collect();
+
+    if usable.is_empty() {
+        return match compacted_through_seq {
+            Some(seq) => format!(
+                "Conversation context through message #{seq} was compacted. Continue cleanly from the most recent messages below."
+            ),
+            None => "Conversation context compacted (no prior messages).".to_string(),
+        };
+    }
+
+    let redactor = Redactor::new();
+    // Pick up to MAX_BULLETS representative highlights (first owner request + most recent exchanges).
+    let mut selected: Vec<&super::backend::AgentChatMessageRecord> = Vec::new();
+    if let Some(first_owner) = usable.iter().find(|m| m.role == ChatMessageRole::Owner) {
+        selected.push(*first_owner);
+    }
+    let tail_start = usable.len().saturating_sub(MAX_BULLETS);
+    for msg in &usable[tail_start..] {
+        if !selected.iter().any(|existing| existing.id == msg.id) && selected.len() < MAX_BULLETS {
+            selected.push(*msg);
+        }
+    }
+    selected.sort_by_key(|m| m.seq);
+
+    let mut out = String::new();
+    if let Some(seq) = compacted_through_seq {
+        if retained_trailing_count > 0 {
+            out.push_str(&format!(
+                "Compacted conversation summary (messages #1..=#{seq}; last {retained_trailing_count} messages retained verbatim below):\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "Compacted conversation summary (messages #1..=#{seq}):\n"
+            ));
+        }
+    } else {
+        out.push_str("Compacted conversation summary:\n");
+    }
+
+    for msg in selected {
+        let redacted =
+            String::from_utf8_lossy(&redactor.redact_str(&msg.content).redacted_bytes).into_owned();
+        let collapsed = redacted
+            .replace('\0', "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if collapsed.is_empty() {
+            continue;
+        }
+        let snippet = truncate_utf8_bytes(&collapsed, MAX_BULLET_BYTES);
+        let role_label = match msg.role {
+            ChatMessageRole::Owner => "Owner",
+            ChatMessageRole::Agent => "Assistant",
+            ChatMessageRole::System => "System",
+        };
+        let line = format!("- {role_label} (#{}): {snippet}\n", msg.seq);
+        if out.len() + line.len() > MAX_SUMMARY_BYTES {
+            break;
+        }
+        out.push_str(&line);
+    }
+
+    truncate_utf8_bytes(out.trim_end(), MAX_SUMMARY_BYTES)
 }
 
 #[cfg(test)]

@@ -48,6 +48,7 @@ import type {
   AgentChatSessionSummary,
   AgentChatTurnItem,
   ChatAutonomyMode,
+  ChatContextUsage,
   ChatEventsListResponse,
   ChatScopeKind,
   ChatSessionListResponse,
@@ -503,6 +504,8 @@ export function AgentChatPanel({
   const topHistorySentinelRef = useRef<HTMLDivElement | null>(null);
   const isPinnedToBottomRef = useRef<boolean>(true);
   const isProgrammaticScrollRef = useRef<boolean>(false);
+  const lastProgrammaticScrollTopRef = useRef<number | null>(null);
+  const programmaticScrollRafRef = useRef<number | null>(null);
   const prevHasActiveTurnRef = useRef<boolean>(false);
   const lastScrolledSessionRef = useRef<string | null>(null);
   const [initialScrollReady, setInitialScrollReady] = useState(false);
@@ -510,6 +513,27 @@ export function AgentChatPanel({
   const [expandedWorkGroups, setExpandedWorkGroups] = useState<
     Record<string, boolean>
   >({});
+
+  const scheduleProgrammaticScrollReset = useCallback(() => {
+    if (programmaticScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(programmaticScrollRafRef.current);
+    }
+    programmaticScrollRafRef.current = window.requestAnimationFrame(() => {
+      programmaticScrollRafRef.current = null;
+      isProgrammaticScrollRef.current = false;
+      lastProgrammaticScrollTopRef.current = null;
+    });
+  }, []);
+
+  const pinElementToBottom = useCallback(
+    (el: HTMLDivElement) => {
+      isProgrammaticScrollRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      lastProgrammaticScrollTopRef.current = el.scrollTop;
+      scheduleProgrammaticScrollReset();
+    },
+    [scheduleProgrammaticScrollReset],
+  );
 
   const [loadedMessagesById, setLoadedMessagesById] = useState<
     Record<string, AgentChatMessageItem>
@@ -544,23 +568,25 @@ export function AgentChatPanel({
   const scrollTranscriptToBottom = useCallback(() => {
     const el = transcriptRef.current;
     if (!el) return;
-    isProgrammaticScrollRef.current = true;
-    el.scrollTop = el.scrollHeight;
     isPinnedToBottomRef.current = true;
     setShowJumpToBottom(false);
-    queueMicrotask(() => {
-      isProgrammaticScrollRef.current = false;
-    });
-  }, []);
+    pinElementToBottom(el);
+  }, [pinElementToBottom]);
 
   function handleTranscriptScroll() {
-    if (isProgrammaticScrollRef.current) {
-      isProgrammaticScrollRef.current = false;
-      return;
-    }
     const el = transcriptRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (isProgrammaticScrollRef.current) {
+      if (
+        distanceFromBottom <= 80 ||
+        el.scrollTop === lastProgrammaticScrollTopRef.current
+      ) {
+        return;
+      }
+      isProgrammaticScrollRef.current = false;
+      lastProgrammaticScrollTopRef.current = null;
+    }
     const pinned = distanceFromBottom <= 80;
     isPinnedToBottomRef.current = pinned;
     setShowJumpToBottom(!pinned);
@@ -583,6 +609,7 @@ export function AgentChatPanel({
   const [messageDraft, setMessageDraft] = useState("");
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composerWrapRef = useRef<HTMLDivElement | null>(null);
+  const slashPaletteListRef = useRef<HTMLDivElement | null>(null);
   const [slashPaletteManualOpen, setSlashPaletteManualOpen] = useState(false);
   const [slashDismissedDraft, setSlashDismissedDraft] = useState<string | null>(
     null,
@@ -590,6 +617,19 @@ export function AgentChatPanel({
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [compactNotice, setCompactNotice] = useState<string | null>(null);
   const [subAgentsExpanded, setSubAgentsExpanded] = useState(false);
+  const [expandedSubAgentIds, setExpandedSubAgentIds] = useState<
+    Record<string, boolean>
+  >({});
+  // Telemetry fold snapshot stamped ONLY by full `getChatSession` fetches (and context-usage-only
+  // updates on `compactSessionMutation`), never mutated by read-cursor or session-summary patches.
+  const [telemetrySnapshot, setTelemetrySnapshot] = useState<{
+    sessionId: string;
+    orgId: string | null;
+    asOfSeq: number;
+    contextUsageAsOfSeq: number;
+    contextUsage: ChatContextUsage | null;
+    subAgents: NonNullable<AgentChatSessionDetailResponse["sub_agents"]>;
+  } | null>(null);
 
   // Page visibility state for auto mark-read gating
   const [isTabVisible, setIsTabVisible] = useState(() =>
@@ -736,6 +776,11 @@ export function AgentChatPanel({
     return () => {
       flushPendingMarkRead();
       clearTerminalRetryTimers();
+      if (programmaticScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(programmaticScrollRafRef.current);
+        programmaticScrollRafRef.current = null;
+      }
+      isProgrammaticScrollRef.current = false;
       isMountedRef.current = false;
       interactionEpochRef.current += 1;
     };
@@ -789,6 +834,7 @@ export function AgentChatPanel({
     setSlashDismissedDraft(null);
     setSlashActiveIndex(0);
     setSubAgentsExpanded(false);
+    setExpandedSubAgentIds({});
     setExpandedWorkGroups({});
   }
 
@@ -1039,12 +1085,40 @@ export function AgentChatPanel({
 
   const detailQuery = useQuery({
     queryKey: detailQueryKey,
-    queryFn: ({ signal }) =>
-      api.getChatSession(activeSessionId!, {
+    queryFn: async ({ signal }) => {
+      const targetSessionId = activeSessionId!;
+      const targetOrgKey = orgId ?? null;
+      const res = await api.getChatSession(targetSessionId, {
         orgId,
         limit: INITIAL_CHAT_HISTORY_PAGE_SIZE,
         signal,
-      }),
+      });
+      if (isMountedRef.current) {
+        const fetchedSeq = res.session.latest_event_seq ?? 0;
+        setTelemetrySnapshot((prev) => {
+          const sameSession =
+            prev !== null &&
+            prev.sessionId === res.session.id &&
+            prev.orgId === targetOrgKey;
+          const keepPrevContext = Boolean(
+            sameSession && prev.contextUsageAsOfSeq > fetchedSeq,
+          );
+          return {
+            sessionId: res.session.id,
+            orgId: targetOrgKey,
+            asOfSeq: fetchedSeq,
+            contextUsageAsOfSeq: keepPrevContext
+              ? prev!.contextUsageAsOfSeq
+              : fetchedSeq,
+            contextUsage: keepPrevContext
+              ? prev!.contextUsage
+              : (res.context_usage ?? null),
+            subAgents: res.sub_agents ?? [],
+          };
+        });
+      }
+      return res;
+    },
     enabled: Boolean(activeSessionId),
     staleTime: 5_000,
     retry: false,
@@ -1586,15 +1660,29 @@ export function AgentChatPanel({
   ]);
 
   const initialTelemetry = useMemo(() => {
+    const targetOrgKey = orgId ?? null;
+    if (
+      telemetrySnapshot &&
+      telemetrySnapshot.sessionId === activeSessionId &&
+      telemetrySnapshot.orgId === targetOrgKey
+    ) {
+      return {
+        asOfSeq: telemetrySnapshot.asOfSeq,
+        contextUsageAsOfSeq: telemetrySnapshot.contextUsageAsOfSeq,
+        contextUsage: telemetrySnapshot.contextUsage,
+        subAgents: telemetrySnapshot.subAgents,
+      };
+    }
     if (detailQuery.data?.session.id !== activeSessionId) {
       return undefined;
     }
     return {
-      asOfSeq: detailQuery.data.session.latest_event_seq ?? 0,
+      asOfSeq: 0,
+      contextUsageAsOfSeq: 0,
       contextUsage: detailQuery.data.context_usage,
       subAgents: detailQuery.data.sub_agents,
     };
-  }, [activeSessionId, detailQuery.data]);
+  }, [activeSessionId, detailQuery.data, orgId, telemetrySnapshot]);
 
   const runtimeState = useMemo(
     () => deriveChatRuntimeState(turns, mergedEvents, initialTelemetry),
@@ -2212,6 +2300,24 @@ export function AgentChatPanel({
         isMountedRef.current &&
         activeSessionIdRef.current === variables.sessionId
       ) {
+        const compactSeq = res.session.latest_event_seq ?? 0;
+        setTelemetrySnapshot((prev) => {
+          const sameSession =
+            prev !== null &&
+            prev.sessionId === variables.sessionId &&
+            prev.orgId === variables.requestOrgId;
+          return {
+            sessionId: variables.sessionId,
+            orgId: variables.requestOrgId,
+            asOfSeq: sameSession ? prev.asOfSeq : 0,
+            contextUsageAsOfSeq: Math.max(
+              sameSession ? prev.contextUsageAsOfSeq : 0,
+              compactSeq,
+            ),
+            contextUsage: res.context_usage,
+            subAgents: sameSession ? prev.subAgents : [],
+          };
+        });
         setActionError(null);
         const pct = Math.round(res.context_usage.percent_used);
         setCompactNotice(
@@ -2632,6 +2738,7 @@ export function AgentChatPanel({
     setLoadedTurnsById({});
     setOlderTurnsHasMore(null);
     setOlderTurnsOldestSeq(null);
+    setTelemetrySnapshot(null);
   }, [activeSessionId, orgId]);
 
   const hasRecoveredLatestSend = Boolean(
@@ -2769,6 +2876,17 @@ export function AgentChatPanel({
   useEffect(() => {
     setSlashActiveIndex(0);
   }, [slashQuery, slashPaletteOpen]);
+
+  // Keep the highlighted slash palette option scrolled into view on keyboard navigation.
+  useEffect(() => {
+    if (!slashPaletteOpen) return;
+    const listEl = slashPaletteListRef.current;
+    if (!listEl) return;
+    const activeEl = listEl.querySelector<HTMLElement>(
+      `[data-slash-index="${slashActiveIndex}"]`,
+    );
+    activeEl?.scrollIntoView?.({ block: "nearest" });
+  }, [slashActiveIndex, slashPaletteOpen]);
 
   // Dismiss slash palette on outside pointerdown.
   useEffect(() => {
@@ -3217,26 +3335,18 @@ export function AgentChatPanel({
     const el = transcriptRef.current;
     if (!el) return;
     if (lastScrolledSessionRef.current !== activeSessionId) {
-      isProgrammaticScrollRef.current = true;
-      el.scrollTop = el.scrollHeight;
       isPinnedToBottomRef.current = true;
       lastScrolledSessionRef.current = activeSessionId;
       setShowJumpToBottom(false);
       setInitialScrollReady(true);
-      queueMicrotask(() => {
-        isProgrammaticScrollRef.current = false;
-      });
+      pinElementToBottom(el);
       return;
     }
     if (pendingScrollRestoreRef.current) {
       return;
     }
     if (isPinnedToBottomRef.current) {
-      isProgrammaticScrollRef.current = true;
-      el.scrollTop = el.scrollHeight;
-      queueMicrotask(() => {
-        isProgrammaticScrollRef.current = false;
-      });
+      pinElementToBottom(el);
     }
   }, [
     activeSessionId,
@@ -3244,6 +3354,7 @@ export function AgentChatPanel({
     detailSessionId,
     lastTranscriptMessageSeq,
     messages.length,
+    pinElementToBottom,
     transcriptApprovalCount,
     transcriptReconciledCount,
     transcriptToolCount,
@@ -3267,11 +3378,7 @@ export function AgentChatPanel({
       if (!isPinnedToBottomRef.current || pendingScrollRestoreRef.current) {
         return;
       }
-      isProgrammaticScrollRef.current = true;
-      container.scrollTop = container.scrollHeight;
-      queueMicrotask(() => {
-        isProgrammaticScrollRef.current = false;
-      });
+      pinElementToBottom(container);
     };
 
     const observer = new ResizeObserver(pinIfAtBottom);
@@ -3279,8 +3386,12 @@ export function AgentChatPanel({
     if (content) {
       observer.observe(content);
     }
-    return () => observer.disconnect();
-  }, [activeSessionId, detailSessionId]);
+    return () => {
+      observer.disconnect();
+      isProgrammaticScrollRef.current = false;
+      lastProgrammaticScrollTopRef.current = null;
+    };
+  }, [activeSessionId, detailSessionId, pinElementToBottom]);
 
   // Pin smoothly when an active turn settles into a terminal message while pinned.
   useEffect(() => {
@@ -3294,24 +3405,24 @@ export function AgentChatPanel({
     ) {
       const el = transcriptRef.current;
       if (el) {
-        isProgrammaticScrollRef.current = true;
-        el.scrollTop = el.scrollHeight;
+        pinElementToBottom(el);
         const rafId = window.requestAnimationFrame(() => {
           if (isPinnedToBottomRef.current && !pendingScrollRestoreRef.current) {
-            isProgrammaticScrollRef.current = true;
-            el.scrollTop = el.scrollHeight;
-            queueMicrotask(() => {
-              isProgrammaticScrollRef.current = false;
-            });
+            pinElementToBottom(el);
           } else {
             isProgrammaticScrollRef.current = false;
+            lastProgrammaticScrollTopRef.current = null;
           }
         });
-        return () => window.cancelAnimationFrame(rafId);
+        return () => {
+          window.cancelAnimationFrame(rafId);
+          isProgrammaticScrollRef.current = false;
+          lastProgrammaticScrollTopRef.current = null;
+        };
       }
     }
     return undefined;
-  }, [hasActiveTurn]);
+  }, [hasActiveTurn, pinElementToBottom]);
 
   // Reverse-infinite scroll: observe top sentinel ONLY after initial jump-to-bottom completes
   // and pause automatic retries whenever a load error is active until the operator clicks retry.
@@ -4786,37 +4897,105 @@ export function AgentChatPanel({
                     </button>
                     {subAgentsExpanded ? (
                       <ul className="chat-subagents-list">
-                        {runtimeState.subAgents.map((sa) => (
-                          <li
-                            key={sa.id}
-                            className={`chat-subagent-row is-${sa.status}`}
-                          >
-                            <span
-                              className={`chat-subagent-status-icon is-${sa.status}`}
-                              aria-label={sa.status}
+                        {runtimeState.subAgents.map((sa) => {
+                          const isDetailOpen = Boolean(
+                            expandedSubAgentIds[sa.id],
+                          );
+                          const elapsedLabel = formatTurnWorkDuration(
+                            sa.started_at,
+                            sa.completed_at,
+                          );
+                          return (
+                            <li
+                              key={sa.id}
+                              className={`chat-subagent-row is-${sa.status}${isDetailOpen ? " is-expanded" : ""}`}
                             >
-                              {sa.status === "running" ? (
+                              <button
+                                type="button"
+                                className="chat-subagent-row-btn"
+                                aria-expanded={isDetailOpen}
+                                onClick={() =>
+                                  setExpandedSubAgentIds((prev) => ({
+                                    ...prev,
+                                    [sa.id]: !prev[sa.id],
+                                  }))
+                                }
+                              >
                                 <span
-                                  className="chat-subagent-spinner"
+                                  className={`chat-subagent-status-icon is-${sa.status}`}
+                                  aria-label={sa.status}
+                                >
+                                  {sa.status === "running" ? (
+                                    <span
+                                      className="chat-subagent-spinner"
+                                      aria-hidden="true"
+                                    />
+                                  ) : sa.status === "completed" ? (
+                                    "✓"
+                                  ) : (
+                                    "×"
+                                  )}
+                                </span>
+                                <span className="chat-subagent-role">
+                                  {sa.role}
+                                </span>
+                                {sa.summary ? (
+                                  <span className="chat-subagent-summary">
+                                    {sa.summary}
+                                  </span>
+                                ) : null}
+                                <span className="chat-subagent-status-label">
+                                  {sa.status}
+                                </span>
+                                <span
+                                  className={`chat-work-summary-chevron${isDetailOpen ? " is-open" : ""}`}
                                   aria-hidden="true"
-                                />
-                              ) : sa.status === "completed" ? (
-                                "✓"
-                              ) : (
-                                "×"
-                              )}
-                            </span>
-                            <span className="chat-subagent-role">{sa.role}</span>
-                            {sa.summary ? (
-                              <span className="chat-subagent-summary">
-                                {sa.summary}
-                              </span>
-                            ) : null}
-                            <span className="chat-subagent-status-label">
-                              {sa.status}
-                            </span>
-                          </li>
-                        ))}
+                                >
+                                  ▸
+                                </span>
+                              </button>
+                              {isDetailOpen ? (
+                                <div
+                                  className="chat-subagent-detail"
+                                  role="region"
+                                  aria-label={`Details for sub-agent ${sa.role}`}
+                                >
+                                  <div className="chat-subagent-detail-meta">
+                                    <span
+                                      className={`pill ${
+                                        sa.status === "completed"
+                                          ? "pill-done"
+                                          : sa.status === "failed"
+                                            ? "pill-stopped"
+                                            : "pill-running"
+                                      }`}
+                                    >
+                                      {sa.status}
+                                    </span>
+                                    <code className="mono-ref">{sa.id}</code>
+                                    <span>
+                                      Started{" "}
+                                      {formatRelativeTime(sa.started_at)}
+                                    </span>
+                                    {sa.completed_at ? (
+                                      <span>
+                                        · Completed{" "}
+                                        {formatRelativeTime(sa.completed_at)}
+                                      </span>
+                                    ) : null}
+                                    {elapsedLabel ? (
+                                      <span>· Elapsed {elapsedLabel}</span>
+                                    ) : null}
+                                  </div>
+                                  <p className="chat-subagent-detail-summary">
+                                    {sa.summary ??
+                                      "No summary reported yet."}
+                                  </p>
+                                </div>
+                              ) : null}
+                            </li>
+                          );
+                        })}
                       </ul>
                     ) : null}
                   </div>
@@ -4853,7 +5032,9 @@ export function AgentChatPanel({
                     aria-label="Slash commands and skills"
                   >
                     <div className="chat-slash-palette-head">
-                      <span>Commands &amp; Skills</span>
+                      <span>
+                        Commands &amp; Skills ({filteredSlashEntries.length})
+                      </span>
                       <span className="chat-slash-palette-hint">
                         ↑↓ navigate · Enter/Tab select · Esc close
                       </span>
@@ -4864,12 +5045,16 @@ export function AgentChatPanel({
                         &rdquo;.
                       </div>
                     ) : (
-                      <div className="chat-slash-items">
+                      <div
+                        ref={slashPaletteListRef}
+                        className="chat-slash-items chat-slash-palette-list"
+                      >
                         {filteredSlashEntries.map((entry, idx) => (
                           <button
                             key={`${entry.kind}:${entry.name}`}
                             type="button"
                             role="option"
+                            data-slash-index={idx}
                             aria-selected={idx === slashActiveIndex}
                             className={`chat-slash-item${idx === slashActiveIndex ? " is-active" : ""}`}
                             onMouseEnter={() => setSlashActiveIndex(idx)}

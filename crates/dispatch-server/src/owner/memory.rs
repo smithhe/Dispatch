@@ -2934,6 +2934,47 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(Some(updated))
     }
 
+    async fn clear_chat_session_attention_after_approval(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        baseline_seq: i64,
+        approval_resolved_seq: i64,
+    ) -> Result<Option<AgentChatSessionRecord>, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), session_id.clone());
+        let events = guard.chat_events.get(&key);
+        let latest_seq = events.and_then(|ev| ev.last().map(|e| e.seq)).unwrap_or(0);
+        let has_newer_attention = events.is_some_and(|list| {
+            list.iter().any(|ev| {
+                ev.seq > baseline_seq
+                    && ev.seq != approval_resolved_seq
+                    && (matches!(
+                        ev.event_type.as_str(),
+                        "approval_requested" | "turn_failed" | "turn_interrupted"
+                    ) || (ev.event_type == "approval_resolved"
+                        && ev.payload_json.get("approved").and_then(Value::as_bool) == Some(false)))
+            })
+        });
+        let pending_approvals = count_pending_chat_approvals(&guard, org_id, session_id);
+        let Some(session) = guard.chat_sessions.get_mut(&key) else {
+            return Ok(None);
+        };
+        let target = approval_resolved_seq.clamp(0, latest_seq);
+        if target > session.last_read_seq {
+            session.last_read_seq = target;
+        }
+        session.latest_event_seq = latest_seq;
+        session.pending_approval_count = pending_approvals;
+        if pending_approvals > 0 {
+            session.needs_attention = true;
+        } else if !has_newer_attention {
+            session.needs_attention = false;
+        }
+        session.updated_at = Utc::now();
+        Ok(Some(session.clone()))
+    }
+
     async fn set_chat_session_worktree_path(
         &self,
         org_id: &OrgId,

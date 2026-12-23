@@ -768,6 +768,17 @@ pub trait OwnerBackend: Send + Sync {
         read_seq: Option<i64>,
     ) -> Result<Option<AgentChatSessionRecord>, OwnerError>;
 
+    /// Atomically advances `last_read_seq` over `approval_resolved_seq` and clears
+    /// `needs_attention` if and only if zero pending chat approvals remain and no newer
+    /// attention-requiring event arrived after `baseline_seq` (excluding `approval_resolved_seq`).
+    async fn clear_chat_session_attention_after_approval(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        baseline_seq: i64,
+        approval_resolved_seq: i64,
+    ) -> Result<Option<AgentChatSessionRecord>, OwnerError>;
+
     async fn set_chat_session_worktree_path(
         &self,
         org_id: &OrgId,

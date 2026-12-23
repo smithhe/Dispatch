@@ -3023,6 +3023,18 @@ fn extract_acp_content_text(val: &Value) -> Option<String> {
 
 /// Normalizes an ACP v1 `session/update` JSON-RPC notification into a [`ChatTurnEvent`].
 pub fn normalize_acp_notification(method: &str, params: &Value) -> Option<ChatTurnEvent> {
+    let mut active_subagents = HashMap::new();
+    normalize_acp_notification_with_subagents(method, params, &mut active_subagents)
+}
+
+/// Stateful per-turn ACP `session/update` normalizer that tracks active sub-agent
+/// `toolCallId -> role` entries so sparse `tool_call_update` frames (omitting `kind`/`name`/`title`)
+/// still resolve cleanly to [`ChatTurnEvent::SubAgentUpdated`].
+pub fn normalize_acp_notification_with_subagents(
+    method: &str,
+    params: &Value,
+    active_subagents: &mut HashMap<String, String>,
+) -> Option<ChatTurnEvent> {
     if method != "session/update" {
         return None;
     }
@@ -3072,6 +3084,11 @@ pub fn normalize_acp_notification(method: &str, params: &Value) -> Option<ChatTu
                     Some("completed" | "succeeded") => "completed",
                     _ => "running",
                 };
+                if sub_status == "running" {
+                    active_subagents.insert(call_id.clone(), role.clone());
+                } else {
+                    active_subagents.remove(&call_id);
+                }
                 return Some(ChatTurnEvent::SubAgentUpdated {
                     sub_agent_id: call_id,
                     role,
@@ -3118,18 +3135,27 @@ pub fn normalize_acp_notification(method: &str, params: &Value) -> Option<ChatTu
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| update.get("content").and_then(extract_acp_content_text));
-            if is_subagent_descriptor(
-                update.get("kind").and_then(Value::as_str),
-                update.get("name").and_then(Value::as_str),
-                update.get("title").and_then(Value::as_str),
-            ) {
-                let role = extract_subagent_role(update, &tool_name);
+            let tracked_role = active_subagents.get(&call_id).cloned();
+            if tracked_role.is_some()
+                || is_subagent_descriptor(
+                    update.get("kind").and_then(Value::as_str),
+                    update.get("name").and_then(Value::as_str),
+                    update.get("title").and_then(Value::as_str),
+                )
+            {
+                let fallback = tracked_role.as_deref().unwrap_or(&tool_name);
+                let role = extract_subagent_role(update, fallback);
                 let sub_status = match status {
                     "failed" | "error" | "cancelled" => "failed",
                     "completed" | "succeeded" => "completed",
                     "running" | "in_progress" | "queued" | "started" => "running",
                     _ => return None,
                 };
+                if sub_status == "running" {
+                    active_subagents.insert(call_id.clone(), role.clone());
+                } else {
+                    active_subagents.remove(&call_id);
+                }
                 return Some(ChatTurnEvent::SubAgentUpdated {
                     sub_agent_id: call_id,
                     role,
@@ -3151,6 +3177,122 @@ pub fn normalize_acp_notification(method: &str, params: &Value) -> Option<ChatTu
             })
         }
         _ => None,
+    }
+}
+
+/// Scrubs every string field on a provider-emitted [`ChatTurnEvent`] against ephemeral secrets
+/// (including MCP worker bearer tokens and provider API keys) before emitting onto the session bus.
+pub fn sanitize_provider_event(ev: ChatTurnEvent, secrets: &[&str]) -> ChatTurnEvent {
+    match ev {
+        ChatTurnEvent::TurnStarted {
+            runtime_kind,
+            model,
+            resumed_session,
+        } => ChatTurnEvent::TurnStarted {
+            runtime_kind,
+            model: model.map(|m| sanitize_provider_text(&m, secrets)),
+            resumed_session,
+        },
+        ChatTurnEvent::DeltaText { delta } => ChatTurnEvent::DeltaText {
+            delta: sanitize_provider_text(&delta, secrets),
+        },
+        ChatTurnEvent::ToolCallStarted {
+            call_id,
+            tool_name,
+            summary,
+        } => ChatTurnEvent::ToolCallStarted {
+            call_id: sanitize_provider_text(&call_id, secrets),
+            tool_name: sanitize_provider_text(&tool_name, secrets),
+            summary: summary.map(|s| sanitize_provider_text(&s, secrets)),
+        },
+        ChatTurnEvent::ToolCallCompleted {
+            call_id,
+            tool_name,
+            succeeded,
+            summary,
+        } => ChatTurnEvent::ToolCallCompleted {
+            call_id: sanitize_provider_text(&call_id, secrets),
+            tool_name: sanitize_provider_text(&tool_name, secrets),
+            succeeded,
+            summary: summary.map(|s| sanitize_provider_text(&s, secrets)),
+        },
+        ChatTurnEvent::ApprovalRequested {
+            decision_card_id,
+            action,
+            summary,
+            repository,
+        } => ChatTurnEvent::ApprovalRequested {
+            decision_card_id,
+            action,
+            summary: sanitize_provider_text(&summary, secrets),
+            repository: repository.map(|r| sanitize_provider_text(&r, secrets)),
+        },
+        ChatTurnEvent::ApprovalResolved {
+            decision_card_id,
+            approved,
+            resolution,
+            reason,
+        } => ChatTurnEvent::ApprovalResolved {
+            decision_card_id,
+            approved,
+            resolution: sanitize_provider_text(&resolution, secrets),
+            reason: reason.map(|r| sanitize_provider_text(&r, secrets)),
+        },
+        ChatTurnEvent::CheckpointCreated {
+            checkpoint_ref,
+            commit_sha,
+            summary,
+        } => ChatTurnEvent::CheckpointCreated {
+            checkpoint_ref: sanitize_provider_text(&checkpoint_ref, secrets),
+            commit_sha: commit_sha.map(|s| sanitize_provider_text(&s, secrets)),
+            summary: summary.map(|s| sanitize_provider_text(&s, secrets)),
+        },
+        ChatTurnEvent::ContextUsageUpdated {
+            used_tokens,
+            max_tokens,
+        } => ChatTurnEvent::ContextUsageUpdated {
+            used_tokens,
+            max_tokens,
+        },
+        ChatTurnEvent::ContextCompacted {
+            used_tokens,
+            max_tokens,
+            compacted_at,
+            summary,
+            compacted_through_message_seq,
+        } => ChatTurnEvent::ContextCompacted {
+            used_tokens,
+            max_tokens,
+            compacted_at,
+            summary: summary.map(|s| sanitize_provider_text(&s, secrets)),
+            compacted_through_message_seq,
+        },
+        ChatTurnEvent::SubAgentUpdated {
+            sub_agent_id,
+            role,
+            status,
+            summary,
+        } => ChatTurnEvent::SubAgentUpdated {
+            sub_agent_id: sanitize_provider_text(&sub_agent_id, secrets),
+            role: sanitize_provider_text(&role, secrets),
+            status: sanitize_provider_text(&status, secrets),
+            summary: summary.map(|s| sanitize_provider_text(&s, secrets)),
+        },
+        ChatTurnEvent::TurnCompleted { final_text, model } => ChatTurnEvent::TurnCompleted {
+            final_text: sanitize_provider_text(&final_text, secrets),
+            model: model.map(|m| sanitize_provider_text(&m, secrets)),
+        },
+        ChatTurnEvent::TurnInterrupted {
+            partial_text,
+            reason,
+        } => ChatTurnEvent::TurnInterrupted {
+            partial_text: partial_text.map(|t| sanitize_provider_text(&t, secrets)),
+            reason: sanitize_provider_text(&reason, secrets),
+        },
+        ChatTurnEvent::TurnFailed { error, retryable } => ChatTurnEvent::TurnFailed {
+            error: sanitize_provider_text(&error, secrets),
+            retryable,
+        },
     }
 }
 
@@ -4042,6 +4184,7 @@ impl HarnessProvider for AcpChatProvider {
         }
 
         let mut accumulated = String::new();
+        let mut active_subagents: HashMap<String, String> = HashMap::new();
         let mut buffered_acp_frames: VecDeque<(Value, usize)> = VecDeque::new();
         let mut buffered_acp_bytes: usize = 0;
         let cancel_grace = config.cancel_grace;
@@ -4692,52 +4835,26 @@ impl HarnessProvider for AcpChatProvider {
             // 3. Notifications (`method` present, no non-null `id`).
             if let Some(method) = frame.get("method").and_then(Value::as_str) {
                 let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
-                match normalize_acp_notification(method, &params) {
-                    Some(ChatTurnEvent::DeltaText { delta }) => {
-                        let safe = sanitize_provider_text(&delta, &secret_refs);
-                        if !safe.is_empty() {
-                            push_bounded_accumulated(
-                                &mut accumulated,
-                                &safe,
-                                DEFAULT_MAX_RESPONSE_BYTES,
-                            );
-                            let _ = event_tx
-                                .send(ChatTurnEvent::DeltaText { delta: safe })
-                                .await;
+                if let Some(raw_ev) = normalize_acp_notification_with_subagents(
+                    method,
+                    &params,
+                    &mut active_subagents,
+                ) {
+                    match sanitize_provider_event(raw_ev, &secret_refs) {
+                        ChatTurnEvent::DeltaText { delta } => {
+                            if !delta.is_empty() {
+                                push_bounded_accumulated(
+                                    &mut accumulated,
+                                    &delta,
+                                    DEFAULT_MAX_RESPONSE_BYTES,
+                                );
+                                let _ = event_tx.send(ChatTurnEvent::DeltaText { delta }).await;
+                            }
+                        }
+                        sanitized_ev => {
+                            let _ = event_tx.send(sanitized_ev).await;
                         }
                     }
-                    Some(ChatTurnEvent::ToolCallStarted {
-                        call_id,
-                        tool_name,
-                        summary,
-                    }) => {
-                        let _ = event_tx
-                            .send(ChatTurnEvent::ToolCallStarted {
-                                call_id: sanitize_provider_text(&call_id, &secret_refs),
-                                tool_name: sanitize_provider_text(&tool_name, &secret_refs),
-                                summary: summary.map(|s| sanitize_provider_text(&s, &secret_refs)),
-                            })
-                            .await;
-                    }
-                    Some(ChatTurnEvent::ToolCallCompleted {
-                        call_id,
-                        tool_name,
-                        succeeded,
-                        summary,
-                    }) => {
-                        let _ = event_tx
-                            .send(ChatTurnEvent::ToolCallCompleted {
-                                call_id: sanitize_provider_text(&call_id, &secret_refs),
-                                tool_name: sanitize_provider_text(&tool_name, &secret_refs),
-                                succeeded,
-                                summary: summary.map(|s| sanitize_provider_text(&s, &secret_refs)),
-                            })
-                            .await;
-                    }
-                    Some(other_ev) => {
-                        let _ = event_tx.send(other_ev).await;
-                    }
-                    None => {}
                 }
             }
         }
@@ -6031,7 +6148,9 @@ impl HarnessProvider for CodexChatProvider {
                         });
                     }
                     Some(other_ev) => {
-                        let _ = event_tx.send(other_ev).await;
+                        let _ = event_tx
+                            .send(sanitize_provider_event(other_ev, &secret_refs))
+                            .await;
                     }
                     None => {}
                 }
@@ -7994,6 +8113,62 @@ mod tests {
         .unwrap();
         assert_eq!(acp_sa_fail.kind(), ChatTurnEventKind::SubAgentUpdated);
         assert_eq!(acp_sa_fail.to_payload_json()["status"], "failed");
+
+        // Stateful per-turn ACP tracking: sparse `tool_call_update` (omitting kind/name/title)
+        // resolves cleanly to SubAgentUpdated with the original role rather than an orphan tool call.
+        let mut active_subagents = HashMap::new();
+        let tracked_start = normalize_acp_notification_with_subagents(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "acp_sa_sparse_1",
+                    "kind": "subagent",
+                    "role": "Database Debugger",
+                    "title": "Inspect index plans",
+                    "status": "in_progress"
+                }
+            }),
+            &mut active_subagents,
+        )
+        .unwrap();
+        assert_eq!(tracked_start.kind(), ChatTurnEventKind::SubAgentUpdated);
+        assert!(active_subagents.contains_key("acp_sa_sparse_1"));
+
+        let sparse_done = normalize_acp_notification_with_subagents(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_sa_sparse_1",
+                    "status": "completed",
+                    "summary": "Verified composite index on (org_id, session_id)"
+                }
+            }),
+            &mut active_subagents,
+        )
+        .unwrap();
+        assert_eq!(sparse_done.kind(), ChatTurnEventKind::SubAgentUpdated);
+        assert_eq!(sparse_done.to_payload_json()["role"], "Database Debugger");
+        assert_eq!(sparse_done.to_payload_json()["status"], "completed");
+        assert!(!active_subagents.contains_key("acp_sa_sparse_1"));
+
+        // `sanitize_provider_event` redacts ephemeral secrets from SubAgentUpdated fields.
+        let leaky_sa = ChatTurnEvent::SubAgentUpdated {
+            sub_agent_id: "sa_tok_1".to_string(),
+            role: "Codebase Researcher".to_string(),
+            status: "running".to_string(),
+            summary: Some("Using bearer dsp_wrk_ephemeral_secret_99 for check".to_string()),
+        };
+        let scrubbed = sanitize_provider_event(leaky_sa, &["dsp_wrk_ephemeral_secret_99"]);
+        let scrubbed_json = scrubbed.to_payload_json();
+        assert!(
+            !scrubbed_json["summary"]
+                .as_str()
+                .unwrap()
+                .contains("dsp_wrk_ephemeral_secret_99"),
+            "ephemeral secret must be redacted from SubAgentUpdated.summary"
+        );
     }
 
     #[tokio::test]
