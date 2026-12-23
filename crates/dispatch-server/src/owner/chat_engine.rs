@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 
 use crate::auth::AuthService;
+use crate::hosts::HostService;
 use crate::runtime::{
     CancelApprovalOutcome, ChatApprovalBridge, ChatApprovalDecision, ChatApprovalRequest,
     ChatProviderError, ChatProviderTurnRequest, ChatTurnEvent, HarnessProvider,
@@ -217,6 +218,7 @@ type PendingApprovalsMap =
 #[derive(Clone)]
 pub struct ChatRuntimeEngine {
     providers: HarnessProviderRegistry,
+    hosts: Option<HostService>,
     worktrees: Arc<dyn ChatWorktreeManager>,
     session_buses: Arc<StdMutex<SessionBusMap>>,
     org_bus: broadcast::Sender<OrgChatStreamEvent>,
@@ -267,6 +269,7 @@ impl ChatRuntimeEngine {
         let (org_bus, _) = broadcast::channel(ORG_BUS_CAPACITY);
         Self {
             providers,
+            hosts: None,
             worktrees,
             session_buses: Arc::new(StdMutex::new(HashMap::new())),
             org_bus,
@@ -278,6 +281,13 @@ impl ChatRuntimeEngine {
             turn_timeout: DEFAULT_TURN_TIMEOUT,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
         }
+    }
+
+    /// Attaches a [`HostService`] so turns route through each agent's assigned host and
+    /// isolated per-agent harness auth directory (local or linked remote host).
+    pub fn with_host_service(mut self, hosts: HostService) -> Self {
+        self.hosts = Some(hosts);
+        self
     }
 
     /// Replaces the entire [`HarnessProviderRegistry`].
@@ -1306,6 +1316,11 @@ impl ChatRuntimeEngine {
         // Reset the persisted runtime handle and evict any live pooled provider process so the
         // next turn begins with a fresh provider thread context seeded by the compaction summary.
         self.evict_session_runtime(&org_id, session_id).await;
+        if let Some(ref hosts) = self.hosts {
+            hosts
+                .evict_remote_session_for_agent(owner, &org_id, &session_rec.agent_id, session_id)
+                .await;
+        }
         if let Err(err) = owner
             .backend()
             .delete_chat_runtime_handle(&org_id, session_id)
@@ -2407,7 +2422,17 @@ impl ChatRuntimeEngine {
         // Provision scoped short-lived MCP worker token ONLY when the live provider supports MCP
         // AND effective autonomy is not `plan_read_only` (never mint write-capable worker tokens
         // for read-only planning sessions).
-        let live_provider = self.configured_provider_for_org(org_id, runtime_kind);
+        let live_provider = if let Some(ref hosts) = self.hosts {
+            match hosts
+                .resolve_harness_provider_for_agent(owner, org_id, &agent)
+                .await
+            {
+                Some(p) => Some(p),
+                None => self.configured_provider_for_org(org_id, runtime_kind),
+            }
+        } else {
+            self.configured_provider_for_org(org_id, runtime_kind)
+        };
         {
             let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ctrl) = st.turns.get_mut(&key)

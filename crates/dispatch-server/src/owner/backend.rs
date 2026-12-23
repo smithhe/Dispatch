@@ -805,6 +805,213 @@ pub trait OwnerBackend: Send + Sync {
     async fn list_all_runtime_provider_configs(
         &self,
     ) -> Result<Vec<RuntimeProviderConfigRecord>, OwnerError>;
+
+    // -----------------------------------------------------------------------
+    // Linked Remote Hosts & Per-Agent Single-Harness Auth (`0014`)
+    // -----------------------------------------------------------------------
+
+    async fn list_linked_hosts(&self, org_id: &OrgId) -> Result<Vec<LinkedHostRecord>, OwnerError>;
+
+    async fn get_linked_host(
+        &self,
+        org_id: &OrgId,
+        host_id: &HostId,
+    ) -> Result<Option<LinkedHostRecord>, OwnerError>;
+
+    async fn find_linked_host_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<LinkedHostRecord>, OwnerError>;
+
+    async fn create_host_pairing_token(
+        &self,
+        record: &HostPairingTokenRecord,
+    ) -> Result<HostPairingTokenRecord, OwnerError>;
+
+    async fn consume_host_pairing_token_and_create_host(
+        &self,
+        input: &ConsumeHostPairingInput,
+    ) -> Result<LinkedHostRecord, OwnerError>;
+
+    async fn update_linked_host_presence(
+        &self,
+        input: &UpdateLinkedHostPresenceInput,
+    ) -> Result<Option<LinkedHostRecord>, OwnerError>;
+
+    async fn rename_linked_host(
+        &self,
+        org_id: &OrgId,
+        host_id: &HostId,
+        name: &str,
+    ) -> Result<Option<LinkedHostRecord>, OwnerError>;
+
+    async fn revoke_linked_host(
+        &self,
+        org_id: &OrgId,
+        host_id: &HostId,
+    ) -> Result<bool, OwnerError>;
+
+    async fn list_agent_harness_auth_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<AgentHarnessAuthRecord>, OwnerError>;
+
+    async fn get_agent_harness_auth(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+    ) -> Result<Option<AgentHarnessAuthRecord>, OwnerError>;
+
+    async fn upsert_agent_harness_auth(
+        &self,
+        record: &AgentHarnessAuthRecord,
+    ) -> Result<AgentHarnessAuthRecord, OwnerError>;
+
+    async fn delete_agent_harness_auth(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+    ) -> Result<bool, OwnerError>;
+}
+
+/// Persisted linked remote host record (`linked_hosts`).
+///
+/// [`std::fmt::Debug`] intentionally redacts `token_hash`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LinkedHostRecord {
+    pub id: HostId,
+    pub org_id: OrgId,
+    pub name: String,
+    pub kind: String,
+    pub token_hash: Option<String>,
+    pub status: String,
+    pub hostname: Option<String>,
+    pub os: Option<String>,
+    pub arch: Option<String>,
+    pub daemon_version: Option<String>,
+    pub installed_runtimes_json: Value,
+    pub last_seen_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for LinkedHostRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkedHostRecord")
+            .field("id", &self.id)
+            .field("org_id", &self.org_id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("has_token_hash", &self.token_hash.is_some())
+            .field("status", &self.status)
+            .field("hostname", &self.hostname)
+            .field("os", &self.os)
+            .field("arch", &self.arch)
+            .field("daemon_version", &self.daemon_version)
+            .field("last_seen_at", &self.last_seen_at)
+            .finish()
+    }
+}
+
+/// Persisted short-lived single-use host pairing token (`host_pairing_tokens`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct HostPairingTokenRecord {
+    pub id: String,
+    pub org_id: OrgId,
+    pub token_hash: String,
+    pub label: Option<String>,
+    pub expires_at: DateTime<Utc>,
+    pub consumed_at: Option<DateTime<Utc>>,
+    pub consumed_host_id: Option<HostId>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for HostPairingTokenRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostPairingTokenRecord")
+            .field("id", &self.id)
+            .field("org_id", &self.org_id)
+            .field("label", &self.label)
+            .field("expires_at", &self.expires_at)
+            .field("consumed_at", &self.consumed_at)
+            .field("consumed_host_id", &self.consumed_host_id)
+            .finish()
+    }
+}
+
+/// Input for atomically consuming a single-use pairing token and registering a linked remote host.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConsumeHostPairingInput {
+    pub pairing_token_hash: String,
+    pub now: DateTime<Utc>,
+    pub host_id: HostId,
+    pub requested_name: Option<String>,
+    pub host_token_hash: String,
+    pub hostname: Option<String>,
+    pub os: Option<String>,
+    pub arch: Option<String>,
+    pub daemon_version: Option<String>,
+    pub installed_runtimes_json: Value,
+}
+
+impl std::fmt::Debug for ConsumeHostPairingInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsumeHostPairingInput")
+            .field("host_id", &self.host_id)
+            .field("requested_name", &self.requested_name)
+            .field("hostname", &self.hostname)
+            .field("os", &self.os)
+            .field("arch", &self.arch)
+            .field("daemon_version", &self.daemon_version)
+            .finish()
+    }
+}
+
+/// Input for updating live metadata and heartbeat timestamp for a connected linked host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateLinkedHostPresenceInput {
+    pub host_id: HostId,
+    pub hostname: Option<String>,
+    pub os: Option<String>,
+    pub arch: Option<String>,
+    pub daemon_version: Option<String>,
+    pub installed_runtimes_json: Value,
+    pub last_seen_at: DateTime<Utc>,
+}
+
+/// Persisted per-agent single-harness auth status and optional encrypted API key/token
+/// (`agent_harness_auth`). Never stores CLI OAuth tokens.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AgentHarnessAuthRecord {
+    pub agent_id: AgentId,
+    pub org_id: OrgId,
+    pub runtime_kind: RuntimeKind,
+    pub mode: String,
+    pub config_json: Value,
+    pub encrypted_secret_blob: Option<Vec<u8>>,
+    pub secret_nonce: Option<Vec<u8>>,
+    pub account_hint: Option<String>,
+    pub last_verified_at: Option<DateTime<Utc>>,
+    pub last_status: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for AgentHarnessAuthRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentHarnessAuthRecord")
+            .field("agent_id", &self.agent_id)
+            .field("org_id", &self.org_id)
+            .field("runtime_kind", &self.runtime_kind)
+            .field("mode", &self.mode)
+            .field("has_secret", &self.encrypted_secret_blob.is_some())
+            .field("account_hint", &self.account_hint)
+            .field("last_verified_at", &self.last_verified_at)
+            .field("last_status", &self.last_status)
+            .field("last_error", &self.last_error)
+            .finish()
+    }
 }
 
 /// Persisted org-scoped runtime provider configuration and optional encrypted secret material.

@@ -43,8 +43,8 @@ pub use guardrails::{
 };
 pub use ids::{
     AgentId, ChatMessageId, ChatSessionId, ChatTurnId, CredentialId, DecisionCardId, DigestError,
-    ExecutionId, GitCommitSha, HostId, IdError, OrgId, ProductId, ProjectId, ReviewId,
-    Sha256Digest, TeamId, TicketId,
+    ExecutionId, GitCommitSha, HostId, IdError, LOCAL_HOST_ID, OrgId, ProductId, ProjectId,
+    ReviewId, Sha256Digest, TeamId, TicketId,
 };
 pub use org::{Agent, AgentStatus, OrgRoster, Organization, RosterError, Team};
 pub use policy::{

@@ -1,0 +1,2425 @@
+//! Host lifecycle management, pairing token minting/redemption, live tunnel presence,
+//! per-agent single-harness authentication (local + remote), and per-agent runtime resolution.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use chrono::Utc;
+use dispatch_core::{Agent, AgentId, HostId, LOCAL_HOST_ID, OrgId, RuntimeKind};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::auth::crypto::{CryptoError, SecretCipher, SecretToken, generate_public_id};
+use crate::db::runtime_kind_to_str;
+use crate::owner::OwnerError;
+use crate::owner::backend::{
+    AgentHarnessAuthRecord, ConsumeHostPairingInput, HostPairingTokenRecord, LinkedHostRecord,
+    UpdateLinkedHostPresenceInput,
+};
+use crate::owner::providers::{
+    MODE_CLOUD_API, MODE_EXTERNAL_WS, MODE_LOCAL_ACP, MODE_MANAGED_LOCAL, available_modes_for,
+    capabilities_for_mode, default_binary_for, default_mode_for, display_name_for,
+};
+use crate::owner::service::OwnerService;
+use crate::owner::types::ChatSkillsCatalogResponse;
+use crate::runtime::cursor_cloud::DEFAULT_CURSOR_CLOUD_API_URL;
+use crate::runtime::{
+    AcpChatProvider, AntigravityChatProvider, CodexAdapterConfig, CodexChatProvider,
+    CursorCloudAdapterConfig, CursorCloudChatProvider, DEFAULT_CURSOR_ACP_ARGS, HarnessProvider,
+    ManagedCodexChatProvider, ManagedCodexConfig, ManagedCodexSupervisor, ManagedCodexTransport,
+    OnScopedAuthCompletedCallback, ProviderAuthError, ProviderAuthManager,
+    ProviderAuthSessionSnapshot, ProviderAuthSessionState, ProviderCliTransport, RuntimeSecret,
+    StdManagedCodexTransport, build_official_login_spec, build_official_logout_spec,
+    build_official_status_spec, ensure_persistent_restricted_dir_under, extract_account_hint,
+    is_cli_authenticated, is_cli_explicitly_signed_out, validate_http_endpoint_url,
+    validate_ws_endpoint_url,
+};
+use crate::storage::Redactor;
+use crate::writing::config::{AcpHarnessConfig, DEFAULT_ACP_ARGS};
+
+use super::protocol::{
+    HostRpcErrorCode, HostRpcRequest, HostRpcResponse, InstalledRuntimesSummary,
+};
+use super::registry::{HostRegistry, HostRegistryError};
+use super::remote_provider::{RemoteHostHarnessProvider, RemoteHostProviderConfig};
+use super::{
+    AgentAuthStatusResponse, AgentHarnessAuthItem, AgentHarnessAuthStatus,
+    CreateHostPairingTokenRequest, CreateHostPairingTokenResponse, HostConnectionStatus, HostItem,
+    HostKind, HostsListResponse, LinkHostRequest, LinkHostResponse, RenameHostRequest,
+    UnlinkHostResponse, UpdateAgentHarnessAuthRequest,
+};
+
+/// Prefix for short-lived single-use host pairing tokens (`dpair_...`).
+pub const HOST_PAIRING_TOKEN_PREFIX: &str = "dpair_";
+/// Prefix for durable linked host bearer tokens (`dhost_...`).
+pub const HOST_BEARER_TOKEN_PREFIX: &str = "dhost_";
+/// Default TTL for one-time pairing tokens (10 minutes).
+pub const DEFAULT_PAIRING_TOKEN_TTL_SECS: i64 = 600;
+
+const REMOTE_AUTH_RPC_TIMEOUT: Duration = Duration::from_secs(20);
+const REMOTE_SKILLS_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HOST_NAME_LEN: usize = 80;
+const MAX_AGENT_SECRET_BYTES: usize = 4096;
+
+/// Non-secret config stored in `agent_harness_auth.config_json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StoredAgentHarnessConfigJson {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base_url: Option<String>,
+}
+
+/// Computes a domain-separated lowercase hex SHA-256 hash for a host pairing or bearer token.
+pub fn hash_host_secret_token(domain: &[u8], raw_token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(b":");
+    hasher.update(raw_token.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+pub fn hash_pairing_token(raw_token: &str) -> String {
+    hash_host_secret_token(b"dispatch:host-pairing-token:v1", raw_token)
+}
+
+pub fn hash_host_bearer_token(raw_token: &str) -> String {
+    hash_host_secret_token(b"dispatch:host-bearer-token:v1", raw_token)
+}
+
+/// Detects the machine's hostname without `unsafe` code.
+pub fn detect_machine_hostname() -> Option<String> {
+    if let Ok(val) = std::env::var("HOSTNAME") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && trimmed.len() <= 128 {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && trimmed.len() <= 128 {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Resolves the effective [`HostId`] for an agent (`None` maps cleanly to `host_local`).
+pub fn effective_agent_host_id(agent: &Agent) -> HostId {
+    agent.host_id().cloned().unwrap_or_else(HostId::local)
+}
+
+/// Builds the per-agent isolated `0700` home directory `<data_dir>/agents/<agent_id>/home`.
+pub fn agent_isolated_home_dir(data_dir: &Path, agent_id: &AgentId) -> Result<PathBuf, OwnerError> {
+    let seg = agent_id.as_str();
+    if seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.contains('/')
+        || seg.contains('\\')
+        || seg.contains("..")
+    {
+        return Err(OwnerError::BadRequest("invalid agent_id"));
+    }
+    Ok(data_dir.join("agents").join(seg).join("home"))
+}
+
+/// Runs official CLI logout inside a Dispatch-owned `0700` isolated home directory, with a safe
+/// isolated-home cleanup fallback when a headless OS keyring causes `logout` to exit non-zero.
+///
+/// Strictly confined beneath `data_dir` — NEVER touches the host OS user's `$HOME`.
+pub async fn run_isolated_cli_logout(
+    transport: &dyn ProviderCliTransport,
+    data_dir: &Path,
+    isolated_dir: &Path,
+    runtime_kind: RuntimeKind,
+    binary: &str,
+) -> (bool, Option<String>) {
+    if !transport.binary_exists(binary) {
+        return (false, None);
+    }
+    if ensure_persistent_restricted_dir_under(data_dir, isolated_dir).is_err() {
+        return (
+            false,
+            Some("isolated agent home directory could not be verified".to_string()),
+        );
+    }
+    let spec = build_official_logout_spec(
+        runtime_kind,
+        binary.to_string(),
+        Some(isolated_dir.to_path_buf()),
+    );
+    match transport.run_command(spec).await {
+        Ok(out) if out.success() => (true, None),
+        Ok(out) => {
+            let status_spec = build_official_status_spec(
+                runtime_kind,
+                binary.to_string(),
+                Some(isolated_dir.to_path_buf()),
+            );
+            if matches!(
+                transport.run_command(status_spec).await,
+                Ok(status_out) if is_cli_explicitly_signed_out(runtime_kind, &status_out)
+            ) {
+                return (true, None);
+            }
+            // Headless keyring fallback: clear only the Dispatch-owned isolated agent home
+            // directory contents (never touching host `$HOME`) and re-verify sign-out.
+            if clear_isolated_home_contents(data_dir, isolated_dir).is_ok() {
+                let recheck = build_official_status_spec(
+                    runtime_kind,
+                    binary.to_string(),
+                    Some(isolated_dir.to_path_buf()),
+                );
+                if matches!(
+                    transport.run_command(recheck).await,
+                    Ok(status_out) if !is_cli_authenticated(runtime_kind, &status_out)
+                ) {
+                    return (true, None);
+                }
+            }
+            let detail = if !out.stderr.trim().is_empty() {
+                out.stderr.trim()
+            } else if !out.stdout.trim().is_empty() {
+                out.stdout.trim()
+            } else {
+                "logout command returned non-zero exit status"
+            };
+            (
+                false,
+                Some(sanitize_msg(&format!(
+                    "CLI logout failed (exit {}): {detail}",
+                    out.exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "terminated".to_string())
+                ))),
+            )
+        }
+        Err(err) => (
+            false,
+            Some(sanitize_msg(&format!("CLI logout failed: {err}"))),
+        ),
+    }
+}
+
+fn clear_isolated_home_contents(data_dir: &Path, isolated_dir: &Path) -> std::io::Result<()> {
+    ensure_persistent_restricted_dir_under(data_dir, isolated_dir)?;
+    let canon_root = std::fs::canonicalize(data_dir)?;
+    let canon_target = std::fs::canonicalize(isolated_dir)?;
+    if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "isolated directory escapes data_dir",
+        ));
+    }
+    for entry in std::fs::read_dir(&canon_target)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    ensure_persistent_restricted_dir_under(data_dir, isolated_dir)?;
+    Ok(())
+}
+
+/// Coordinates linked remote hosts, live WebSocket tunnels, per-agent single-harness auth
+/// (for both `Local Host` and remote hosts), and per-agent live [`HarnessProvider`] resolution.
+#[derive(Clone)]
+pub struct HostService {
+    registry: HostRegistry,
+    cipher: SecretCipher,
+    auth_manager: Arc<ProviderAuthManager>,
+    codex_transport: Arc<dyn ManagedCodexTransport>,
+    data_dir: PathBuf,
+    mcp_bin: String,
+    allow_custom_binaries: bool,
+    allow_local_external_ws: bool,
+    allow_insecure_local_urls: bool,
+    managed_codex_agents: Arc<StdMutex<HashMap<AgentId, Arc<ManagedCodexSupervisor>>>>,
+    active_managed_ports: Arc<StdMutex<HashMap<u16, usize>>>,
+    op_locks: Arc<StdMutex<HashMap<AgentId, Arc<AsyncMutex<()>>>>>,
+}
+
+impl fmt::Debug for HostService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostService")
+            .field("registry", &self.registry)
+            .field("data_dir", &self.data_dir)
+            .field("mcp_bin", &self.mcp_bin)
+            .finish()
+    }
+}
+
+impl HostService {
+    pub fn new(
+        cipher: SecretCipher,
+        auth_manager: Arc<ProviderAuthManager>,
+        codex_transport: Arc<dyn ManagedCodexTransport>,
+        data_dir: PathBuf,
+        mcp_bin: String,
+    ) -> Self {
+        Self {
+            registry: HostRegistry::new(),
+            cipher,
+            auth_manager,
+            codex_transport,
+            data_dir,
+            mcp_bin,
+            allow_custom_binaries: false,
+            allow_local_external_ws: false,
+            allow_insecure_local_urls: false,
+            managed_codex_agents: Arc::new(StdMutex::new(HashMap::new())),
+            active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
+            op_locks: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn in_memory_default() -> Self {
+        let cipher = SecretCipher::generate_ephemeral()
+            .expect("OS CSPRNG unavailable for in-memory HostService");
+        let suffix = generate_public_id("", 8).expect("OS CSPRNG unavailable");
+        let data_dir = std::env::temp_dir().join(format!("dispatch-hosts-ephemeral-{suffix}"));
+        Self::new(
+            cipher,
+            Arc::new(ProviderAuthManager::new()),
+            Arc::new(StdManagedCodexTransport),
+            data_dir,
+            "dispatch-mcp".to_string(),
+        )
+    }
+
+    pub fn with_auth_manager(mut self, auth_manager: Arc<ProviderAuthManager>) -> Self {
+        self.auth_manager = auth_manager;
+        self
+    }
+
+    pub fn with_codex_transport(mut self, transport: Arc<dyn ManagedCodexTransport>) -> Self {
+        self.codex_transport = transport;
+        self
+    }
+
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = data_dir;
+        self
+    }
+
+    pub fn with_cipher(mut self, cipher: SecretCipher) -> Self {
+        self.cipher = cipher;
+        self
+    }
+
+    pub fn with_allow_custom_binaries(mut self, allow: bool) -> Self {
+        self.allow_custom_binaries = allow;
+        self
+    }
+
+    pub fn with_allow_local_external_ws(mut self, allow: bool) -> Self {
+        self.allow_local_external_ws = allow;
+        self
+    }
+
+    pub fn with_allow_insecure_local_urls(mut self, allow: bool) -> Self {
+        self.allow_insecure_local_urls = allow;
+        self
+    }
+
+    pub fn registry(&self) -> &HostRegistry {
+        &self.registry
+    }
+
+    pub fn cli_transport(&self) -> &Arc<dyn ProviderCliTransport> {
+        self.auth_manager.transport()
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Gracefully shuts down per-agent managed Codex supervisors, active local login sessions,
+    /// and all connected remote host WebSocket tunnels.
+    pub async fn shutdown_all(&self) {
+        let supervisors: Vec<Arc<ManagedCodexSupervisor>> = {
+            let mut map = self
+                .managed_codex_agents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, s)| s).collect()
+        };
+        for sup in supervisors {
+            sup.shutdown().await;
+        }
+        self.auth_manager.shutdown_all().await;
+        self.registry.disconnect_all();
+    }
+
+    /// Cancels active local auth sessions and shuts down any per-agent managed Codex supervisor
+    /// when an agent changes host or harness.
+    pub async fn cleanup_agent_runtime(&self, agent_id: &AgentId) {
+        let scope = agent_auth_scope_key(agent_id);
+        for kind in RuntimeKind::ALL {
+            let _ = self.auth_manager.cancel_scoped(&scope, kind, None).await;
+        }
+        let sup = {
+            let mut map = self
+                .managed_codex_agents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(agent_id)
+        };
+        if let Some(sup) = sup {
+            sup.shutdown().await;
+        }
+    }
+
+    fn lock_for_agent(&self, agent_id: &AgentId) -> Arc<AsyncMutex<()>> {
+        let mut map = self.op_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(agent_id.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Host Management (`/api/v1/hosts*`)
+    // -----------------------------------------------------------------------
+
+    /// `GET /api/v1/hosts` — returns built-in `Local Host` + all non-revoked linked remote hosts.
+    pub async fn list_hosts(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+    ) -> Result<HostsListResponse, OwnerError> {
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("organization not found"));
+        };
+
+        let remote_hosts = owner.backend().list_linked_hosts(&org_id).await?;
+        let agents = owner.backend().list_agents_for_org(&org_id).await?;
+
+        let mut agent_counts: HashMap<HostId, u64> = HashMap::new();
+        for agent in &agents {
+            let eff_host = effective_agent_host_id(agent);
+            *agent_counts.entry(eff_host).or_default() += 1;
+        }
+
+        let local_runtimes = InstalledRuntimesSummary::detect(self.cli_transport().as_ref());
+        let local_id = HostId::local();
+        let mut hosts = Vec::with_capacity(remote_hosts.len() + 1);
+        hosts.push(HostItem {
+            id: local_id.clone(),
+            org_id: org_id.clone(),
+            name: "Local Host".to_string(),
+            kind: HostKind::Local,
+            connection_status: HostConnectionStatus::Online,
+            hostname: detect_machine_hostname(),
+            os: Some(std::env::consts::OS.to_string()),
+            arch: Some(std::env::consts::ARCH.to_string()),
+            daemon_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            installed_runtimes: local_runtimes,
+            assigned_agent_count: agent_counts.get(&local_id).copied().unwrap_or(0),
+            last_seen_at: Some(Utc::now()),
+            created_at: None,
+        });
+
+        for rec in remote_hosts {
+            let live = self.registry.live_metadata(&rec.id);
+            let connection_status = if live.is_some() {
+                HostConnectionStatus::Online
+            } else {
+                HostConnectionStatus::Offline
+            };
+            let installed_runtimes = live
+                .as_ref()
+                .map(|m| m.installed_runtimes.clone())
+                .unwrap_or_else(|| {
+                    InstalledRuntimesSummary::from_json_value(&rec.installed_runtimes_json)
+                });
+            let hostname = live
+                .as_ref()
+                .and_then(|m| m.hostname.clone())
+                .or(rec.hostname);
+            let os = live.as_ref().and_then(|m| m.os.clone()).or(rec.os);
+            let arch = live.as_ref().and_then(|m| m.arch.clone()).or(rec.arch);
+            let daemon_version = live
+                .as_ref()
+                .and_then(|m| m.daemon_version.clone())
+                .or(rec.daemon_version);
+            let last_seen_at = live.as_ref().map(|m| m.last_seen_at).or(rec.last_seen_at);
+
+            hosts.push(HostItem {
+                assigned_agent_count: agent_counts.get(&rec.id).copied().unwrap_or(0),
+                id: rec.id,
+                org_id: rec.org_id,
+                name: rec.name,
+                kind: HostKind::Remote,
+                connection_status,
+                hostname,
+                os,
+                arch,
+                daemon_version,
+                installed_runtimes,
+                last_seen_at,
+                created_at: Some(rec.created_at),
+            });
+        }
+
+        Ok(HostsListResponse { org_id, hosts })
+    }
+
+    /// `POST /api/v1/hosts/pairing-tokens` — mints a short-lived (10m) single-use `dpair_...` token.
+    pub async fn create_pairing_token(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        req: CreateHostPairingTokenRequest,
+    ) -> Result<CreateHostPairingTokenResponse, OwnerError> {
+        let org_id = match (req.org_id.as_ref(), requested_org_id) {
+            (Some(body_org), _) => owner.resolve_required_org(Some(body_org)).await?,
+            (None, Some(q_org)) => {
+                let Some((resolved, _)) = owner.resolve_org(Some(q_org)).await? else {
+                    return Err(OwnerError::NotFound("organization not found"));
+                };
+                resolved
+            }
+            (None, None) => owner.resolve_required_org(None).await?,
+        };
+
+        let label = match req.label {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() > MAX_HOST_NAME_LEN
+                    || trimmed.bytes().any(|b| b.is_ascii_control())
+                {
+                    return Err(OwnerError::BadRequest("invalid host name label"));
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => None,
+        };
+
+        let pairing_id = generate_public_id("hpair_", 12).map_err(|_| OwnerError::Internal)?;
+        let raw_token =
+            generate_public_id(HOST_PAIRING_TOKEN_PREFIX, 24).map_err(|_| OwnerError::Internal)?;
+        let token_hash = hash_pairing_token(&raw_token);
+        let now = Utc::now();
+        let expires_at = now + chrono::Duration::seconds(DEFAULT_PAIRING_TOKEN_TTL_SECS);
+
+        owner
+            .backend()
+            .create_host_pairing_token(&HostPairingTokenRecord {
+                id: pairing_id.clone(),
+                org_id,
+                token_hash,
+                label: label.clone(),
+                expires_at,
+                consumed_at: None,
+                consumed_host_id: None,
+                created_at: now,
+            })
+            .await?;
+
+        let server_url = owner.public_url().trim_end_matches('/');
+        let mut command = format!("dispatch-host link --server {server_url} --token {raw_token}");
+        if let Some(ref lbl) = label {
+            let escaped = lbl.replace('\'', "'\\''");
+            command.push_str(&format!(" --name '{escaped}'"));
+        }
+
+        Ok(CreateHostPairingTokenResponse {
+            pairing_id,
+            token: raw_token,
+            expires_at,
+            command,
+        })
+    }
+
+    /// `POST /api/v1/hosts/link` — atomically consumes a single-use `dpair_...` token and issues
+    /// durable `dhost_...` credentials for a newly linked remote host.
+    pub async fn link_host(
+        &self,
+        owner: &OwnerService,
+        req: LinkHostRequest,
+    ) -> Result<LinkHostResponse, OwnerError> {
+        let trimmed_token = req.token.trim();
+        if trimmed_token.is_empty()
+            || !trimmed_token.starts_with(HOST_PAIRING_TOKEN_PREFIX)
+            || trimmed_token.len() > 256
+        {
+            return Err(OwnerError::Unauthorized("invalid or expired pairing token"));
+        }
+
+        let requested_name = match req.name {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() > MAX_HOST_NAME_LEN
+                    || trimmed.bytes().any(|b| b.is_ascii_control())
+                {
+                    return Err(OwnerError::BadRequest("invalid host name"));
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => None,
+        };
+
+        let host_id =
+            HostId::new(generate_public_id("host_", 12).map_err(|_| OwnerError::Internal)?)
+                .map_err(|_| OwnerError::Internal)?;
+        let raw_host_token =
+            generate_public_id(HOST_BEARER_TOKEN_PREFIX, 32).map_err(|_| OwnerError::Internal)?;
+        let pairing_token_hash = hash_pairing_token(trimmed_token);
+        let host_token_hash = hash_host_bearer_token(&raw_host_token);
+
+        let record = owner
+            .backend()
+            .consume_host_pairing_token_and_create_host(&ConsumeHostPairingInput {
+                pairing_token_hash,
+                now: Utc::now(),
+                host_id,
+                requested_name,
+                host_token_hash,
+                hostname: sanitize_opt_meta(req.hostname, 128),
+                os: sanitize_opt_meta(req.os, 64),
+                arch: sanitize_opt_meta(req.arch, 64),
+                daemon_version: sanitize_opt_meta(req.daemon_version, 64),
+                installed_runtimes_json: req.installed_runtimes.to_json_value(),
+            })
+            .await?;
+
+        Ok(LinkHostResponse {
+            host_id: record.id,
+            org_id: record.org_id,
+            name: record.name,
+            host_token: raw_host_token,
+        })
+    }
+
+    /// Authenticates a `dispatch-host` bearer token (`Authorization: Bearer dhost_...`) for WS upgrade.
+    pub async fn authenticate_host_ws_token(
+        &self,
+        owner: &OwnerService,
+        raw_bearer: &str,
+    ) -> Result<LinkedHostRecord, OwnerError> {
+        let trimmed = raw_bearer.trim();
+        if trimmed.is_empty()
+            || !trimmed.starts_with(HOST_BEARER_TOKEN_PREFIX)
+            || trimmed.len() > 256
+        {
+            return Err(OwnerError::Unauthorized("invalid or revoked host token"));
+        }
+        let hash = hash_host_bearer_token(trimmed);
+        let Some(host) = owner
+            .backend()
+            .find_linked_host_by_token_hash(&hash)
+            .await?
+        else {
+            return Err(OwnerError::Unauthorized("invalid or revoked host token"));
+        };
+        if host.status != "active" || host.kind != "remote" {
+            return Err(OwnerError::Unauthorized("host token has been revoked"));
+        }
+        Ok(host)
+    }
+
+    /// Persists live host metadata & heartbeat timestamp on `Hello`.
+    pub async fn persist_host_presence(
+        &self,
+        owner: &OwnerService,
+        host_id: &HostId,
+        presence: super::registry::HostPresenceUpdate,
+    ) {
+        let _ = owner
+            .backend()
+            .update_linked_host_presence(&UpdateLinkedHostPresenceInput {
+                host_id: host_id.clone(),
+                hostname: sanitize_opt_meta(presence.hostname, 128),
+                os: sanitize_opt_meta(presence.os, 64),
+                arch: sanitize_opt_meta(presence.arch, 64),
+                daemon_version: sanitize_opt_meta(presence.daemon_version, 64),
+                installed_runtimes_json: presence.installed_runtimes.to_json_value(),
+                last_seen_at: Utc::now(),
+            })
+            .await;
+    }
+
+    /// `PATCH /api/v1/hosts/{host_id}` — renames a linked remote host (rejects `host_local`).
+    pub async fn rename_host(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        host_id: &HostId,
+        req: RenameHostRequest,
+    ) -> Result<HostItem, OwnerError> {
+        if host_id.is_local() {
+            return Err(OwnerError::BadRequest(
+                "the built-in Local Host cannot be renamed",
+            ));
+        }
+        let name = req.name.trim();
+        if name.is_empty()
+            || name.len() > MAX_HOST_NAME_LEN
+            || name.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err(OwnerError::BadRequest("invalid host name"));
+        }
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("organization not found"));
+        };
+        let Some(_updated) = owner
+            .backend()
+            .rename_linked_host(&org_id, host_id, name)
+            .await?
+        else {
+            return Err(OwnerError::NotFound("linked host not found"));
+        };
+        let all = self.list_hosts(owner, Some(org_id.as_str())).await?;
+        all.hosts
+            .into_iter()
+            .find(|h| &h.id == host_id)
+            .ok_or(OwnerError::NotFound("linked host not found"))
+    }
+
+    /// `DELETE /api/v1/hosts/{host_id}` — revokes & unlinks a remote host, forcibly closing its
+    /// live WebSocket tunnel immediately. Rejects `host_local` (`400`) and rejects with `409` if
+    /// active/paused agents are still assigned.
+    pub async fn unlink_host(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        host_id: &HostId,
+    ) -> Result<UnlinkHostResponse, OwnerError> {
+        if host_id.is_local() {
+            return Err(OwnerError::BadRequest(
+                "the built-in Local Host cannot be unlinked",
+            ));
+        }
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("organization not found"));
+        };
+        let revoked = owner.backend().revoke_linked_host(&org_id, host_id).await?;
+        if !revoked {
+            return Err(OwnerError::NotFound("linked host not found"));
+        }
+        self.registry.disconnect_host(host_id);
+        Ok(UnlinkHostResponse {
+            host_id: host_id.clone(),
+            unlinked: true,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // Per-Agent Single-Harness Auth (`/api/v1/agents/{agent_id}/auth*`)
+    // -----------------------------------------------------------------------
+
+    async fn resolve_agent_and_host(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        agent_id: &AgentId,
+    ) -> Result<(OrgId, Agent, HostId, String, HostKind, HostConnectionStatus), OwnerError> {
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("agent not found"));
+        };
+        let Some(agent) = owner.backend().get_agent(&org_id, agent_id).await? else {
+            return Err(OwnerError::NotFound("agent not found"));
+        };
+        let host_id = effective_agent_host_id(&agent);
+        if host_id.is_local() {
+            return Ok((
+                org_id,
+                agent,
+                host_id,
+                "Local Host".to_string(),
+                HostKind::Local,
+                HostConnectionStatus::Online,
+            ));
+        }
+        let linked = owner.backend().get_linked_host(&org_id, &host_id).await?;
+        let host_name = linked
+            .as_ref()
+            .map(|h| h.name.clone())
+            .unwrap_or_else(|| host_id.as_str().to_string());
+        let host_status = if linked.as_ref().is_some_and(|h| h.status == "active")
+            && self.registry.is_online(&host_id)
+        {
+            HostConnectionStatus::Online
+        } else {
+            HostConnectionStatus::Offline
+        };
+        Ok((
+            org_id,
+            agent,
+            host_id,
+            host_name,
+            HostKind::Remote,
+            host_status,
+        ))
+    }
+
+    /// `GET /api/v1/agents/{agent_id}/auth` — returns live single-harness auth status for an agent.
+    pub async fn get_agent_auth(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        agent_id: &AgentId,
+    ) -> Result<AgentHarnessAuthItem, OwnerError> {
+        let (org_id, agent, host_id, host_name, host_kind, host_status) = self
+            .resolve_agent_and_host(owner, requested_org_id, agent_id)
+            .await?;
+        let runtime_kind = agent.runtime();
+        let existing = owner
+            .backend()
+            .get_agent_harness_auth(&org_id, agent_id)
+            .await?
+            .filter(|r| r.runtime_kind == runtime_kind);
+        let cfg = existing
+            .as_ref()
+            .and_then(|r| {
+                serde_json::from_value::<StoredAgentHarnessConfigJson>(r.config_json.clone()).ok()
+            })
+            .unwrap_or_default();
+        let mode = existing
+            .as_ref()
+            .map(|r| r.mode.clone())
+            .unwrap_or_else(|| default_mode_for(runtime_kind).to_string());
+        let binary = effective_agent_binary(runtime_kind, &cfg);
+        let supports_browser = mode_supports_browser_auth(runtime_kind, &mode);
+        let has_saved_secret = existing
+            .as_ref()
+            .is_some_and(|r| r.encrypted_secret_blob.is_some());
+
+        if host_kind == HostKind::Remote && host_status == HostConnectionStatus::Offline {
+            return Ok(AgentHarnessAuthItem {
+                agent_id: agent.id().clone(),
+                org_id,
+                host_id,
+                host_name: host_name.clone(),
+                host_kind,
+                host_status,
+                runtime_kind,
+                display_name: display_name_for(runtime_kind).to_string(),
+                status: AgentHarnessAuthStatus::HostOffline,
+                mode: mode.clone(),
+                available_modes: available_modes_for(runtime_kind)
+                    .iter()
+                    .map(|m| (*m).to_string())
+                    .collect(),
+                binary_found: false,
+                has_saved_secret,
+                supports_browser_auth: supports_browser,
+                capabilities: capabilities_for_mode(runtime_kind, &mode),
+                binary_path: Some(binary),
+                ws_url: cfg.ws_url,
+                api_base_url: cfg.api_base_url.or_else(|| {
+                    (runtime_kind == RuntimeKind::CursorCloud && mode == MODE_CLOUD_API)
+                        .then(|| DEFAULT_CURSOR_CLOUD_API_URL.to_string())
+                }),
+                account_hint: existing.as_ref().and_then(|r| r.account_hint.clone()),
+                last_verified_at: existing.as_ref().and_then(|r| r.last_verified_at),
+                last_error: Some(format!("Host `{host_name}` is currently offline.")),
+                active_auth_session: None,
+            });
+        }
+
+        // For remote hosts that are online and using browser OAuth CLI mode, query live status
+        // directly from the remote host (ZERO tokens transmitted!).
+        if host_kind == HostKind::Remote && supports_browser {
+            match self
+                .registry
+                .call_rpc(
+                    &host_id,
+                    HostRpcRequest::AuthStatus {
+                        agent_id: agent_id.clone(),
+                        runtime_kind,
+                        binary_path: cfg.binary_path.clone(),
+                    },
+                    REMOTE_AUTH_RPC_TIMEOUT,
+                )
+                .await
+            {
+                Ok(HostRpcResponse::AuthStatus {
+                    snapshot,
+                    binary_found,
+                    authenticated,
+                    account_hint,
+                }) => {
+                    let status = if !binary_found {
+                        AgentHarnessAuthStatus::BinaryMissing
+                    } else if authenticated {
+                        AgentHarnessAuthStatus::Connected
+                    } else {
+                        AgentHarnessAuthStatus::AuthRequired
+                    };
+                    let active_session = snapshot.filter(|s| s.status.is_active());
+                    let final_hint = account_hint
+                        .or_else(|| existing.as_ref().and_then(|r| r.account_hint.clone()));
+                    // Persist fresh non-secret status summary when changed.
+                    self.persist_agent_auth_probe_status(
+                        owner,
+                        &org_id,
+                        agent_id,
+                        runtime_kind,
+                        &mode,
+                        &cfg,
+                        existing.as_ref(),
+                        status,
+                        final_hint.clone(),
+                        None,
+                    )
+                    .await;
+                    return Ok(AgentHarnessAuthItem {
+                        agent_id: agent.id().clone(),
+                        org_id,
+                        host_id,
+                        host_name,
+                        host_kind,
+                        host_status,
+                        runtime_kind,
+                        display_name: display_name_for(runtime_kind).to_string(),
+                        status,
+                        mode: mode.clone(),
+                        available_modes: available_modes_for(runtime_kind)
+                            .iter()
+                            .map(|m| (*m).to_string())
+                            .collect(),
+                        binary_found,
+                        has_saved_secret,
+                        supports_browser_auth: supports_browser,
+                        capabilities: capabilities_for_mode(runtime_kind, &mode),
+                        binary_path: Some(binary),
+                        ws_url: cfg.ws_url,
+                        api_base_url: cfg.api_base_url,
+                        account_hint: final_hint,
+                        last_verified_at: Some(Utc::now()),
+                        last_error: None,
+                        active_auth_session: active_session,
+                    });
+                }
+                Err(HostRegistryError::HostOffline) => {
+                    return Ok(AgentHarnessAuthItem {
+                        agent_id: agent.id().clone(),
+                        org_id,
+                        host_id,
+                        host_name: host_name.clone(),
+                        host_kind,
+                        host_status: HostConnectionStatus::Offline,
+                        runtime_kind,
+                        display_name: display_name_for(runtime_kind).to_string(),
+                        status: AgentHarnessAuthStatus::HostOffline,
+                        mode: mode.clone(),
+                        available_modes: available_modes_for(runtime_kind)
+                            .iter()
+                            .map(|m| (*m).to_string())
+                            .collect(),
+                        binary_found: false,
+                        has_saved_secret,
+                        supports_browser_auth: supports_browser,
+                        capabilities: capabilities_for_mode(runtime_kind, &mode),
+                        binary_path: Some(binary),
+                        ws_url: cfg.ws_url,
+                        api_base_url: cfg.api_base_url,
+                        account_hint: existing.as_ref().and_then(|r| r.account_hint.clone()),
+                        last_verified_at: existing.as_ref().and_then(|r| r.last_verified_at),
+                        last_error: Some(format!("Host `{host_name}` is currently offline.")),
+                        active_auth_session: None,
+                    });
+                }
+                Ok(_) | Err(_) => {
+                    // Fall through to persisted snapshot on unexpected response or transient timeout.
+                }
+            }
+        }
+
+        // Local host or non-browser mode (`cloud_api` / `external_ws`).
+        let binary_found = if supports_browser {
+            if host_kind == HostKind::Local {
+                self.cli_transport().binary_exists(&binary)
+            } else {
+                self.registry
+                    .live_metadata(&host_id)
+                    .map(|m| m.installed_runtimes.is_installed(runtime_kind))
+                    .unwrap_or(false)
+            }
+        } else {
+            true
+        };
+
+        let active_auth_session = if host_kind == HostKind::Local {
+            self.auth_manager
+                .get_status_scoped(&agent_auth_scope_key(agent_id), runtime_kind)
+                .filter(|s| s.status.is_active())
+        } else {
+            None
+        };
+
+        let saved_status = existing
+            .as_ref()
+            .and_then(|r| r.last_status.as_deref())
+            .and_then(AgentHarnessAuthStatus::from_db_str);
+        let status = if supports_browser && !binary_found {
+            AgentHarnessAuthStatus::BinaryMissing
+        } else if let Some(st) = saved_status {
+            st
+        } else if supports_browser {
+            AgentHarnessAuthStatus::AuthRequired
+        } else if (mode == MODE_CLOUD_API && has_saved_secret)
+            || (mode == MODE_EXTERNAL_WS && cfg.ws_url.is_some())
+        {
+            AgentHarnessAuthStatus::Connected
+        } else {
+            AgentHarnessAuthStatus::Unconfigured
+        };
+
+        Ok(AgentHarnessAuthItem {
+            agent_id: agent.id().clone(),
+            org_id,
+            host_id,
+            host_name,
+            host_kind,
+            host_status,
+            runtime_kind,
+            display_name: display_name_for(runtime_kind).to_string(),
+            status,
+            mode: mode.clone(),
+            available_modes: available_modes_for(runtime_kind)
+                .iter()
+                .map(|m| (*m).to_string())
+                .collect(),
+            binary_found,
+            has_saved_secret,
+            supports_browser_auth: supports_browser,
+            capabilities: capabilities_for_mode(runtime_kind, &mode),
+            binary_path: Some(binary),
+            ws_url: cfg.ws_url,
+            api_base_url: cfg.api_base_url.or_else(|| {
+                (runtime_kind == RuntimeKind::CursorCloud && mode == MODE_CLOUD_API)
+                    .then(|| DEFAULT_CURSOR_CLOUD_API_URL.to_string())
+            }),
+            account_hint: existing.as_ref().and_then(|r| r.account_hint.clone()),
+            last_verified_at: existing.as_ref().and_then(|r| r.last_verified_at),
+            last_error: existing.as_ref().and_then(|r| r.last_error.clone()),
+            active_auth_session,
+        })
+    }
+
+    /// `PUT /api/v1/agents/{agent_id}/auth` — saves per-agent mode, non-secret overrides, and
+    /// optional encrypted API key/token for `cloud_api` / `external_ws` fallback.
+    pub async fn update_agent_auth(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        agent_id: &AgentId,
+        req: UpdateAgentHarnessAuthRequest,
+    ) -> Result<AgentHarnessAuthItem, OwnerError> {
+        let (org_id, agent, _host_id, _host_name, _host_kind, _host_status) = self
+            .resolve_agent_and_host(owner, requested_org_id, agent_id)
+            .await?;
+        let runtime_kind = agent.runtime();
+
+        if let Some(ref raw_mode) = req.mode {
+            let trimmed = raw_mode.trim();
+            if !trimmed.is_empty() && !available_modes_for(runtime_kind).contains(&trimmed) {
+                return Err(OwnerError::BadRequest(
+                    "unsupported mode for this agent's harness",
+                ));
+            }
+        }
+        if let Some(ref raw_secret) = req.secret {
+            let trimmed = raw_secret.trim();
+            if trimmed.len() > MAX_AGENT_SECRET_BYTES {
+                return Err(OwnerError::BadRequest(
+                    "secret exceeds maximum allowed length (4096 bytes)",
+                ));
+            }
+            if !trimmed.is_empty() {
+                RuntimeSecret::new(trimmed.to_string())
+                    .validate_header_safe("secret")
+                    .map_err(|_| {
+                        OwnerError::BadRequest("secret contains invalid control characters")
+                    })?;
+            }
+        }
+
+        let validated_binary = if req.clear_binary_path {
+            Some(None)
+        } else if let Some(ref bin) = req.binary_path {
+            let trimmed = bin.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                self.validate_binary_path(runtime_kind, trimmed)?;
+                Some(Some(trimmed.to_string()))
+            }
+        } else {
+            None
+        };
+
+        let validated_ws_url = if req.clear_ws_url {
+            Some(None)
+        } else if let Some(ref ws) = req.ws_url {
+            let trimmed = ws.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                validate_ws_endpoint_url("codex.ws_url", trimmed)
+                    .map_err(|_| OwnerError::BadRequest("invalid external WebSocket URL"))?;
+                Some(Some(trimmed.to_string()))
+            }
+        } else {
+            None
+        };
+
+        let validated_api_url = if req.clear_api_base_url {
+            Some(None)
+        } else if let Some(ref api) = req.api_base_url {
+            let trimmed = api.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                validate_http_endpoint_url("cursor_cloud.api_base_url", trimmed)
+                    .map_err(|_| OwnerError::BadRequest("invalid API base URL"))?;
+                Some(Some(trimmed.to_string()))
+            }
+        } else {
+            None
+        };
+
+        let lock = self.lock_for_agent(agent_id);
+        let _guard = lock.lock().await;
+
+        let existing = owner
+            .backend()
+            .get_agent_harness_auth(&org_id, agent_id)
+            .await?
+            .filter(|r| r.runtime_kind == runtime_kind);
+        let mode = req
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| existing.as_ref().map(|r| r.mode.clone()))
+            .unwrap_or_else(|| default_mode_for(runtime_kind).to_string());
+
+        let mut cfg = existing
+            .as_ref()
+            .and_then(|r| {
+                serde_json::from_value::<StoredAgentHarnessConfigJson>(r.config_json.clone()).ok()
+            })
+            .unwrap_or_default();
+        if let Some(bin) = validated_binary {
+            cfg.binary_path = bin;
+        }
+        if let Some(ws) = validated_ws_url {
+            cfg.ws_url = ws;
+        }
+        if let Some(api) = validated_api_url {
+            cfg.api_base_url = api;
+        }
+
+        let (encrypted_secret_blob, secret_nonce) = if req.clear_secret {
+            (None, None)
+        } else if let Some(raw_secret) = req.secret {
+            let trimmed = raw_secret.trim();
+            if trimmed.is_empty() {
+                (None, None)
+            } else {
+                let aad = agent_secret_aad(&org_id, agent_id, runtime_kind);
+                let (ct, nonce) = self
+                    .cipher
+                    .encrypt(&aad, trimmed.as_bytes())
+                    .map_err(|_| OwnerError::Internal)?;
+                (Some(ct), Some(nonce))
+            }
+        } else {
+            (
+                existing
+                    .as_ref()
+                    .and_then(|r| r.encrypted_secret_blob.clone()),
+                existing.as_ref().and_then(|r| r.secret_nonce.clone()),
+            )
+        };
+
+        let now = Utc::now();
+        let next_status = if mode == MODE_CLOUD_API {
+            if encrypted_secret_blob.is_some() {
+                Some(AgentHarnessAuthStatus::Connected.as_str().to_string())
+            } else {
+                Some(AgentHarnessAuthStatus::Unconfigured.as_str().to_string())
+            }
+        } else if mode == MODE_EXTERNAL_WS {
+            if cfg.ws_url.is_some() {
+                Some(AgentHarnessAuthStatus::Connected.as_str().to_string())
+            } else {
+                Some(AgentHarnessAuthStatus::Unconfigured.as_str().to_string())
+            }
+        } else {
+            existing.as_ref().and_then(|r| r.last_status.clone())
+        };
+
+        let config_json = serde_json::to_value(&cfg).map_err(|_| OwnerError::Internal)?;
+        let record = AgentHarnessAuthRecord {
+            agent_id: agent_id.clone(),
+            org_id: org_id.clone(),
+            runtime_kind,
+            mode,
+            config_json,
+            encrypted_secret_blob,
+            secret_nonce,
+            account_hint: existing.as_ref().and_then(|r| r.account_hint.clone()),
+            last_verified_at: existing.as_ref().and_then(|r| r.last_verified_at),
+            last_status: next_status,
+            last_error: None,
+            created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
+            updated_at: now,
+        };
+        owner.backend().upsert_agent_harness_auth(&record).await?;
+        drop(_guard);
+
+        self.get_agent_auth(owner, Some(org_id.as_str()), agent_id)
+            .await
+    }
+
+    /// `POST /api/v1/agents/{agent_id}/auth/start` — starts official CLI browser-OAuth login on
+    /// the agent's assigned host inside that agent's isolated `0700` home directory.
+    pub async fn start_agent_auth(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        agent_id: &AgentId,
+    ) -> Result<ProviderAuthSessionSnapshot, OwnerError> {
+        let (org_id, agent, host_id, _host_name, host_kind, host_status) = self
+            .resolve_agent_and_host(owner, requested_org_id, agent_id)
+            .await?;
+        let runtime_kind = agent.runtime();
+        let existing = owner
+            .backend()
+            .get_agent_harness_auth(&org_id, agent_id)
+            .await?
+            .filter(|r| r.runtime_kind == runtime_kind);
+        let mode = existing
+            .as_ref()
+            .map(|r| r.mode.clone())
+            .unwrap_or_else(|| default_mode_for(runtime_kind).to_string());
+        if !mode_supports_browser_auth(runtime_kind, &mode) {
+            return Err(OwnerError::BadRequest(
+                "browser OAuth sign-in is only supported in local CLI modes",
+            ));
+        }
+        let cfg = existing
+            .as_ref()
+            .and_then(|r| {
+                serde_json::from_value::<StoredAgentHarnessConfigJson>(r.config_json.clone()).ok()
+            })
+            .unwrap_or_default();
+
+        if host_kind == HostKind::Remote {
+            if host_status == HostConnectionStatus::Offline {
+                return Err(OwnerError::Conflict(
+                    "assigned remote host is currently offline",
+                ));
+            }
+            let res = self
+                .registry
+                .call_rpc(
+                    &host_id,
+                    HostRpcRequest::AuthStart {
+                        agent_id: agent_id.clone(),
+                        runtime_kind,
+                        binary_path: cfg.binary_path,
+                    },
+                    REMOTE_AUTH_RPC_TIMEOUT,
+                )
+                .await
+                .map_err(map_host_rpc_err)?;
+            return match res {
+                HostRpcResponse::AuthStart { snapshot } => Ok(snapshot),
+                _ => Err(OwnerError::ServiceUnavailable(
+                    "unexpected response from remote host",
+                )),
+            };
+        }
+
+        let binary = effective_agent_binary(runtime_kind, &cfg);
+        if !self.cli_transport().binary_exists(&binary) {
+            return Err(OwnerError::Conflict(
+                "CLI binary is not installed on Local Host",
+            ));
+        }
+        let isolated_home = agent_isolated_home_dir(&self.data_dir, agent_id)?;
+        ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_home).map_err(|_| {
+            OwnerError::BadRequest("isolated agent home directory could not be secured")
+        })?;
+
+        let spec =
+            build_official_login_spec(runtime_kind, binary.clone(), Some(isolated_home.clone()));
+        let scope_key = agent_auth_scope_key(agent_id);
+        let svc = self.clone();
+        let owner_clone = owner.clone();
+        let org_clone = org_id.clone();
+        let agent_clone = agent_id.clone();
+        let mode_clone = mode.clone();
+        let cfg_clone = cfg.clone();
+
+        let on_completed: OnScopedAuthCompletedCallback = Arc::new(move |_scope, done_kind| {
+            let svc = svc.clone();
+            let owner_clone = owner_clone.clone();
+            let org_clone = org_clone.clone();
+            let agent_clone = agent_clone.clone();
+            let mode_clone = mode_clone.clone();
+            let cfg_clone = cfg_clone.clone();
+            let binary = binary.clone();
+            let isolated_home = isolated_home.clone();
+            Box::pin(async move {
+                let status_spec =
+                    build_official_status_spec(done_kind, binary, Some(isolated_home));
+                let account_hint = match svc.cli_transport().run_command(status_spec).await {
+                    Ok(out) => extract_account_hint(done_kind, &out),
+                    Err(_) => None,
+                };
+                let current = owner_clone
+                    .backend()
+                    .get_agent_harness_auth(&org_clone, &agent_clone)
+                    .await
+                    .ok()
+                    .flatten();
+                svc.persist_agent_auth_probe_status(
+                    &owner_clone,
+                    &org_clone,
+                    &agent_clone,
+                    done_kind,
+                    &mode_clone,
+                    &cfg_clone,
+                    current.as_ref(),
+                    AgentHarnessAuthStatus::Connected,
+                    account_hint,
+                    None,
+                )
+                .await;
+                Ok(())
+            })
+        });
+
+        self.auth_manager
+            .start_login_scoped(scope_key, spec, Some(on_completed))
+            .await
+            .map_err(map_provider_auth_err)
+    }
+
+    /// `GET /api/v1/agents/{agent_id}/auth/status` — polls live browser-OAuth session snapshot.
+    pub async fn get_agent_auth_status(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        agent_id: &AgentId,
+    ) -> Result<AgentAuthStatusResponse, OwnerError> {
+        let (org_id, agent, host_id, _host_name, host_kind, host_status) = self
+            .resolve_agent_and_host(owner, requested_org_id, agent_id)
+            .await?;
+        let runtime_kind = agent.runtime();
+        let existing = owner
+            .backend()
+            .get_agent_harness_auth(&org_id, agent_id)
+            .await?
+            .filter(|r| r.runtime_kind == runtime_kind);
+        let cfg = existing
+            .as_ref()
+            .and_then(|r| {
+                serde_json::from_value::<StoredAgentHarnessConfigJson>(r.config_json.clone()).ok()
+            })
+            .unwrap_or_default();
+        let mode = existing
+            .as_ref()
+            .map(|r| r.mode.clone())
+            .unwrap_or_else(|| default_mode_for(runtime_kind).to_string());
+
+        if host_kind == HostKind::Remote {
+            if host_status == HostConnectionStatus::Offline {
+                return Ok(AgentAuthStatusResponse {
+                    agent_id: agent_id.clone(),
+                    runtime_kind,
+                    host_id,
+                    host_status: HostConnectionStatus::Offline,
+                    status: AgentHarnessAuthStatus::HostOffline,
+                    account_hint: existing.as_ref().and_then(|r| r.account_hint.clone()),
+                    session: None,
+                });
+            }
+            let res = self
+                .registry
+                .call_rpc(
+                    &host_id,
+                    HostRpcRequest::AuthStatus {
+                        agent_id: agent_id.clone(),
+                        runtime_kind,
+                        binary_path: cfg.binary_path.clone(),
+                    },
+                    REMOTE_AUTH_RPC_TIMEOUT,
+                )
+                .await;
+            return match res {
+                Ok(HostRpcResponse::AuthStatus {
+                    snapshot,
+                    binary_found,
+                    authenticated,
+                    account_hint,
+                }) => {
+                    let status = if !binary_found {
+                        AgentHarnessAuthStatus::BinaryMissing
+                    } else if authenticated
+                        || snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.status == ProviderAuthSessionState::Completed)
+                    {
+                        AgentHarnessAuthStatus::Connected
+                    } else {
+                        AgentHarnessAuthStatus::AuthRequired
+                    };
+                    if status == AgentHarnessAuthStatus::Connected {
+                        self.persist_agent_auth_probe_status(
+                            owner,
+                            &org_id,
+                            agent_id,
+                            runtime_kind,
+                            &mode,
+                            &cfg,
+                            existing.as_ref(),
+                            AgentHarnessAuthStatus::Connected,
+                            account_hint.clone(),
+                            None,
+                        )
+                        .await;
+                    }
+                    Ok(AgentAuthStatusResponse {
+                        agent_id: agent_id.clone(),
+                        runtime_kind,
+                        host_id,
+                        host_status: HostConnectionStatus::Online,
+                        status,
+                        account_hint,
+                        session: snapshot,
+                    })
+                }
+                Err(HostRegistryError::HostOffline) => Ok(AgentAuthStatusResponse {
+                    agent_id: agent_id.clone(),
+                    runtime_kind,
+                    host_id,
+                    host_status: HostConnectionStatus::Offline,
+                    status: AgentHarnessAuthStatus::HostOffline,
+                    account_hint: existing.as_ref().and_then(|r| r.account_hint.clone()),
+                    session: None,
+                }),
+                Err(err) => Err(map_host_rpc_err(err)),
+                Ok(_) => Err(OwnerError::ServiceUnavailable(
+                    "unexpected response from remote host",
+                )),
+            };
+        }
+
+        let session = self
+            .auth_manager
+            .get_status_scoped(&agent_auth_scope_key(agent_id), runtime_kind);
+        let refreshed = owner
+            .backend()
+            .get_agent_harness_auth(&org_id, agent_id)
+            .await?
+            .filter(|r| r.runtime_kind == runtime_kind);
+        let status = refreshed
+            .as_ref()
+            .and_then(|r| r.last_status.as_deref())
+            .and_then(AgentHarnessAuthStatus::from_db_str)
+            .unwrap_or(AgentHarnessAuthStatus::AuthRequired);
+
+        Ok(AgentAuthStatusResponse {
+            agent_id: agent_id.clone(),
+            runtime_kind,
+            host_id,
+            host_status,
+            status,
+            account_hint: refreshed.as_ref().and_then(|r| r.account_hint.clone()),
+            session,
+        })
+    }
+
+    /// `POST /api/v1/agents/{agent_id}/auth/submit-code` — forwards user-pasted code (never logged).
+    pub async fn submit_agent_auth_code(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        agent_id: &AgentId,
+        code: SecretToken,
+    ) -> Result<ProviderAuthSessionSnapshot, OwnerError> {
+        let (_org_id, agent, host_id, _host_name, host_kind, host_status) = self
+            .resolve_agent_and_host(owner, requested_org_id, agent_id)
+            .await?;
+        let runtime_kind = agent.runtime();
+
+        if host_kind == HostKind::Remote {
+            if host_status == HostConnectionStatus::Offline {
+                return Err(OwnerError::Conflict(
+                    "assigned remote host is currently offline",
+                ));
+            }
+            let res = self
+                .registry
+                .call_rpc(
+                    &host_id,
+                    HostRpcRequest::AuthSubmitCode {
+                        agent_id: agent_id.clone(),
+                        runtime_kind,
+                        code: code.expose().to_string(),
+                    },
+                    REMOTE_AUTH_RPC_TIMEOUT,
+                )
+                .await
+                .map_err(map_host_rpc_err)?;
+            return match res {
+                HostRpcResponse::AuthSubmitCode { snapshot } => Ok(snapshot),
+                _ => Err(OwnerError::ServiceUnavailable(
+                    "unexpected response from remote host",
+                )),
+            };
+        }
+
+        self.auth_manager
+            .submit_code_scoped(&agent_auth_scope_key(agent_id), runtime_kind, code)
+            .map_err(map_provider_auth_err)
+    }
+
+    /// `POST /api/v1/agents/{agent_id}/auth/cancel` — cancels active login session on the host.
+    pub async fn cancel_agent_auth(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        agent_id: &AgentId,
+        expected_session_id: Option<&str>,
+    ) -> Result<ProviderAuthSessionSnapshot, OwnerError> {
+        let (_org_id, agent, host_id, _host_name, host_kind, host_status) = self
+            .resolve_agent_and_host(owner, requested_org_id, agent_id)
+            .await?;
+        let runtime_kind = agent.runtime();
+
+        if host_kind == HostKind::Remote {
+            if host_status == HostConnectionStatus::Offline {
+                return Err(OwnerError::Conflict(
+                    "assigned remote host is currently offline",
+                ));
+            }
+            let res = self
+                .registry
+                .call_rpc(
+                    &host_id,
+                    HostRpcRequest::AuthCancel {
+                        agent_id: agent_id.clone(),
+                        runtime_kind,
+                        session_id: expected_session_id.map(str::to_string),
+                    },
+                    REMOTE_AUTH_RPC_TIMEOUT,
+                )
+                .await
+                .map_err(map_host_rpc_err)?;
+            return match res {
+                HostRpcResponse::AuthCancel { snapshot } => Ok(snapshot),
+                _ => Err(OwnerError::ServiceUnavailable(
+                    "unexpected response from remote host",
+                )),
+            };
+        }
+
+        self.auth_manager
+            .cancel_scoped(
+                &agent_auth_scope_key(agent_id),
+                runtime_kind,
+                expected_session_id,
+            )
+            .await
+            .map_err(map_provider_auth_err)
+    }
+
+    /// `POST /api/v1/agents/{agent_id}/auth/test` — runs non-destructive connectivity/auth probe.
+    pub async fn test_agent_auth(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        agent_id: &AgentId,
+    ) -> Result<AgentHarnessAuthItem, OwnerError> {
+        let (org_id, agent, host_id, host_name, host_kind, host_status) = self
+            .resolve_agent_and_host(owner, requested_org_id, agent_id)
+            .await?;
+        let runtime_kind = agent.runtime();
+        let existing = owner
+            .backend()
+            .get_agent_harness_auth(&org_id, agent_id)
+            .await?
+            .filter(|r| r.runtime_kind == runtime_kind);
+        let cfg = existing
+            .as_ref()
+            .and_then(|r| {
+                serde_json::from_value::<StoredAgentHarnessConfigJson>(r.config_json.clone()).ok()
+            })
+            .unwrap_or_default();
+        let mode = existing
+            .as_ref()
+            .map(|r| r.mode.clone())
+            .unwrap_or_else(|| default_mode_for(runtime_kind).to_string());
+
+        if host_kind == HostKind::Remote && host_status == HostConnectionStatus::Offline {
+            self.persist_agent_auth_probe_status(
+                owner,
+                &org_id,
+                agent_id,
+                runtime_kind,
+                &mode,
+                &cfg,
+                existing.as_ref(),
+                AgentHarnessAuthStatus::HostOffline,
+                existing.as_ref().and_then(|r| r.account_hint.clone()),
+                Some(format!("Host `{host_name}` is currently offline.")),
+            )
+            .await;
+            return self
+                .get_agent_auth(owner, Some(org_id.as_str()), agent_id)
+                .await;
+        }
+
+        let (status, account_hint, last_error) = if mode_supports_browser_auth(runtime_kind, &mode)
+        {
+            if host_kind == HostKind::Remote {
+                match self
+                    .registry
+                    .call_rpc(
+                        &host_id,
+                        HostRpcRequest::AuthProbe {
+                            agent_id: agent_id.clone(),
+                            runtime_kind,
+                            binary_path: cfg.binary_path.clone(),
+                        },
+                        REMOTE_AUTH_RPC_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(HostRpcResponse::AuthProbe {
+                        binary_found,
+                        authenticated,
+                        account_hint,
+                        error,
+                    }) => {
+                        let st = if !binary_found {
+                            AgentHarnessAuthStatus::BinaryMissing
+                        } else if error.is_some() {
+                            AgentHarnessAuthStatus::Error
+                        } else if authenticated {
+                            AgentHarnessAuthStatus::Connected
+                        } else {
+                            AgentHarnessAuthStatus::AuthRequired
+                        };
+                        (st, account_hint, error)
+                    }
+                    Err(HostRegistryError::HostOffline) => (
+                        AgentHarnessAuthStatus::HostOffline,
+                        None,
+                        Some(format!("Host `{host_name}` went offline during probe.")),
+                    ),
+                    Err(err) => (
+                        AgentHarnessAuthStatus::Error,
+                        None,
+                        Some(sanitize_msg(&err.to_string())),
+                    ),
+                    Ok(_) => (
+                        AgentHarnessAuthStatus::Error,
+                        None,
+                        Some("Unexpected response from remote host.".to_string()),
+                    ),
+                }
+            } else {
+                let binary = effective_agent_binary(runtime_kind, &cfg);
+                if !self.cli_transport().binary_exists(&binary) {
+                    (
+                        AgentHarnessAuthStatus::BinaryMissing,
+                        None,
+                        Some(format!("CLI binary `{binary}` was not found on PATH.")),
+                    )
+                } else {
+                    let isolated_home = agent_isolated_home_dir(&self.data_dir, agent_id)?;
+                    ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_home)
+                        .map_err(|_| {
+                            OwnerError::BadRequest(
+                                "isolated agent home directory could not be secured",
+                            )
+                        })?;
+                    let spec =
+                        build_official_status_spec(runtime_kind, binary, Some(isolated_home));
+                    match self.cli_transport().run_command(spec).await {
+                        Ok(out) => {
+                            if is_cli_authenticated(runtime_kind, &out) {
+                                (
+                                    AgentHarnessAuthStatus::Connected,
+                                    extract_account_hint(runtime_kind, &out),
+                                    None,
+                                )
+                            } else {
+                                (AgentHarnessAuthStatus::AuthRequired, None, None)
+                            }
+                        }
+                        Err(ProviderAuthError::BinaryNotFound(bin)) => (
+                            AgentHarnessAuthStatus::BinaryMissing,
+                            None,
+                            Some(format!("CLI binary `{bin}` was not found.")),
+                        ),
+                        Err(err) => (
+                            AgentHarnessAuthStatus::Error,
+                            None,
+                            Some(sanitize_msg(&err.to_string())),
+                        ),
+                    }
+                }
+            }
+        } else if mode == MODE_CLOUD_API {
+            if existing
+                .as_ref()
+                .is_some_and(|r| r.encrypted_secret_blob.is_some())
+            {
+                (AgentHarnessAuthStatus::Connected, None, None)
+            } else {
+                (
+                    AgentHarnessAuthStatus::Unconfigured,
+                    None,
+                    Some("Cursor Cloud API key is not configured.".to_string()),
+                )
+            }
+        } else if mode == MODE_EXTERNAL_WS {
+            if cfg.ws_url.is_some() {
+                (AgentHarnessAuthStatus::Connected, None, None)
+            } else {
+                (
+                    AgentHarnessAuthStatus::Unconfigured,
+                    None,
+                    Some("External WebSocket URL is not configured.".to_string()),
+                )
+            }
+        } else {
+            (AgentHarnessAuthStatus::Unconfigured, None, None)
+        };
+
+        self.persist_agent_auth_probe_status(
+            owner,
+            &org_id,
+            agent_id,
+            runtime_kind,
+            &mode,
+            &cfg,
+            existing.as_ref(),
+            status,
+            account_hint,
+            last_error,
+        )
+        .await;
+
+        self.get_agent_auth(owner, Some(org_id.as_str()), agent_id)
+            .await
+    }
+
+    /// `DELETE /api/v1/agents/{agent_id}/auth` — official CLI **Sign Out** on the agent's host +
+    /// clears any saved API key/status.
+    pub async fn sign_out_agent_auth(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        agent_id: &AgentId,
+    ) -> Result<AgentHarnessAuthItem, OwnerError> {
+        let (org_id, agent, host_id, _host_name, host_kind, host_status) = self
+            .resolve_agent_and_host(owner, requested_org_id, agent_id)
+            .await?;
+        let runtime_kind = agent.runtime();
+        let existing = owner
+            .backend()
+            .get_agent_harness_auth(&org_id, agent_id)
+            .await?
+            .filter(|r| r.runtime_kind == runtime_kind);
+        let cfg = existing
+            .as_ref()
+            .and_then(|r| {
+                serde_json::from_value::<StoredAgentHarnessConfigJson>(r.config_json.clone()).ok()
+            })
+            .unwrap_or_default();
+        let mode = existing
+            .as_ref()
+            .map(|r| r.mode.clone())
+            .unwrap_or_else(|| default_mode_for(runtime_kind).to_string());
+
+        let mut logout_error: Option<String> = None;
+        if host_kind == HostKind::Remote {
+            if mode_supports_browser_auth(runtime_kind, &mode) {
+                if host_status == HostConnectionStatus::Offline {
+                    return Err(OwnerError::Conflict(
+                        "assigned remote host is currently offline; reconnect it to sign out",
+                    ));
+                }
+                match self
+                    .registry
+                    .call_rpc(
+                        &host_id,
+                        HostRpcRequest::AuthLogout {
+                            agent_id: agent_id.clone(),
+                            runtime_kind,
+                            binary_path: cfg.binary_path.clone(),
+                        },
+                        REMOTE_AUTH_RPC_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(HostRpcResponse::AuthLogout { error, .. }) => {
+                        logout_error = error;
+                    }
+                    Err(HostRegistryError::HostOffline) => {
+                        return Err(OwnerError::Conflict(
+                            "assigned remote host disconnected during sign-out",
+                        ));
+                    }
+                    Err(err) => {
+                        logout_error = Some(sanitize_msg(&err.to_string()));
+                    }
+                    Ok(_) => {}
+                }
+            }
+        } else {
+            self.cleanup_agent_runtime(agent_id).await;
+            if mode_supports_browser_auth(runtime_kind, &mode) {
+                let binary = effective_agent_binary(runtime_kind, &cfg);
+                let isolated_home = agent_isolated_home_dir(&self.data_dir, agent_id)?;
+                let (_ok, err) = run_isolated_cli_logout(
+                    self.cli_transport().as_ref(),
+                    &self.data_dir,
+                    &isolated_home,
+                    runtime_kind,
+                    &binary,
+                )
+                .await;
+                logout_error = err;
+            }
+        }
+
+        let next_status = if logout_error.is_some() {
+            AgentHarnessAuthStatus::Error
+        } else if mode_supports_browser_auth(runtime_kind, &mode) {
+            AgentHarnessAuthStatus::AuthRequired
+        } else {
+            AgentHarnessAuthStatus::Unconfigured
+        };
+
+        let now = Utc::now();
+        let config_json = serde_json::to_value(&cfg).map_err(|_| OwnerError::Internal)?;
+        let record = AgentHarnessAuthRecord {
+            agent_id: agent_id.clone(),
+            org_id: org_id.clone(),
+            runtime_kind,
+            mode,
+            config_json,
+            encrypted_secret_blob: None,
+            secret_nonce: None,
+            account_hint: None,
+            last_verified_at: Some(now),
+            last_status: Some(next_status.as_str().to_string()),
+            last_error: logout_error,
+            created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
+            updated_at: now,
+        };
+        owner.backend().upsert_agent_harness_auth(&record).await?;
+
+        self.get_agent_auth(owner, Some(org_id.as_str()), agent_id)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn persist_agent_auth_probe_status(
+        &self,
+        owner: &OwnerService,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        runtime_kind: RuntimeKind,
+        mode: &str,
+        cfg: &StoredAgentHarnessConfigJson,
+        existing: Option<&AgentHarnessAuthRecord>,
+        status: AgentHarnessAuthStatus,
+        account_hint: Option<String>,
+        last_error: Option<String>,
+    ) {
+        let now = Utc::now();
+        let Ok(config_json) = serde_json::to_value(cfg) else {
+            return;
+        };
+        let record = AgentHarnessAuthRecord {
+            agent_id: agent_id.clone(),
+            org_id: org_id.clone(),
+            runtime_kind,
+            mode: mode.to_string(),
+            config_json,
+            encrypted_secret_blob: existing.and_then(|r| r.encrypted_secret_blob.clone()),
+            secret_nonce: existing.and_then(|r| r.secret_nonce.clone()),
+            account_hint: if status == AgentHarnessAuthStatus::Connected {
+                account_hint.or_else(|| existing.and_then(|r| r.account_hint.clone()))
+            } else {
+                None
+            },
+            last_verified_at: Some(now),
+            last_status: Some(status.as_str().to_string()),
+            last_error,
+            created_at: existing.map(|r| r.created_at).unwrap_or(now),
+            updated_at: now,
+        };
+        let _ = owner.backend().upsert_agent_harness_auth(&record).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Live Chat Runtime Resolution & Remote Operations
+    // -----------------------------------------------------------------------
+
+    /// Resolves the live [`HarnessProvider`] for an agent based on its assigned host & per-agent
+    /// single-harness auth record:
+    /// - Remote linked host -> ALWAYS returns [`RemoteHostHarnessProvider`] (fails cleanly if offline).
+    /// - Local Host -> returns per-agent isolated provider when the agent has a connected
+    ///   `agent_harness_auth` row; otherwise returns `None` so callers fall back cleanly to
+    ///   org/base registry overrides (preserving legacy test compatibility).
+    pub async fn resolve_harness_provider_for_agent(
+        &self,
+        owner: &OwnerService,
+        org_id: &OrgId,
+        agent: &Agent,
+    ) -> Option<Arc<dyn HarnessProvider>> {
+        let runtime_kind = agent.runtime();
+        let host_id = effective_agent_host_id(agent);
+        let auth_rec = owner
+            .backend()
+            .get_agent_harness_auth(org_id, agent.id())
+            .await
+            .ok()
+            .flatten()
+            .filter(|r| r.runtime_kind == runtime_kind);
+        let cfg = auth_rec
+            .as_ref()
+            .and_then(|r| {
+                serde_json::from_value::<StoredAgentHarnessConfigJson>(r.config_json.clone()).ok()
+            })
+            .unwrap_or_default();
+        let mode = auth_rec
+            .as_ref()
+            .map(|r| r.mode.clone())
+            .unwrap_or_else(|| default_mode_for(runtime_kind).to_string());
+        let decrypted_secret = auth_rec.as_ref().and_then(|r| {
+            self.decrypt_agent_secret(org_id, agent.id(), runtime_kind, r)
+                .ok()
+                .flatten()
+        });
+
+        if !host_id.is_local() {
+            let host_name = owner
+                .backend()
+                .get_linked_host(org_id, &host_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|h| h.name)
+                .unwrap_or_else(|| host_id.as_str().to_string());
+            let api_secret = if matches!(mode.as_str(), MODE_CLOUD_API | MODE_EXTERNAL_WS) {
+                decrypted_secret.map(|s| s.expose().to_string())
+            } else {
+                None
+            };
+            return Some(Arc::new(RemoteHostHarnessProvider::new(
+                RemoteHostProviderConfig {
+                    host_id,
+                    host_name,
+                    runtime_kind,
+                    mode,
+                    binary_path: cfg.binary_path,
+                    ws_url: cfg.ws_url,
+                    api_base_url: cfg.api_base_url,
+                    api_secret,
+                },
+                self.registry.clone(),
+            )));
+        }
+
+        // Local Host: build per-agent provider backed by `<data_dir>/agents/<agent_id>/home`
+        // when the agent has a connected per-agent harness auth record.
+        let is_connected = auth_rec.as_ref().is_some_and(|r| {
+            r.last_status.as_deref() == Some(AgentHarnessAuthStatus::Connected.as_str())
+        });
+        if !is_connected {
+            return None;
+        }
+
+        let isolated_home = agent_isolated_home_dir(&self.data_dir, agent.id()).ok()?;
+        let binary = effective_agent_binary(runtime_kind, &cfg);
+
+        match (runtime_kind, mode.as_str()) {
+            (RuntimeKind::Codex, MODE_MANAGED_LOCAL) => {
+                if ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_home).is_err() {
+                    return None;
+                }
+                let sup_cfg = ManagedCodexConfig {
+                    binary,
+                    isolated_home_dir: Some(isolated_home),
+                    mcp_bin: self.mcp_bin.clone(),
+                    ..ManagedCodexConfig::default()
+                };
+                let (supervisor, prev) = {
+                    let mut map = self
+                        .managed_codex_agents
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(existing_sup) = map.get(agent.id())
+                        && existing_sup.config() == &sup_cfg
+                    {
+                        (Arc::clone(existing_sup), None)
+                    } else {
+                        let fresh = Arc::new(
+                            ManagedCodexSupervisor::with_transport(
+                                sup_cfg,
+                                Arc::clone(&self.codex_transport),
+                            )
+                            .with_tracked_ports(Arc::clone(&self.active_managed_ports)),
+                        );
+                        let old = map.insert(agent.id().clone(), Arc::clone(&fresh));
+                        (fresh, old)
+                    }
+                };
+                if let Some(old) = prev {
+                    old.shutdown().await;
+                }
+                Some(Arc::new(ManagedCodexChatProvider::new(supervisor)))
+            }
+            (RuntimeKind::Codex, MODE_EXTERNAL_WS) => {
+                let ws_url = cfg.ws_url?;
+                let mut adapter_cfg = CodexAdapterConfig::new(ws_url)
+                    .with_mcp_bin(&self.mcp_bin)
+                    .with_enforce_public_ws_ip(!self.allow_local_external_ws)
+                    .with_forbidden_loopback_ports(Arc::clone(&self.active_managed_ports));
+                if let Some(tok) = decrypted_secret {
+                    adapter_cfg =
+                        adapter_cfg.with_auth_token(RuntimeSecret::new(tok.expose().to_string()));
+                }
+                CodexChatProvider::new(adapter_cfg)
+                    .ok()
+                    .map(|p| Arc::new(p) as Arc<dyn HarnessProvider>)
+            }
+            (RuntimeKind::Antigravity, MODE_LOCAL_ACP) => {
+                if ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_home).is_err() {
+                    return None;
+                }
+                let acp_cfg = AcpHarnessConfig {
+                    binary,
+                    args: DEFAULT_ACP_ARGS.iter().map(|s| (*s).to_string()).collect(),
+                    inherit_user_home: false,
+                    isolated_home_dir: Some(isolated_home),
+                    ..AcpHarnessConfig::default()
+                };
+                AntigravityChatProvider::new(acp_cfg)
+                    .ok()
+                    .map(|p| Arc::new(p.with_mcp_bin(&self.mcp_bin)) as Arc<dyn HarnessProvider>)
+            }
+            (RuntimeKind::CursorCloud, MODE_LOCAL_ACP) => {
+                if ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_home).is_err() {
+                    return None;
+                }
+                let acp_cfg = AcpHarnessConfig {
+                    binary,
+                    args: DEFAULT_CURSOR_ACP_ARGS
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                    inherit_user_home: false,
+                    isolated_home_dir: Some(isolated_home),
+                    ..AcpHarnessConfig::default()
+                };
+                AcpChatProvider::cursor_local(acp_cfg)
+                    .ok()
+                    .map(|p| Arc::new(p.with_mcp_bin(&self.mcp_bin)) as Arc<dyn HarnessProvider>)
+            }
+            (RuntimeKind::CursorCloud, MODE_CLOUD_API) => {
+                let api_key = decrypted_secret?;
+                let base = cfg
+                    .api_base_url
+                    .as_deref()
+                    .unwrap_or(DEFAULT_CURSOR_CLOUD_API_URL);
+                let adapter_cfg = CursorCloudAdapterConfig::new(
+                    base,
+                    RuntimeSecret::new(api_key.expose().to_string()),
+                )
+                .with_enforce_public_api_ip(!self.allow_insecure_local_urls);
+                CursorCloudChatProvider::new(adapter_cfg)
+                    .ok()
+                    .map(|p| Arc::new(p) as Arc<dyn HarnessProvider>)
+            }
+            _ => None,
+        }
+    }
+
+    /// Sends `session/compact` over the tunnel if the session's agent runs on a linked remote host.
+    pub async fn evict_remote_session_for_agent(
+        &self,
+        owner: &OwnerService,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        session_id: &dispatch_core::ChatSessionId,
+    ) {
+        let Ok(Some(agent)) = owner.backend().get_agent(org_id, agent_id).await else {
+            return;
+        };
+        let host_id = effective_agent_host_id(&agent);
+        if !host_id.is_local() && self.registry.is_online(&host_id) {
+            let _ = self
+                .registry
+                .call_rpc(
+                    &host_id,
+                    HostRpcRequest::SessionCompact {
+                        org_id: org_id.clone(),
+                        session_id: session_id.clone(),
+                    },
+                    Duration::from_secs(10),
+                )
+                .await;
+        }
+    }
+
+    /// Queries available skills on a connected remote host via `skills/list`.
+    pub async fn list_remote_skills(
+        &self,
+        host_id: &HostId,
+        working_directory: Option<String>,
+    ) -> Option<ChatSkillsCatalogResponse> {
+        if host_id.is_local() || !self.registry.is_online(host_id) {
+            return None;
+        }
+        match self
+            .registry
+            .call_rpc(
+                host_id,
+                HostRpcRequest::SkillsList { working_directory },
+                REMOTE_SKILLS_RPC_TIMEOUT,
+            )
+            .await
+        {
+            Ok(HostRpcResponse::SkillsList { catalog }) => Some(catalog),
+            _ => None,
+        }
+    }
+
+    /// Returns a fast summary of `(host_id, host_name, host_kind, host_status, auth_status, account_hint)`
+    /// for all agents in `org_id` to enrich `GET /api/v1/agents`.
+    pub async fn build_agent_host_and_auth_summaries(
+        &self,
+        owner: &OwnerService,
+        org_id: &OrgId,
+        agents: &[Agent],
+    ) -> HashMap<AgentId, AgentHostAuthSummary> {
+        let remote_hosts = owner
+            .backend()
+            .list_linked_hosts(org_id)
+            .await
+            .unwrap_or_default();
+        let hosts_by_id: HashMap<HostId, LinkedHostRecord> = remote_hosts
+            .into_iter()
+            .map(|h| (h.id.clone(), h))
+            .collect();
+        let auth_rows = owner
+            .backend()
+            .list_agent_harness_auth_for_org(org_id)
+            .await
+            .unwrap_or_default();
+        let auth_by_agent: HashMap<AgentId, AgentHarnessAuthRecord> = auth_rows
+            .into_iter()
+            .map(|r| (r.agent_id.clone(), r))
+            .collect();
+        let local_runtimes = InstalledRuntimesSummary::detect(self.cli_transport().as_ref());
+
+        let mut out = HashMap::with_capacity(agents.len());
+        for agent in agents {
+            let host_id = effective_agent_host_id(agent);
+            let (host_name, host_kind, host_status, cli_installed) = if host_id.is_local() {
+                (
+                    "Local Host".to_string(),
+                    HostKind::Local,
+                    HostConnectionStatus::Online,
+                    local_runtimes.is_installed(agent.runtime()),
+                )
+            } else {
+                let rec = hosts_by_id.get(&host_id);
+                let live = self.registry.live_metadata(&host_id);
+                let online = rec.is_some_and(|h| h.status == "active") && live.is_some();
+                let name = rec
+                    .map(|h| h.name.clone())
+                    .unwrap_or_else(|| host_id.as_str().to_string());
+                let installed = live
+                    .as_ref()
+                    .map(|m| m.installed_runtimes.is_installed(agent.runtime()))
+                    .or_else(|| {
+                        rec.map(|h| {
+                            InstalledRuntimesSummary::from_json_value(&h.installed_runtimes_json)
+                                .is_installed(agent.runtime())
+                        })
+                    })
+                    .unwrap_or(false);
+                (
+                    name,
+                    HostKind::Remote,
+                    if online {
+                        HostConnectionStatus::Online
+                    } else {
+                        HostConnectionStatus::Offline
+                    },
+                    installed,
+                )
+            };
+
+            let auth_rec = auth_by_agent
+                .get(agent.id())
+                .filter(|r| r.runtime_kind == agent.runtime());
+            let mode = auth_rec
+                .map(|r| r.mode.as_str())
+                .unwrap_or_else(|| default_mode_for(agent.runtime()));
+            let supports_browser = mode_supports_browser_auth(agent.runtime(), mode);
+
+            let harness_auth_status =
+                if host_kind == HostKind::Remote && host_status == HostConnectionStatus::Offline {
+                    AgentHarnessAuthStatus::HostOffline
+                } else if supports_browser && !cli_installed {
+                    AgentHarnessAuthStatus::BinaryMissing
+                } else if let Some(st) = auth_rec
+                    .and_then(|r| r.last_status.as_deref())
+                    .and_then(AgentHarnessAuthStatus::from_db_str)
+                {
+                    st
+                } else if supports_browser {
+                    AgentHarnessAuthStatus::AuthRequired
+                } else {
+                    AgentHarnessAuthStatus::Unconfigured
+                };
+
+            out.insert(
+                agent.id().clone(),
+                AgentHostAuthSummary {
+                    host_id,
+                    host_name,
+                    host_kind,
+                    host_status,
+                    harness_auth_status,
+                    harness_account_hint: auth_rec.and_then(|r| r.account_hint.clone()),
+                },
+            );
+        }
+        out
+    }
+
+    fn decrypt_agent_secret(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+        runtime_kind: RuntimeKind,
+        record: &AgentHarnessAuthRecord,
+    ) -> Result<Option<SecretToken>, CryptoError> {
+        let (Some(ct), Some(nonce)) = (
+            record.encrypted_secret_blob.as_deref(),
+            record.secret_nonce.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        let aad = agent_secret_aad(org_id, agent_id, runtime_kind);
+        self.cipher.decrypt_token(&aad, ct, nonce).map(Some)
+    }
+
+    fn validate_binary_path(
+        &self,
+        runtime_kind: RuntimeKind,
+        trimmed: &str,
+    ) -> Result<(), OwnerError> {
+        if trimmed.len() > 512 || trimmed.bytes().any(|b| b.is_ascii_control()) {
+            return Err(OwnerError::BadRequest("invalid binary_path"));
+        }
+        let path = Path::new(trimmed);
+        if path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(OwnerError::BadRequest(
+                "binary_path must not contain parent directory traversal",
+            ));
+        }
+        if self.allow_custom_binaries {
+            return Ok(());
+        }
+        let allowed: &[&str] = match runtime_kind {
+            RuntimeKind::Codex => &["codex"],
+            RuntimeKind::Antigravity => &["agy", "antigravity"],
+            RuntimeKind::CursorCloud => &["cursor-agent", "agent"],
+        };
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            return Err(OwnerError::BadRequest("invalid binary_path"));
+        };
+        if !allowed.contains(&file_name) {
+            return Err(OwnerError::BadRequest(
+                "binary_path is not an allowlisted executable for this harness",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns currently tracked managed Codex ports across all agents.
+    pub fn active_managed_codex_ports(&self) -> Vec<u16> {
+        let mut ports: HashSet<u16> = self
+            .active_managed_ports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .collect();
+        let map = self
+            .managed_codex_agents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for sup in map.values() {
+            if let Some(p) = sup.current_port() {
+                ports.insert(p);
+            }
+        }
+        ports.into_iter().collect()
+    }
+}
+
+/// Summary attached to [`crate::owner::types::OwnerAgentDetail`] in `GET /api/v1/agents`.
+#[derive(Debug, Clone)]
+pub struct AgentHostAuthSummary {
+    pub host_id: HostId,
+    pub host_name: String,
+    pub host_kind: HostKind,
+    pub host_status: HostConnectionStatus,
+    pub harness_auth_status: AgentHarnessAuthStatus,
+    pub harness_account_hint: Option<String>,
+}
+
+pub fn agent_auth_scope_key(agent_id: &AgentId) -> String {
+    format!("agent:{}", agent_id.as_str())
+}
+
+fn agent_secret_aad(org_id: &OrgId, agent_id: &AgentId, runtime_kind: RuntimeKind) -> Vec<u8> {
+    format!(
+        "dispatch:agent-harness-auth:v1:{}:{}:{}",
+        org_id.as_str(),
+        agent_id.as_str(),
+        runtime_kind_to_str(runtime_kind)
+    )
+    .into_bytes()
+}
+
+fn effective_agent_binary(runtime_kind: RuntimeKind, cfg: &StoredAgentHarnessConfigJson) -> String {
+    cfg.binary_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| default_binary_for(runtime_kind).to_string())
+}
+
+fn mode_supports_browser_auth(runtime_kind: RuntimeKind, mode: &str) -> bool {
+    matches!(
+        (runtime_kind, mode),
+        (RuntimeKind::Codex, MODE_MANAGED_LOCAL)
+            | (RuntimeKind::Antigravity, MODE_LOCAL_ACP)
+            | (RuntimeKind::CursorCloud, MODE_LOCAL_ACP)
+    )
+}
+
+fn sanitize_opt_meta(val: Option<String>, max_len: usize) -> Option<String> {
+    val.and_then(|raw| {
+        let clean: String = raw
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(max_len)
+            .collect();
+        (!clean.is_empty()).then_some(clean)
+    })
+}
+
+fn sanitize_msg(raw: &str) -> String {
+    Redactor::new()
+        .redact_str(raw.trim())
+        .redacted_str()
+        .unwrap_or("host operation failed")
+        .chars()
+        .take(256)
+        .collect()
+}
+
+fn map_provider_auth_err(err: ProviderAuthError) -> OwnerError {
+    match err {
+        ProviderAuthError::BinaryNotFound(_) => {
+            OwnerError::Conflict("CLI binary is not installed on this host")
+        }
+        ProviderAuthError::SessionAlreadyActive => {
+            OwnerError::Conflict("a sign-in session is already in progress for this agent")
+        }
+        ProviderAuthError::NoActiveSession => {
+            OwnerError::NotFound("no active sign-in session for this agent")
+        }
+        ProviderAuthError::CodeInputNotSupported => {
+            OwnerError::BadRequest("this harness sign-in flow does not accept pasted codes")
+        }
+        ProviderAuthError::InvalidCode(msg) => OwnerError::BadRequest(msg),
+        ProviderAuthError::CommandFailed(_) => {
+            OwnerError::ServiceUnavailable("harness sign-in CLI failed")
+        }
+    }
+}
+
+fn map_host_rpc_err(err: HostRegistryError) -> OwnerError {
+    match err {
+        HostRegistryError::HostOffline => {
+            OwnerError::Conflict("assigned remote host is currently offline")
+        }
+        HostRegistryError::Timeout => {
+            OwnerError::ServiceUnavailable("remote host timed out responding to request")
+        }
+        HostRegistryError::Transport(_) => {
+            OwnerError::ServiceUnavailable("failed communicating with remote host")
+        }
+        HostRegistryError::Remote { code, .. } => match code {
+            HostRpcErrorCode::BadRequest | HostRpcErrorCode::CodeInputNotSupported => {
+                OwnerError::BadRequest("invalid request for remote host harness")
+            }
+            HostRpcErrorCode::BinaryMissing => {
+                OwnerError::Conflict("CLI binary is not installed on the assigned remote host")
+            }
+            HostRpcErrorCode::SessionAlreadyActive => {
+                OwnerError::Conflict("a sign-in session is already in progress for this agent")
+            }
+            HostRpcErrorCode::NoActiveSession => {
+                OwnerError::NotFound("no active sign-in session for this agent")
+            }
+            _ => OwnerError::ServiceUnavailable("remote host operation failed"),
+        },
+    }
+}
+
+#[allow(dead_code)]
+fn _local_host_id_const_check() -> &'static str {
+    LOCAL_HOST_ID
+}

@@ -618,6 +618,36 @@ impl ProviderSetupService {
         &self.data_dir
     }
 
+    /// Returns a reference to the underlying [`SecretCipher`].
+    pub fn cipher(&self) -> &SecretCipher {
+        &self.cipher
+    }
+
+    /// Returns a reference to the underlying [`ManagedCodexTransport`].
+    pub fn codex_transport(&self) -> &Arc<dyn ManagedCodexTransport> {
+        &self.codex_transport
+    }
+
+    /// Returns the configured `dispatch-mcp` binary path.
+    pub fn mcp_bin(&self) -> &str {
+        &self.mcp_bin
+    }
+
+    /// Builds a [`crate::hosts::HostService`] sharing this service's cipher, auth manager,
+    /// managed Codex transport, data directory, and security policy flags.
+    pub fn build_host_service(&self) -> crate::hosts::HostService {
+        crate::hosts::HostService::new(
+            self.cipher.clone(),
+            Arc::clone(&self.auth_manager),
+            Arc::clone(&self.codex_transport),
+            self.data_dir.clone(),
+            self.mcp_bin.clone(),
+        )
+        .with_allow_custom_binaries(self.policy.allow_custom_binaries)
+        .with_allow_local_external_ws(self.policy.allow_local_external_ws)
+        .with_allow_insecure_local_urls(self.policy.allow_insecure_local_urls)
+    }
+
     /// Returns a reference to the underlying [`ProviderAuthManager`].
     pub fn auth_manager(&self) -> &Arc<ProviderAuthManager> {
         &self.auth_manager

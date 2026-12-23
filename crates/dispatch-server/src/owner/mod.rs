@@ -52,6 +52,8 @@ pub use worktree::{
 #[derive(Debug, Error)]
 pub enum OwnerError {
     #[error("{0}")]
+    Unauthorized(&'static str),
+    #[error("{0}")]
     BadRequest(&'static str),
     #[error("{0}")]
     Forbidden(&'static str),
@@ -68,6 +70,7 @@ pub enum OwnerError {
 impl IntoResponse for OwnerError {
     fn into_response(self) -> Response {
         let (status, code, message) = match self {
+            Self::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, "unauthorized", msg),
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg),
             Self::Forbidden(msg) => (StatusCode::FORBIDDEN, "forbidden", msg),
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg),

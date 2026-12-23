@@ -1,0 +1,65 @@
+-- Linked remote hosts, one-time host pairing tokens, and per-agent single-harness auth state.
+-- All statements are unqualified so isolated test schemas and custom search_path work cleanly.
+
+CREATE TABLE linked_hosts (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    name TEXT NOT NULL CHECK (btrim(name) <> ''),
+    kind TEXT NOT NULL CHECK (kind IN ('local', 'remote')),
+    token_hash TEXT UNIQUE,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+    hostname TEXT,
+    os TEXT,
+    arch TEXT,
+    daemon_version TEXT,
+    installed_runtimes_json JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(installed_runtimes_json) = 'object'),
+    last_seen_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (org_id, id)
+);
+
+CREATE INDEX idx_linked_hosts_org_status ON linked_hosts (org_id, status);
+
+CREATE TABLE host_pairing_tokens (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    label TEXT,
+    expires_at TIMESTAMPTZ NOT NULL,
+    consumed_at TIMESTAMPTZ,
+    consumed_host_id TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_host_pairing_tokens_org_expires ON host_pairing_tokens (org_id, expires_at);
+
+CREATE TABLE agent_harness_auth (
+    agent_id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    runtime_kind TEXT NOT NULL CHECK (runtime_kind IN ('codex', 'cursor_cloud', 'antigravity')),
+    mode TEXT NOT NULL CHECK (btrim(mode) <> ''),
+    config_json JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(config_json) = 'object'),
+    encrypted_secret_blob BYTEA,
+    secret_nonce BYTEA,
+    account_hint TEXT,
+    last_verified_at TIMESTAMPTZ,
+    last_status TEXT CHECK (
+        last_status IS NULL
+        OR last_status IN ('connected', 'auth_required', 'binary_missing', 'host_offline', 'unconfigured', 'error')
+    ),
+    last_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    FOREIGN KEY (org_id, agent_id) REFERENCES agents (org_id, id) ON DELETE CASCADE,
+    CHECK (
+        (encrypted_secret_blob IS NULL AND secret_nonce IS NULL)
+        OR (
+            encrypted_secret_blob IS NOT NULL
+            AND secret_nonce IS NOT NULL
+            AND octet_length(secret_nonce) = 12
+        )
+    )
+);
+
+CREATE INDEX idx_agent_harness_auth_org ON agent_harness_auth (org_id);

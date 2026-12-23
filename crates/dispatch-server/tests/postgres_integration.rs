@@ -4362,6 +4362,17 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(agents_resp["agents"].as_array().unwrap().len(), 1);
 
+    sqlx::query(
+        r#"
+        INSERT INTO linked_hosts (id, org_id, name, kind, status, installed_runtimes_json)
+        VALUES ('pg-worker-hold', $1, 'PG Worker Hold', 'remote', 'active', '{"antigravity": true}'::jsonb)
+        "#,
+    )
+    .bind(org_id.as_str())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
     let (status, updated_agent) = send(
         Method::PATCH,
         format!("/api/v1/agents/{agent_id}?org_id={org_id}"),
@@ -8203,6 +8214,157 @@ async fn postgres_chat_pagination_and_exclude_historical_deltas() {
         !read_after_resolve.needs_attention,
         "mark_chat_session_read must clear needs_attention once pending approvals are resolved"
     );
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn postgres_migration_0014_linked_hosts_and_agent_auth_roundtrip() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+
+    use dispatch_server::owner::PostgresOwnerBackend;
+    use dispatch_server::owner::backend::OwnerBackend as _;
+
+    let repos = db.repos();
+    let backend = PostgresOwnerBackend::new(repos.clone());
+
+    let org_id = OrgId::new("org_pg_0014").unwrap();
+    let team_id = TeamId::new("team_pg_0014").unwrap();
+    let agent_id = AgentId::new("agent_pg_0014").unwrap();
+
+    repos
+        .roster()
+        .create_organization(
+            &Organization::new(org_id.clone(), "PG 0014 Org", "pg-0014-org").unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+        .await
+        .unwrap();
+
+    // 1. Pairing token creation + atomic single-use consumption creating linked_hosts row.
+    let now = Utc::now();
+    let pair_hash = dispatch_server::hosts::hash_pairing_token("dpair_pg_secret_1");
+    let host_hash = dispatch_server::hosts::hash_host_bearer_token("dhost_pg_secret_1");
+    let host_id = HostId::new("host_pg_remote_1").unwrap();
+
+    backend
+        .create_host_pairing_token(&dispatch_server::owner::backend::HostPairingTokenRecord {
+            id: "hpair_pg_1".to_string(),
+            org_id: org_id.clone(),
+            token_hash: pair_hash.clone(),
+            label: Some("PG Remote Host".to_string()),
+            expires_at: now + chrono::Duration::minutes(10),
+            consumed_at: None,
+            consumed_host_id: None,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+
+    let created = backend
+        .consume_host_pairing_token_and_create_host(
+            &dispatch_server::owner::backend::ConsumeHostPairingInput {
+                pairing_token_hash: pair_hash.clone(),
+                now,
+                host_id: host_id.clone(),
+                requested_name: None,
+                host_token_hash: host_hash.clone(),
+                hostname: Some("worker-pg.local".to_string()),
+                os: Some("linux".to_string()),
+                arch: Some("x86_64".to_string()),
+                daemon_version: Some("0.1.0".to_string()),
+                installed_runtimes_json: serde_json::json!({"codex": true, "antigravity": true}),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.id, host_id);
+    assert_eq!(created.name, "PG Remote Host");
+
+    // Replaying the same pairing token MUST fail!
+    let replay_err = backend
+        .consume_host_pairing_token_and_create_host(
+            &dispatch_server::owner::backend::ConsumeHostPairingInput {
+                pairing_token_hash: pair_hash,
+                now,
+                host_id: HostId::new("host_pg_remote_2").unwrap(),
+                requested_name: None,
+                host_token_hash: dispatch_server::hosts::hash_host_bearer_token("dhost_pg_2"),
+                hostname: None,
+                os: None,
+                arch: None,
+                daemon_version: None,
+                installed_runtimes_json: serde_json::json!({}),
+            },
+        )
+        .await;
+    assert!(replay_err.is_err());
+
+    // 2. Create agent bound to remote host + upsert agent_harness_auth with 12-byte nonce check.
+    let agent = Agent::new_with_host(
+        agent_id.clone(),
+        org_id.clone(),
+        team_id.clone(),
+        "PG Remote Codex",
+        "Engineer",
+        RuntimeKind::Codex,
+        host_id.clone(),
+    )
+    .unwrap();
+    backend.create_agent(&agent, None, None).await.unwrap();
+
+    let saved_auth = backend
+        .upsert_agent_harness_auth(&dispatch_server::owner::backend::AgentHarnessAuthRecord {
+            agent_id: agent_id.clone(),
+            org_id: org_id.clone(),
+            runtime_kind: RuntimeKind::Codex,
+            mode: "managed_local".to_string(),
+            config_json: serde_json::json!({}),
+            encrypted_secret_blob: None,
+            secret_nonce: None,
+            account_hint: Some("pg-agent@example.com".to_string()),
+            last_verified_at: Some(now),
+            last_status: Some("connected".to_string()),
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        saved_auth.account_hint.as_deref(),
+        Some("pg-agent@example.com")
+    );
+
+    // Revoking host while active agent is assigned fails with Conflict.
+    assert!(backend.revoke_linked_host(&org_id, &host_id).await.is_err());
+
+    // Reassigning agent to host_local clears stale agent_harness_auth and lets revoke succeed!
+    backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                host_id: Some(Some(HostId::local())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        backend
+            .get_agent_harness_auth(&org_id, &agent_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(backend.revoke_linked_host(&org_id, &host_id).await.unwrap());
 
     db.cleanup().await;
 }

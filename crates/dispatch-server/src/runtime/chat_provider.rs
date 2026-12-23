@@ -6333,29 +6333,31 @@ fn is_subagent_descriptor(kind: Option<&str>, name: Option<&str>, title: Option<
         || title.is_some_and(matches_token)
 }
 
-fn extract_explicit_subagent_role(obj: &Value) -> Option<String> {
-    obj.get("role")
-        .or_else(|| obj.get("agentRole"))
-        .or_else(|| obj.get("agent_role"))
-        .or_else(|| obj.get("receiverRole"))
-        .or_else(|| obj.get("receiver_role"))
-        .or_else(|| obj.get("subagentRole"))
-        .and_then(Value::as_str)
+fn first_non_empty_str(obj: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .filter_map(|key| obj.get(*key).and_then(Value::as_str))
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .find(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+fn extract_explicit_subagent_role(obj: &Value) -> Option<String> {
+    first_non_empty_str(
+        obj,
+        &[
+            "role",
+            "agentRole",
+            "agent_role",
+            "receiverRole",
+            "receiver_role",
+            "subagentRole",
+        ],
+    )
 }
 
 fn extract_subagent_role(obj: &Value, fallback: &str) -> String {
     extract_explicit_subagent_role(obj)
-        .or_else(|| {
-            obj.get("title")
-                .or_else(|| obj.get("name"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
+        .or_else(|| first_non_empty_str(obj, &["title", "name"]))
         .unwrap_or_else(|| fallback.to_string())
 }
 
@@ -13519,5 +13521,34 @@ done
             saw_cancelled_approval,
             "interrupt during drain_wait with removed_waiter==true must emit ApprovalResolved(cancelled)"
         );
+    }
+
+    #[test]
+    fn extract_subagent_role_falls_through_empty_and_whitespace_keys() {
+        let obj = json!({
+            "role": "",
+            "agentRole": "   ",
+            "agent_role": "Code Reviewer",
+            "title": "Should not shadow explicit role"
+        });
+        assert_eq!(
+            extract_explicit_subagent_role(&obj).as_deref(),
+            Some("Code Reviewer")
+        );
+        assert_eq!(extract_subagent_role(&obj, "Sub-agent"), "Code Reviewer");
+
+        let fallback_obj = json!({
+            "role": "   ",
+            "title": "",
+            "name": "  Security Auditor  "
+        });
+        assert_eq!(extract_explicit_subagent_role(&fallback_obj), None);
+        assert_eq!(
+            extract_subagent_role(&fallback_obj, "Sub-agent"),
+            "Security Auditor"
+        );
+
+        let all_blank = json!({ "role": "", "title": "  ", "name": "\t" });
+        assert_eq!(extract_subagent_role(&all_blank, "Sub-agent"), "Sub-agent");
     }
 }

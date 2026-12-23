@@ -13,10 +13,10 @@ use chrono::{Duration as ChronoDuration, Utc};
 use dispatch_core::{
     ActionType, Agent, AgentId, AgentStatus, DecisionCard, DecisionCardId, DecisionCardKind,
     EnvironmentTier, ExecutionGuardrails, ExecutionId, ExecutionOutcome, ExecutionRecord,
-    GitCommitSha, OrgId, Organization, PolicyScope, ProductId, ProductPolicy, ProjectGuardrails,
-    ProjectId, ProjectUsage, PullRequestRef, RepoIdentifier, ReviewGate, ReviewId, ReviewPolicy,
-    ReviewRecord, ReviewVerdict, RuntimeKind, ServerConfig, TargetEnvironment, Team, TeamId,
-    TicketId, TicketKind, TicketStage, TicketWorkflow,
+    GitCommitSha, HostId, OrgId, Organization, PolicyScope, ProductId, ProductPolicy,
+    ProjectGuardrails, ProjectId, ProjectUsage, PullRequestRef, RepoIdentifier, ReviewGate,
+    ReviewId, ReviewPolicy, ReviewRecord, ReviewVerdict, RuntimeKind, ServerConfig,
+    TargetEnvironment, Team, TeamId, TicketId, TicketKind, TicketStage, TicketWorkflow,
 };
 use dispatch_server::auth::crypto::{
     NATIVE_OWNER_TOKEN_PREFIX, WEB_SESSION_TOKEN_PREFIX, hash_csrf_token, hash_native_owner_token,
@@ -1666,6 +1666,24 @@ async fn agents_config_update_token_rotation_and_roster_request_to_inbox() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Valid name + role + runtime + host + model + profile + availability update on idle/paused agent succeeds.
+    h.backend
+        .seed_linked_host(dispatch_server::owner::backend::LinkedHostRecord {
+            id: HostId::new("runner-01").unwrap(),
+            org_id: h.org_a.clone(),
+            name: "Runner 01".to_string(),
+            kind: "remote".to_string(),
+            token_hash: None,
+            status: "active".to_string(),
+            hostname: Some("runner-01.local".to_string()),
+            os: Some("linux".to_string()),
+            arch: Some("x86_64".to_string()),
+            daemon_version: Some("0.1.0".to_string()),
+            installed_runtimes_json: json!({"codex": true}),
+            last_seen_at: Some(Utc::now()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .await;
     let (status, updated) = send_json(
         &h.app,
         Method::PATCH,

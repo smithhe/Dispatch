@@ -132,6 +132,28 @@ export type SubmitProviderAuthCodeRequest =
 export type ProviderAuthStatusResponse =
   components["schemas"]["ProviderAuthStatusResponse"];
 
+export type HostKind = components["schemas"]["HostKind"];
+export type HostConnectionStatus =
+  components["schemas"]["HostConnectionStatus"];
+export type InstalledRuntimesSummary =
+  components["schemas"]["InstalledRuntimesSummary"];
+export type HostItem = components["schemas"]["HostItem"];
+export type HostsListResponse = components["schemas"]["HostsListResponse"];
+export type CreateHostPairingTokenRequest =
+  components["schemas"]["CreateHostPairingTokenRequest"];
+export type CreateHostPairingTokenResponse =
+  components["schemas"]["CreateHostPairingTokenResponse"];
+export type RenameHostRequest = components["schemas"]["RenameHostRequest"];
+export type UnlinkHostResponse = components["schemas"]["UnlinkHostResponse"];
+export type AgentHarnessAuthStatus =
+  components["schemas"]["AgentHarnessAuthStatus"];
+export type AgentHarnessAuthItem =
+  components["schemas"]["AgentHarnessAuthItem"];
+export type UpdateAgentHarnessAuthRequest =
+  components["schemas"]["UpdateAgentHarnessAuthRequest"];
+export type AgentAuthStatusResponse =
+  components["schemas"]["AgentAuthStatusResponse"];
+
 export type AiChatRole = components["schemas"]["AiChatRole"];
 export type WorkspaceAiHistoryTurn =
   components["schemas"]["WorkspaceAiHistoryTurn"];

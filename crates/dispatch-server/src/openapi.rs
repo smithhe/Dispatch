@@ -23,6 +23,12 @@ use crate::auth::handlers::{
 };
 use crate::auth::{CSRF_HEADER_NAME, ErrorResponse, SESSION_COOKIE_NAME, SessionKind};
 use crate::db::{BoardLayoutMode, SavedViewFilters};
+use crate::hosts::{
+    AgentAuthStatusResponse, AgentHarnessAuthItem, AgentHarnessAuthStatus,
+    CreateHostPairingTokenRequest, CreateHostPairingTokenResponse, HostConnectionStatus, HostItem,
+    HostKind, HostsListResponse, InstalledRuntimesSummary, LinkHostRequest, LinkHostResponse,
+    RenameHostRequest, UnlinkHostResponse, UpdateAgentHarnessAuthRequest,
+};
 use crate::owner::providers::{
     ProviderAuthStatusResponse, RuntimeProviderCapabilities, RuntimeProviderItem,
     RuntimeProviderStatus, RuntimeProvidersListResponse, SubmitProviderAuthCodeRequest,
@@ -139,6 +145,20 @@ use crate::{HealthResponse, MetaResponse};
         crate::owner::handlers::cancel_provider_auth,
         crate::owner::handlers::test_provider,
         crate::owner::handlers::delete_provider_credentials,
+        crate::hosts::list_hosts,
+        crate::hosts::create_host_pairing_token,
+        crate::hosts::link_host,
+        crate::hosts::ws_host_tunnel,
+        crate::hosts::rename_host,
+        crate::hosts::unlink_host,
+        crate::hosts::get_agent_auth,
+        crate::hosts::update_agent_auth,
+        crate::hosts::start_agent_auth,
+        crate::hosts::get_agent_auth_status,
+        crate::hosts::submit_agent_auth_code,
+        crate::hosts::cancel_agent_auth,
+        crate::hosts::test_agent_auth,
+        crate::hosts::sign_out_agent_auth,
         crate::owner::handlers::workspace_ai_chat,
         crate::owner::handlers::list_chat_sessions,
         crate::owner::handlers::create_chat_session,
@@ -389,7 +409,22 @@ use crate::{HealthResponse, MetaResponse};
             WorkerUploadArtifactResponse,
             WorkerReportPullRequestRequest,
             WorkerReportPullRequestResponse,
-            WorkerReviewGateStatus
+            WorkerReviewGateStatus,
+            HostKind,
+            HostConnectionStatus,
+            InstalledRuntimesSummary,
+            HostItem,
+            HostsListResponse,
+            CreateHostPairingTokenRequest,
+            CreateHostPairingTokenResponse,
+            LinkHostRequest,
+            LinkHostResponse,
+            RenameHostRequest,
+            UnlinkHostResponse,
+            AgentHarnessAuthStatus,
+            AgentHarnessAuthItem,
+            UpdateAgentHarnessAuthRequest,
+            AgentAuthStatusResponse
         )
     ),
     modifiers(&SecurityAddon),
@@ -397,6 +432,7 @@ use crate::{HealthResponse, MetaResponse};
         (name = "system", description = "Service health and public capability metadata"),
         (name = "auth", description = "Owner OIDC + PKCE sessions, CSRF protection, and worker token administration"),
         (name = "owner", description = "Authenticated owner workspace dashboard, Kanban board, search, and saved views"),
+        (name = "hosts", description = "Linked remote hosts, authenticated host tunnels, and per-agent single-harness authentication"),
         (name = "worker", description = "Agent worker bearer-token endpoints")
     )
 )]

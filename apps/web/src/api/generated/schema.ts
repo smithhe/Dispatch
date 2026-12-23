@@ -68,6 +68,110 @@ export interface paths {
         patch: operations["update_agent_config"];
         trace?: never;
     };
+    "/api/v1/agents/{agent_id}/auth": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/agents/{agent_id}/auth` — returns live per-agent single-harness auth status. */
+        get: operations["get_agent_auth"];
+        /** `PUT /api/v1/agents/{agent_id}/auth` — updates per-agent harness mode, overrides, or API key. */
+        put: operations["update_agent_auth"];
+        post?: never;
+        /** `DELETE /api/v1/agents/{agent_id}/auth` — signs out of the agent's harness on its assigned host. */
+        delete: operations["sign_out_agent_auth"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/{agent_id}/auth/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /api/v1/agents/{agent_id}/auth/cancel` — cancels an active browser-OAuth session on the agent's host. */
+        post: operations["cancel_agent_auth"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/{agent_id}/auth/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /api/v1/agents/{agent_id}/auth/start` — initiates official CLI browser-OAuth login on the agent's host. */
+        post: operations["start_agent_auth"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/{agent_id}/auth/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/agents/{agent_id}/auth/status` — polls live browser-OAuth session status from the agent's host. */
+        get: operations["get_agent_auth_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/{agent_id}/auth/submit-code": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /api/v1/agents/{agent_id}/auth/submit-code` — pipes user-pasted Antigravity OAuth code to the agent's host. */
+        post: operations["submit_agent_auth_code"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/{agent_id}/auth/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /api/v1/agents/{agent_id}/auth/test` — runs non-destructive connectivity/auth probe on the agent's host. */
+        post: operations["test_agent_auth"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/agents/{agent_id}/tokens/rotate": {
         parameters: {
             query?: never;
@@ -633,6 +737,92 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/v1/hosts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/hosts` — returns built-in Local Host and all active linked remote hosts. */
+        get: operations["list_hosts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/hosts/link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /api/v1/hosts/link` — exchanges a one-time `dpair_...` token for durable `dhost_...` credentials. */
+        post: operations["link_host"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/hosts/pairing-tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /api/v1/hosts/pairing-tokens` — mints a short-lived single-use `dpair_...` pairing token. */
+        post: operations["create_host_pairing_token"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/hosts/ws": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/hosts/ws` — authenticated outbound WebSocket tunnel endpoint for `dispatch-host`. */
+        get: operations["ws_host_tunnel"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/hosts/{host_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** `DELETE /api/v1/hosts/{host_id}` — revokes & unlinks a linked remote host. */
+        delete: operations["unlink_host"];
+        options?: never;
+        head?: never;
+        /** `PATCH /api/v1/hosts/{host_id}` — renames a linked remote host. */
+        patch: operations["rename_host"];
         trace?: never;
     };
     "/api/v1/inbox": {
@@ -1371,6 +1561,16 @@ export interface components {
             ticket_id: components["schemas"]["TicketId"];
             ticket_title: string;
         };
+        /** @description Response payload for `GET /api/v1/agents/{agent_id}/auth/status`. */
+        AgentAuthStatusResponse: {
+            account_hint?: string;
+            agent_id: components["schemas"]["AgentId"];
+            host_id: components["schemas"]["HostId"];
+            host_status: components["schemas"]["HostConnectionStatus"];
+            runtime_kind: components["schemas"]["RuntimeKind"];
+            session?: components["schemas"]["ProviderAuthSessionSnapshot"];
+            status: components["schemas"]["AgentHarnessAuthStatus"];
+        };
         /** @description Single ordered event persisted in `agent_chat_events` and streamed over SSE / WebSocket. */
         AgentChatEventItem: {
             /** Format: date-time */
@@ -1482,6 +1682,37 @@ export interface components {
             /** Format: int64 */
             turn_seq: number;
         };
+        /** @description Secret-free per-agent single-harness authentication view returned by `/api/v1/agents/{agent_id}/auth*`. */
+        AgentHarnessAuthItem: {
+            account_hint?: string;
+            active_auth_session?: components["schemas"]["ProviderAuthSessionSnapshot"];
+            agent_id: components["schemas"]["AgentId"];
+            api_base_url?: string;
+            available_modes: string[];
+            binary_found: boolean;
+            binary_path?: string;
+            capabilities: components["schemas"]["RuntimeProviderCapabilities"];
+            display_name: string;
+            has_saved_secret: boolean;
+            host_id: components["schemas"]["HostId"];
+            host_kind: components["schemas"]["HostKind"];
+            host_name: string;
+            host_status: components["schemas"]["HostConnectionStatus"];
+            last_error?: string;
+            /** Format: date-time */
+            last_verified_at?: string;
+            mode: string;
+            org_id: components["schemas"]["OrgId"];
+            runtime_kind: components["schemas"]["RuntimeKind"];
+            status: components["schemas"]["AgentHarnessAuthStatus"];
+            supports_browser_auth: boolean;
+            ws_url?: string;
+        };
+        /**
+         * @description High-level readiness status for a single agent's assigned harness on its assigned host.
+         * @enum {string}
+         */
+        AgentHarnessAuthStatus: "connected" | "auth_required" | "binary_missing" | "host_offline" | "unconfigured" | "error";
         /** @description Strongly typed persistent agent identifier. */
         AgentId: string;
         /**
@@ -1760,6 +1991,19 @@ export interface components {
             session: components["schemas"]["AgentChatSessionSummary"];
             turn: components["schemas"]["AgentChatTurnItem"];
         };
+        /** @description Request payload for `POST /api/v1/hosts/pairing-tokens`. */
+        CreateHostPairingTokenRequest: {
+            label?: string | null;
+            org_id?: components["schemas"]["OrgId"] | null;
+        };
+        /** @description One-time response returned by `POST /api/v1/hosts/pairing-tokens`. */
+        CreateHostPairingTokenResponse: {
+            command: string;
+            /** Format: date-time */
+            expires_at: string;
+            pairing_id: string;
+            token: string;
+        };
         /** @description Request body for `POST /api/v1/products`. */
         CreateProductRequest: {
             /** @description Optional initial allowed actions (defaults to empty). */
@@ -2021,8 +2265,42 @@ export interface components {
             status: string;
             version: string;
         };
+        /**
+         * @description Live tunnel connectivity state for a host.
+         * @enum {string}
+         */
+        HostConnectionStatus: "online" | "offline";
         /** @description Strongly typed execution host identifier (e.g. a dedicated host bound to an agent). */
         HostId: string;
+        /** @description Host summary returned by `GET /api/v1/hosts` and `PATCH /api/v1/hosts/{host_id}`. */
+        HostItem: {
+            arch?: string;
+            /** Format: int64 */
+            assigned_agent_count: number;
+            connection_status: components["schemas"]["HostConnectionStatus"];
+            /** Format: date-time */
+            created_at?: string;
+            daemon_version?: string;
+            hostname?: string;
+            id: components["schemas"]["HostId"];
+            installed_runtimes: components["schemas"]["InstalledRuntimesSummary"];
+            kind: components["schemas"]["HostKind"];
+            /** Format: date-time */
+            last_seen_at?: string;
+            name: string;
+            org_id: components["schemas"]["OrgId"];
+            os?: string;
+        };
+        /**
+         * @description Whether a host is the control plane's built-in Local Host or a linked Remote Host.
+         * @enum {string}
+         */
+        HostKind: "local" | "remote";
+        /** @description Response returned by `GET /api/v1/hosts`. */
+        HostsListResponse: {
+            hosts: components["schemas"]["HostItem"][];
+            org_id: components["schemas"]["OrgId"];
+        };
         /** @description Human-action-only Decision Inbox card with structured decision context. */
         InboxCardItem: {
             after_your_answer: string;
@@ -2106,6 +2384,12 @@ export interface components {
          * @enum {string}
          */
         InboxStatusFilter: "pending" | "resolved" | "all";
+        /** @description Detected harness CLI availability reported by a host (local or remote). */
+        InstalledRuntimesSummary: {
+            antigravity?: boolean;
+            codex?: boolean;
+            cursor_cloud?: boolean;
+        };
         /** @description Optional request body for `POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/interrupt`. */
         InterruptChatTurnRequest: {
             reason?: string | null;
@@ -2142,6 +2426,23 @@ export interface components {
             linear_state_name: string;
             linear_state_type: string;
             stage: components["schemas"]["TicketStage"];
+        };
+        /** @description Request payload sent by `dispatch-host link` to `POST /api/v1/hosts/link`. */
+        LinkHostRequest: {
+            arch?: string | null;
+            daemon_version?: string | null;
+            hostname?: string | null;
+            installed_runtimes?: components["schemas"]["InstalledRuntimesSummary"];
+            name?: string | null;
+            os?: string | null;
+            token: string;
+        };
+        /** @description One-time response returned by `POST /api/v1/hosts/link` with durable `dhost_...` credentials. */
+        LinkHostResponse: {
+            host_id: components["schemas"]["HostId"];
+            host_token: string;
+            name: string;
+            org_id: components["schemas"]["OrgId"];
         };
         /** @description Confirmation returned when revoking the active owner session. */
         LogoutResponse: {
@@ -2222,7 +2523,12 @@ export interface components {
             credential_grants: components["schemas"]["CredentialId"][];
             direct_report_ids: components["schemas"]["AgentId"][];
             execution_permissions: components["schemas"]["ActionType"][];
+            harness_account_hint?: string;
+            harness_auth_status?: components["schemas"]["AgentHarnessAuthStatus"];
             host_id?: components["schemas"]["HostId"];
+            host_kind?: components["schemas"]["HostKind"];
+            host_name?: string;
+            host_status?: components["schemas"]["HostConnectionStatus"];
             id: components["schemas"]["AgentId"];
             /** Format: date-time */
             last_heartbeat_at?: string;
@@ -2570,6 +2876,10 @@ export interface components {
         ProviderAuthStatusResponse: {
             runtime_kind: components["schemas"]["RuntimeKind"];
             session?: components["schemas"]["ProviderAuthSessionSnapshot"] | null;
+        };
+        /** @description Request payload for `PATCH /api/v1/hosts/{host_id}`. */
+        RenameHostRequest: {
+            name: string;
         };
         /** @description Canonical lowercase `<owner>/<repo>` repository identifier. */
         RepoIdentifier: string;
@@ -2964,6 +3274,11 @@ export interface components {
             /** @description Verification confirmation required when transitioning to `done`. */
             verified?: boolean | null;
         };
+        /** @description Response payload for `DELETE /api/v1/hosts/{host_id}`. */
+        UnlinkHostResponse: {
+            host_id: components["schemas"]["HostId"];
+            unlinked: boolean;
+        };
         /** @description Request body for `PATCH /api/v1/agents/{agent_id}`. */
         UpdateAgentConfigRequest: {
             availability?: components["schemas"]["OwnerAgentStatus"] | null;
@@ -2985,6 +3300,18 @@ export interface components {
             role?: string | null;
             runtime_kind?: components["schemas"]["RuntimeKind"] | null;
             team_id?: components["schemas"]["TeamId"] | null;
+        };
+        /** @description Request payload for `PUT /api/v1/agents/{agent_id}/auth`. */
+        UpdateAgentHarnessAuthRequest: {
+            api_base_url?: string | null;
+            binary_path?: string | null;
+            clear_api_base_url?: boolean;
+            clear_binary_path?: boolean;
+            clear_secret?: boolean;
+            clear_ws_url?: boolean;
+            mode?: string | null;
+            secret?: string | null;
+            ws_url?: string | null;
         };
         /** @description Request body for `PATCH /api/v1/chat/sessions/{session_id}`. */
         UpdateChatSessionRequest: {
@@ -3634,6 +3961,485 @@ export interface operations {
             };
             /** @description Cannot change runtime or host while agent holds an active execution */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_agent_auth: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Agent identifier */
+                agent_id: components["schemas"]["AgentId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Per-agent single-harness auth status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentHarnessAuthItem"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Agent not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    update_agent_auth: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Agent identifier */
+                agent_id: components["schemas"]["AgentId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateAgentHarnessAuthRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated per-agent harness auth settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentHarnessAuthItem"];
+                };
+            };
+            /** @description Invalid harness auth configuration */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Agent not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    sign_out_agent_auth: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Agent identifier */
+                agent_id: components["schemas"]["AgentId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Signed out and cleared per-agent credentials */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentHarnessAuthItem"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Agent not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Assigned remote host is offline */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    cancel_agent_auth: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+                /** @description Optional auth session ID guard; when supplied and mismatched, cancellation is a safe no-op. */
+                session_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Agent identifier */
+                agent_id: components["schemas"]["AgentId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Auth session cancelled */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderAuthSessionSnapshot"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Agent or active auth session not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Assigned remote host is offline */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    start_agent_auth: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Agent identifier */
+                agent_id: components["schemas"]["AgentId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Browser OAuth sign-in session started */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderAuthSessionSnapshot"];
+                };
+            };
+            /** @description Mode does not support browser OAuth */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Agent not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Host offline, CLI missing, or auth session already active */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_agent_auth_status: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Agent identifier */
+                agent_id: components["schemas"]["AgentId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Live browser OAuth session snapshot */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentAuthStatusResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Agent not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    submit_agent_auth_code: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Agent identifier */
+                agent_id: components["schemas"]["AgentId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SubmitProviderAuthCodeRequest"];
+            };
+        };
+        responses: {
+            /** @description Authorization code submitted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderAuthSessionSnapshot"];
+                };
+            };
+            /** @description Invalid code or flow does not accept codes */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Agent or active auth session not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Assigned remote host is offline */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    test_agent_auth: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Agent identifier */
+                agent_id: components["schemas"]["AgentId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Updated per-agent auth status after probe */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentHarnessAuthItem"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Agent not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -5471,6 +6277,307 @@ export interface operations {
                 };
             };
             /** @description Requested organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_hosts: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Local and linked remote hosts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostsListResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    link_host: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LinkHostRequest"];
+            };
+        };
+        responses: {
+            /** @description Remote host linked and durable token issued */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinkHostResponse"];
+                };
+            };
+            /** @description Invalid link payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Invalid, expired, or already-used pairing token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    create_host_pairing_token: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateHostPairingTokenRequest"];
+            };
+        };
+        responses: {
+            /** @description One-time host pairing token created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreateHostPairingTokenResponse"];
+                };
+            };
+            /** @description Invalid pairing request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    ws_host_tunnel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Upgraded to authenticated host tunnel WebSocket */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid or revoked host bearer token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    unlink_host: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Linked host identifier */
+                host_id: components["schemas"]["HostId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Host revoked and unlinked */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UnlinkHostResponse"];
+                };
+            };
+            /** @description Cannot unlink built-in host_local */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Linked host not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Active or paused agents are still assigned to this host */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    rename_host: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Linked host identifier */
+                host_id: components["schemas"]["HostId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RenameHostRequest"];
+            };
+        };
+        responses: {
+            /** @description Renamed host */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostItem"];
+                };
+            };
+            /** @description Invalid host name or attempted rename of host_local */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Linked host not found */
             404: {
                 headers: {
                     [name: string]: unknown;

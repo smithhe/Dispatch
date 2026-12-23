@@ -69,6 +69,40 @@
         ],
         "type": "object"
       },
+      "AgentAuthStatusResponse": {
+        "description": "Response payload for `GET /api/v1/agents/{agent_id}/auth/status`.",
+        "properties": {
+          "account_hint": {
+            "type": "string"
+          },
+          "agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "host_id": {
+            "$ref": "#/components/schemas/HostId"
+          },
+          "host_status": {
+            "$ref": "#/components/schemas/HostConnectionStatus"
+          },
+          "runtime_kind": {
+            "$ref": "#/components/schemas/RuntimeKind"
+          },
+          "session": {
+            "$ref": "#/components/schemas/ProviderAuthSessionSnapshot"
+          },
+          "status": {
+            "$ref": "#/components/schemas/AgentHarnessAuthStatus"
+          }
+        },
+        "required": [
+          "agent_id",
+          "runtime_kind",
+          "host_id",
+          "host_status",
+          "status"
+        ],
+        "type": "object"
+      },
       "AgentChatEventItem": {
         "description": "Single ordered event persisted in `agent_chat_events` and streamed over SSE / WebSocket.",
         "properties": {
@@ -372,6 +406,111 @@
           "created_at"
         ],
         "type": "object"
+      },
+      "AgentHarnessAuthItem": {
+        "description": "Secret-free per-agent single-harness authentication view returned by `/api/v1/agents/{agent_id}/auth*`.",
+        "properties": {
+          "account_hint": {
+            "type": "string"
+          },
+          "active_auth_session": {
+            "$ref": "#/components/schemas/ProviderAuthSessionSnapshot"
+          },
+          "agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "api_base_url": {
+            "type": "string"
+          },
+          "available_modes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "binary_found": {
+            "type": "boolean"
+          },
+          "binary_path": {
+            "type": "string"
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/RuntimeProviderCapabilities"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "has_saved_secret": {
+            "type": "boolean"
+          },
+          "host_id": {
+            "$ref": "#/components/schemas/HostId"
+          },
+          "host_kind": {
+            "$ref": "#/components/schemas/HostKind"
+          },
+          "host_name": {
+            "type": "string"
+          },
+          "host_status": {
+            "$ref": "#/components/schemas/HostConnectionStatus"
+          },
+          "last_error": {
+            "type": "string"
+          },
+          "last_verified_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "runtime_kind": {
+            "$ref": "#/components/schemas/RuntimeKind"
+          },
+          "status": {
+            "$ref": "#/components/schemas/AgentHarnessAuthStatus"
+          },
+          "supports_browser_auth": {
+            "type": "boolean"
+          },
+          "ws_url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent_id",
+          "org_id",
+          "host_id",
+          "host_name",
+          "host_kind",
+          "host_status",
+          "runtime_kind",
+          "display_name",
+          "status",
+          "mode",
+          "available_modes",
+          "binary_found",
+          "has_saved_secret",
+          "supports_browser_auth",
+          "capabilities"
+        ],
+        "type": "object"
+      },
+      "AgentHarnessAuthStatus": {
+        "description": "High-level readiness status for a single agent's assigned harness on its assigned host.",
+        "enum": [
+          "connected",
+          "auth_required",
+          "binary_missing",
+          "host_offline",
+          "unconfigured",
+          "error"
+        ],
+        "type": "string"
       },
       "AgentId": {
         "description": "Strongly typed persistent agent identifier.",
@@ -1207,6 +1346,53 @@
           "session",
           "turn",
           "owner_message"
+        ],
+        "type": "object"
+      },
+      "CreateHostPairingTokenRequest": {
+        "description": "Request payload for `POST /api/v1/hosts/pairing-tokens`.",
+        "properties": {
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "org_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OrgId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "CreateHostPairingTokenResponse": {
+        "description": "One-time response returned by `POST /api/v1/hosts/pairing-tokens`.",
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "pairing_id": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pairing_id",
+          "token",
+          "expires_at",
+          "command"
         ],
         "type": "object"
       },
@@ -2192,12 +2378,105 @@
         ],
         "type": "object"
       },
+      "HostConnectionStatus": {
+        "description": "Live tunnel connectivity state for a host.",
+        "enum": [
+          "online",
+          "offline"
+        ],
+        "type": "string"
+      },
       "HostId": {
         "description": "Strongly typed execution host identifier (e.g. a dedicated host bound to an agent).",
         "maxLength": 128,
         "minLength": 1,
         "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
         "type": "string"
+      },
+      "HostItem": {
+        "description": "Host summary returned by `GET /api/v1/hosts` and `PATCH /api/v1/hosts/{host_id}`.",
+        "properties": {
+          "arch": {
+            "type": "string"
+          },
+          "assigned_agent_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "connection_status": {
+            "$ref": "#/components/schemas/HostConnectionStatus"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "daemon_version": {
+            "type": "string"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "id": {
+            "$ref": "#/components/schemas/HostId"
+          },
+          "installed_runtimes": {
+            "$ref": "#/components/schemas/InstalledRuntimesSummary"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/HostKind"
+          },
+          "last_seen_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "os": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "org_id",
+          "name",
+          "kind",
+          "connection_status",
+          "installed_runtimes",
+          "assigned_agent_count"
+        ],
+        "type": "object"
+      },
+      "HostKind": {
+        "description": "Whether a host is the control plane's built-in Local Host or a linked Remote Host.",
+        "enum": [
+          "local",
+          "remote"
+        ],
+        "type": "string"
+      },
+      "HostsListResponse": {
+        "description": "Response returned by `GET /api/v1/hosts`.",
+        "properties": {
+          "hosts": {
+            "items": {
+              "$ref": "#/components/schemas/HostItem"
+            },
+            "type": "array"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          }
+        },
+        "required": [
+          "org_id",
+          "hosts"
+        ],
+        "type": "object"
       },
       "InboxCardItem": {
         "description": "Human-action-only Decision Inbox card with structured decision context.",
@@ -2452,6 +2731,21 @@
         ],
         "type": "string"
       },
+      "InstalledRuntimesSummary": {
+        "description": "Detected harness CLI availability reported by a host (local or remote).",
+        "properties": {
+          "antigravity": {
+            "type": "boolean"
+          },
+          "codex": {
+            "type": "boolean"
+          },
+          "cursor_cloud": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "InterruptChatTurnRequest": {
         "additionalProperties": false,
         "description": "Optional request body for `POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/interrupt`.",
@@ -2573,6 +2867,75 @@
           "linear_state_id",
           "linear_state_name",
           "linear_state_type"
+        ],
+        "type": "object"
+      },
+      "LinkHostRequest": {
+        "description": "Request payload sent by `dispatch-host link` to `POST /api/v1/hosts/link`.",
+        "properties": {
+          "arch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "daemon_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "hostname": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "installed_runtimes": {
+            "$ref": "#/components/schemas/InstalledRuntimesSummary"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "os": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "type": "object"
+      },
+      "LinkHostResponse": {
+        "description": "One-time response returned by `POST /api/v1/hosts/link` with durable `dhost_...` credentials.",
+        "properties": {
+          "host_id": {
+            "$ref": "#/components/schemas/HostId"
+          },
+          "host_token": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          }
+        },
+        "required": [
+          "host_id",
+          "org_id",
+          "name",
+          "host_token"
         ],
         "type": "object"
       },
@@ -2805,8 +3168,23 @@
             },
             "type": "array"
           },
+          "harness_account_hint": {
+            "type": "string"
+          },
+          "harness_auth_status": {
+            "$ref": "#/components/schemas/AgentHarnessAuthStatus"
+          },
           "host_id": {
             "$ref": "#/components/schemas/HostId"
+          },
+          "host_kind": {
+            "$ref": "#/components/schemas/HostKind"
+          },
+          "host_name": {
+            "type": "string"
+          },
+          "host_status": {
+            "$ref": "#/components/schemas/HostConnectionStatus"
           },
           "id": {
             "$ref": "#/components/schemas/AgentId"
@@ -3889,6 +4267,18 @@
         },
         "required": [
           "runtime_kind"
+        ],
+        "type": "object"
+      },
+      "RenameHostRequest": {
+        "description": "Request payload for `PATCH /api/v1/hosts/{host_id}`.",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
         ],
         "type": "object"
       },
@@ -5125,6 +5515,22 @@
         },
         "type": "object"
       },
+      "UnlinkHostResponse": {
+        "description": "Response payload for `DELETE /api/v1/hosts/{host_id}`.",
+        "properties": {
+          "host_id": {
+            "$ref": "#/components/schemas/HostId"
+          },
+          "unlinked": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "host_id",
+          "unlinked"
+        ],
+        "type": "object"
+      },
       "UpdateAgentConfigRequest": {
         "description": "Request body for `PATCH /api/v1/agents/{agent_id}`.",
         "properties": {
@@ -5221,6 +5627,54 @@
               {
                 "type": "null"
               }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UpdateAgentHarnessAuthRequest": {
+        "description": "Request payload for `PUT /api/v1/agents/{agent_id}/auth`.",
+        "properties": {
+          "api_base_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "binary_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clear_api_base_url": {
+            "type": "boolean"
+          },
+          "clear_binary_path": {
+            "type": "boolean"
+          },
+          "clear_secret": {
+            "type": "boolean"
+          },
+          "clear_ws_url": {
+            "type": "boolean"
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secret": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ws_url": {
+            "type": [
+              "string",
+              "null"
             ]
           }
         },
@@ -7014,6 +7468,719 @@
         "summary": "`PATCH /api/v1/agents/{agent_id}` — updates an agent's runtime kind (`codex`, `cursor_cloud`,\nor `antigravity`), optional host binding, availability status, and model/profile metadata.",
         "tags": [
           "owner"
+        ]
+      }
+    },
+    "/api/v1/agents/{agent_id}/auth": {
+      "delete": {
+        "operationId": "sign_out_agent_auth",
+        "parameters": [
+          {
+            "description": "Agent identifier",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AgentId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentHarnessAuthItem"
+                }
+              }
+            },
+            "description": "Signed out and cleared per-agent credentials"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Agent not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Assigned remote host is offline"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`DELETE /api/v1/agents/{agent_id}/auth` — signs out of the agent's harness on its assigned host.",
+        "tags": [
+          "hosts"
+        ]
+      },
+      "get": {
+        "operationId": "get_agent_auth",
+        "parameters": [
+          {
+            "description": "Agent identifier",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AgentId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentHarnessAuthItem"
+                }
+              }
+            },
+            "description": "Per-agent single-harness auth status"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Agent not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/agents/{agent_id}/auth` — returns live per-agent single-harness auth status.",
+        "tags": [
+          "hosts"
+        ]
+      },
+      "put": {
+        "operationId": "update_agent_auth",
+        "parameters": [
+          {
+            "description": "Agent identifier",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AgentId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateAgentHarnessAuthRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentHarnessAuthItem"
+                }
+              }
+            },
+            "description": "Updated per-agent harness auth settings"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid harness auth configuration"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Agent not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`PUT /api/v1/agents/{agent_id}/auth` — updates per-agent harness mode, overrides, or API key.",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/api/v1/agents/{agent_id}/auth/cancel": {
+      "post": {
+        "operationId": "cancel_agent_auth",
+        "parameters": [
+          {
+            "description": "Agent identifier",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AgentId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional auth session ID guard; when supplied and mismatched, cancellation is a safe no-op.",
+            "in": "query",
+            "name": "session_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderAuthSessionSnapshot"
+                }
+              }
+            },
+            "description": "Auth session cancelled"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Agent or active auth session not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Assigned remote host is offline"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/agents/{agent_id}/auth/cancel` — cancels an active browser-OAuth session on the agent's host.",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/api/v1/agents/{agent_id}/auth/start": {
+      "post": {
+        "operationId": "start_agent_auth",
+        "parameters": [
+          {
+            "description": "Agent identifier",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AgentId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderAuthSessionSnapshot"
+                }
+              }
+            },
+            "description": "Browser OAuth sign-in session started"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Mode does not support browser OAuth"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Agent not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host offline, CLI missing, or auth session already active"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/agents/{agent_id}/auth/start` — initiates official CLI browser-OAuth login on the agent's host.",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/api/v1/agents/{agent_id}/auth/status": {
+      "get": {
+        "operationId": "get_agent_auth_status",
+        "parameters": [
+          {
+            "description": "Agent identifier",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AgentId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentAuthStatusResponse"
+                }
+              }
+            },
+            "description": "Live browser OAuth session snapshot"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Agent not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/agents/{agent_id}/auth/status` — polls live browser-OAuth session status from the agent's host.",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/api/v1/agents/{agent_id}/auth/submit-code": {
+      "post": {
+        "operationId": "submit_agent_auth_code",
+        "parameters": [
+          {
+            "description": "Agent identifier",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AgentId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitProviderAuthCodeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderAuthSessionSnapshot"
+                }
+              }
+            },
+            "description": "Authorization code submitted"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid code or flow does not accept codes"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Agent or active auth session not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Assigned remote host is offline"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/agents/{agent_id}/auth/submit-code` — pipes user-pasted Antigravity OAuth code to the agent's host.",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/api/v1/agents/{agent_id}/auth/test": {
+      "post": {
+        "operationId": "test_agent_auth",
+        "parameters": [
+          {
+            "description": "Agent identifier",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AgentId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentHarnessAuthItem"
+                }
+              }
+            },
+            "description": "Updated per-agent auth status after probe"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Agent not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/agents/{agent_id}/auth/test` — runs non-destructive connectivity/auth probe on the agent's host.",
+        "tags": [
+          "hosts"
         ]
       }
     },
@@ -9723,6 +10890,420 @@
         "summary": "`GET /api/v1/dashboard` — returns Attention Required counts & top items, Agent Pulse across\nDispatch's three runtimes, Active Projects with guardrail usage, and stage counts across the org.",
         "tags": [
           "owner"
+        ]
+      }
+    },
+    "/api/v1/hosts": {
+      "get": {
+        "operationId": "list_hosts",
+        "parameters": [
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostsListResponse"
+                }
+              }
+            },
+            "description": "Local and linked remote hosts"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/hosts` — returns built-in Local Host and all active linked remote hosts.",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/api/v1/hosts/link": {
+      "post": {
+        "operationId": "link_host",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkHostRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkHostResponse"
+                }
+              }
+            },
+            "description": "Remote host linked and durable token issued"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid link payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid, expired, or already-used pairing token"
+          }
+        },
+        "summary": "`POST /api/v1/hosts/link` — exchanges a one-time `dpair_...` token for durable `dhost_...` credentials.",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/api/v1/hosts/pairing-tokens": {
+      "post": {
+        "operationId": "create_host_pairing_token",
+        "parameters": [
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateHostPairingTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateHostPairingTokenResponse"
+                }
+              }
+            },
+            "description": "One-time host pairing token created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid pairing request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/hosts/pairing-tokens` — mints a short-lived single-use `dpair_...` pairing token.",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/api/v1/hosts/ws": {
+      "get": {
+        "operationId": "ws_host_tunnel",
+        "responses": {
+          "101": {
+            "description": "Upgraded to authenticated host tunnel WebSocket"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid or revoked host bearer token"
+          }
+        },
+        "summary": "`GET /api/v1/hosts/ws` — authenticated outbound WebSocket tunnel endpoint for `dispatch-host`.",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/api/v1/hosts/{host_id}": {
+      "delete": {
+        "operationId": "unlink_host",
+        "parameters": [
+          {
+            "description": "Linked host identifier",
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HostId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnlinkHostResponse"
+                }
+              }
+            },
+            "description": "Host revoked and unlinked"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Cannot unlink built-in host_local"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Linked host not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Active or paused agents are still assigned to this host"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`DELETE /api/v1/hosts/{host_id}` — revokes & unlinks a linked remote host.",
+        "tags": [
+          "hosts"
+        ]
+      },
+      "patch": {
+        "operationId": "rename_host",
+        "parameters": [
+          {
+            "description": "Linked host identifier",
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/HostId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenameHostRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostItem"
+                }
+              }
+            },
+            "description": "Renamed host"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid host name or attempted rename of host_local"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Linked host not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`PATCH /api/v1/hosts/{host_id}` — renames a linked remote host.",
+        "tags": [
+          "hosts"
         ]
       }
     },
@@ -13660,6 +15241,10 @@
     {
       "description": "Authenticated owner workspace dashboard, Kanban board, search, and saved views",
       "name": "owner"
+    },
+    {
+      "description": "Linked remote hosts, authenticated host tunnels, and per-agent single-harness authentication",
+      "name": "hosts"
     },
     {
       "description": "Agent worker bearer-token endpoints",

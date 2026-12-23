@@ -1822,7 +1822,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       expect(firstStreamClose).toHaveBeenCalled();
     });
     expect(
-      await within(mainPane).findByText(/Configure in Settings → Providers/i),
+      await within(mainPane).findByText(/Open Agent Settings/i),
     ).toBeInTheDocument();
     expect(
       within(mainPane).queryByRole("button", { name: "Steer" }),

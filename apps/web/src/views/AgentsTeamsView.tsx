@@ -5,9 +5,11 @@ import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { AgentChatPanel } from "../components/AgentChatPanel";
 import {
-  formatProviderStatusLabel,
-  providerStatusPillClass,
-} from "../components/ProviderSetupPanel";
+  AgentHarnessAuthCard,
+  agentAuthStatusPillClass,
+  formatAgentAuthStatusLabel,
+} from "../components/AgentHarnessAuthCard";
+import { formatRuntimeChips } from "../components/HostsPanel";
 import {
   CHAT_AUTONOMY_MODES,
   formatAutonomyModeLabel,
@@ -22,11 +24,29 @@ import { useWorkspacePreferences } from "../lib/preferences";
 import {
   ALL_RUNTIMES,
   type ChatAutonomyMode,
+  type HostItem,
   type OwnerAgentDetail,
   type OwnerAgentStatus,
   type RotateAgentTokenResponse,
   type RuntimeKind,
 } from "../types";
+
+const LOCAL_HOST_ID = "host_local";
+
+function isRuntimeInstalledOnHost(
+  host: HostItem | undefined,
+  runtime: RuntimeKind,
+): boolean {
+  if (!host) return true;
+  switch (runtime) {
+    case "codex":
+      return Boolean(host.installed_runtimes.codex);
+    case "antigravity":
+      return Boolean(host.installed_runtimes.antigravity);
+    case "cursor_cloud":
+      return Boolean(host.installed_runtimes.cursor_cloud);
+  }
+}
 
 function presenceBadgeClass(presence: OwnerAgentDetail["presence"]): string {
   switch (presence) {
@@ -88,7 +108,11 @@ function formatElapsedCompact(startedAt?: string | null): string | null {
   return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
 }
 
-export function AgentsTeamsView() {
+export function AgentsTeamsView({
+  initialAgentId,
+}: {
+  initialAgentId?: string;
+} = {}) {
   const api = useWorkspaceApi();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -101,16 +125,15 @@ export function AgentsTeamsView() {
     retry: false,
   });
 
-  const providersQuery = useQuery({
-    queryKey: ["providers"],
-    queryFn: ({ signal }) => api.listProviders(undefined, signal),
+  const hostsQuery = useQuery({
+    queryKey: ["hosts"],
+    queryFn: ({ signal }) => api.listHosts(undefined, signal),
     staleTime: 10_000,
     retry: false,
   });
 
-  const providersByRuntime = new Map(
-    (providersQuery.data?.providers ?? []).map((p) => [p.runtime_kind, p]),
-  );
+  const hosts = hostsQuery.data?.hosts ?? [];
+  const hostsById = new Map(hosts.map((h) => [h.id, h]));
 
   // Inline runtime config editor state
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
@@ -151,14 +174,19 @@ export function AgentsTeamsView() {
   const [hireName, setHireName] = useState<string>("");
   const [hireRole, setHireRole] = useState<string>("");
   const [hireTeamId, setHireTeamId] = useState<string>("");
+  const [hireHostId, setHireHostId] = useState<string>(LOCAL_HOST_ID);
   const [hireRuntime, setHireRuntime] = useState<RuntimeKind>("codex");
   const [hireChatAutonomyMode, setHireChatAutonomyMode] =
     useState<ChatAutonomyMode>("approval_required");
   const [hireModel, setHireModel] = useState<string>("");
   const [hireProfile, setHireProfile] = useState<string>("");
   const [hireError, setHireError] = useState<string | null>(null);
-  const [hireBanner, setHireBanner] = useState<{ name: string } | null>(null);
+  const [hireBanner, setHireBanner] = useState<{
+    name: string;
+    hostName: string;
+  } | null>(null);
   const hireSessionRef = useRef(0);
+  const autoOpenedAgentRef = useRef<string | null>(null);
 
   function openRotateModal(agent: OwnerAgentDetail) {
     rotateSessionRef.current += 1;
@@ -208,7 +236,7 @@ export function AgentsTeamsView() {
     setEditRole(resolveInitialRole(agent.role));
     setEditTeamId(agent.team_id);
     setEditRuntime(agent.runtime);
-    setEditHostId(agent.host_id ?? "");
+    setEditHostId(agent.host_id ?? LOCAL_HOST_ID);
     setEditAvailability(agent.status);
     setEditChatAutonomyMode(agent.chat_autonomy_mode ?? "approval_required");
     setEditModel(agent.model ?? "");
@@ -264,6 +292,8 @@ export function AgentsTeamsView() {
         setEditError(null);
       }
       void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
+      void queryClient.invalidateQueries({ queryKey: ["hosts"] });
+      void queryClient.invalidateQueries({ queryKey: ["agent-auth"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       void queryClient.invalidateQueries({ queryKey: ["chat-session-detail"] });
@@ -369,8 +399,15 @@ export function AgentsTeamsView() {
         setHireModel("");
         setHireProfile("");
       }
-      setHireBanner({ name: res.name });
+      setHireBanner({
+        name: res.name,
+        hostName: res.host_name ?? (res.host_id === LOCAL_HOST_ID ? "Local Host" : res.host_id ?? "Local Host"),
+      });
+      // Immediately open Agent Settings for the newly hired agent so the operator can
+      // authenticate its single harness on its assigned host right away.
+      startEditing(res);
       void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
+      void queryClient.invalidateQueries({ queryKey: ["hosts"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
     },
     onError: (err, variables) => {
@@ -435,6 +472,7 @@ export function AgentsTeamsView() {
         name: trimmedName,
         role: trimmedRole,
         runtime_kind: hireRuntime,
+        host_id: hireHostId || LOCAL_HOST_ID,
         chat_autonomy_mode: hireChatAutonomyMode,
         model: trimmedModel || undefined,
         profile: trimmedProfile || undefined,
@@ -460,6 +498,18 @@ export function AgentsTeamsView() {
   const agents = data?.agents ?? [];
   const teams = data?.teams ?? [];
   const agentsById = new Map(agents.map((a) => [a.id, a]));
+
+  // Auto-open Agent Settings when navigated via `/agents?agentId=<id>` (e.g. from Chat Hub).
+  useEffect(() => {
+    if (!initialAgentId || autoOpenedAgentRef.current === initialAgentId) {
+      return;
+    }
+    const target = agents.find((a) => a.id === initialAgentId);
+    if (target) {
+      autoOpenedAgentRef.current = initialAgentId;
+      startEditing(target);
+    }
+  }, [agents, initialAgentId]);
   const chatAgent =
     chatAgentId !== null ? (agentsById.get(chatAgentId) ?? null) : null;
   const busyCount = agents.filter((a) => a.presence === "busy").length;
@@ -498,6 +548,7 @@ export function AgentsTeamsView() {
               setHireName("");
               setHireRole(prefs.agentRoles[0] ?? "Engineer");
               setHireTeamId(teams[0]?.id ?? "");
+              setHireHostId(LOCAL_HOST_ID);
               setHireRuntime("codex");
               setHireChatAutonomyMode("approval_required");
               setHireModel("");
@@ -567,7 +618,9 @@ export function AgentsTeamsView() {
       {hireBanner ? (
         <div className="success-banner" role="status">
           <span>
-            Hired <strong>{hireBanner.name}</strong>.
+            Hired <strong>{hireBanner.name}</strong> on{" "}
+            <strong>{hireBanner.hostName}</strong>. Sign in to its harness below
+            to activate live turns.
           </span>
           <button
             type="button"
@@ -706,35 +759,34 @@ export function AgentsTeamsView() {
                               <span className="roster-runtime-tag">
                                 {formatRuntimeLabel(agent.runtime)}
                               </span>
-                              {(() => {
-                                const runtimeProvider = providersByRuntime.get(
-                                  agent.runtime,
-                                );
-                                if (
-                                  !runtimeProvider ||
-                                  runtimeProvider.status === "connected"
-                                ) {
-                                  return null;
-                                }
-                                const statusLabel = formatProviderStatusLabel(
-                                  runtimeProvider.status,
-                                );
-                                return (
-                                  <button
-                                    type="button"
-                                    className={`${providerStatusPillClass(runtimeProvider.status)} roster-provider-pill-btn`}
-                                    title={`${runtimeProvider.display_name}: ${statusLabel} — click to configure in Settings → Providers`}
-                                    onClick={() =>
+                              {agent.harness_auth_status ? (
+                                <button
+                                  type="button"
+                                  className={`${agentAuthStatusPillClass(agent.harness_auth_status)} roster-provider-pill-btn`}
+                                  title={
+                                    agent.harness_auth_status === "host_offline"
+                                      ? `${agent.host_name ?? "Assigned host"} is offline — open Settings → Hosts`
+                                      : `${formatRuntimeLabel(agent.runtime)} on ${agent.host_name ?? "Local Host"}: ${formatAgentAuthStatusLabel(agent.harness_auth_status)}`
+                                  }
+                                  onClick={() => {
+                                    if (
+                                      agent.harness_auth_status ===
+                                      "host_offline"
+                                    ) {
                                       void navigate({
                                         to: "/settings",
-                                        search: { tab: "providers" },
-                                      })
+                                        search: { tab: "hosts" },
+                                      });
+                                    } else {
+                                      startEditing(agent);
                                     }
-                                  >
-                                    {statusLabel}
-                                  </button>
-                                );
-                              })()}
+                                  }}
+                                >
+                                  {formatAgentAuthStatusLabel(
+                                    agent.harness_auth_status,
+                                  )}
+                                </button>
+                              ) : null}
                               <span
                                 className={
                                   isHold
@@ -829,16 +881,28 @@ export function AgentsTeamsView() {
                             </div>
                             <div className="roster-prop-row">
                               <dt>Host</dt>
-                              <dd
-                                className={
-                                  agent.host_id
-                                    ? "roster-spec-mono"
-                                    : "is-muted"
-                                }
-                              >
-                                {agent.host_id ?? "Unassigned"}
+                              <dd className="roster-host-inline">
+                                <span
+                                  className={`roster-host-dot is-${agent.host_status ?? "online"}`}
+                                  aria-hidden="true"
+                                />
+                                <span>
+                                  {agent.host_name ??
+                                    (agent.host_id === LOCAL_HOST_ID ||
+                                    !agent.host_id
+                                      ? "Local Host"
+                                      : agent.host_id)}
+                                </span>
                               </dd>
                             </div>
+                            {agent.harness_account_hint ? (
+                              <div className="roster-prop-row">
+                                <dt>Account</dt>
+                                <dd title={agent.harness_account_hint}>
+                                  {agent.harness_account_hint}
+                                </dd>
+                              </div>
+                            ) : null}
                             <div className="roster-prop-row">
                               <dt>Worker tokens</dt>
                               <dd
@@ -938,7 +1002,7 @@ export function AgentsTeamsView() {
                               <div className="form-row-2">
                                 <div className="form-field">
                                   <label htmlFor={`rt-${agent.id}`}>
-                                    Runtime
+                                    Harness
                                   </label>
                                   <select
                                     id={`rt-${agent.id}`}
@@ -951,20 +1015,11 @@ export function AgentsTeamsView() {
                                       )
                                     }
                                   >
-                                    {ALL_RUNTIMES.map((rt) => {
-                                      const providerInfo =
-                                        providersByRuntime.get(rt);
-                                      const statusSuffix = providerInfo
-                                        ? ` (${formatProviderStatusLabel(providerInfo.status)})`
-                                        : "";
-                                      return (
-                                        <option key={rt} value={rt}>
-                                          {providerInfo?.display_name ??
-                                            formatRuntimeLabel(rt)}
-                                          {statusSuffix}
-                                        </option>
-                                      );
-                                    })}
+                                    {ALL_RUNTIMES.map((rt) => (
+                                      <option key={rt} value={rt}>
+                                        {formatRuntimeLabel(rt)}
+                                      </option>
+                                    ))}
                                   </select>
                                 </div>
                                 <div className="form-field">
@@ -1012,19 +1067,48 @@ export function AgentsTeamsView() {
                                   </div>
                                 ) : null}
                                 <div className="form-field">
-                                  <label htmlFor={`host-${agent.id}`}>
-                                    Host ID (optional)
-                                  </label>
-                                  <input
+                                  <div className="roster-label-row">
+                                    <label htmlFor={`host-${agent.id}`}>
+                                      Assigned Host
+                                    </label>
+                                    <button
+                                      type="button"
+                                      className="roster-inline-link"
+                                      onClick={() =>
+                                        void navigate({
+                                          to: "/settings",
+                                          search: { tab: "hosts" },
+                                        })
+                                      }
+                                    >
+                                      Manage hosts
+                                    </button>
+                                  </div>
+                                  <select
                                     id={`host-${agent.id}`}
-                                    className="field-input inbox-field-control"
-                                    value={editHostId}
+                                    className="field-select inbox-field-control"
+                                    value={editHostId || LOCAL_HOST_ID}
                                     disabled={Boolean(agent.active_execution)}
                                     onChange={(e) =>
                                       setEditHostId(e.target.value)
                                     }
-                                    placeholder="worker-host-01"
-                                  />
+                                  >
+                                    {hosts.length > 0 ? (
+                                      hosts.map((h) => (
+                                        <option key={h.id} value={h.id}>
+                                          {h.name} (
+                                          {h.connection_status === "online"
+                                            ? "Online"
+                                            : "Offline"}
+                                          )
+                                        </option>
+                                      ))
+                                    ) : (
+                                      <option value={LOCAL_HOST_ID}>
+                                        Local Host (Online)
+                                      </option>
+                                    )}
+                                  </select>
                                 </div>
                               </div>
 
@@ -1175,9 +1259,19 @@ export function AgentsTeamsView() {
                                   className="inbox-btn roster-btn-sm"
                                   onClick={cancelEditing}
                                 >
-                                  Cancel
+                                  Close Settings
                                 </button>
                               </div>
+
+                              <AgentHarnessAuthCard
+                                agent={agent}
+                                onNavigateHosts={() =>
+                                  void navigate({
+                                    to: "/settings",
+                                    search: { tab: "hosts" },
+                                  })
+                                }
+                              />
                             </div>
                           ) : (
                             <div className="roster-card-footer">
@@ -1193,7 +1287,7 @@ export function AgentsTeamsView() {
                                 className="roster-action-btn"
                                 onClick={() => startEditing(agent)}
                               >
-                                Edit Runtime Config
+                                Agent Settings
                               </button>
                               <button
                                 type="button"
@@ -1424,73 +1518,106 @@ export function AgentsTeamsView() {
                 ) : null}
 
                 <div className="form-field">
-                  <label htmlFor="hire-runtime">Runtime</label>
+                  <div className="roster-label-row">
+                    <label htmlFor="hire-host">Host</label>
+                    <button
+                      type="button"
+                      className="roster-inline-link"
+                      onClick={() => {
+                        closeHireModal();
+                        void navigate({
+                          to: "/settings",
+                          search: { tab: "hosts" },
+                        });
+                      }}
+                    >
+                      Link remote host
+                    </button>
+                  </div>
                   <select
-                    id="hire-runtime"
+                    id="hire-host"
                     className="field-select inbox-field-control"
-                    value={hireRuntime}
-                    onChange={(e) =>
-                      setHireRuntime(e.target.value as RuntimeKind)
-                    }
+                    value={hireHostId}
+                    onChange={(e) => setHireHostId(e.target.value)}
                   >
-                    {ALL_RUNTIMES.map((rt) => {
-                      const providerInfo = providersByRuntime.get(rt);
-                      const statusSuffix = providerInfo
-                        ? ` — ${formatProviderStatusLabel(providerInfo.status)}`
-                        : "";
-                      return (
-                        <option key={rt} value={rt}>
-                          {providerInfo?.display_name ?? formatRuntimeLabel(rt)}
-                          {statusSuffix}
+                    {hosts.length > 0 ? (
+                      hosts.map((h) => (
+                        <option key={h.id} value={h.id}>
+                          {h.name} (
+                          {h.connection_status === "online"
+                            ? "Online"
+                            : "Offline"}
+                          )
                         </option>
-                      );
-                    })}
+                      ))
+                    ) : (
+                      <option value={LOCAL_HOST_ID}>Local Host (Online)</option>
+                    )}
                   </select>
                 </div>
               </div>
 
-              {providersQuery.data &&
-              providersQuery.data.providers.length > 0 ? (
-                <div
-                  className="provider-readiness-box"
-                  aria-label="Runtime provider readiness"
+              <div className="form-field">
+                <label htmlFor="hire-runtime">Harness (1 per agent)</label>
+                <select
+                  id="hire-runtime"
+                  className="field-select inbox-field-control"
+                  value={hireRuntime}
+                  onChange={(e) =>
+                    setHireRuntime(e.target.value as RuntimeKind)
+                  }
                 >
-                  <div className="provider-readiness-chips">
-                    {providersQuery.data.providers.map((item) => (
-                      <button
-                        key={item.runtime_kind}
-                        type="button"
-                        className={`provider-readiness-chip${
-                          hireRuntime === item.runtime_kind
-                            ? " is-selected"
-                            : ""
-                        }`}
-                        onClick={() => setHireRuntime(item.runtime_kind)}
-                      >
-                        <span>{item.display_name}</span>
-                        <span className={providerStatusPillClass(item.status)}>
-                          {formatProviderStatusLabel(item.status)}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                  {(() => {
-                    const selectedProvider =
-                      providersByRuntime.get(hireRuntime);
-                    if (
-                      !selectedProvider ||
-                      selectedProvider.status === "connected"
-                    ) {
-                      return null;
-                    }
+                  {ALL_RUNTIMES.map((rt) => {
+                    const selectedHost = hostsById.get(hireHostId);
+                    const installed = isRuntimeInstalledOnHost(
+                      selectedHost,
+                      rt,
+                    );
                     return (
+                      <option key={rt} value={rt}>
+                        {formatRuntimeLabel(rt)}
+                        {selectedHost && !installed
+                          ? " — CLI not detected on host"
+                          : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              {(() => {
+                const selectedHost = hostsById.get(hireHostId);
+                if (!selectedHost) return null;
+                const chips = formatRuntimeChips(
+                  selectedHost.installed_runtimes,
+                );
+                const selectedInstalled = isRuntimeInstalledOnHost(
+                  selectedHost,
+                  hireRuntime,
+                );
+                const hostOffline =
+                  selectedHost.connection_status === "offline";
+                return (
+                  <div
+                    className="provider-readiness-box"
+                    aria-label={`Installed harnesses on ${selectedHost.name}`}
+                  >
+                    <div className="provider-cap-chips">
+                      {chips.map((c) => (
+                        <span
+                          key={c.key}
+                          className={`provider-cap-chip${c.installed ? " is-supported" : " is-unsupported"}`}
+                        >
+                          {c.label}
+                        </span>
+                      ))}
+                    </div>
+                    {hostOffline ? (
                       <div className="provider-readiness-callout" role="status">
                         <span>
-                          <strong>{selectedProvider.display_name}</strong> is{" "}
-                          {formatProviderStatusLabel(
-                            selectedProvider.status,
-                          ).toLowerCase()}
-                          . Connect it before starting live chat sessions.
+                          <strong>{selectedHost.name}</strong> is currently
+                          offline. Reconnect it in Settings → Hosts before
+                          signing in this agent.
                         </span>
                         <button
                           type="button"
@@ -1499,17 +1626,33 @@ export function AgentsTeamsView() {
                             closeHireModal();
                             void navigate({
                               to: "/settings",
-                              search: { tab: "providers" },
+                              search: { tab: "hosts" },
                             });
                           }}
                         >
-                          Configure in Settings → Providers
+                          Settings → Hosts
                         </button>
                       </div>
-                    );
-                  })()}
-                </div>
-              ) : null}
+                    ) : !selectedInstalled ? (
+                      <div className="provider-readiness-callout" role="status">
+                        <span>
+                          <strong>{formatRuntimeLabel(hireRuntime)}</strong> CLI
+                          was not detected on{" "}
+                          <strong>{selectedHost.name}</strong>. Install the CLI
+                          on that host (or configure an API key in Agent
+                          Settings).
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="chat-hub-field-hint">
+                        After hiring, Agent Settings will open immediately so
+                        you can sign in to {formatRuntimeLabel(hireRuntime)} on{" "}
+                        {selectedHost.name}.
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="form-row-2">
                 <div className="form-field">
@@ -1604,9 +1747,17 @@ export function AgentsTeamsView() {
           filterByDefaultAgent
           heading={`Chat with ${chatAgent.name}`}
           subheading={`${formatRoleLabel(chatAgent.role)} · ${formatRuntimeLabel(chatAgent.runtime)}${chatAgent.model ? ` · ${chatAgent.model}` : ""}`}
-          onNavigateProviders={() =>
-            void navigate({ to: "/settings", search: { tab: "providers" } })
-          }
+          onNavigateAgentSettings={(agentId) => {
+            setChatAgentId(null);
+            const target = agentsById.get(agentId);
+            if (target) {
+              startEditing(target);
+            }
+          }}
+          onNavigateHosts={() => {
+            setChatAgentId(null);
+            void navigate({ to: "/settings", search: { tab: "hosts" } });
+          }}
           onClose={() => setChatAgentId(null)}
         />
       ) : null}

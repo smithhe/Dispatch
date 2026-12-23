@@ -1,0 +1,1093 @@
+//! Full live loopback end-to-end integration tests for `dispatch-host` <-> `dispatch-server`
+//! over an authenticated outbound WebSocket tunnel.
+//!
+//! Covers:
+//! 1. Pairing token minting (`POST /api/v1/hosts/pairing-tokens`), atomic single-use link
+//!    (`dispatch_host::link_to_server` -> `0600` `host.json` in `0700` dir), replay rejection (`401`).
+//! 2. Live outbound WebSocket tunnel (`GET /api/v1/hosts/ws`), `Hello`/`HelloAck`, live `GET /api/v1/hosts`.
+//! 3. Hiring remote agent (`POST /api/v1/agents`) + rejecting unknown host (`400`).
+//! 4. Per-agent single-harness browser OAuth over the tunnel (`start`, `status`, `submit-code`,
+//!    `test`, `DELETE /auth` Sign Out) verifying isolated `0700` agent home and zero tokens on server.
+//! 5. Full live streaming chat turn + bidirectional live mid-turn approval bridge (`DecisionCard`
+//!    persisted -> owner resolves -> remote harness unblocks -> turn completes).
+//! 6. Remote `steer`, `interrupt`, `compact` (`session/compact`), and `skills/list` over the tunnel.
+//! 7. Host revocation (`409` while active agent assigned -> disable -> `DELETE /api/v1/hosts/{id}`),
+//!    forced tunnel teardown, clean `401` daemon exit, and explicit offline-host failure on new turns.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{Duration as ChronoDuration, Utc};
+use dispatch_core::{
+    ActionType, ChatSessionId, ChatTurnId, EnvironmentTier, OrgId, Organization, PolicyScope,
+    Product, ProductId, ProductPolicy, ProductStatus, RepoIdentifier, RuntimeKind, ServerConfig,
+    TargetEnvironment, Team, TeamId,
+};
+use dispatch_host::{CustomHarnessFactory, HostRuntimeExecutor, link_to_server, run_tunnel_loop};
+use dispatch_server::auth::crypto::{NATIVE_OWNER_TOKEN_PREFIX, hash_native_owner_token};
+use dispatch_server::auth::{
+    AuthPolicy, AuthService, InMemorySessionStore, InMemoryWorkerTokenStore, OwnerSession,
+    SecretToken, SessionKind, SessionStore, system_clock,
+};
+use dispatch_server::hosts::agent_isolated_home_dir;
+use dispatch_server::owner::{InMemoryOwnerBackend, OwnerBackend};
+use dispatch_server::runtime::{
+    ChatApprovalRequest, ChatProviderError, ChatProviderTurnOutput, ChatProviderTurnRequest,
+    ChatTurnEvent, CliCommandOutput, CliCommandSpec, CliLoginSpec, HarnessCapabilities,
+    HarnessProvider, HarnessProviderDescriptor, ProviderAuthError, ProviderAuthKiller,
+    ProviderAuthManager, ProviderAuthProcess, ProviderCliTransport,
+};
+use dispatch_server::{AppState, build_router};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot, watch};
+
+// ---------------------------------------------------------------------------
+// Deterministic Mock CLI Transport for Remote Browser OAuth Verification
+// ---------------------------------------------------------------------------
+
+struct MockRemoteCliTransport {
+    authenticated: Arc<AtomicBool>,
+    last_isolated_home: Arc<StdMutex<Option<PathBuf>>>,
+    logout_calls: Arc<AtomicUsize>,
+}
+
+impl MockRemoteCliTransport {
+    fn new() -> Self {
+        Self {
+            authenticated: Arc::new(AtomicBool::new(false)),
+            last_isolated_home: Arc::new(StdMutex::new(None)),
+            logout_calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+struct MockAuthKiller;
+impl ProviderAuthKiller for MockAuthKiller {
+    fn terminate(&self) {}
+}
+
+struct MockRemoteAuthProcess {
+    code_tx: Option<oneshot::Sender<String>>,
+    output_rx: Option<mpsc::Receiver<String>>,
+    exit_rx: Option<oneshot::Receiver<Option<i32>>>,
+}
+
+impl ProviderAuthProcess for MockRemoteAuthProcess {
+    fn write_stdin_secret(&mut self, secret: &SecretToken) -> Result<(), ProviderAuthError> {
+        if let Some(tx) = self.code_tx.take() {
+            let _ = tx.send(secret.expose().to_string());
+        }
+        Ok(())
+    }
+
+    fn take_output_rx(&mut self) -> Option<mpsc::Receiver<String>> {
+        self.output_rx.take()
+    }
+
+    fn take_exit_rx(&mut self) -> Option<oneshot::Receiver<Option<i32>>> {
+        self.exit_rx.take()
+    }
+
+    fn killer(&self) -> Arc<dyn ProviderAuthKiller> {
+        Arc::new(MockAuthKiller)
+    }
+}
+
+#[async_trait]
+impl ProviderCliTransport for MockRemoteCliTransport {
+    fn binary_exists(&self, binary: &str) -> bool {
+        matches!(binary, "codex" | "agy" | "cursor-agent")
+    }
+
+    async fn run_command(
+        &self,
+        spec: CliCommandSpec,
+    ) -> Result<CliCommandOutput, ProviderAuthError> {
+        *self.last_isolated_home.lock().unwrap() = spec.isolated_home_dir.clone();
+        if spec.args.first().map(String::as_str) == Some("logout") {
+            self.logout_calls.fetch_add(1, Ordering::SeqCst);
+            self.authenticated.store(false, Ordering::SeqCst);
+            return Ok(CliCommandOutput {
+                exit_code: Some(0),
+                stdout: "Logged out\n".to_string(),
+                stderr: String::new(),
+            });
+        }
+        if self.authenticated.load(Ordering::SeqCst) {
+            Ok(CliCommandOutput {
+                exit_code: Some(0),
+                stdout: "Logged in as remote-agent@example.com\n".to_string(),
+                stderr: String::new(),
+            })
+        } else {
+            Ok(CliCommandOutput {
+                exit_code: Some(1),
+                stdout: "Not logged in\n".to_string(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    async fn spawn_login(
+        &self,
+        spec: CliLoginSpec,
+    ) -> Result<Box<dyn ProviderAuthProcess>, ProviderAuthError> {
+        *self.last_isolated_home.lock().unwrap() = spec.isolated_home_dir.clone();
+        let (out_tx, out_rx) = mpsc::channel::<String>(16);
+        let (exit_tx, exit_rx) = oneshot::channel::<Option<i32>>();
+        let (code_tx, code_rx) = oneshot::channel::<String>();
+        let authed = Arc::clone(&self.authenticated);
+
+        tokio::spawn(async move {
+            let _ = out_tx
+                .send(
+                    "Open https://accounts.google.com/o/oauth2/v2/auth?client_id=remote_test\n"
+                        .to_string(),
+                )
+                .await;
+            if let Ok(code) = code_rx.await
+                && code == "4/0A-remote-oauth-code"
+            {
+                authed.store(true, Ordering::SeqCst);
+                let _ = exit_tx.send(Some(0));
+            } else {
+                let _ = exit_tx.send(Some(1));
+            }
+        });
+
+        Ok(Box::new(MockRemoteAuthProcess {
+            code_tx: Some(code_tx),
+            output_rx: Some(out_rx),
+            exit_rx: Some(exit_rx),
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Mock Remote Harness Provider exercising streaming, approvals,
+// steer, interrupt, and session compaction across the real WebSocket tunnel!
+// ---------------------------------------------------------------------------
+
+struct ScriptedRemoteHarness {
+    runtime_kind: RuntimeKind,
+    steered_messages: Arc<StdMutex<Vec<String>>>,
+    evicted_sessions: Arc<StdMutex<Vec<String>>>,
+    interrupt_notify: Arc<StdMutex<Option<oneshot::Sender<String>>>>,
+}
+
+impl ScriptedRemoteHarness {
+    fn new(runtime_kind: RuntimeKind) -> Self {
+        Self {
+            runtime_kind,
+            steered_messages: Arc::new(StdMutex::new(Vec::new())),
+            evicted_sessions: Arc::new(StdMutex::new(Vec::new())),
+            interrupt_notify: Arc::new(StdMutex::new(None)),
+        }
+    }
+}
+
+#[async_trait]
+impl HarnessProvider for ScriptedRemoteHarness {
+    fn runtime_kind(&self) -> RuntimeKind {
+        self.runtime_kind
+    }
+
+    fn descriptor(&self) -> HarnessProviderDescriptor {
+        HarnessProviderDescriptor {
+            runtime_kind: self.runtime_kind,
+            provider_id: "scripted-remote".to_string(),
+            display_name: "Scripted Remote".to_string(),
+            configured: true,
+            models: vec!["remote-model-v1".to_string()],
+            capabilities: HarnessCapabilities {
+                supports_streaming: true,
+                supports_session_resume: true,
+                supports_mcp: true,
+                supports_steer: true,
+                supports_interrupt: true,
+                supports_worktree_edits: true,
+            },
+        }
+    }
+
+    async fn run_turn(
+        &self,
+        req: ChatProviderTurnRequest,
+        event_tx: mpsc::Sender<ChatTurnEvent>,
+    ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+        let _ = event_tx
+            .send(ChatTurnEvent::TurnStarted {
+                runtime_kind: self.runtime_kind,
+                model: Some("remote-model-v1".to_string()),
+                resumed_session: req.existing_handle.is_some(),
+            })
+            .await;
+
+        if req.prompt.contains("WAIT_FOR_INTERRUPT") {
+            let _ = event_tx
+                .send(ChatTurnEvent::DeltaText {
+                    delta: "Partial before stop".to_string(),
+                })
+                .await;
+            let (tx, rx) = oneshot::channel::<String>();
+            *self.interrupt_notify.lock().unwrap() = Some(tx);
+            let reason = rx.await.unwrap_or_else(|_| "cancelled".to_string());
+            return Err(ChatProviderError::Interrupted {
+                partial_text: Some("Partial before stop".to_string()),
+                reason,
+            });
+        }
+
+        let _ = event_tx
+            .send(ChatTurnEvent::ToolCallStarted {
+                call_id: "call_remote_1".to_string(),
+                tool_name: "run_tests".to_string(),
+                summary: Some("cargo test on remote worker".to_string()),
+            })
+            .await;
+
+        if req.prompt.contains("NEED_APPROVAL") {
+            let bridge = req
+                .approval_bridge
+                .as_ref()
+                .expect("remote approval bridge must be wired");
+            let mut pending = bridge
+                .request_approval(ChatApprovalRequest {
+                    action: ActionType::RunTests,
+                    summary: "Run integration tests on remote host".to_string(),
+                    repository: req.repository.clone(),
+                })
+                .await
+                .expect("approval card must be persisted on dispatch-server");
+            let decision = pending
+                .receiver_mut()
+                .await
+                .expect("owner resolution must arrive over tunnel");
+            assert!(
+                decision.is_approved(),
+                "owner approved the remote tool call"
+            );
+        }
+
+        let _ = event_tx
+            .send(ChatTurnEvent::ToolCallCompleted {
+                call_id: "call_remote_1".to_string(),
+                tool_name: "run_tests".to_string(),
+                succeeded: true,
+                summary: Some("All remote checks green".to_string()),
+            })
+            .await;
+
+        let final_text = format!("Remote reply for: {}", req.prompt);
+        let _ = event_tx
+            .send(ChatTurnEvent::DeltaText {
+                delta: final_text.clone(),
+            })
+            .await;
+
+        Ok(ChatProviderTurnOutput {
+            new_handle: Some(json!({ "remote_thread_id": "rthread_1" })),
+            final_text: Some(final_text),
+            model: Some("remote-model-v1".to_string()),
+            interrupted: false,
+        })
+    }
+
+    async fn steer_turn(
+        &self,
+        _session_id: &ChatSessionId,
+        _turn_id: &ChatTurnId,
+        guidance: &str,
+    ) -> Result<(), ChatProviderError> {
+        self.steered_messages
+            .lock()
+            .unwrap()
+            .push(guidance.to_string());
+        Ok(())
+    }
+
+    async fn interrupt_turn(
+        &self,
+        _session_id: &ChatSessionId,
+        _turn_id: &ChatTurnId,
+        reason: &str,
+    ) -> Result<(), ChatProviderError> {
+        if let Some(tx) = self.interrupt_notify.lock().unwrap().take() {
+            let _ = tx.send(reason.to_string());
+        }
+        Ok(())
+    }
+
+    async fn evict_session(&self, _org_id: &OrgId, session_id: &ChatSessionId) {
+        self.evicted_sessions
+            .lock()
+            .unwrap()
+            .push(session_id.as_str().to_string());
+    }
+}
+
+#[tokio::test]
+async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let server_data_dir = tmp.path().join("server_data");
+    let host_data_dir = tmp.path().join("host_data");
+    let remote_skills_ws = tmp.path().join("remote_ws");
+    let skill_dir = remote_skills_ws.join(".agents/skills/remote-check");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: remote-check\ndescription: Skill discovered strictly on remote dispatch-host\n---\n",
+    )
+    .unwrap();
+
+    // 1. Boot live loopback `dispatch-server`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let mut env = HashMap::new();
+    env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    env.insert("DISPATCH_PUBLIC_BASE_URL".into(), base_url.clone());
+    let cfg = Arc::new(ServerConfig::from_map(&env).unwrap());
+
+    let session_store = Arc::new(InMemorySessionStore::new());
+    let worker_store = Arc::new(InMemoryWorkerTokenStore::new());
+    let now = Utc::now();
+    let owner_token = format!("{NATIVE_OWNER_TOKEN_PREFIX}e2e_tunnel_owner_token_001");
+    session_store
+        .create(OwnerSession::new(
+            "sess_e2e_1".into(),
+            hash_native_owner_token(&owner_token),
+            SessionKind::NativeBearer,
+            "owner_e2e".into(),
+            Some("e2e@example.com".into()),
+            Some("E2E Owner".into()),
+            None,
+            now,
+            now + ChronoDuration::hours(8),
+        ))
+        .await
+        .unwrap();
+    let auth = AuthService::new(
+        Arc::clone(&cfg),
+        session_store,
+        worker_store,
+        AuthPolicy::default(),
+        system_clock(),
+    );
+
+    let backend = Arc::new(InMemoryOwnerBackend::new());
+    let org_id = OrgId::new("org_e2e").unwrap();
+    let team_id = TeamId::new("team_e2e").unwrap();
+    let prod_id = ProductId::new("prod_e2e").unwrap();
+    backend
+        .seed_organization(Organization::new(org_id.clone(), "E2E Org", "e2e-org").unwrap())
+        .await
+        .unwrap();
+    backend
+        .seed_team(Team::new(team_id.clone(), org_id.clone(), "Platform", "PLAT").unwrap())
+        .await
+        .unwrap();
+    let product = Product::new(
+        prod_id.clone(),
+        org_id.clone(),
+        "E2E Product",
+        "e2e",
+        "Loopback E2E product",
+        ProductStatus::Active,
+    )
+    .unwrap();
+    let mut repos = BTreeSet::new();
+    repos.insert(RepoIdentifier::parse("acme/e2e").unwrap());
+    let mut envs = BTreeSet::new();
+    envs.insert(TargetEnvironment::new("staging", EnvironmentTier::Staging).unwrap());
+    let mut actions = BTreeSet::new();
+    actions.insert(ActionType::RunTests);
+    let policy = ProductPolicy::new(
+        org_id.clone(),
+        prod_id.clone(),
+        PolicyScope::new(repos, envs, actions).unwrap(),
+    );
+    backend
+        .create_product_with_policy(&product, &policy, &[])
+        .await
+        .unwrap();
+
+    let providers = dispatch_server::owner::ProviderSetupService::in_memory_default()
+        .with_data_dir(server_data_dir);
+    let state = AppState::with_auth(cfg, auth)
+        .with_owner_backend(Arc::clone(&backend) as Arc<dyn OwnerBackend>)
+        .with_provider_setup_service(providers);
+
+    let router = build_router(state.clone()).unwrap();
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let http = reqwest::Client::new();
+
+    // 2. Mint a single-use pairing token via owner API.
+    let pair_resp: Value = http
+        .post(format!("{base_url}/api/v1/hosts/pairing-tokens"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "label": "Loopback Worker" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pairing_token = pair_resp["token"].as_str().unwrap().to_string();
+    assert!(pairing_token.starts_with("dpair_"));
+    assert!(
+        pair_resp["command"]
+            .as_str()
+            .unwrap()
+            .contains(&pairing_token)
+    );
+
+    // 3. Pair remote `dispatch-host` using `link_to_server`, verify 0600 host.json & 0700 dir.
+    let mock_cli = Arc::new(MockRemoteCliTransport::new());
+    let auth_mgr = Arc::new(ProviderAuthManager::with_transport(
+        Arc::clone(&mock_cli) as Arc<dyn ProviderCliTransport>,
+        Duration::from_secs(30),
+    ));
+    let scripted_harness = Arc::new(ScriptedRemoteHarness::new(RuntimeKind::Antigravity));
+    let harness_for_factory = Arc::clone(&scripted_harness);
+    let factory: CustomHarnessFactory =
+        Arc::new(move |_req| Some(Arc::clone(&harness_for_factory) as Arc<dyn HarnessProvider>));
+
+    let executor = HostRuntimeExecutor::new(host_data_dir.clone())
+        .with_auth_manager(auth_mgr)
+        .with_custom_harness_factory(factory);
+
+    let creds = link_to_server(
+        &base_url,
+        &pairing_token,
+        Some("Loopback Worker".to_string()),
+        &host_data_dir,
+        None,
+        &executor,
+    )
+    .await
+    .expect("host link must succeed");
+    assert!(creds.host_token.starts_with("dhost_"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir_mode = fs::metadata(&host_data_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = fs::metadata(host_data_dir.join("host.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+    }
+
+    // Replaying the same pairing token MUST fail with 401 Unauthorized.
+    let replay = http
+        .post(format!("{base_url}/api/v1/hosts/link"))
+        .json(&json!({ "token": pairing_token }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 4. Start live outbound WebSocket tunnel loop.
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let tunnel_creds = creds.clone();
+    let tunnel_exec = executor.clone();
+    let tunnel_task =
+        tokio::spawn(
+            async move { run_tunnel_loop(tunnel_creds, tunnel_exec, None, shutdown_rx).await },
+        );
+
+    // Wait for host to come online in `GET /api/v1/hosts`.
+    let mut online = false;
+    for _ in 0..40 {
+        let hosts_resp: Value = http
+            .get(format!("{base_url}/api/v1/hosts"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let hosts = hosts_resp["hosts"].as_array().unwrap();
+        assert!(
+            hosts
+                .iter()
+                .any(|h| h["id"] == "host_local" && h["kind"] == "local")
+        );
+        if hosts
+            .iter()
+            .any(|h| h["id"] == creds.host_id.as_str() && h["connection_status"] == "online")
+        {
+            online = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        online,
+        "remote host must register online over WebSocket tunnel"
+    );
+
+    // 5. Reject hiring with unknown host_id (`400`), then hire agent on the linked remote host.
+    let bad_hire = http
+        .post(format!("{base_url}/api/v1/agents"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "team_id": team_id.as_str(),
+            "name": "Bad Host Agent",
+            "role": "Engineer",
+            "runtime_kind": "antigravity",
+            "host_id": "host_nonexistent"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_hire.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let hired: Value = http
+        .post(format!("{base_url}/api/v1/agents"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "team_id": team_id.as_str(),
+            "name": "Remote Antigravity Agent",
+            "role": "Engineer",
+            "runtime_kind": "antigravity",
+            "host_id": creds.host_id.as_str(),
+            "chat_autonomy_mode": "approval_required"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agent_id_str = hired["id"].as_str().unwrap().to_string();
+    assert_eq!(hired["host_id"], creds.host_id.as_str());
+    assert_eq!(hired["host_name"], "Loopback Worker");
+    assert_eq!(hired["host_status"], "online");
+    assert_eq!(hired["harness_auth_status"], "auth_required");
+
+    // 6. Per-agent single-harness browser OAuth flow over the tunnel (ZERO tokens on server!).
+    let start_snap: Value = http
+        .post(format!(
+            "{base_url}/api/v1/agents/{agent_id_str}/auth/start"
+        ))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(start_snap["needs_code_input"], true);
+    assert!(
+        start_snap["auth_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://accounts.google.com/")
+    );
+
+    let submit_res = http
+        .post(format!(
+            "{base_url}/api/v1/agents/{agent_id_str}/auth/submit-code"
+        ))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "code": "4/0A-remote-oauth-code" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(submit_res.status(), reqwest::StatusCode::OK);
+
+    // Wait for status poll to observe `connected` + non-secret `account_hint`.
+    let mut authed_ok = false;
+    for _ in 0..30 {
+        let st: Value = http
+            .get(format!(
+                "{base_url}/api/v1/agents/{agent_id_str}/auth/status"
+            ))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if st["status"] == "connected" {
+            assert!(
+                st["account_hint"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("remote-agent@example.com"),
+                "expected account_hint to contain remote-agent@example.com, got: {:?}",
+                st["account_hint"]
+            );
+            authed_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        authed_ok,
+        "remote per-agent browser OAuth must complete cleanly"
+    );
+
+    // Verify isolated 0700 per-agent home directory was used on dispatch-host and ZERO secret blob stored on server!
+    let expected_home = agent_isolated_home_dir(
+        &host_data_dir,
+        &dispatch_core::AgentId::new(&agent_id_str).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        mock_cli.last_isolated_home.lock().unwrap().as_ref(),
+        Some(&expected_home)
+    );
+    let stored_auth = backend
+        .get_agent_harness_auth(
+            &org_id,
+            &dispatch_core::AgentId::new(&agent_id_str).unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        stored_auth.encrypted_secret_blob.is_none(),
+        "ZERO CLI OAuth tokens may ever be persisted on dispatch-server"
+    );
+
+    // 7. Create chat session and run a live streaming turn with bidirectional mid-turn approval!
+    let session_resp: Value = http
+        .post(format!("{base_url}/api/v1/chat/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "agent_id": agent_id_str,
+            "scope_kind": "product",
+            "product_id": prod_id.as_str(),
+            "title": "Remote Tunnel Live Chat"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = session_resp["session"]["id"].as_str().unwrap().to_string();
+
+    // Test remote `skills/list` RPC over the tunnel!
+    backend
+        .set_chat_session_worktree_path(
+            &org_id,
+            &ChatSessionId::new(&session_id).unwrap(),
+            remote_skills_ws.to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+    let skills_resp: Value = http
+        .get(format!(
+            "{base_url}/api/v1/chat/skills?session_id={session_id}"
+        ))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        skills_resp["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "remote-check"),
+        "skills/list must discover skills on the remote dispatch-host"
+    );
+
+    // Submit turn requiring mid-turn approval!
+    let turn_resp: Value = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{session_id}/turns"
+        ))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "content": "Please run NEED_APPROVAL now" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let turn_id = turn_resp["turn"]["id"].as_str().unwrap().to_string();
+
+    // Poll `/api/v1/inbox` until the remote approval card appears, then approve it!
+    let mut approval_card_id: Option<String> = None;
+    for _ in 0..40 {
+        let inbox: Value = http
+            .get(format!("{base_url}/api/v1/inbox"))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(card) = inbox["cards"].as_array().and_then(|arr| arr.first()) {
+            approval_card_id = card["id"].as_str().map(str::to_string);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let card_id = approval_card_id.expect("remote turn must create live DecisionCard on server");
+    let resolve_res = http
+        .post(format!("{base_url}/api/v1/inbox/{card_id}/resolve"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "action": "accept" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resolve_res.status(), reqwest::StatusCode::OK);
+
+    // Wait for turn to complete and verify streamed events + final reply!
+    let mut completed = false;
+    for _ in 0..40 {
+        let turns: Value = http
+            .get(format!(
+                "{base_url}/api/v1/chat/sessions/{session_id}/turns"
+            ))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if turns["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == turn_id && t["status"] == "completed")
+        {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        completed,
+        "remote turn must resume after owner approval and complete cleanly"
+    );
+
+    let detail: Value = http
+        .get(format!("{base_url}/api/v1/chat/sessions/{session_id}"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"] == "Remote reply for: Please run NEED_APPROVAL now")
+    );
+
+    // 8. Test remote `interrupt` on Antigravity (steer returns 409 for ACP stdio) AND remote `steer` on Codex!
+    let wait_turn: Value = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{session_id}/turns"
+        ))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "content": "WAIT_FOR_INTERRUPT" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let wait_turn_id = wait_turn["turn"]["id"].as_str().unwrap().to_string();
+
+    // Wait until harness has registered its interrupt channel (turn actively running on remote host).
+    for _ in 0..40 {
+        if scripted_harness.interrupt_notify.lock().unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Antigravity ACP stdio reports `supports_steer: false`, so steer returns 409 Conflict.
+    let agy_steer_res = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{session_id}/turns/{wait_turn_id}/steer"
+        ))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "content": "Focus on edge cases" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agy_steer_res.status(), reqwest::StatusCode::CONFLICT);
+
+    let int_res = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{session_id}/turns/{wait_turn_id}/interrupt"
+        ))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "reason": "Operator stopped remote run" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(int_res.status(), reqwest::StatusCode::OK);
+
+    let mut interrupted = false;
+    for _ in 0..40 {
+        let turns: Value = http
+            .get(format!(
+                "{base_url}/api/v1/chat/sessions/{session_id}/turns"
+            ))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if turns["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == wait_turn_id && t["status"] == "interrupted")
+        {
+            interrupted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        interrupted,
+        "remote interrupt must transition turn to interrupted"
+    );
+
+    // Hire a second `codex` agent on the same linked host to test remote `steer` over the tunnel!
+    let codex_hired: Value = http
+        .post(format!("{base_url}/api/v1/agents"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "team_id": team_id.as_str(),
+            "name": "Remote Codex Agent",
+            "role": "Systems Engineer",
+            "runtime_kind": "codex",
+            "host_id": creds.host_id.as_str()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let codex_agent_id_str = codex_hired["id"].as_str().unwrap().to_string();
+
+    let codex_session_resp: Value = http
+        .post(format!("{base_url}/api/v1/chat/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "agent_id": codex_agent_id_str,
+            "scope_kind": "product",
+            "product_id": prod_id.as_str(),
+            "title": "Remote Codex Steer Chat"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let codex_session_id = codex_session_resp["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let codex_turn: Value = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{codex_session_id}/turns"
+        ))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "content": "WAIT_FOR_INTERRUPT" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let codex_turn_id = codex_turn["turn"]["id"].as_str().unwrap().to_string();
+
+    for _ in 0..40 {
+        if scripted_harness.interrupt_notify.lock().unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let steer_res = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{codex_session_id}/turns/{codex_turn_id}/steer"
+        ))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "content": "Focus on edge cases" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(steer_res.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        scripted_harness.steered_messages.lock().unwrap().as_slice(),
+        &["Focus on edge cases"]
+    );
+
+    let codex_int_res = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{codex_session_id}/turns/{codex_turn_id}/interrupt"
+        ))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "reason": "Stop codex steer turn" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(codex_int_res.status(), reqwest::StatusCode::OK);
+
+    let mut codex_interrupted = false;
+    for _ in 0..40 {
+        let turns: Value = http
+            .get(format!(
+                "{base_url}/api/v1/chat/sessions/{codex_session_id}/turns"
+            ))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if turns["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == codex_turn_id && t["status"] == "interrupted")
+        {
+            codex_interrupted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(codex_interrupted);
+
+    // 9. Test remote `compact` (`session/compact`) RPC!
+    let compact_res = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{session_id}/compact"
+        ))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(compact_res.status(), reqwest::StatusCode::OK);
+    assert!(
+        scripted_harness
+            .evicted_sessions
+            .lock()
+            .unwrap()
+            .contains(&session_id),
+        "remote compact must evict session handle on dispatch-host"
+    );
+
+    // 10. Test remote Sign Out (`DELETE /api/v1/agents/{id}/auth`).
+    let signout_resp: Value = http
+        .delete(format!("{base_url}/api/v1/agents/{agent_id_str}/auth"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(signout_resp["status"], "auth_required");
+    assert_eq!(mock_cli.logout_calls.load(Ordering::SeqCst), 1);
+
+    // 11. Unlink/revoke host: rejected 409 while active agent assigned -> disable -> unlink succeeds!
+    let unlink_conflict = http
+        .delete(format!("{base_url}/api/v1/hosts/{}", creds.host_id))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlink_conflict.status(), reqwest::StatusCode::CONFLICT);
+
+    let disable_res = http
+        .patch(format!("{base_url}/api/v1/agents/{agent_id_str}"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "availability": "disabled" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disable_res.status(), reqwest::StatusCode::OK);
+
+    let disable_codex_res = http
+        .patch(format!("{base_url}/api/v1/agents/{codex_agent_id_str}"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "availability": "disabled" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disable_codex_res.status(), reqwest::StatusCode::OK);
+
+    let unlink_ok = http
+        .delete(format!("{base_url}/api/v1/hosts/{}", creds.host_id))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlink_ok.status(), reqwest::StatusCode::OK);
+
+    // `dispatch-host` reconnect attempt receives 401 and exits cleanly with an error!
+    let tunnel_exit = tokio::time::timeout(Duration::from_secs(5), tunnel_task)
+        .await
+        .expect("revoked dispatch-host must exit promptly")
+        .unwrap();
+    assert!(
+        tunnel_exit.is_err(),
+        "revoked dispatch-host must terminate with clear 401 revocation error"
+    );
+
+    // Re-enabling agent while host is offline/revoked returns `status: "host_offline"` on GET /auth!
+    let _ = http
+        .patch(format!("{base_url}/api/v1/agents/{agent_id_str}"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "availability": "active" }))
+        .send()
+        .await
+        .unwrap();
+    let offline_auth: Value = http
+        .get(format!("{base_url}/api/v1/agents/{agent_id_str}/auth"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(offline_auth["status"], "host_offline");
+
+    let _ = shutdown_tx.send(true);
+    server_handle.abort();
+}

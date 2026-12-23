@@ -56,6 +56,7 @@ import type {
   ChatTurnListResponse,
   OwnerAgentDetail,
 } from "../types";
+import { formatAgentAuthStatusLabel } from "./AgentHarnessAuthCard";
 import { formatProviderStatusLabel } from "./ProviderSetupPanel";
 import { SafeMarkdown } from "./SafeMarkdown";
 
@@ -93,8 +94,12 @@ export interface AgentChatPanelProps {
   onSessionSelect?: (sessionId: string | null) => void;
   /** Optional override to open an external New Chat dialog (e.g. from ChatHubView). */
   onOpenNewChat?: () => void;
-  /** Optional callback to navigate to `/settings?tab=providers` via router. */
+  /** Optional callback to navigate to `/settings?tab=providers` via router (legacy fallback). */
   onNavigateProviders?: () => void;
+  /** Optional callback to navigate directly to an agent's Settings panel (`/agents?agentId=...`). */
+  onNavigateAgentSettings?: (agentId: string) => void;
+  /** Optional callback to navigate to `Settings → Hosts` (`/settings?tab=hosts`). */
+  onNavigateHosts?: () => void;
   /** Optional organization scope override. */
   orgId?: string;
   /** Optional fixed scope kind; defaults to "workspace" when creating sessions. */
@@ -448,6 +453,8 @@ export function AgentChatPanel({
   onSessionSelect,
   onOpenNewChat,
   onNavigateProviders,
+  onNavigateAgentSettings,
+  onNavigateHosts,
   orgId,
   scopeKind,
   productId,
@@ -2772,20 +2779,39 @@ export function AgentChatPanel({
         : "Failed to send message to agent."
       : null;
 
-  // Provider readiness & steer capability for the active session's runtime.
+  // Per-agent host & single-harness auth readiness for the active session.
+  const activeSessionAgent = useMemo(
+    () =>
+      activeSession
+        ? agents.find((a) => a.id === activeSession.agent_id)
+        : undefined,
+    [activeSession, agents],
+  );
   const activeRuntimeProvider = activeSession
     ? providersByRuntime.get(activeSession.agent_runtime_kind)
     : undefined;
   const activeChatProvider = activeSession
     ? chatProvidersByRuntime.get(activeSession.agent_runtime_kind)
     : undefined;
+  const activeAgentAuthStatus = activeSessionAgent?.harness_auth_status;
+  const isActiveHostOffline = Boolean(
+    activeSession &&
+      (activeAgentAuthStatus === "host_offline" ||
+        activeSessionAgent?.host_status === "offline"),
+  );
   const isProviderDisconnected = Boolean(
     activeSession &&
-      ((activeRuntimeProvider &&
-        activeRuntimeProvider.status !== "connected") ||
-        (activeChatProvider && !activeChatProvider.configured)),
+      !isActiveHostOffline &&
+      (activeAgentAuthStatus !== undefined
+        ? activeAgentAuthStatus !== "connected"
+        : (activeRuntimeProvider &&
+            activeRuntimeProvider.status !== "connected") ||
+          (activeChatProvider && !activeChatProvider.configured)),
   );
   const disconnectedProviderStatusText = useMemo(() => {
+    if (activeAgentAuthStatus && activeAgentAuthStatus !== "connected") {
+      return formatAgentAuthStatusLabel(activeAgentAuthStatus).toLowerCase();
+    }
     if (
       activeRuntimeProvider &&
       activeRuntimeProvider.status !== "connected"
@@ -2798,7 +2824,7 @@ export function AgentChatPanel({
       return "not configured for chat";
     }
     return "not configured";
-  }, [activeChatProvider, activeRuntimeProvider]);
+  }, [activeAgentAuthStatus, activeChatProvider, activeRuntimeProvider]);
 
   const supportsSteer = Boolean(
     activeChatProvider?.capabilities.supports_steer ??
@@ -3818,7 +3844,74 @@ export function AgentChatPanel({
 
               {selectedNewAgent ? (
                 (() => {
-                  const prov = providersByRuntime.get(selectedNewAgent.runtime);
+                  const hostOffline =
+                    selectedNewAgent.harness_auth_status === "host_offline" ||
+                    selectedNewAgent.host_status === "offline";
+                  if (hostOffline) {
+                    return (
+                      <div className="provider-readiness-callout" role="status">
+                        <span>
+                          Host{" "}
+                          <strong>
+                            {selectedNewAgent.host_name ??
+                              selectedNewAgent.host_id ??
+                              "Assigned host"}
+                          </strong>{" "}
+                          is offline.
+                        </span>
+                        {onNavigateHosts ? (
+                          <button
+                            type="button"
+                            className="roster-inline-link"
+                            onClick={onNavigateHosts}
+                          >
+                            Settings → Hosts
+                          </button>
+                        ) : (
+                          <a
+                            href="/settings?tab=hosts"
+                            className="roster-inline-link"
+                          >
+                            Settings → Hosts
+                          </a>
+                        )}
+                      </div>
+                    );
+                  }
+                  const agentAuth = selectedNewAgent.harness_auth_status;
+                  if (agentAuth && agentAuth !== "connected") {
+                    return (
+                      <div className="provider-readiness-callout" role="status">
+                        <span>
+                          <strong>{selectedNewAgent.name}</strong> (
+                          {formatRuntimeLabel(selectedNewAgent.runtime)}) is{" "}
+                          {formatAgentAuthStatusLabel(agentAuth).toLowerCase()}.
+                        </span>
+                        {onNavigateAgentSettings ? (
+                          <button
+                            type="button"
+                            className="roster-inline-link"
+                            onClick={() =>
+                              onNavigateAgentSettings(selectedNewAgent.id)
+                            }
+                          >
+                            Open Agent Settings
+                          </button>
+                        ) : (
+                          <a
+                            href={`/agents?agentId=${encodeURIComponent(selectedNewAgent.id)}`}
+                            className="roster-inline-link"
+                          >
+                            Open Agent Settings
+                          </a>
+                        )}
+                      </div>
+                    );
+                  }
+                  const prov =
+                    agentAuth === undefined
+                      ? providersByRuntime.get(selectedNewAgent.runtime)
+                      : undefined;
                   if (!prov || prov.status === "connected") return null;
                   return (
                     <div className="provider-readiness-callout" role="status">
@@ -3826,20 +3919,30 @@ export function AgentChatPanel({
                         <strong>{prov.display_name}</strong> is{" "}
                         {formatProviderStatusLabel(prov.status).toLowerCase()}.
                       </span>
-                      {onNavigateProviders ? (
+                      {onNavigateAgentSettings ? (
+                        <button
+                          type="button"
+                          className="roster-inline-link"
+                          onClick={() =>
+                            onNavigateAgentSettings(selectedNewAgent.id)
+                          }
+                        >
+                          Open Agent Settings
+                        </button>
+                      ) : onNavigateProviders ? (
                         <button
                           type="button"
                           className="roster-inline-link"
                           onClick={onNavigateProviders}
                         >
-                          Settings → Providers
+                          Agent Settings
                         </button>
                       ) : (
                         <a
-                          href="/settings?tab=providers"
+                          href={`/agents?agentId=${encodeURIComponent(selectedNewAgent.id)}`}
                           className="roster-inline-link"
                         >
-                          Settings → Providers
+                          Open Agent Settings
                         </a>
                       )}
                     </div>
@@ -4249,34 +4352,75 @@ export function AgentChatPanel({
                 </div>
               </div>
 
-              {isProviderDisconnected ? (
+              {isActiveHostOffline ? (
                 <div
                   className="provider-readiness-callout agent-chat-provider-callout"
                   role="status"
                 >
                   <span>
+                    Host{" "}
                     <strong>
-                      {activeRuntimeProvider?.display_name ??
-                        activeChatProvider?.display_name ??
-                        formatRuntimeLabel(activeSession.agent_runtime_kind)}
+                      {activeSessionAgent?.host_name ??
+                        activeSessionAgent?.host_id ??
+                        "Assigned host"}
                     </strong>{" "}
-                    is {disconnectedProviderStatusText}. Configure this runtime
-                    provider to run live chat turns.
+                    is currently offline. Reconnect <code>dispatch-host</code>{" "}
+                    to run live chat turns with{" "}
+                    <strong>{activeSession.agent_name}</strong>.
                   </span>
-                  {onNavigateProviders ? (
+                  {onNavigateHosts ? (
+                    <button
+                      type="button"
+                      className="roster-inline-link"
+                      onClick={onNavigateHosts}
+                    >
+                      Open Settings → Hosts
+                    </button>
+                  ) : (
+                    <a
+                      href="/settings?tab=hosts"
+                      className="roster-inline-link"
+                    >
+                      Open Settings → Hosts
+                    </a>
+                  )}
+                </div>
+              ) : isProviderDisconnected ? (
+                <div
+                  className="provider-readiness-callout agent-chat-provider-callout"
+                  role="status"
+                >
+                  <span>
+                    <strong>{activeSession.agent_name}</strong> (
+                    {formatRuntimeLabel(activeSession.agent_runtime_kind)} on{" "}
+                    {activeSessionAgent?.host_name ?? "Local Host"}) is{" "}
+                    {disconnectedProviderStatusText}. Sign in inside Agent
+                    Settings to run live chat turns.
+                  </span>
+                  {onNavigateAgentSettings ? (
+                    <button
+                      type="button"
+                      className="roster-inline-link"
+                      onClick={() =>
+                        onNavigateAgentSettings(activeSession.agent_id)
+                      }
+                    >
+                      Open Agent Settings
+                    </button>
+                  ) : onNavigateProviders ? (
                     <button
                       type="button"
                       className="roster-inline-link"
                       onClick={onNavigateProviders}
                     >
-                      Configure in Settings → Providers
+                      Open Agent Settings
                     </button>
                   ) : (
                     <a
-                      href="/settings?tab=providers"
+                      href={`/agents?agentId=${encodeURIComponent(activeSession.agent_id)}`}
                       className="roster-inline-link"
                     >
-                      Configure in Settings → Providers
+                      Open Agent Settings
                     </a>
                   )}
                 </div>

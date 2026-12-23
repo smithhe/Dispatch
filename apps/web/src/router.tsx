@@ -145,7 +145,13 @@ const inboxRoute = createRoute({
 const agentsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/agents",
-  component: AgentsTeamsView,
+  validateSearch: (search: Record<string, unknown>): { agentId?: string } => ({
+    agentId: parseOptionalString(search.agentId),
+  }),
+  component: function AgentsRouteComponent() {
+    const search = agentsRoute.useSearch();
+    return <AgentsTeamsView initialAgentId={search.agentId} />;
+  },
 });
 
 const goalsLegacyRoute = createRoute({
@@ -189,7 +195,7 @@ const productsRoute = createRoute({
 });
 
 const VALID_SETTINGS_TABS: readonly SettingsTab[] = [
-  "providers",
+  "hosts",
   "general",
   "linear",
   "system",
@@ -197,6 +203,7 @@ const VALID_SETTINGS_TABS: readonly SettingsTab[] = [
 
 function parseOptionalSettingsTab(value: unknown): SettingsTab | undefined {
   if (typeof value !== "string") return undefined;
+  if (value === "providers") return "hosts";
   return VALID_SETTINGS_TABS.includes(value as SettingsTab)
     ? (value as SettingsTab)
     : undefined;

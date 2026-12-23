@@ -415,7 +415,17 @@ impl OwnerService {
                 name: agent.name().to_string(),
                 role: agent.role().to_string(),
                 runtime: agent.runtime(),
-                host_id: agent.host_id().cloned(),
+                host_id: Some(
+                    agent
+                        .host_id()
+                        .cloned()
+                        .unwrap_or_else(dispatch_core::HostId::local),
+                ),
+                host_name: None,
+                host_kind: None,
+                host_status: None,
+                harness_auth_status: None,
+                harness_account_hint: None,
                 reports_to: agent.reports_to().cloned(),
                 direct_report_ids: direct_reports_by_manager
                     .get(agent.id())
@@ -521,25 +531,16 @@ impl OwnerService {
 
         let agent_id =
             AgentId::new(generate_random_hex_id("agent_")?).map_err(|_| OwnerError::Internal)?;
-        let mut agent = match req.host_id {
-            Some(host_id) => Agent::new_with_host(
-                agent_id.clone(),
-                org_id.clone(),
-                req.team_id,
-                name,
-                role,
-                req.runtime_kind,
-                host_id,
-            ),
-            None => Agent::new(
-                agent_id.clone(),
-                org_id.clone(),
-                req.team_id,
-                name,
-                role,
-                req.runtime_kind,
-            ),
-        }
+        let assigned_host_id = req.host_id.unwrap_or_else(dispatch_core::HostId::local);
+        let mut agent = Agent::new_with_host(
+            agent_id.clone(),
+            org_id.clone(),
+            req.team_id,
+            name,
+            role,
+            req.runtime_kind,
+            assigned_host_id,
+        )
         .map_err(|_| OwnerError::BadRequest("invalid agent attributes"))?
         .with_chat_autonomy_mode(req.chat_autonomy_mode);
 

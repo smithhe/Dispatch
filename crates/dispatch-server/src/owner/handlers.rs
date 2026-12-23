@@ -735,6 +735,33 @@ pub async fn resolve_inbox_card(
 // Agents & Teams Handlers (`/api/v1/agents*`)
 // ---------------------------------------------------------------------------
 
+async fn enrich_agent_details_with_hosts(
+    state: &AppState,
+    org_id: &OrgId,
+    agents: &mut [OwnerAgentDetail],
+) {
+    if agents.is_empty() {
+        return;
+    }
+    let Ok(domain_agents) = state.owner.backend().list_agents_for_org(org_id).await else {
+        return;
+    };
+    let summaries = state
+        .hosts
+        .build_agent_host_and_auth_summaries(&state.owner, org_id, &domain_agents)
+        .await;
+    for detail in agents.iter_mut() {
+        if let Some(summary) = summaries.get(&detail.id) {
+            detail.host_id = Some(summary.host_id.clone());
+            detail.host_name = Some(summary.host_name.clone());
+            detail.host_kind = Some(summary.host_kind);
+            detail.host_status = Some(summary.host_status);
+            detail.harness_auth_status = Some(summary.harness_auth_status);
+            detail.harness_account_hint = summary.harness_account_hint.clone();
+        }
+    }
+}
+
 /// `GET /api/v1/agents` — returns org team hierarchy, persistent agent roster across the three
 /// supported runtimes, active execution pulse, and non-secret worker token metadata.
 #[utoipa::path(
@@ -759,10 +786,13 @@ pub async fn list_agents_and_teams(
     query: Result<Query<OrgScopeQuery>, QueryRejection>,
 ) -> Result<Response, OwnerError> {
     let query = parse_query(query)?;
-    let response = state
+    let mut response = state
         .owner
         .list_agents_and_teams(&state.auth, query.org_id.as_deref())
         .await?;
+    if let Some(ref org_id) = response.org_id {
+        enrich_agent_details_with_hosts(&state, org_id, &mut response.agents).await;
+    }
     Ok(no_store_json(StatusCode::OK, response))
 }
 
@@ -792,7 +822,9 @@ pub async fn create_agent(
     payload: Result<Json<CreateAgentRequest>, JsonRejection>,
 ) -> Result<Response, OwnerError> {
     let body = parse_json(payload)?;
-    let response = state.owner.create_agent(&state.auth, body).await?;
+    let mut response = state.owner.create_agent(&state.auth, body).await?;
+    let org_id = response.org_id.clone();
+    enrich_agent_details_with_hosts(&state, &org_id, std::slice::from_mut(&mut response)).await;
     Ok(no_store_json(StatusCode::CREATED, response))
 }
 
@@ -830,10 +862,16 @@ pub async fn update_agent_config(
     let agent_id = parse_agent_id(path)?;
     let query = parse_query(query)?;
     let body = parse_json(payload)?;
-    let response = state
+    let reset_runtime = body.runtime_kind.is_some() || body.host_id.is_some() || body.clear_host_id;
+    let mut response = state
         .owner
         .update_agent_config(&state.auth, query.org_id.as_deref(), &agent_id, body)
         .await?;
+    if reset_runtime {
+        state.hosts.cleanup_agent_runtime(&agent_id).await;
+    }
+    let org_id = response.org_id.clone();
+    enrich_agent_details_with_hosts(&state, &org_id, std::slice::from_mut(&mut response)).await;
     Ok(no_store_json(StatusCode::OK, response))
 }
 
@@ -2473,6 +2511,7 @@ pub async fn list_chat_skills(
     query: Result<Query<ChatSkillsQuery>, QueryRejection>,
 ) -> Result<Response, OwnerError> {
     let query = parse_query(query)?;
+    let mut remote_target: Option<(dispatch_core::HostId, Option<String>)> = None;
     let session_worktree: Option<std::path::PathBuf> =
         if let Some(raw_sid) = query.session_id.as_deref() {
             let sid = ChatSessionId::new(raw_sid)
@@ -2488,10 +2527,27 @@ pub async fn list_chat_skills(
             else {
                 return Err(OwnerError::NotFound("chat session not found"));
             };
+            if let Ok(Some(agent)) = state
+                .owner
+                .backend()
+                .get_agent(&org_id, &session_rec.agent_id)
+                .await
+            {
+                let host_id = crate::hosts::effective_agent_host_id(&agent);
+                if !host_id.is_local() {
+                    remote_target = Some((host_id, session_rec.worktree_path.clone()));
+                }
+            }
             session_rec.worktree_path.map(std::path::PathBuf::from)
         } else {
             None
         };
+
+    if let Some((host_id, working_dir)) = remote_target
+        && let Some(remote_catalog) = state.hosts.list_remote_skills(&host_id, working_dir).await
+    {
+        return Ok(no_store_json(StatusCode::OK, remote_catalog));
+    }
 
     let catalog = tokio::task::spawn_blocking(move || {
         super::skills::discover_chat_skills_catalog_for_workspace(session_worktree.as_deref())
