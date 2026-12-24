@@ -841,7 +841,10 @@ export interface paths {
         delete: operations["unlink_host"];
         options?: never;
         head?: never;
-        /** `PATCH /api/v1/hosts/{host_id}` — renames a linked remote host. */
+        /**
+         * `PATCH /api/v1/hosts/{host_id}` — updates a host's name (remote hosts) and/or per-host
+         *     concurrency limit (`max_concurrent_runs`, supported on both remote hosts and `host_local`).
+         */
         patch: operations["rename_host"];
         trace?: never;
     };
@@ -2342,6 +2345,8 @@ export interface components {
         HostId: string;
         /** @description Host summary returned by `GET /api/v1/hosts` and `PATCH /api/v1/hosts/{host_id}`. */
         HostItem: {
+            /** Format: int32 */
+            active_runs?: number;
             arch?: string;
             /** Format: int64 */
             assigned_agent_count: number;
@@ -2355,9 +2360,13 @@ export interface components {
             kind: components["schemas"]["HostKind"];
             /** Format: date-time */
             last_seen_at?: string;
+            /** Format: int32 */
+            max_concurrent_runs?: number;
             name: string;
             org_id: components["schemas"]["OrgId"];
             os?: string;
+            /** Format: int32 */
+            queued_runs?: number;
         };
         /**
          * @description Whether a host is the control plane's built-in Local Host or a linked Remote Host.
@@ -2957,10 +2966,6 @@ export interface components {
             runtime_kind: components["schemas"]["RuntimeKind"];
             session?: components["schemas"]["ProviderAuthSessionSnapshot"] | null;
         };
-        /** @description Request payload for `PATCH /api/v1/hosts/{host_id}`. */
-        RenameHostRequest: {
-            name: string;
-        };
         /** @description Canonical lowercase `<owner>/<repo>` repository identifier. */
         RepoIdentifier: string;
         /** @description Request body for `POST /api/v1/inbox/{card_id}/resolve`. */
@@ -3410,6 +3415,13 @@ export interface components {
             snoozed_until?: string | null;
             status?: components["schemas"]["ChatSessionStatus"] | null;
             title?: string | null;
+        };
+        /** @description Request payload for `PATCH /api/v1/hosts/{host_id}`. */
+        UpdateHostRequest: {
+            clear_max_concurrent_runs?: boolean | null;
+            /** Format: int32 */
+            max_concurrent_runs?: number | null;
+            name?: string | null;
         };
         /** @description Request body for `PATCH /api/v1/settings/linear-mappings/{team_id}`. */
         UpdateLinearMappingsRequest: {
@@ -6659,18 +6671,18 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Linked host identifier */
+                /** @description Host identifier (`host_local` or linked remote host id) */
                 host_id: components["schemas"]["HostId"];
             };
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["RenameHostRequest"];
+                "application/json": components["schemas"]["UpdateHostRequest"];
             };
         };
         responses: {
-            /** @description Renamed host */
+            /** @description Updated host */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -6679,7 +6691,7 @@ export interface operations {
                     "application/json": components["schemas"]["HostItem"];
                 };
             };
-            /** @description Invalid host name or attempted rename of host_local */
+            /** @description Invalid host name, concurrency limit, or attempted rename of host_local */
             400: {
                 headers: {
                     [name: string]: unknown;

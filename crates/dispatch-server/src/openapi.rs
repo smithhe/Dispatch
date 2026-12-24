@@ -28,8 +28,8 @@ use crate::hosts::{
     AgentModelsResponse, AgentModelsStatus, CreateHostPairingTokenRequest,
     CreateHostPairingTokenResponse, HostConnectionStatus, HostItem, HostKind, HostsListResponse,
     InstalledRuntimesSummary, LinkHostRequest, LinkHostResponse, ModelPolicyResponse,
-    OrgRuntimeModelPolicyItem, RenameHostRequest, UnlinkHostResponse,
-    UpdateAgentHarnessAuthRequest, UpdateModelPolicyRequest,
+    OrgRuntimeModelPolicyItem, UnlinkHostResponse, UpdateAgentHarnessAuthRequest,
+    UpdateHostRequest, UpdateModelPolicyRequest,
 };
 use crate::owner::providers::{
     ProviderAuthStatusResponse, RuntimeProviderCapabilities, RuntimeProviderItem,
@@ -424,7 +424,7 @@ use crate::{HealthResponse, MetaResponse};
             CreateHostPairingTokenResponse,
             LinkHostRequest,
             LinkHostResponse,
-            RenameHostRequest,
+            UpdateHostRequest,
             UnlinkHostResponse,
             AgentHarnessAuthStatus,
             AgentHarnessAuthItem,
@@ -813,7 +813,7 @@ mod tests {
             "CreateHostPairingTokenResponse",
             "LinkHostRequest",
             "LinkHostResponse",
-            "RenameHostRequest",
+            "UpdateHostRequest",
             "UnlinkHostResponse",
             "AgentHarnessAuthStatus",
             "AgentHarnessAuthItem",

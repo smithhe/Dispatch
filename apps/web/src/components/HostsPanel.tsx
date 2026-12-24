@@ -7,7 +7,10 @@ import type {
   CreateHostPairingTokenResponse,
   HostItem,
   InstalledRuntimesSummary,
+  UpdateHostRequest,
 } from "../types";
+
+const MAX_HOST_CONCURRENT_RUNS = 64;
 
 export function formatRuntimeChips(
   runtimes: InstalledRuntimesSummary,
@@ -47,6 +50,9 @@ function HostCard({ host, highlighted, onMutated }: HostCardProps) {
   const api = useWorkspaceApi();
   const [renaming, setRenaming] = useState(false);
   const [nameDraft, setNameDraft] = useState(host.name);
+  const [limitDraft, setLimitDraft] = useState(
+    host.max_concurrent_runs != null ? String(host.max_concurrent_runs) : "",
+  );
   const [confirmUnlink, setConfirmUnlink] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -54,8 +60,14 @@ function HostCard({ host, highlighted, onMutated }: HostCardProps) {
     setNameDraft(host.name);
   }, [host.name]);
 
+  useEffect(() => {
+    setLimitDraft(
+      host.max_concurrent_runs != null ? String(host.max_concurrent_runs) : "",
+    );
+  }, [host.max_concurrent_runs]);
+
   const renameMutation = useMutation({
-    mutationFn: (name: string) => api.renameHost(host.id, { name }),
+    mutationFn: (name: string) => api.updateHost(host.id, { name }),
     onSuccess: () => {
       setRenaming(false);
       setActionError(null);
@@ -64,6 +76,21 @@ function HostCard({ host, highlighted, onMutated }: HostCardProps) {
     onError: (err) => {
       setActionError(
         err instanceof ApiError ? err.message : "Failed to rename host.",
+      );
+    },
+  });
+
+  const concurrencyMutation = useMutation({
+    mutationFn: (body: UpdateHostRequest) => api.updateHost(host.id, body),
+    onSuccess: () => {
+      setActionError(null);
+      onMutated();
+    },
+    onError: (err) => {
+      setActionError(
+        err instanceof ApiError
+          ? err.message
+          : "Failed to update concurrency limit.",
       );
     },
   });
@@ -85,6 +112,18 @@ function HostCard({ host, highlighted, onMutated }: HostCardProps) {
   const isLocal = host.kind === "local";
   const isOnline = host.connection_status === "online";
   const runtimeChips = formatRuntimeChips(host.installed_runtimes);
+  const activeRuns = host.active_runs ?? 0;
+  const queuedRuns = host.queued_runs ?? 0;
+  const hasLimit =
+    typeof host.max_concurrent_runs === "number" &&
+    host.max_concurrent_runs >= 1;
+  const concurrencyStatusLabel =
+    activeRuns > 0 || queuedRuns > 0
+      ? `${activeRuns}${hasLimit ? ` / ${host.max_concurrent_runs}` : ""} running${queuedRuns > 0 ? ` · ${queuedRuns} queued` : ""}`
+      : hasLimit
+        ? `Limit: ${host.max_concurrent_runs} concurrent`
+        : "Unlimited";
+  const limitInputId = `host-max-concurrent-${host.id}`;
 
   function handleRenameSubmit(e: FormEvent) {
     e.preventDefault();
@@ -95,6 +134,35 @@ function HostCard({ host, highlighted, onMutated }: HostCardProps) {
     }
     setActionError(null);
     renameMutation.mutate(trimmed);
+  }
+
+  function handleConcurrencySubmit(e: FormEvent) {
+    e.preventDefault();
+    const trimmed = limitDraft.trim();
+    if (trimmed === "") {
+      setActionError(null);
+      concurrencyMutation.mutate({ clear_max_concurrent_runs: true });
+      return;
+    }
+    if (!/^\d+$/.test(trimmed)) {
+      setActionError(
+        `Max concurrent agents must be a whole number between 1 and ${MAX_HOST_CONCURRENT_RUNS}.`,
+      );
+      return;
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    if (
+      !Number.isSafeInteger(parsed) ||
+      parsed < 1 ||
+      parsed > MAX_HOST_CONCURRENT_RUNS
+    ) {
+      setActionError(
+        `Max concurrent agents must be between 1 and ${MAX_HOST_CONCURRENT_RUNS}.`,
+      );
+      return;
+    }
+    setActionError(null);
+    concurrencyMutation.mutate({ max_concurrent_runs: parsed });
   }
 
   return (
@@ -164,6 +232,59 @@ function HostCard({ host, highlighted, onMutated }: HostCardProps) {
           </span>
         ))}
       </div>
+
+      <form
+        className="host-concurrency-row"
+        onSubmit={handleConcurrencySubmit}
+        noValidate
+      >
+        <div className="host-concurrency-head">
+          <label htmlFor={limitInputId} className="host-concurrency-label">
+            Max Concurrent Agents
+          </label>
+          <span className="host-concurrency-status">
+            {concurrencyStatusLabel}
+          </span>
+        </div>
+        <div className="host-concurrency-controls">
+          <input
+            id={limitInputId}
+            type="number"
+            min={1}
+            max={MAX_HOST_CONCURRENT_RUNS}
+            step={1}
+            placeholder="Unlimited"
+            className="field-input inbox-field-control host-concurrency-input"
+            aria-label={`Max Concurrent Agents for ${host.name}`}
+            value={limitDraft}
+            onChange={(e) => setLimitDraft(e.target.value)}
+            disabled={concurrencyMutation.isPending}
+          />
+          <button
+            type="submit"
+            className="inbox-btn inbox-btn-primary roster-btn-sm"
+            disabled={concurrencyMutation.isPending}
+          >
+            {concurrencyMutation.isPending ? "Saving..." : "Save Limit"}
+          </button>
+          {hasLimit ? (
+            <button
+              type="button"
+              className="inbox-btn roster-btn-sm"
+              disabled={concurrencyMutation.isPending}
+              onClick={() => {
+                setActionError(null);
+                setLimitDraft("");
+                concurrencyMutation.mutate({
+                  clear_max_concurrent_runs: true,
+                });
+              }}
+            >
+              Unlimited
+            </button>
+          ) : null}
+        </div>
+      </form>
 
       {actionError ? (
         <div className="form-error" role="alert">

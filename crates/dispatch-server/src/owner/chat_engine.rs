@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use chrono::Utc;
 use dispatch_core::{
-    ActionType, AgentStatus, ChatAutonomyMode, ChatMessageId, ChatMessageRole, ChatMessageStatus,
-    ChatSessionId, ChatTurnId, ChatTurnMode, ChatTurnStatus, CredentialId, DecisionCard,
-    DecisionCardId, DecisionCardKind, DecisionResolution, EnvironmentTier, OrgId, RepoIdentifier,
-    RuntimeKind, compute_effective_chat_autonomy, validate_chat_message_content,
+    ActionType, AgentId, AgentStatus, ChatAutonomyMode, ChatMessageId, ChatMessageRole,
+    ChatMessageStatus, ChatSessionId, ChatTurnId, ChatTurnMode, ChatTurnStatus, CredentialId,
+    DecisionCard, DecisionCardId, DecisionCardKind, DecisionResolution, EnvironmentTier, HostId,
+    OrgId, RepoIdentifier, RuntimeKind, compute_effective_chat_autonomy,
+    validate_chat_message_content,
 };
 use rand::TryRngCore as _;
 use rand::rngs::OsRng;
@@ -21,7 +22,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 
 use crate::auth::AuthService;
-use crate::hosts::HostService;
+use crate::hosts::{HostService, HostSlotAcquireOutcome, HostSlotPermit, effective_agent_host_id};
 use crate::runtime::{
     CancelApprovalOutcome, ChatApprovalBridge, ChatApprovalDecision, ChatApprovalRequest,
     ChatProviderError, ChatProviderTurnRequest, ChatTurnEvent, HarnessProvider,
@@ -213,6 +214,27 @@ impl Drop for McpTokenRevokeGuard {
 type PendingApprovalsMap =
     Arc<StdMutex<HashMap<(OrgId, DecisionCardId), oneshot::Sender<ChatApprovalDecision>>>>;
 
+#[derive(Clone)]
+struct WaitingSessionEntry {
+    agent_id: AgentId,
+    host_id: HostId,
+    notify: Arc<Notify>,
+}
+
+type SessionWaitNotifiersMap = Arc<StdMutex<HashMap<(OrgId, ChatSessionId), WaitingSessionEntry>>>;
+
+struct SessionWaitNotifierGuard {
+    notifiers: SessionWaitNotifiersMap,
+    key: (OrgId, ChatSessionId),
+}
+
+impl Drop for SessionWaitNotifierGuard {
+    fn drop(&mut self) {
+        let mut map = self.notifiers.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.key);
+    }
+}
+
 /// Server-owned async coordinator driving durable queued chat turns, live streaming events,
 /// scoped MCP bridge credentials, Decision Inbox approval cards, and opt-in Git checkpoints.
 #[derive(Clone)]
@@ -225,6 +247,8 @@ pub struct ChatRuntimeEngine {
     stream_permits: Arc<Semaphore>,
     session_slots: SessionSlotMap,
     slot_released: Arc<Notify>,
+    session_wait_notifiers: SessionWaitNotifiersMap,
+    shutting_down: Arc<AtomicBool>,
     active_turns: Arc<StdMutex<ActiveTurnState>>,
     pending_approvals: PendingApprovalsMap,
     turn_timeout: Duration,
@@ -276,6 +300,8 @@ impl ChatRuntimeEngine {
             stream_permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_STREAMS)),
             session_slots: Arc::new(StdMutex::new(HashMap::new())),
             slot_released: Arc::new(Notify::new()),
+            session_wait_notifiers: Arc::new(StdMutex::new(HashMap::new())),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             active_turns: Arc::new(StdMutex::new(ActiveTurnState::default())),
             pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
@@ -345,6 +371,74 @@ impl ChatRuntimeEngine {
     pub fn with_approval_timeout(mut self, timeout: Duration) -> Self {
         self.approval_timeout = timeout.max(Duration::from_millis(25));
         self
+    }
+
+    /// Wakes a session worker waiting on a per-host concurrency slot (for example after cancelling
+    /// a queued turn or archiving the session).
+    pub fn notify_waiting_session(&self, org_id: &OrgId, session_id: &ChatSessionId) {
+        let notify = {
+            let map = self
+                .session_wait_notifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(&(org_id.clone(), session_id.clone()))
+                .map(|entry| Arc::clone(&entry.notify))
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
+    }
+
+    /// Wakes all session workers belonging to `agent_id` that are waiting on a per-host
+    /// concurrency slot (for example when the agent changes host or availability).
+    pub fn notify_waiting_sessions_for_agent(&self, org_id: &OrgId, agent_id: &AgentId) {
+        let notifies: Vec<Arc<Notify>> = {
+            let map = self
+                .session_wait_notifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .filter(|((o, _), entry)| o == org_id && &entry.agent_id == agent_id)
+                .map(|(_, entry)| Arc::clone(&entry.notify))
+                .collect()
+        };
+        for notify in notifies {
+            notify.notify_one();
+        }
+    }
+
+    /// Wakes all session workers waiting on a per-host concurrency slot for `host_id`.
+    pub fn notify_waiting_sessions_for_host(&self, org_id: &OrgId, host_id: &HostId) {
+        let notifies: Vec<Arc<Notify>> = {
+            let map = self
+                .session_wait_notifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .filter(|((o, _), entry)| o == org_id && &entry.host_id == host_id)
+                .map(|(_, entry)| Arc::clone(&entry.notify))
+                .collect()
+        };
+        for notify in notifies {
+            notify.notify_one();
+        }
+    }
+
+    /// Marks the runtime engine as shutting down and wakes all sessions waiting for host slots.
+    pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let notifies: Vec<Arc<Notify>> = {
+            let map = self
+                .session_wait_notifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.values()
+                .map(|entry| Arc::clone(&entry.notify))
+                .collect()
+        };
+        for notify in notifies {
+            notify.notify_one();
+        }
     }
 
     /// Returns the number of currently active live mid-turn approval waiters (primarily for
@@ -985,6 +1079,7 @@ impl ChatRuntimeEngine {
                 .cancel_queued_chat_turn(&org_id, session_id, turn_id, &safe_reason)
                 .await?
         {
+            self.notify_waiting_session(&org_id, session_id);
             let ev = ChatTurnEvent::TurnInterrupted {
                 partial_text: None,
                 reason: safe_reason,
@@ -1881,6 +1976,116 @@ impl ChatRuntimeEngine {
             released: false,
         };
         loop {
+            if self.shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
+            // Acquire a per-host FIFO execution slot BEFORE claiming the next queued turn in DB so
+            // waiting turns honestly remain `queued` (and cancellable) while other agents occupy
+            // the host's concurrency capacity.
+            let mut host_slot_permit: Option<HostSlotPermit> = None;
+            if let Some(ref hosts) = self.hosts {
+                let has_queued = owner
+                    .backend()
+                    .list_chat_turns_for_session(&org_id, &session_id)
+                    .await
+                    .map(|turns| turns.iter().any(|t| t.status == ChatTurnStatus::Queued))
+                    .unwrap_or(false);
+                if has_queued
+                    && let Ok(Some(session_rec)) =
+                        owner.backend().get_chat_session(&org_id, &session_id).await
+                    && !session_rec.status.is_archived()
+                    && let Ok(Some(agent)) = owner
+                        .backend()
+                        .get_agent(&org_id, &session_rec.agent_id)
+                        .await
+                    && agent.status() == AgentStatus::Active
+                {
+                    let host_id = effective_agent_host_id(&agent);
+                    let wait_notify = Arc::new(Notify::new());
+                    {
+                        let mut map = self
+                            .session_wait_notifiers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        map.insert(
+                            key.clone(),
+                            WaitingSessionEntry {
+                                agent_id: agent.id().clone(),
+                                host_id: host_id.clone(),
+                                notify: Arc::clone(&wait_notify),
+                            },
+                        );
+                    }
+                    let _wait_guard = SessionWaitNotifierGuard {
+                        notifiers: Arc::clone(&self.session_wait_notifiers),
+                        key: key.clone(),
+                    };
+
+                    // Re-check queued turns, session status, and agent host/status AFTER
+                    // registering `wait_notify` so a concurrent cancel/archive/host-reassignment
+                    // cannot slip between the initial check and `scheduler.acquire`.
+                    let still_needs_slot = if self.shutting_down.load(Ordering::SeqCst) {
+                        false
+                    } else {
+                        let still_queued = owner
+                            .backend()
+                            .list_chat_turns_for_session(&org_id, &session_id)
+                            .await
+                            .map(|turns| turns.iter().any(|t| t.status == ChatTurnStatus::Queued))
+                            .unwrap_or(false);
+                        let session_active = owner
+                            .backend()
+                            .get_chat_session(&org_id, &session_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|s| !s.status.is_archived());
+                        let agent_same = owner
+                            .backend()
+                            .get_agent(&org_id, &session_rec.agent_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|a| {
+                                a.status() == AgentStatus::Active
+                                    && effective_agent_host_id(&a) == host_id
+                            });
+                        still_queued && session_active && agent_same
+                    };
+
+                    if !still_needs_slot {
+                        if self.shutting_down.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let db_limit = owner
+                        .backend()
+                        .get_linked_host(&org_id, &host_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|h| h.max_concurrent_runs);
+
+                    match hosts
+                        .scheduler()
+                        .acquire(org_id.clone(), host_id, db_limit, wait_notify)
+                        .await
+                    {
+                        HostSlotAcquireOutcome::Acquired(permit) => {
+                            host_slot_permit = Some(permit);
+                        }
+                        HostSlotAcquireOutcome::Interrupted => {
+                            if self.shutting_down.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
             {
                 let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
                 st.claiming_sessions.insert(key.clone());
@@ -2031,6 +2236,8 @@ impl ChatRuntimeEngine {
             let Some((turn, interrupt_flag, interrupt_reason, _active_turn_guard)) =
                 claimed_with_interrupt
             else {
+                // Release any acquired host slot immediately before re-checking or exiting.
+                drop(host_slot_permit.take());
                 // Release worker slot and re-check once to prevent missed-wakeup races.
                 worker_guard.release();
                 let has_more = owner
@@ -2086,6 +2293,9 @@ impl ChatRuntimeEngine {
                 interrupt_reason,
             )
             .await;
+            // Release host slot BEFORE looping for any subsequent queued turn in this session so
+            // other agents queued on the same host receive fair FIFO access.
+            drop(host_slot_permit);
         }
     }
 
@@ -4117,5 +4327,378 @@ mod tests {
             summary.contains("(#11): Compacted exchange message number 11"),
             "recent compacted messages right before retained window must be kept: {summary}"
         );
+    }
+
+    #[tokio::test]
+    async fn per_host_concurrency_limit_serializes_agents_fifo_and_surfaces_live_counts() {
+        use crate::auth::SecretCipher;
+        use crate::hosts::{HostService, UpdateHostRequest};
+        use crate::owner::backend::NewChatSessionInput;
+        use crate::runtime::{
+            HarnessCapabilities, HarnessProviderDescriptor, ManagedCodexConfig,
+            ManagedCodexTransport, ProviderAuthManager, ProviderCliTransport,
+        };
+        use dispatch_core::{
+            Agent, AgentId, ChatScopeKind, Organization, ServerConfig, Team, TeamId,
+        };
+
+        struct GatedMockProvider {
+            entered_tx: tokio::sync::mpsc::UnboundedSender<AgentId>,
+            release_notify: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl HarnessProvider for GatedMockProvider {
+            fn runtime_kind(&self) -> RuntimeKind {
+                RuntimeKind::Codex
+            }
+
+            fn descriptor(&self) -> HarnessProviderDescriptor {
+                HarnessProviderDescriptor {
+                    runtime_kind: RuntimeKind::Codex,
+                    provider_id: "codex-gated-mock".to_string(),
+                    display_name: "Codex Gated Mock".to_string(),
+                    configured: true,
+                    models: vec!["gpt-5.3-codex".to_string()],
+                    capabilities: HarnessCapabilities {
+                        supports_streaming: true,
+                        supports_session_resume: false,
+                        supports_steer: false,
+                        supports_interrupt: true,
+                        supports_mcp: false,
+                        supports_worktree_edits: false,
+                    },
+                }
+            }
+
+            async fn run_turn(
+                &self,
+                req: ChatProviderTurnRequest,
+                event_tx: mpsc::Sender<ChatTurnEvent>,
+            ) -> Result<crate::runtime::ChatProviderTurnOutput, ChatProviderError> {
+                let _ = event_tx
+                    .send(ChatTurnEvent::TurnStarted {
+                        runtime_kind: RuntimeKind::Codex,
+                        model: Some("gpt-5.3-codex".to_string()),
+                        resumed_session: false,
+                    })
+                    .await;
+                let _ = self.entered_tx.send(req.agent_id.clone());
+                self.release_notify.notified().await;
+                let reply = format!("completed for {}", req.agent_id);
+                let _ = event_tx
+                    .send(ChatTurnEvent::DeltaText {
+                        delta: reply.clone(),
+                    })
+                    .await;
+                Ok(crate::runtime::ChatProviderTurnOutput {
+                    new_handle: None,
+                    final_text: Some(reply),
+                    model: Some("gpt-5.3-codex".to_string()),
+                    interrupted: false,
+                })
+            }
+
+            async fn steer_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _guidance: &str,
+            ) -> Result<(), ChatProviderError> {
+                Err(ChatProviderError::UnsupportedCapability("steer"))
+            }
+
+            async fn interrupt_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _reason: &str,
+            ) -> Result<(), ChatProviderError> {
+                Ok(())
+            }
+        }
+
+        struct NoopCliTransport;
+        #[async_trait::async_trait]
+        impl ProviderCliTransport for NoopCliTransport {
+            fn binary_exists(&self, _binary: &str) -> bool {
+                false
+            }
+            async fn run_command(
+                &self,
+                _spec: crate::runtime::CliCommandSpec,
+            ) -> Result<crate::runtime::CliCommandOutput, crate::runtime::ProviderAuthError>
+            {
+                Err(crate::runtime::ProviderAuthError::BinaryNotFound(
+                    "noop".into(),
+                ))
+            }
+            async fn spawn_login(
+                &self,
+                _spec: crate::runtime::CliLoginSpec,
+            ) -> Result<
+                Box<dyn crate::runtime::ProviderAuthProcess>,
+                crate::runtime::ProviderAuthError,
+            > {
+                Err(crate::runtime::ProviderAuthError::BinaryNotFound(
+                    "noop".into(),
+                ))
+            }
+        }
+
+        struct NoopCodexTransport;
+        #[async_trait::async_trait]
+        impl ManagedCodexTransport for NoopCodexTransport {
+            async fn spawn(
+                &self,
+                _config: &ManagedCodexConfig,
+            ) -> Result<Box<dyn crate::runtime::ManagedCodexProcess>, ChatProviderError>
+            {
+                Err(ChatProviderError::Unconfigured)
+            }
+        }
+
+        let org_id = OrgId::new("org_host_conc").unwrap();
+        let team_id = TeamId::new("team_host_conc").unwrap();
+        let agent_1_id = AgentId::new("agent_conc_1").unwrap();
+        let agent_2_id = AgentId::new("agent_conc_2").unwrap();
+
+        let backend = Arc::new(crate::owner::InMemoryOwnerBackend::new());
+        backend
+            .seed_organization(Organization::new(org_id.clone(), "Conc Org", "conc-org").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_1_id.clone(),
+                    org_id.clone(),
+                    team_id.clone(),
+                    "Agent One",
+                    "Engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_2_id.clone(),
+                    org_id.clone(),
+                    team_id.clone(),
+                    "Agent Two",
+                    "Reviewer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend.clone(), Arc::clone(&cfg));
+        let auth = AuthService::in_memory(cfg);
+        let ai_service = WorkspaceAiService::unconfigured();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hosts = HostService::new(
+            SecretCipher::generate_ephemeral().unwrap(),
+            Arc::new(ProviderAuthManager::with_transport(
+                Arc::new(NoopCliTransport),
+                Duration::from_secs(60),
+            )),
+            Arc::new(NoopCodexTransport),
+            tmp.path().to_path_buf(),
+            "dispatch-mcp".to_string(),
+        );
+
+        // Configure Local Host concurrency limit = 1.
+        let updated_local = hosts
+            .update_host(
+                &owner,
+                Some(org_id.as_str()),
+                &HostId::local(),
+                UpdateHostRequest {
+                    name: None,
+                    max_concurrent_runs: Some(1),
+                    clear_max_concurrent_runs: None,
+                },
+            )
+            .await
+            .expect("setting max_concurrent_runs=1 on host_local must succeed");
+        assert_eq!(updated_local.max_concurrent_runs, Some(1));
+
+        let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+        let release_notify = Arc::new(Notify::new());
+        let provider: Arc<dyn HarnessProvider> = Arc::new(GatedMockProvider {
+            entered_tx,
+            release_notify: Arc::clone(&release_notify),
+        });
+        let engine = ChatRuntimeEngine::new(
+            HarnessProviderRegistry::default_unconfigured(),
+            Arc::new(NoopChatWorktreeManager),
+        )
+        .with_provider(provider)
+        .with_host_service(hosts.clone());
+
+        let sess1 = ChatSessionId::new("chat_conc_1").unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sess1.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_1_id.clone(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: "Agent 1 Session".into(),
+                pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: Some(ChatAutonomyMode::PlanReadOnly),
+            })
+            .await
+            .unwrap();
+        let sess2 = ChatSessionId::new("chat_conc_2").unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sess2.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_2_id.clone(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: "Agent 2 Session".into(),
+                pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: Some(ChatAutonomyMode::PlanReadOnly),
+            })
+            .await
+            .unwrap();
+
+        // Enqueue Agent 1's turn and wait until it is actively running inside the provider.
+        let turn1 = engine
+            .submit_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                Some(org_id.as_str()),
+                &sess1,
+                CreateChatTurnRequest {
+                    content: "Run agent 1".into(),
+                    mode: ChatTurnMode::Send,
+                },
+            )
+            .await
+            .unwrap()
+            .turn
+            .id;
+        let first_entered = tokio::time::timeout(Duration::from_secs(3), entered_rx.recv())
+            .await
+            .expect("agent 1 must start promptly")
+            .unwrap();
+        assert_eq!(first_entered, agent_1_id);
+
+        // Enqueue Agent 2's turn on the same host (limit = 1): it MUST remain queued in DB!
+        let turn2 = engine
+            .submit_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                Some(org_id.as_str()),
+                &sess2,
+                CreateChatTurnRequest {
+                    content: "Run agent 2".into(),
+                    mode: ChatTurnMode::Send,
+                },
+            )
+            .await
+            .unwrap()
+            .turn
+            .id;
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let snap = hosts.scheduler().snapshot(&org_id, &HostId::local());
+                if snap.active_runs == 1 && snap.queued_runs == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("agent 2 must queue behind agent 1 on host_local");
+
+        assert!(
+            entered_rx.try_recv().is_err(),
+            "agent 2 must not start while agent 1 holds the only host slot"
+        );
+        let turn2_rec = backend
+            .get_chat_turn(&org_id, &sess2, &turn2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            turn2_rec.status,
+            ChatTurnStatus::Queued,
+            "waiting turn must remain honestly queued in DB"
+        );
+
+        let listed = hosts
+            .list_hosts(&owner, Some(org_id.as_str()))
+            .await
+            .unwrap();
+        let local_item = listed
+            .hosts
+            .iter()
+            .find(|h| h.id.is_local())
+            .expect("host_local listed");
+        assert_eq!(local_item.max_concurrent_runs, Some(1));
+        assert_eq!(local_item.active_runs, 1);
+        assert_eq!(local_item.queued_runs, 1);
+
+        // Release Agent 1 -> Agent 2 automatically flows through FIFO!
+        release_notify.notify_one();
+        let second_entered = tokio::time::timeout(Duration::from_secs(3), entered_rx.recv())
+            .await
+            .expect("agent 2 must start as soon as agent 1 finishes")
+            .unwrap();
+        assert_eq!(second_entered, agent_2_id);
+
+        // Release Agent 2 and verify both turns complete cleanly and counts return to 0.
+        release_notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let t1 = backend
+                    .get_chat_turn(&org_id, &sess1, &turn1)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let t2 = backend
+                    .get_chat_turn(&org_id, &sess2, &turn2)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let snap = hosts.scheduler().snapshot(&org_id, &HostId::local());
+                if t1.status == ChatTurnStatus::Completed
+                    && t2.status == ChatTurnStatus::Completed
+                    && snap.active_runs == 0
+                    && snap.queued_runs == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both turns must complete and release host slots");
     }
 }

@@ -18,7 +18,7 @@ use crate::db::runtime_kind_to_str;
 use crate::owner::OwnerError;
 use crate::owner::backend::{
     AgentHarnessAuthRecord, ConsumeHostPairingInput, HostPairingTokenRecord, LinkedHostRecord,
-    OrgRuntimeModelPolicyRecord, UpdateLinkedHostPresenceInput,
+    OrgRuntimeModelPolicyRecord, UpdateLinkedHostInput, UpdateLinkedHostPresenceInput,
 };
 use crate::owner::providers::{
     MODE_CLOUD_API, MODE_EXTERNAL_WS, MODE_LOCAL_ACP, MODE_MANAGED_LOCAL, available_modes_for,
@@ -50,12 +50,13 @@ use super::protocol::{
 };
 use super::registry::{HostRegistry, HostRegistryError};
 use super::remote_provider::{RemoteHostHarnessProvider, RemoteHostProviderConfig};
+use super::scheduler::{HostConcurrencyScheduler, MAX_HOST_CONCURRENT_RUNS};
 use super::{
     AgentAuthStatusResponse, AgentHarnessAuthItem, AgentHarnessAuthStatus, AgentModelsResponse,
     CreateHostPairingTokenRequest, CreateHostPairingTokenResponse, HostConnectionStatus, HostItem,
     HostKind, HostsListResponse, LinkHostRequest, LinkHostResponse, ModelPolicyResponse,
-    OrgRuntimeModelPolicyItem, RenameHostRequest, UnlinkHostResponse,
-    UpdateAgentHarnessAuthRequest, UpdateModelPolicyRequest,
+    OrgRuntimeModelPolicyItem, UnlinkHostResponse, UpdateAgentHarnessAuthRequest,
+    UpdateHostRequest, UpdateModelPolicyRequest,
 };
 
 /// Prefix for short-lived single-use host pairing tokens (`dpair_...`).
@@ -302,6 +303,7 @@ impl AgentAuthProbeContext {
 #[derive(Clone)]
 pub struct HostService {
     registry: HostRegistry,
+    scheduler: HostConcurrencyScheduler,
     cipher: SecretCipher,
     auth_manager: Arc<ProviderAuthManager>,
     codex_transport: Arc<dyn ManagedCodexTransport>,
@@ -339,6 +341,7 @@ impl HostService {
     ) -> Self {
         Self {
             registry: HostRegistry::new(),
+            scheduler: HostConcurrencyScheduler::new(),
             cipher,
             auth_manager,
             codex_transport,
@@ -431,6 +434,10 @@ impl HostService {
 
     pub fn registry(&self) -> &HostRegistry {
         &self.registry
+    }
+
+    pub fn scheduler(&self) -> &HostConcurrencyScheduler {
+        &self.scheduler
     }
 
     pub fn cli_transport(&self) -> &Arc<dyn ProviderCliTransport> {
@@ -549,7 +556,7 @@ impl HostService {
             return Err(OwnerError::NotFound("organization not found"));
         };
 
-        let remote_hosts = owner.backend().list_linked_hosts(&org_id).await?;
+        let persisted_hosts = owner.backend().list_linked_hosts(&org_id).await?;
         let agents = owner.backend().list_agents_for_org(&org_id).await?;
 
         let mut agent_counts: HashMap<HostId, u64> = HashMap::new();
@@ -558,8 +565,19 @@ impl HostService {
             *agent_counts.entry(eff_host).or_default() += 1;
         }
 
+        let mut local_max_concurrent_runs: Option<u32> = None;
+        let mut remote_hosts = Vec::with_capacity(persisted_hosts.len());
+        for rec in persisted_hosts {
+            if rec.id.is_local() || rec.kind == "local" {
+                local_max_concurrent_runs = rec.max_concurrent_runs;
+            } else {
+                remote_hosts.push(rec);
+            }
+        }
+
         let local_runtimes = InstalledRuntimesSummary::detect(self.cli_transport().as_ref());
         let local_id = HostId::local();
+        let local_snap = self.scheduler.snapshot(&org_id, &local_id);
         let mut hosts = Vec::with_capacity(remote_hosts.len() + 1);
         hosts.push(HostItem {
             id: local_id.clone(),
@@ -573,6 +591,9 @@ impl HostService {
             daemon_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             installed_runtimes: local_runtimes,
             assigned_agent_count: agent_counts.get(&local_id).copied().unwrap_or(0),
+            max_concurrent_runs: local_max_concurrent_runs,
+            active_runs: local_snap.active_runs,
+            queued_runs: local_snap.queued_runs,
             last_seen_at: Some(Utc::now()),
             created_at: None,
         });
@@ -601,9 +622,13 @@ impl HostService {
                 .and_then(|m| m.daemon_version.clone())
                 .or(rec.daemon_version);
             let last_seen_at = live.as_ref().map(|m| m.last_seen_at).or(rec.last_seen_at);
+            let snap = self.scheduler.snapshot(&rec.org_id, &rec.id);
 
             hosts.push(HostItem {
                 assigned_agent_count: agent_counts.get(&rec.id).copied().unwrap_or(0),
+                max_concurrent_runs: rec.max_concurrent_runs,
+                active_runs: snap.active_runs,
+                queued_runs: snap.queued_runs,
                 id: rec.id,
                 org_id: rec.org_id,
                 name: rec.name,
@@ -807,36 +832,77 @@ impl HostService {
         )
     }
 
-    /// `PATCH /api/v1/hosts/{host_id}` — renames a linked remote host (rejects `host_local`).
-    pub async fn rename_host(
+    /// `PATCH /api/v1/hosts/{host_id}` — updates a host's name (remote hosts only) and/or
+    /// per-host concurrency limit (`max_concurrent_runs`, supported on both remote hosts and
+    /// `host_local`).
+    pub async fn update_host(
         &self,
         owner: &OwnerService,
         requested_org_id: Option<&str>,
         host_id: &HostId,
-        req: RenameHostRequest,
+        req: UpdateHostRequest,
     ) -> Result<HostItem, OwnerError> {
-        if host_id.is_local() {
+        let clear_limit = req.clear_max_concurrent_runs == Some(true);
+        if req.name.is_none() && req.max_concurrent_runs.is_none() && !clear_limit {
             return Err(OwnerError::BadRequest(
-                "the built-in Local Host cannot be renamed",
+                "must specify name, max_concurrent_runs, or clear_max_concurrent_runs",
             ));
         }
-        let name = req.name.trim();
-        if name.is_empty()
-            || name.len() > MAX_HOST_NAME_LEN
-            || name.bytes().any(|b| b.is_ascii_control())
-        {
-            return Err(OwnerError::BadRequest("invalid host name"));
+        if req.max_concurrent_runs.is_some() && clear_limit {
+            return Err(OwnerError::BadRequest(
+                "cannot specify both max_concurrent_runs and clear_max_concurrent_runs",
+            ));
         }
+        if let Some(limit) = req.max_concurrent_runs
+            && (limit == 0 || limit > MAX_HOST_CONCURRENT_RUNS)
+        {
+            return Err(OwnerError::BadRequest(
+                "max_concurrent_runs must be between 1 and 64",
+            ));
+        }
+        let validated_name = match req.name {
+            Some(raw) => {
+                if host_id.is_local() {
+                    return Err(OwnerError::BadRequest(
+                        "the built-in Local Host cannot be renamed",
+                    ));
+                }
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > MAX_HOST_NAME_LEN
+                    || trimmed.bytes().any(|b| b.is_ascii_control())
+                {
+                    return Err(OwnerError::BadRequest("invalid host name"));
+                }
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
+        let max_concurrent_runs_update = if clear_limit {
+            Some(None)
+        } else {
+            req.max_concurrent_runs.map(Some)
+        };
+
         let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
             return Err(OwnerError::NotFound("organization not found"));
         };
-        let Some(_updated) = owner
+        let Some(updated) = owner
             .backend()
-            .rename_linked_host(&org_id, host_id, name)
+            .update_linked_host(&UpdateLinkedHostInput {
+                org_id: org_id.clone(),
+                host_id: host_id.clone(),
+                name: validated_name,
+                max_concurrent_runs: max_concurrent_runs_update,
+            })
             .await?
         else {
             return Err(OwnerError::NotFound("linked host not found"));
         };
+        if max_concurrent_runs_update.is_some() {
+            self.scheduler
+                .update_limit(&org_id, host_id, updated.max_concurrent_runs);
+        }
         let all = self.list_hosts(owner, Some(org_id.as_str())).await?;
         all.hosts
             .into_iter()
@@ -866,6 +932,7 @@ impl HostService {
             return Err(OwnerError::NotFound("linked host not found"));
         }
         self.registry.disconnect_host(host_id);
+        self.scheduler.clear_host(&org_id, host_id);
         Ok(UnlinkHostResponse {
             host_id: host_id.clone(),
             unlinked: true,
@@ -3648,5 +3715,145 @@ mod tests {
             "switching harness must reset stale model pin to None, got {:?}",
             switched.model
         );
+    }
+
+    #[tokio::test]
+    async fn update_host_validates_concurrency_limits_and_persists_on_local_and_remote() {
+        let (owner, _auth, hosts, org_id, _agent_id) = seeded_local_agent().await;
+
+        // Invalid payloads rejected with 400 BadRequest.
+        for bad in [
+            UpdateHostRequest::default(),
+            UpdateHostRequest {
+                name: None,
+                max_concurrent_runs: Some(0),
+                clear_max_concurrent_runs: None,
+            },
+            UpdateHostRequest {
+                name: None,
+                max_concurrent_runs: Some(MAX_HOST_CONCURRENT_RUNS + 1),
+                clear_max_concurrent_runs: None,
+            },
+            UpdateHostRequest {
+                name: None,
+                max_concurrent_runs: Some(2),
+                clear_max_concurrent_runs: Some(true),
+            },
+            UpdateHostRequest {
+                name: Some("Cannot Rename Local".to_string()),
+                max_concurrent_runs: None,
+                clear_max_concurrent_runs: None,
+            },
+        ] {
+            let err = hosts
+                .update_host(&owner, Some(org_id.as_str()), &HostId::local(), bad)
+                .await;
+            assert!(
+                matches!(err, Err(OwnerError::BadRequest(_))),
+                "expected BadRequest, got {err:?}"
+            );
+        }
+
+        // Setting and clearing `max_concurrent_runs` on `host_local` persists without duplicating
+        // Local Host in `list_hosts`.
+        let local_set = hosts
+            .update_host(
+                &owner,
+                Some(org_id.as_str()),
+                &HostId::local(),
+                UpdateHostRequest {
+                    name: None,
+                    max_concurrent_runs: Some(2),
+                    clear_max_concurrent_runs: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(local_set.max_concurrent_runs, Some(2));
+        let listed = hosts
+            .list_hosts(&owner, Some(org_id.as_str()))
+            .await
+            .unwrap();
+        assert_eq!(
+            listed.hosts.iter().filter(|h| h.id.is_local()).count(),
+            1,
+            "persisting host_local must not duplicate Local Host in list_hosts"
+        );
+        assert_eq!(listed.hosts[0].max_concurrent_runs, Some(2));
+
+        let local_cleared = hosts
+            .update_host(
+                &owner,
+                Some(org_id.as_str()),
+                &HostId::local(),
+                UpdateHostRequest {
+                    name: None,
+                    max_concurrent_runs: None,
+                    clear_max_concurrent_runs: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(local_cleared.max_concurrent_runs, None);
+
+        // Linked remote host supports updating name + max_concurrent_runs together and clearing.
+        let pair = hosts
+            .create_pairing_token(
+                &owner,
+                Some(org_id.as_str()),
+                CreateHostPairingTokenRequest {
+                    org_id: None,
+                    label: Some("Gaming PC".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        let linked = hosts
+            .link_host(
+                &owner,
+                LinkHostRequest {
+                    token: pair.token,
+                    name: None,
+                    hostname: Some("gaming-pc.local".to_string()),
+                    os: Some("linux".to_string()),
+                    arch: Some("x86_64".to_string()),
+                    daemon_version: Some("0.1.0".to_string()),
+                    installed_runtimes: InstalledRuntimesSummary::default(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let remote_updated = hosts
+            .update_host(
+                &owner,
+                Some(org_id.as_str()),
+                &linked.host_id,
+                UpdateHostRequest {
+                    name: Some("Gaming Rig".to_string()),
+                    max_concurrent_runs: Some(1),
+                    clear_max_concurrent_runs: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(remote_updated.name, "Gaming Rig");
+        assert_eq!(remote_updated.max_concurrent_runs, Some(1));
+
+        let remote_cleared = hosts
+            .update_host(
+                &owner,
+                Some(org_id.as_str()),
+                &linked.host_id,
+                UpdateHostRequest {
+                    name: None,
+                    max_concurrent_runs: None,
+                    clear_max_concurrent_runs: Some(true),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(remote_cleared.name, "Gaming Rig");
+        assert_eq!(remote_cleared.max_concurrent_runs, None);
     }
 }

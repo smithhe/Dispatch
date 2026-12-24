@@ -5,6 +5,7 @@ pub mod models;
 pub mod protocol;
 pub mod registry;
 pub mod remote_provider;
+pub mod scheduler;
 pub mod service;
 
 use std::fmt;
@@ -50,6 +51,10 @@ pub use registry::{
     RegisteredHostConnection, TurnChannelGuard,
 };
 pub use remote_provider::{RemoteHostHarnessProvider, RemoteHostProviderConfig};
+pub use scheduler::{
+    HostConcurrencyScheduler, HostConcurrencySnapshot, HostSlotAcquireOutcome, HostSlotPermit,
+    MAX_HOST_CONCURRENT_RUNS,
+};
 pub use service::{
     AgentHostAuthSummary, DEFAULT_PAIRING_TOKEN_TTL_SECS, HOST_BEARER_TOKEN_PREFIX,
     HOST_PAIRING_TOKEN_PREFIX, HostService, ResolvedAgentHarness, StoredAgentHarnessConfigJson,
@@ -96,6 +101,13 @@ pub struct HostItem {
     pub daemon_version: Option<String>,
     pub installed_runtimes: InstalledRuntimesSummary,
     pub assigned_agent_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub max_concurrent_runs: Option<u32>,
+    #[serde(default)]
+    pub active_runs: u32,
+    #[serde(default)]
+    pub queued_runs: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub last_seen_at: Option<DateTime<Utc>>,
@@ -193,10 +205,18 @@ impl fmt::Debug for LinkHostResponse {
 }
 
 /// Request payload for `PATCH /api/v1/hosts/{host_id}`.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct RenameHostRequest {
-    pub name: String,
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct UpdateHostRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub max_concurrent_runs: Option<u32>,
+    #[serde(default)]
+    pub clear_max_concurrent_runs: Option<bool>,
 }
+
+/// Backward-compatible alias for [`UpdateHostRequest`].
+pub type RenameHostRequest = UpdateHostRequest;
 
 /// Response payload for `DELETE /api/v1/hosts/{host_id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -773,17 +793,18 @@ async fn run_host_tunnel_connection(
     }
 }
 
-/// `PATCH /api/v1/hosts/{host_id}` — renames a linked remote host.
+/// `PATCH /api/v1/hosts/{host_id}` — updates a host's name (remote hosts) and/or per-host
+/// concurrency limit (`max_concurrent_runs`, supported on both remote hosts and `host_local`).
 #[utoipa::path(
     patch,
     path = "/api/v1/hosts/{host_id}",
     tag = "hosts",
     security(("owner_cookie" = [], "csrf_token" = []), ("owner_bearer" = [])),
-    params(("host_id" = HostId, Path, description = "Linked host identifier"), OrgScopeQuery),
-    request_body = RenameHostRequest,
+    params(("host_id" = HostId, Path, description = "Host identifier (`host_local` or linked remote host id)"), OrgScopeQuery),
+    request_body = UpdateHostRequest,
     responses(
-        (status = 200, description = "Renamed host", body = HostItem),
-        (status = 400, description = "Invalid host name or attempted rename of host_local", body = ErrorResponse),
+        (status = 200, description = "Updated host", body = HostItem),
+        (status = 400, description = "Invalid host name, concurrency limit, or attempted rename of host_local", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
         (status = 404, description = "Linked host not found", body = ErrorResponse)
@@ -794,14 +815,14 @@ pub async fn rename_host(
     _owner: OwnerPrincipal,
     path: Result<Path<String>, PathRejection>,
     query: Result<Query<OrgScopeQuery>, QueryRejection>,
-    payload: Result<Json<RenameHostRequest>, JsonRejection>,
+    payload: Result<Json<UpdateHostRequest>, JsonRejection>,
 ) -> Result<Response, OwnerError> {
     let host_id = parse_host_id(path)?;
     let query = parse_query(query)?;
     let body = parse_json(payload)?;
     let resp = state
         .hosts
-        .rename_host(&state.owner, query.org_id.as_deref(), &host_id, body)
+        .update_host(&state.owner, query.org_id.as_deref(), &host_id, body)
         .await?;
     Ok(no_store_json(StatusCode::OK, resp))
 }

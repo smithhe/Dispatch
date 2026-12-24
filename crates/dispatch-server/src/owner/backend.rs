@@ -838,11 +838,9 @@ pub trait OwnerBackend: Send + Sync {
         input: &UpdateLinkedHostPresenceInput,
     ) -> Result<Option<LinkedHostRecord>, OwnerError>;
 
-    async fn rename_linked_host(
+    async fn update_linked_host(
         &self,
-        org_id: &OrgId,
-        host_id: &HostId,
-        name: &str,
+        input: &UpdateLinkedHostInput,
     ) -> Result<Option<LinkedHostRecord>, OwnerError>;
 
     async fn revoke_linked_host(
@@ -916,9 +914,21 @@ pub struct LinkedHostRecord {
     pub arch: Option<String>,
     pub daemon_version: Option<String>,
     pub installed_runtimes_json: Value,
+    pub max_concurrent_runs: Option<u32>,
     pub last_seen_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Mutation input for `PATCH /api/v1/hosts/{host_id}` (renaming remote hosts and/or setting or
+/// clearing `max_concurrent_runs` on remote hosts or `host_local`).
+#[derive(Debug, Clone)]
+pub struct UpdateLinkedHostInput {
+    pub org_id: OrgId,
+    pub host_id: HostId,
+    pub name: Option<String>,
+    /// `None` = leave unchanged; `Some(None)` = clear (unlimited); `Some(Some(n))` = hard limit.
+    pub max_concurrent_runs: Option<Option<u32>>,
 }
 
 impl std::fmt::Debug for LinkedHostRecord {
@@ -934,6 +944,7 @@ impl std::fmt::Debug for LinkedHostRecord {
             .field("os", &self.os)
             .field("arch", &self.arch)
             .field("daemon_version", &self.daemon_version)
+            .field("max_concurrent_runs", &self.max_concurrent_runs)
             .field("last_seen_at", &self.last_seen_at)
             .finish()
     }

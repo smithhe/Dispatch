@@ -8498,6 +8498,99 @@ async fn postgres_migration_0014_linked_hosts_and_agent_auth_roundtrip() {
         .unwrap();
     assert_eq!(created.id, host_id);
     assert_eq!(created.name, "PG Remote Host");
+    assert_eq!(created.max_concurrent_runs, None);
+
+    // 1b. Update remote host name + max_concurrent_runs, and verify multi-org `host_local`
+    //     persistence via composite PRIMARY KEY (org_id, id) + DB CHECK (>= 1).
+    let updated_remote = backend
+        .update_linked_host(&dispatch_server::owner::backend::UpdateLinkedHostInput {
+            org_id: org_id.clone(),
+            host_id: host_id.clone(),
+            name: Some("PG Remote Host Renamed".to_string()),
+            max_concurrent_runs: Some(Some(3)),
+        })
+        .await
+        .unwrap()
+        .expect("remote host updated");
+    assert_eq!(updated_remote.name, "PG Remote Host Renamed");
+    assert_eq!(updated_remote.max_concurrent_runs, Some(3));
+
+    let cleared_remote = backend
+        .update_linked_host(&dispatch_server::owner::backend::UpdateLinkedHostInput {
+            org_id: org_id.clone(),
+            host_id: host_id.clone(),
+            name: None,
+            max_concurrent_runs: Some(None),
+        })
+        .await
+        .unwrap()
+        .expect("remote host limit cleared");
+    assert_eq!(cleared_remote.name, "PG Remote Host Renamed");
+    assert_eq!(cleared_remote.max_concurrent_runs, None);
+
+    let local_org_a = backend
+        .update_linked_host(&dispatch_server::owner::backend::UpdateLinkedHostInput {
+            org_id: org_id.clone(),
+            host_id: HostId::local(),
+            name: None,
+            max_concurrent_runs: Some(Some(1)),
+        })
+        .await
+        .unwrap()
+        .expect("host_local upserted for org A");
+    assert_eq!(local_org_a.max_concurrent_runs, Some(1));
+    assert_eq!(local_org_a.kind, "local");
+
+    let org_b = OrgId::new("org_pg_0014_b").unwrap();
+    repos
+        .roster()
+        .create_organization(
+            &Organization::new(org_b.clone(), "PG 0014 Org B", "pg-0014-org-b").unwrap(),
+        )
+        .await
+        .unwrap();
+    let local_org_b = backend
+        .update_linked_host(&dispatch_server::owner::backend::UpdateLinkedHostInput {
+            org_id: org_b.clone(),
+            host_id: HostId::local(),
+            name: None,
+            max_concurrent_runs: Some(Some(4)),
+        })
+        .await
+        .unwrap()
+        .expect("host_local upserted independently for org B without PK collision");
+    assert_eq!(local_org_b.max_concurrent_runs, Some(4));
+    assert_eq!(
+        backend
+            .get_linked_host(&org_id, &HostId::local())
+            .await
+            .unwrap()
+            .and_then(|h| h.max_concurrent_runs),
+        Some(1)
+    );
+    let rename_local_err = backend
+        .update_linked_host(&dispatch_server::owner::backend::UpdateLinkedHostInput {
+            org_id: org_id.clone(),
+            host_id: HostId::local(),
+            name: Some("Nope".to_string()),
+            max_concurrent_runs: None,
+        })
+        .await;
+    assert!(matches!(
+        rename_local_err,
+        Err(dispatch_server::owner::OwnerError::BadRequest(_))
+    ));
+    let check_zero_err = sqlx::query(
+        "UPDATE linked_hosts SET max_concurrent_runs = 0 WHERE org_id = $1 AND id = $2",
+    )
+    .bind(org_id.as_str())
+    .bind(HostId::local().as_str())
+    .execute(repos.pool())
+    .await;
+    assert!(
+        check_zero_err.is_err(),
+        "DB CHECK constraint must reject max_concurrent_runs = 0"
+    );
 
     // Replaying the same pairing token MUST fail with OwnerError::Unauthorized!
     let replay_err = backend

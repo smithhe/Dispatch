@@ -703,6 +703,11 @@ export interface DispatchApiClient {
     body: JsonRequestBody<"/api/v1/hosts/pairing-tokens", "post">,
     options?: MutationRequestOptions & { orgId?: string },
   ): Promise<JsonResponse<"/api/v1/hosts/pairing-tokens", "post", 201>>;
+  updateHost(
+    hostId: components["schemas"]["HostId"],
+    body: JsonRequestBody<"/api/v1/hosts/{host_id}", "patch">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/hosts/{host_id}", "patch">>;
   renameHost(
     hostId: components["schemas"]["HostId"],
     body: JsonRequestBody<"/api/v1/hosts/{host_id}", "patch">,
@@ -1853,6 +1858,17 @@ export function createApiClient(
       const qs = buildQueryString({ org_id: opts?.orgId });
       return requestJson(`/api/v1/hosts/pairing-tokens${qs}`, {
         method: "POST",
+        auth: "owner",
+        body,
+        csrfToken: opts?.csrfToken,
+        signal: opts?.signal,
+      });
+    },
+    async updateHost(hostId, body, opts) {
+      assertValidDomainId(hostId, "hostId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(`/api/v1/hosts/${encodeURIComponent(hostId)}${qs}`, {
+        method: "PATCH",
         auth: "owner",
         body,
         csrfToken: opts?.csrfToken,

@@ -2,7 +2,7 @@
 -- All statements are unqualified so isolated test schemas and custom search_path work cleanly.
 
 CREATE TABLE linked_hosts (
-    id TEXT PRIMARY KEY CHECK (btrim(id) <> ''),
+    id TEXT NOT NULL CHECK (btrim(id) <> ''),
     org_id TEXT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
     name TEXT NOT NULL CHECK (btrim(name) <> ''),
     kind TEXT NOT NULL CHECK (kind IN ('local', 'remote')),
@@ -13,10 +13,11 @@ CREATE TABLE linked_hosts (
     arch TEXT,
     daemon_version TEXT,
     installed_runtimes_json JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(installed_runtimes_json) = 'object'),
+    max_concurrent_runs INTEGER CHECK (max_concurrent_runs IS NULL OR max_concurrent_runs >= 1),
     last_seen_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (org_id, id),
+    PRIMARY KEY (org_id, id),
     CHECK (kind <> 'remote' OR (token_hash IS NOT NULL AND btrim(token_hash) <> ''))
 );
 

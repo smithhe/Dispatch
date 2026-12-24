@@ -2484,6 +2484,11 @@
       "HostItem": {
         "description": "Host summary returned by `GET /api/v1/hosts` and `PATCH /api/v1/hosts/{host_id}`.",
         "properties": {
+          "active_runs": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "arch": {
             "type": "string"
           },
@@ -2518,6 +2523,11 @@
             "format": "date-time",
             "type": "string"
           },
+          "max_concurrent_runs": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "name": {
             "type": "string"
           },
@@ -2526,6 +2536,11 @@
           },
           "os": {
             "type": "string"
+          },
+          "queued_runs": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -4400,18 +4415,6 @@
         ],
         "type": "object"
       },
-      "RenameHostRequest": {
-        "description": "Request payload for `PATCH /api/v1/hosts/{host_id}`.",
-        "properties": {
-          "name": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "name"
-        ],
-        "type": "object"
-      },
       "RepoIdentifier": {
         "description": "Canonical lowercase `<owner>/<repo>` repository identifier.",
         "maxLength": 140,
@@ -5865,6 +5868,32 @@
             ]
           },
           "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UpdateHostRequest": {
+        "description": "Request payload for `PATCH /api/v1/hosts/{host_id}`.",
+        "properties": {
+          "clear_max_concurrent_runs": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "max_concurrent_runs": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
             "type": [
               "string",
               "null"
@@ -11441,7 +11470,7 @@
         "operationId": "rename_host",
         "parameters": [
           {
-            "description": "Linked host identifier",
+            "description": "Host identifier (`host_local` or linked remote host id)",
             "in": "path",
             "name": "host_id",
             "required": true,
@@ -11463,7 +11492,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/RenameHostRequest"
+                "$ref": "#/components/schemas/UpdateHostRequest"
               }
             }
           },
@@ -11478,7 +11507,7 @@
                 }
               }
             },
-            "description": "Renamed host"
+            "description": "Updated host"
           },
           "400": {
             "content": {
@@ -11488,7 +11517,7 @@
                 }
               }
             },
-            "description": "Invalid host name or attempted rename of host_local"
+            "description": "Invalid host name, concurrency limit, or attempted rename of host_local"
           },
           "401": {
             "content": {
@@ -11530,7 +11559,7 @@
             "owner_bearer": []
           }
         ],
-        "summary": "`PATCH /api/v1/hosts/{host_id}` — renames a linked remote host.",
+        "summary": "`PATCH /api/v1/hosts/{host_id}` — updates a host's name (remote hosts) and/or per-host\nconcurrency limit (`max_concurrent_runs`, supported on both remote hosts and `host_local`).",
         "tags": [
           "hosts"
         ]

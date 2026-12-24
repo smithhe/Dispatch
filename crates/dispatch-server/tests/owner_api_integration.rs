@@ -1679,6 +1679,7 @@ async fn agents_config_update_token_rotation_and_roster_request_to_inbox() {
             arch: Some("x86_64".to_string()),
             daemon_version: Some("0.1.0".to_string()),
             installed_runtimes_json: json!({"codex": true}),
+            max_concurrent_runs: None,
             last_seen_at: Some(Utc::now()),
             created_at: Utc::now(),
             updated_at: Utc::now(),

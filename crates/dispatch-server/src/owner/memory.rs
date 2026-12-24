@@ -33,9 +33,9 @@ use super::backend::{
     DecisionCardResolutionPlan, EnqueueChatTurnInput, HostPairingTokenRecord, LinkedHostRecord,
     NewChatSessionInput, OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation,
     ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
-    RuntimeProviderConfigRecord, TicketMutation, UpdateLinkedHostPresenceInput,
-    format_chat_message_preview, merge_locked_product_policy, resolve_locked_decision_card,
-    resolve_locked_workflow,
+    RuntimeProviderConfigRecord, TicketMutation, UpdateLinkedHostInput,
+    UpdateLinkedHostPresenceInput, format_chat_message_preview, merge_locked_product_policy,
+    resolve_locked_decision_card, resolve_locked_workflow,
 };
 
 #[derive(Default)]
@@ -69,7 +69,7 @@ struct MemoryOwnerState {
     chat_events: HashMap<(OrgId, ChatSessionId), Vec<AgentChatEventRecord>>,
     chat_runtime_handles: HashMap<(OrgId, ChatSessionId), AgentChatRuntimeHandleRecord>,
     runtime_provider_configs: HashMap<(OrgId, RuntimeKind), RuntimeProviderConfigRecord>,
-    linked_hosts: HashMap<HostId, LinkedHostRecord>,
+    linked_hosts: HashMap<(OrgId, HostId), LinkedHostRecord>,
     host_pairing_tokens: HashMap<String, HostPairingTokenRecord>,
     agent_harness_auth: HashMap<(OrgId, AgentId), AgentHarnessAuthRecord>,
     org_runtime_model_policies: HashMap<(OrgId, RuntimeKind), OrgRuntimeModelPolicyRecord>,
@@ -102,7 +102,9 @@ impl InMemoryOwnerBackend {
 
     pub async fn seed_linked_host(&self, host: LinkedHostRecord) {
         let mut guard = self.inner.write().await;
-        guard.linked_hosts.insert(host.id.clone(), host);
+        guard
+            .linked_hosts
+            .insert((host.org_id.clone(), host.id.clone()), host);
     }
 
     pub async fn seed_team(&self, team: Team) -> Result<(), RosterError> {
@@ -1036,8 +1038,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
         {
             let host_valid = guard
                 .linked_hosts
-                .get(host_id)
-                .is_some_and(|h| h.org_id == *agent.org_id() && h.status == "active");
+                .get(&(agent.org_id().clone(), host_id.clone()))
+                .is_some_and(|h| h.status == "active");
             if !host_valid {
                 return Err(OwnerError::BadRequest(
                     "assigned host_id must be host_local or an active linked host in this organization",
@@ -1130,8 +1132,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
         {
             let host_valid = guard
                 .linked_hosts
-                .get(requested_host)
-                .is_some_and(|h| h.org_id == *org_id && h.status == "active");
+                .get(&(org_id.clone(), requested_host.clone()))
+                .is_some_and(|h| h.status == "active");
             if !host_valid {
                 return Err(OwnerError::BadRequest(
                     "assigned host_id must be host_local or an active linked host in this organization",
@@ -3228,8 +3230,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         let guard = self.inner.read().await;
         Ok(guard
             .linked_hosts
-            .get(host_id)
-            .filter(|h| h.org_id == *org_id)
+            .get(&(org_id.clone(), host_id.clone()))
             .cloned())
     }
 
@@ -3331,11 +3332,14 @@ impl OwnerBackend for InMemoryOwnerBackend {
             arch: input.arch.clone(),
             daemon_version: input.daemon_version.clone(),
             installed_runtimes_json: input.installed_runtimes_json.clone(),
+            max_concurrent_runs: None,
             last_seen_at: Some(input.now),
             created_at: input.now,
             updated_at: input.now,
         };
-        guard.linked_hosts.insert(record.id.clone(), record.clone());
+        guard
+            .linked_hosts
+            .insert((record.org_id.clone(), record.id.clone()), record.clone());
         Ok(record)
     }
 
@@ -3344,12 +3348,13 @@ impl OwnerBackend for InMemoryOwnerBackend {
         input: &UpdateLinkedHostPresenceInput,
     ) -> Result<Option<LinkedHostRecord>, OwnerError> {
         let mut guard = self.inner.write().await;
-        let Some(host) = guard.linked_hosts.get_mut(&input.host_id) else {
+        let Some(host) = guard
+            .linked_hosts
+            .values_mut()
+            .find(|h| h.id == input.host_id && h.kind == "remote" && h.status == "active")
+        else {
             return Ok(None);
         };
-        if host.status != "active" {
-            return Ok(None);
-        }
         if input.hostname.is_some() {
             host.hostname = input.hostname.clone();
         }
@@ -3370,20 +3375,61 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(Some(host.clone()))
     }
 
-    async fn rename_linked_host(
+    async fn update_linked_host(
         &self,
-        org_id: &OrgId,
-        host_id: &HostId,
-        name: &str,
+        input: &UpdateLinkedHostInput,
     ) -> Result<Option<LinkedHostRecord>, OwnerError> {
         let mut guard = self.inner.write().await;
-        let Some(host) = guard.linked_hosts.get_mut(host_id) else {
+        let key = (input.org_id.clone(), input.host_id.clone());
+        if input.host_id.is_local() {
+            if !guard.organizations.contains_key(&input.org_id) {
+                return Ok(None);
+            }
+            if input.name.is_some() {
+                return Err(OwnerError::BadRequest(
+                    "the built-in Local Host cannot be renamed",
+                ));
+            }
+            let now = Utc::now();
+            let entry = guard
+                .linked_hosts
+                .entry(key)
+                .or_insert_with(|| LinkedHostRecord {
+                    id: HostId::local(),
+                    org_id: input.org_id.clone(),
+                    name: "Local Host".to_string(),
+                    kind: "local".to_string(),
+                    token_hash: None,
+                    status: "active".to_string(),
+                    hostname: None,
+                    os: None,
+                    arch: None,
+                    daemon_version: None,
+                    installed_runtimes_json: serde_json::json!({}),
+                    max_concurrent_runs: None,
+                    last_seen_at: None,
+                    created_at: now,
+                    updated_at: now,
+                });
+            if let Some(limit) = input.max_concurrent_runs {
+                entry.max_concurrent_runs = limit;
+            }
+            entry.updated_at = now;
+            return Ok(Some(entry.clone()));
+        }
+
+        let Some(host) = guard.linked_hosts.get_mut(&key) else {
             return Ok(None);
         };
-        if host.org_id != *org_id || host.kind != "remote" || host.status != "active" {
+        if host.kind != "remote" || host.status != "active" {
             return Ok(None);
         }
-        host.name = name.trim().to_string();
+        if let Some(ref name) = input.name {
+            host.name = name.trim().to_string();
+        }
+        if let Some(limit) = input.max_concurrent_runs {
+            host.max_concurrent_runs = limit;
+        }
         host.updated_at = Utc::now();
         Ok(Some(host.clone()))
     }
@@ -3394,10 +3440,11 @@ impl OwnerBackend for InMemoryOwnerBackend {
         host_id: &HostId,
     ) -> Result<bool, OwnerError> {
         let mut guard = self.inner.write().await;
-        let Some(existing) = guard.linked_hosts.get(host_id) else {
+        let key = (org_id.clone(), host_id.clone());
+        let Some(existing) = guard.linked_hosts.get(&key) else {
             return Ok(false);
         };
-        if existing.org_id != *org_id || existing.kind != "remote" || existing.status != "active" {
+        if existing.kind != "remote" || existing.status != "active" {
             return Ok(false);
         }
         let assigned_active = guard.agents.values().any(|a| {
@@ -3410,7 +3457,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 "cannot unlink host while active or paused agents are assigned to it; reassign or disable them first",
             ));
         }
-        if let Some(host) = guard.linked_hosts.get_mut(host_id) {
+        if let Some(host) = guard.linked_hosts.get_mut(&key) {
             host.status = "revoked".to_string();
             host.updated_at = Utc::now();
         }

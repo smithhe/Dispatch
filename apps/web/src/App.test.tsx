@@ -133,6 +133,8 @@ function createMockClient() {
         cursor_cloud: true,
       },
       assigned_agent_count: 2,
+      active_runs: 0,
+      queued_runs: 0,
       last_seen_at: now,
     },
     {
@@ -151,6 +153,9 @@ function createMockClient() {
         cursor_cloud: false,
       },
       assigned_agent_count: 1,
+      max_concurrent_runs: 2,
+      active_runs: 1,
+      queued_runs: 1,
       last_seen_at: now,
       created_at: now,
     },
@@ -1633,9 +1638,25 @@ function createMockClient() {
         };
       },
     ),
+    updateHost: vi.fn<DispatchApiClient["updateHost"]>(async (hostId, body) => {
+      hostsState = hostsState.map((h) => {
+        if (h.id !== hostId) return h;
+        const nextLimit = body.clear_max_concurrent_runs
+          ? undefined
+          : body.max_concurrent_runs != null
+            ? body.max_concurrent_runs
+            : h.max_concurrent_runs;
+        return {
+          ...h,
+          name: body.name ?? h.name,
+          max_concurrent_runs: nextLimit,
+        };
+      });
+      return { ...hostsState.find((h) => h.id === hostId)! };
+    }),
     renameHost: vi.fn<DispatchApiClient["renameHost"]>(async (hostId, body) => {
       hostsState = hostsState.map((h) =>
-        h.id === hostId ? { ...h, name: body.name } : h,
+        h.id === hostId ? { ...h, name: body.name ?? h.name } : h,
       );
       return { ...hostsState.find((h) => h.id === hostId)! };
     }),
@@ -5625,6 +5646,52 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     ).toBeInTheDocument();
     await user.click(within(linkModal).getByRole("button", { name: "Done" }));
 
+    // Out-of-range limit shows inline validation error without hitting the API.
+    const localLimitInput = within(localCard).getByLabelText(
+      "Max Concurrent Agents for Local Host",
+    );
+    expect(within(localCard).getByText("Unlimited")).toBeInTheDocument();
+    await user.clear(localLimitInput);
+    await user.type(localLimitInput, "0");
+    await user.click(
+      within(localCard).getByRole("button", { name: "Save Limit" }),
+    );
+    expect(
+      await within(localCard).findByText(
+        /Max concurrent agents must be between 1 and 64/i,
+      ),
+    ).toBeInTheDocument();
+    expect(client.updateHost).not.toHaveBeenCalled();
+
+    // Active + queued live telemetry readout renders cleanly on remote card.
+    expect(
+      within(remoteCard).getByText("1 / 2 running · 1 queued"),
+    ).toBeInTheDocument();
+
+    // Configure Max Concurrent Agents on Local Host (set -> clear).
+    await user.clear(localLimitInput);
+    await user.type(localLimitInput, "1");
+    await user.click(
+      within(localCard).getByRole("button", { name: "Save Limit" }),
+    );
+    expect(client.updateHost).toHaveBeenCalledWith("host_local", {
+      max_concurrent_runs: 1,
+    });
+    expect(
+      await within(localCard).findByText("Limit: 1 concurrent"),
+    ).toBeInTheDocument();
+
+    // Clicking Unlimited clears max_concurrent_runs cleanly.
+    await user.click(
+      within(localCard).getByRole("button", { name: "Unlimited" }),
+    );
+    expect(client.updateHost).toHaveBeenCalledWith("host_local", {
+      clear_max_concurrent_runs: true,
+    });
+    expect(
+      await within(localCard).findByText("Unlimited"),
+    ).toBeInTheDocument();
+
     // Rename remote host inline.
     await user.click(
       within(remoteCard).getByRole("button", { name: "Rename" }),
@@ -5635,7 +5702,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     await user.clear(renameInput);
     await user.type(renameInput, "Worker Node Prime");
     await user.click(within(remoteCard).getByRole("button", { name: "Save" }));
-    expect(client.renameHost).toHaveBeenCalledWith("host_remote_1", {
+    expect(client.updateHost).toHaveBeenCalledWith("host_remote_1", {
       name: "Worker Node Prime",
     });
 

@@ -1101,6 +1101,12 @@ describe("createApiClient", () => {
     await client.listHosts("org_1");
     await client.createHostPairingToken({ label: "Worker 1" }, { orgId: "org_1" });
     await client.renameHost("host_1", { name: "Renamed Worker" }, { orgId: "org_1" });
+    await client.updateHost("host_local", { max_concurrent_runs: 2 }, { orgId: "org_1" });
+    await client.updateHost(
+      "host_local",
+      { clear_max_concurrent_runs: true },
+      { orgId: "org_1" },
+    );
     await client.unlinkHost("host_1", { orgId: "org_1" });
     await client.getAgentAuth("agt_1", "org_1");
     await client.updateAgentAuth("agt_1", { mode: "managed_local" }, { orgId: "org_1" });

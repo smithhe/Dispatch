@@ -870,20 +870,29 @@ pub async fn update_agent_config(
     } else {
         None
     };
-    let prev_binding: Option<(dispatch_core::RuntimeKind, dispatch_core::HostId)> =
-        if let Ok(Some((resolved_org, _))) = state.owner.resolve_org(query.org_id.as_deref()).await
-        {
-            state
-                .owner
-                .backend()
-                .get_agent(&resolved_org, &agent_id)
-                .await
-                .ok()
-                .flatten()
-                .map(|a| (a.runtime(), crate::hosts::effective_agent_host_id(&a)))
-        } else {
-            None
-        };
+    let prev_binding: Option<(
+        dispatch_core::RuntimeKind,
+        dispatch_core::HostId,
+        dispatch_core::AgentStatus,
+    )> = if let Ok(Some((resolved_org, _))) = state.owner.resolve_org(query.org_id.as_deref()).await
+    {
+        state
+            .owner
+            .backend()
+            .get_agent(&resolved_org, &agent_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|a| {
+                (
+                    a.runtime(),
+                    crate::hosts::effective_agent_host_id(&a),
+                    a.status(),
+                )
+            })
+    } else {
+        None
+    };
     let mut response = state
         .owner
         .update_agent_config(&state.auth, query.org_id.as_deref(), &agent_id, body)
@@ -892,8 +901,13 @@ pub async fn update_agent_config(
         .host_id
         .clone()
         .unwrap_or_else(dispatch_core::HostId::local);
-    let binding_changed = prev_binding.is_some_and(|(prev_rt, prev_host)| {
-        prev_rt != response.runtime || prev_host != next_host_id
+    let binding_changed = prev_binding
+        .as_ref()
+        .is_some_and(|(prev_rt, prev_host, _)| {
+            *prev_rt != response.runtime || *prev_host != next_host_id
+        });
+    let host_or_status_changed = prev_binding.is_some_and(|(_, prev_host, prev_status)| {
+        prev_host != next_host_id || prev_status != response.status.into()
     });
     if binding_changed {
         if _agent_lock_guard.is_some() {
@@ -904,6 +918,11 @@ pub async fn update_agent_config(
     }
     drop(_agent_lock_guard);
     let org_id = response.org_id.clone();
+    if host_or_status_changed {
+        state
+            .chat_runtime
+            .notify_waiting_sessions_for_agent(&org_id, &agent_id);
+    }
     enrich_agent_details_with_hosts(&state, &org_id, std::slice::from_mut(&mut response)).await;
     Ok(no_store_json(StatusCode::OK, response))
 }
@@ -1622,6 +1641,11 @@ pub async fn update_chat_session(
         .await
     {
         if rec.status.is_archived() || autonomy_changed {
+            if rec.status.is_archived() {
+                state
+                    .chat_runtime
+                    .notify_waiting_session(&rec.org_id, &rec.id);
+            }
             state
                 .chat_runtime
                 .evict_session_runtime(&rec.org_id, &rec.id)

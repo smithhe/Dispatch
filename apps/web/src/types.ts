@@ -143,7 +143,8 @@ export type CreateHostPairingTokenRequest =
   components["schemas"]["CreateHostPairingTokenRequest"];
 export type CreateHostPairingTokenResponse =
   components["schemas"]["CreateHostPairingTokenResponse"];
-export type RenameHostRequest = components["schemas"]["RenameHostRequest"];
+export type UpdateHostRequest = components["schemas"]["UpdateHostRequest"];
+export type RenameHostRequest = UpdateHostRequest;
 export type UnlinkHostResponse = components["schemas"]["UnlinkHostResponse"];
 export type AgentHarnessAuthStatus =
   components["schemas"]["AgentHarnessAuthStatus"];

@@ -35,9 +35,9 @@ use super::backend::{
     EnqueueChatTurnInput, HostPairingTokenRecord, LinkedHostRecord, NewChatSessionInput,
     OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation, ProductPolicyMutation,
     ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
-    RuntimeProviderConfigRecord, TicketMutation, UpdateLinkedHostPresenceInput,
-    format_chat_message_preview, merge_locked_product_policy, resolve_locked_decision_card,
-    resolve_locked_workflow,
+    RuntimeProviderConfigRecord, TicketMutation, UpdateLinkedHostInput,
+    UpdateLinkedHostPresenceInput, format_chat_message_preview, merge_locked_product_policy,
+    resolve_locked_decision_card, resolve_locked_workflow,
 };
 
 /// PostgreSQL-backed [`OwnerBackend`] wired into `AppState::with_postgres`.
@@ -4875,7 +4875,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             SELECT
                 id, org_id, name, kind, token_hash, status,
                 hostname, os, arch, daemon_version,
-                installed_runtimes_json, last_seen_at,
+                installed_runtimes_json, max_concurrent_runs, last_seen_at,
                 created_at, updated_at
             FROM linked_hosts
             WHERE org_id = $1 AND status = 'active'
@@ -4903,7 +4903,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             SELECT
                 id, org_id, name, kind, token_hash, status,
                 hostname, os, arch, daemon_version,
-                installed_runtimes_json, last_seen_at,
+                installed_runtimes_json, max_concurrent_runs, last_seen_at,
                 created_at, updated_at
             FROM linked_hosts
             WHERE org_id = $1 AND id = $2
@@ -4930,7 +4930,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             SELECT
                 id, org_id, name, kind, token_hash, status,
                 hostname, os, arch, daemon_version,
-                installed_runtimes_json, last_seen_at,
+                installed_runtimes_json, max_concurrent_runs, last_seen_at,
                 created_at, updated_at
             FROM linked_hosts
             WHERE token_hash = $1
@@ -5066,14 +5066,14 @@ impl OwnerBackend for PostgresOwnerBackend {
             INSERT INTO linked_hosts (
                 id, org_id, name, kind, token_hash, status,
                 hostname, os, arch, daemon_version,
-                installed_runtimes_json, last_seen_at,
+                installed_runtimes_json, max_concurrent_runs, last_seen_at,
                 created_at, updated_at
             )
-            VALUES ($1, $2, $3, 'remote', $4, 'active', $5, $6, $7, $8, $9, $10, $10, $10)
+            VALUES ($1, $2, $3, 'remote', $4, 'active', $5, $6, $7, $8, $9, NULL, $10, $10, $10)
             RETURNING
                 id, org_id, name, kind, token_hash, status,
                 hostname, os, arch, daemon_version,
-                installed_runtimes_json, last_seen_at,
+                installed_runtimes_json, max_concurrent_runs, last_seen_at,
                 created_at, updated_at
             "#,
         )
@@ -5112,11 +5112,11 @@ impl OwnerBackend for PostgresOwnerBackend {
                 END,
                 last_seen_at = $7,
                 updated_at = $7
-            WHERE id = $1 AND status = 'active'
+            WHERE id = $1 AND kind = 'remote' AND status = 'active'
             RETURNING
                 id, org_id, name, kind, token_hash, status,
                 hostname, os, arch, daemon_version,
-                installed_runtimes_json, last_seen_at,
+                installed_runtimes_json, max_concurrent_runs, last_seen_at,
                 created_at, updated_at
             "#,
         )
@@ -5137,27 +5137,79 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(map_db_err)
     }
 
-    async fn rename_linked_host(
+    async fn update_linked_host(
         &self,
-        org_id: &OrgId,
-        host_id: &HostId,
-        name: &str,
+        input: &UpdateLinkedHostInput,
     ) -> Result<Option<LinkedHostRecord>, OwnerError> {
+        let update_limit = input.max_concurrent_runs.is_some();
+        let next_limit_i32: Option<i32> = match input.max_concurrent_runs.flatten() {
+            Some(v) => Some(i32::try_from(v).map_err(|_| {
+                OwnerError::BadRequest("max_concurrent_runs is out of supported range")
+            })?),
+            None => None,
+        };
+
+        if input.host_id.is_local() {
+            if input.name.is_some() {
+                return Err(OwnerError::BadRequest(
+                    "the built-in Local Host cannot be renamed",
+                ));
+            }
+            let row = sqlx::query(
+                r#"
+                INSERT INTO linked_hosts (
+                    id, org_id, name, kind, token_hash, status,
+                    installed_runtimes_json, max_concurrent_runs,
+                    created_at, updated_at
+                )
+                VALUES ($1, $2, 'Local Host', 'local', NULL, 'active', '{}'::jsonb, $3, NOW(), NOW())
+                ON CONFLICT (org_id, id) DO UPDATE
+                SET max_concurrent_runs = CASE
+                        WHEN $4 THEN $3
+                        ELSE linked_hosts.max_concurrent_runs
+                    END,
+                    updated_at = NOW()
+                RETURNING
+                    id, org_id, name, kind, token_hash, status,
+                    hostname, os, arch, daemon_version,
+                    installed_runtimes_json, max_concurrent_runs, last_seen_at,
+                    created_at, updated_at
+                "#,
+            )
+            .bind(input.host_id.as_str())
+            .bind(input.org_id.as_str())
+            .bind(next_limit_i32)
+            .bind(update_limit)
+            .fetch_one(self.repos.pool())
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+
+            return map_linked_host_row(&row).map(Some).map_err(map_db_err);
+        }
+
+        let trimmed_name = input.name.as_deref().map(str::trim);
         let row = sqlx::query(
             r#"
             UPDATE linked_hosts
-            SET name = $3, updated_at = NOW()
+            SET name = COALESCE($3, name),
+                max_concurrent_runs = CASE
+                    WHEN $4 THEN $5
+                    ELSE max_concurrent_runs
+                END,
+                updated_at = NOW()
             WHERE org_id = $1 AND id = $2 AND kind = 'remote' AND status = 'active'
             RETURNING
                 id, org_id, name, kind, token_hash, status,
                 hostname, os, arch, daemon_version,
-                installed_runtimes_json, last_seen_at,
+                installed_runtimes_json, max_concurrent_runs, last_seen_at,
                 created_at, updated_at
             "#,
         )
-        .bind(org_id.as_str())
-        .bind(host_id.as_str())
-        .bind(name.trim())
+        .bind(input.org_id.as_str())
+        .bind(input.host_id.as_str())
+        .bind(trimmed_name)
+        .bind(update_limit)
+        .bind(next_limit_i32)
         .fetch_optional(self.repos.pool())
         .await
         .map_err(|e| map_db_err(e.into()))?;
@@ -5487,6 +5539,13 @@ fn map_linked_host_row(row: &sqlx::postgres::PgRow) -> Result<LinkedHostRecord, 
     let id_raw: String = row.try_get("id")?;
     let org_id_raw: String = row.try_get("org_id")?;
     let installed: sqlx::types::Json<Value> = row.try_get("installed_runtimes_json")?;
+    let max_concurrent_raw: Option<i32> = row.try_get("max_concurrent_runs")?;
+    let max_concurrent_runs = max_concurrent_raw
+        .map(|v| {
+            u32::try_from(v)
+                .map_err(|_| DbError::InvalidData(format!("invalid max_concurrent_runs: {v}")))
+        })
+        .transpose()?;
     Ok(LinkedHostRecord {
         id: HostId::new(id_raw)
             .map_err(|e| DbError::InvalidData(format!("invalid host_id: {e}")))?,
@@ -5501,6 +5560,7 @@ fn map_linked_host_row(row: &sqlx::postgres::PgRow) -> Result<LinkedHostRecord, 
         arch: row.try_get("arch")?,
         daemon_version: row.try_get("daemon_version")?,
         installed_runtimes_json: installed.0,
+        max_concurrent_runs,
         last_seen_at: row.try_get("last_seen_at")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
