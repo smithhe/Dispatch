@@ -3495,6 +3495,64 @@ fn is_acp_session_expired_error(code: Option<i64>, message: &str) -> bool {
         || lower.contains("unsupported")
 }
 
+fn is_acp_set_model_session_expired_error(code: Option<i64>, message: &str) -> bool {
+    if matches!(code, Some(-32601 | -32602)) {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("model") {
+        return false;
+    }
+    matches!(code, Some(-32001 | -32002))
+        || lower.contains("unknown session")
+        || lower.contains("session not found")
+        || lower.contains("session expired")
+        || lower.contains("invalid session")
+        || lower.contains("no such session")
+        || lower.contains("session does not exist")
+}
+
+fn is_acp_model_rejection_error(code: Option<i64>, message: &str) -> bool {
+    if code == Some(-32602) {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("model")
+        || lower.contains("invalid")
+        || lower.contains("unsupported")
+        || lower.contains("unknown")
+        || lower.contains("not found")
+        || lower.contains("not allowed")
+        || lower.contains("unrecognized")
+}
+
+fn classify_acp_set_model_error(
+    diagnostic_label: &str,
+    requested: &str,
+    resumed_session: bool,
+    code: Option<i64>,
+    message: &str,
+    secrets: &[&str],
+) -> ChatProviderError {
+    let safe_msg = sanitize_provider_text(message, secrets);
+    if resumed_session && is_acp_set_model_session_expired_error(code, &safe_msg) {
+        return ChatProviderError::HandleExpired { reason: safe_msg };
+    }
+    if is_acp_model_rejection_error(code, &safe_msg) {
+        return ChatProviderError::Unavailable {
+            reason: format!(
+                "{diagnostic_label} ACP rejected requested model `{}`: {safe_msg}. Choose an available model in Agent Settings.",
+                sanitize_provider_text(requested, secrets),
+            ),
+            retryable: false,
+        };
+    }
+    ChatProviderError::Unavailable {
+        reason: format!("{diagnostic_label} ACP `session/set_model` error: {safe_msg}"),
+        retryable: true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn read_acp_handshake_response_raw(
     conn: &mut dyn AcpChatConnection,
@@ -4470,6 +4528,9 @@ impl HarnessProvider for AcpChatProvider {
             }
             let set_model_deadline =
                 (tokio::time::Instant::now() + config.handshake_timeout).min(deadline);
+            // Clear any pre-switch model observed during `session/new` / `session/load` while
+            // preserving `observed_usage`, so a stale pre-switch update cannot shadow a `{}` switch.
+            handshake_obs.observed_model = None;
             let set_model_res = match read_acp_handshake_response_raw(
                 live.conn.as_mut(),
                 self.diagnostic_label,
@@ -4497,6 +4558,13 @@ impl HarnessProvider for AcpChatProvider {
                         .or_else(|| Some(sanitize_provider_text(requested, &secret_refs)));
                 }
                 Err((err_code, err_msg)) => {
+                    if resumed_session && is_acp_set_model_session_expired_error(err_code, &err_msg)
+                    {
+                        live.conn.terminate().await;
+                        return Err(ChatProviderError::HandleExpired {
+                            reason: sanitize_provider_text(&err_msg, &secret_refs),
+                        });
+                    }
                     if live.supports_model_config_option || err_code == Some(-32601) {
                         let set_cfg_id = live.next_rpc_id;
                         live.next_rpc_id += 1;
@@ -4514,6 +4582,7 @@ impl HarnessProvider for AcpChatProvider {
                             live.conn.terminate().await;
                             return Err(err);
                         }
+                        handshake_obs.observed_model = None;
                         let set_cfg_res = match read_acp_handshake_response_raw(
                             live.conn.as_mut(),
                             self.diagnostic_label,
@@ -4543,30 +4612,34 @@ impl HarnessProvider for AcpChatProvider {
                                         Some(sanitize_provider_text(requested, &secret_refs))
                                     });
                             }
-                            Err((_cfg_code, cfg_err_msg)) => {
+                            Err((cfg_code, cfg_err_msg)) => {
+                                let (final_code, final_msg) =
+                                    if cfg_code == Some(-32601) && err_code != Some(-32601) {
+                                        (err_code, err_msg)
+                                    } else {
+                                        (cfg_code, cfg_err_msg)
+                                    };
                                 live.conn.terminate().await;
-                                return Err(ChatProviderError::Unavailable {
-                                    reason: format!(
-                                        "{} ACP rejected requested model `{}`: {}. Choose an available model in Agent Settings.",
-                                        self.diagnostic_label,
-                                        sanitize_provider_text(requested, &secret_refs),
-                                        sanitize_provider_text(&cfg_err_msg, &secret_refs),
-                                    ),
-                                    retryable: false,
-                                });
+                                return Err(classify_acp_set_model_error(
+                                    self.diagnostic_label,
+                                    requested,
+                                    resumed_session,
+                                    final_code,
+                                    &final_msg,
+                                    &secret_refs,
+                                ));
                             }
                         }
                     } else {
                         live.conn.terminate().await;
-                        return Err(ChatProviderError::Unavailable {
-                            reason: format!(
-                                "{} ACP rejected requested model `{}`: {}. Choose an available model in Agent Settings.",
-                                self.diagnostic_label,
-                                sanitize_provider_text(requested, &secret_refs),
-                                sanitize_provider_text(&err_msg, &secret_refs),
-                            ),
-                            retryable: false,
-                        });
+                        return Err(classify_acp_set_model_error(
+                            self.diagnostic_label,
+                            requested,
+                            resumed_session,
+                            err_code,
+                            &err_msg,
+                            &secret_refs,
+                        ));
                     }
                 }
             }
@@ -14807,5 +14880,310 @@ done
             usage_events,
             vec![(0, 1048576), (11000, 1048576), (11833, 1048576)]
         );
+    }
+
+    #[tokio::test]
+    async fn acp_set_model_clears_stale_pre_switch_observed_model_while_preserving_usage() {
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }))
+            .await
+            .unwrap();
+
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "current_model_update",
+                        "modelId": "auto-smart[optimize_for=balanced]"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": 0,
+                        "size": 1048576
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": { "sessionId": "cur_stale_1" }
+            }))
+            .await
+            .unwrap();
+
+            let set_model = rx.recv().await.expect("session/set_model");
+            assert_eq!(set_model["method"], "session/set_model");
+            assert_eq!(
+                set_model["params"]["modelId"],
+                "grok-4.6[effort=high,fast=true]"
+            );
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_model["id"],
+                "result": {}
+            }))
+            .await
+            .unwrap();
+
+            let prompt = rx.recv().await.expect("session/prompt");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "Switched cleanly" }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_stale_obs", 1, ChatAutonomyMode::ApprovalRequired);
+        req.model = Some("grok-4.6[effort=high,fast=true]".to_string());
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let out = provider
+            .run_turn(req, ev_tx)
+            .await
+            .expect("turn must succeed");
+
+        assert_eq!(
+            out.model.as_deref(),
+            Some("grok-4.6[effort=high,fast=true]")
+        );
+        assert_eq!(
+            out.new_handle
+                .as_ref()
+                .and_then(|h| h.get("model"))
+                .and_then(Value::as_str),
+            Some("grok-4.6[effort=high,fast=true]")
+        );
+        let mut started_model = None;
+        let mut saw_usage = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            match ev {
+                ChatTurnEvent::TurnStarted { model, .. } => started_model = model,
+                ChatTurnEvent::ContextUsageUpdated {
+                    used_tokens: 0,
+                    max_tokens: 1048576,
+                } => saw_usage = true,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            started_model.as_deref(),
+            Some("grok-4.6[effort=high,fast=true]")
+        );
+        assert!(
+            saw_usage,
+            "handshake observed_usage must be preserved across model switch"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_resumed_session_set_model_unknown_session_returns_handle_expired() {
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }))
+            .await
+            .unwrap();
+
+            let sload = rx.recv().await.expect("session/load");
+            assert_eq!(sload["method"], "session/load");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": sload["id"],
+                "result": {
+                    "sessionId": "cur_resumed_1",
+                    "models": { "currentModelId": "auto" }
+                }
+            }))
+            .await
+            .unwrap();
+
+            let set_model = rx.recv().await.expect("session/set_model");
+            assert_eq!(set_model["method"], "session/set_model");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_model["id"],
+                "error": { "code": -32001, "message": "unknown session" }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_res_exp", 2, ChatAutonomyMode::ApprovalRequired);
+        req.model = Some("grok-4.6[effort=high,fast=true]".to_string());
+        req.existing_handle = Some(json!({
+            "provider": "cursor_acp",
+            "session_id": "cur_resumed_1",
+            "cwd": "/tmp/wt-alpha",
+            "has_mcp": false,
+            "autonomy": "approval_required",
+        }));
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let err = provider
+            .run_turn(req, ev_tx)
+            .await
+            .expect_err("unknown session on resumed set_model must expire handle");
+
+        match err {
+            ChatProviderError::HandleExpired { reason } => {
+                assert!(
+                    reason.contains("unknown session"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected HandleExpired, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_set_model_preserves_original_rejection_and_classifies_internal_errors_retryable() {
+        // 1. `session/set_model` fails with -32602 while `session/set_config_option` returns -32601:
+        //    must preserve the original -32602 rejection message (non-retryable).
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }))
+            .await
+            .unwrap();
+
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": {
+                    "sessionId": "agy_preserve_1",
+                    "configOptions": [{ "id": "model", "currentValue": "auto" }]
+                }
+            }))
+            .await
+            .unwrap();
+
+            let set_model = rx.recv().await.expect("session/set_model");
+            assert_eq!(set_model["method"], "session/set_model");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_model["id"],
+                "error": { "code": -32602, "message": "Invalid model value: bad-slug" }
+            }))
+            .await
+            .unwrap();
+
+            let set_cfg = rx.recv().await.expect("session/set_config_option");
+            assert_eq!(set_cfg["method"], "session/set_config_option");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_cfg["id"],
+                "error": { "code": -32601, "message": "Method not found" }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let provider = AntigravityChatProvider::with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_preserve_err", 1, ChatAutonomyMode::ApprovalRequired);
+        req.model = Some("bad-slug".to_string());
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let err = provider
+            .run_turn(req, ev_tx)
+            .await
+            .expect_err("must fail with original -32602 rejection");
+        match err {
+            ChatProviderError::Unavailable { reason, retryable } => {
+                assert!(!retryable);
+                assert!(reason.contains("Invalid model value: bad-slug"));
+                assert!(!reason.contains("Method not found"));
+            }
+            other => panic!("expected Unavailable(retryable=false), got {other:?}"),
+        }
+
+        // 2. Transient internal error (-32603) on `session/set_model` is classified retryable: true.
+        let transport2 = Arc::new(ScriptedAcpTransport::new());
+        transport2.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }))
+            .await
+            .unwrap();
+
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": {
+                    "sessionId": "agy_int_1",
+                    "models": { "currentModelId": "auto" }
+                }
+            }))
+            .await
+            .unwrap();
+
+            let set_model = rx.recv().await.expect("session/set_model");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_model["id"],
+                "error": { "code": -32603, "message": "Internal server error" }
+            }))
+            .await
+            .unwrap();
+        });
+        let provider2 = AntigravityChatProvider::with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport2) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req2 = sample_turn_request("t_int_err", 1, ChatAutonomyMode::ApprovalRequired);
+        req2.model = Some("gemini-4-neon-high".to_string());
+        let (ev_tx2, _ev_rx2) = mpsc::channel(16);
+        let err2 = provider2
+            .run_turn(req2, ev_tx2)
+            .await
+            .expect_err("internal error must fail turn");
+        match err2 {
+            ChatProviderError::Unavailable { reason, retryable } => {
+                assert!(retryable, "internal error should be retryable");
+                assert!(reason.contains("`session/set_model` error"));
+                assert!(reason.contains("Internal server error"));
+            }
+            other => panic!("expected Unavailable(retryable=true), got {other:?}"),
+        }
     }
 }

@@ -902,7 +902,6 @@ async fn discover_cursor_local(
         Err(res) => return res,
     };
     let mut acp_error: Option<String> = None;
-    let mut acp_auth_required = false;
     match probe_acp_available_models(
         RuntimeKind::CursorCloud,
         &binary,
@@ -922,10 +921,20 @@ async fn discover_cursor_local(
         Ok(_) => {}
         Err(probe_err) => {
             if looks_like_auth_error(&probe_err) {
-                acp_auth_required = true;
-            } else {
-                acp_error = Some(probe_err);
+                return RemoteModelsListResult {
+                    status: AgentModelsStatus::AuthRequired,
+                    models: Vec::new(),
+                    error: Some("Sign in to Cursor for this agent to discover models.".to_string()),
+                };
             }
+            if probe_err.to_ascii_lowercase().contains("timed out") {
+                return RemoteModelsListResult {
+                    status: AgentModelsStatus::Error,
+                    models: Vec::new(),
+                    error: Some(sanitize_model_error(&probe_err, secrets)),
+                };
+            }
+            acp_error = Some(probe_err);
         }
     }
 
@@ -954,7 +963,7 @@ async fn discover_cursor_local(
                 };
             }
             let combined = format!("{}\n{}", out.stdout, out.stderr);
-            if acp_auth_required || looks_like_auth_error(&combined) {
+            if looks_like_auth_error(&combined) {
                 RemoteModelsListResult {
                     status: AgentModelsStatus::AuthRequired,
                     models: Vec::new(),
@@ -985,20 +994,12 @@ async fn discover_cursor_local(
             }
         }
         Err(err) => {
-            if acp_auth_required {
-                RemoteModelsListResult {
-                    status: AgentModelsStatus::AuthRequired,
-                    models: Vec::new(),
-                    error: Some("Sign in to Cursor for this agent to discover models.".to_string()),
-                }
-            } else {
-                let err_msg =
-                    acp_error.unwrap_or_else(|| format!("Cursor `--list-models` failed: {err}"));
-                RemoteModelsListResult {
-                    status: AgentModelsStatus::Error,
-                    models: Vec::new(),
-                    error: Some(sanitize_model_error(&err_msg, secrets)),
-                }
+            let err_msg =
+                acp_error.unwrap_or_else(|| format!("Cursor `--list-models` failed: {err}"));
+            RemoteModelsListResult {
+                status: AgentModelsStatus::Error,
+                models: Vec::new(),
+                error: Some(sanitize_model_error(&err_msg, secrets)),
             }
         }
     }
@@ -3112,5 +3113,117 @@ done
         assert_eq!(fallback_res.status, AgentModelsStatus::Ok);
         assert_eq!(fallback_res.models.len(), 1);
         assert_eq!(fallback_res.models[0].id, "cursor-cli-fallback");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discover_cursor_local_returns_auth_required_without_falling_back_to_list_models() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TrackingCursorMockCli {
+            binary: String,
+            called_list_models: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl ProviderCliTransport for TrackingCursorMockCli {
+            fn binary_exists(&self, binary: &str) -> bool {
+                binary == self.binary
+            }
+
+            async fn run_command(
+                &self,
+                spec: CliCommandSpec,
+            ) -> Result<crate::runtime::CliCommandOutput, crate::runtime::ProviderAuthError>
+            {
+                if spec.args.first().map(String::as_str) == Some("--list-models") {
+                    self.called_list_models.store(true, Ordering::SeqCst);
+                    return Ok(crate::runtime::CliCommandOutput {
+                        exit_code: Some(0),
+                        stdout: "cursor-cli-slug - Should Not Mask Auth Error\n".to_string(),
+                        stderr: String::new(),
+                    });
+                }
+                Ok(crate::runtime::CliCommandOutput {
+                    exit_code: Some(0),
+                    stdout: "Logged in as dev@example.com\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+
+            async fn spawn_login(
+                &self,
+                _spec: crate::runtime::CliLoginSpec,
+            ) -> Result<
+                Box<dyn crate::runtime::ProviderAuthProcess>,
+                crate::runtime::ProviderAuthError,
+            > {
+                Err(crate::runtime::ProviderAuthError::CommandFailed(
+                    "not used".to_string(),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let acp_script = dir.path().join("mock-cursor-unauth");
+        std::fs::write(
+            &acp_script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"cursor_login"}]}}\n'
+      ;;
+    *'"method":"authenticate"'*)
+      printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32001,"message":"Authentication required: please log in"}}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&acp_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let acp_bin = acp_script.to_string_lossy().to_string();
+        let called_list_models = Arc::new(AtomicBool::new(false));
+
+        let res = discover_agent_models(ModelDiscoveryContext {
+            agent_id: AgentId::new("agt_cur_auth_err").unwrap(),
+            runtime_kind: RuntimeKind::CursorCloud,
+            mode: MODE_LOCAL_ACP.to_string(),
+            binary_path: Some(acp_bin.clone()),
+            ws_url: None,
+            api_base_url: None,
+            api_secret: None,
+            data_dir: dir.path().to_path_buf(),
+            mcp_bin: "dispatch-mcp".to_string(),
+            allow_custom_binaries: true,
+            allow_local_external_ws: false,
+            allow_insecure_local_urls: false,
+            allowed_codex_ws_hosts: Vec::new(),
+            allowed_cursor_api_hosts: Vec::new(),
+            cli_transport: Arc::new(TrackingCursorMockCli {
+                binary: acp_bin,
+                called_list_models: Arc::clone(&called_list_models),
+            }),
+            codex_transport: Arc::new(MockEphemeralCodexTransport {
+                ws_url: None,
+                terminated: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }),
+            managed_codex_agents: Arc::new(StdMutex::new(HashMap::new())),
+            active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
+        })
+        .await;
+
+        assert_eq!(res.status, AgentModelsStatus::AuthRequired);
+        assert!(res.models.is_empty());
+        assert_eq!(
+            res.error.as_deref(),
+            Some("Sign in to Cursor for this agent to discover models.")
+        );
+        assert!(
+            !called_list_models.load(Ordering::SeqCst),
+            "discover_cursor_local must not fall back to --list-models on ACP auth error"
+        );
     }
 }
