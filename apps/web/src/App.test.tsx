@@ -6398,5 +6398,38 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
         }),
       );
     });
+
+    // After switching `agent_cursor` to Antigravity (model cleared) and returning `auth_required`
+    // with no models, the Model dropdown is disabled with a clear sign-in placeholder and hint
+    // pointing to the Harness Authentication section rendered above it.
+    vi.mocked(client.listAgentModels).mockResolvedValue({
+      agent_id: "agent_cursor",
+      runtime_kind: "antigravity",
+      host_id: "host_local",
+      host_name: "Local Host",
+      host_status: "online",
+      status: "auth_required",
+      models: [],
+      allowlist_active: false,
+    });
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+    );
+    const blockedModelSelect = (await within(agentCard).findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(blockedModelSelect).toBeDisabled();
+      expect(
+        within(blockedModelSelect).getByRole("option", {
+          name: "Sign in to load available models…",
+        }),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(agentCard).getByText(
+        /Sign in to this agent's harness above to load available models/i,
+      ),
+    ).toBeInTheDocument();
   });
 });

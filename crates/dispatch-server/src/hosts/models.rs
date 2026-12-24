@@ -263,9 +263,28 @@ async fn discover_codex_managed_local(
         Ok(dir) => dir,
         Err(res) => return res,
     };
-    if let Err(res) = verify_cli_binary_and_auth(ctx, &binary, &isolated_home, deadline).await {
-        return res;
+    if !ctx.cli_transport.binary_exists(&binary) {
+        return RemoteModelsListResult {
+            status: AgentModelsStatus::BinaryMissing,
+            models: Vec::new(),
+            error: Some(format!("CLI binary `{binary}` was not found on this host.")),
+        };
     }
+
+    let status_rem = match remaining_budget(deadline) {
+        Ok(r) => r,
+        Err(res) => return res,
+    };
+    let mut status_spec = build_official_status_spec(
+        RuntimeKind::Codex,
+        binary.clone(),
+        Some(isolated_home.clone()),
+    );
+    status_spec.timeout = status_spec.timeout.min(status_rem);
+    let authenticated = match ctx.cli_transport.run_command(status_spec).await {
+        Ok(out) => is_cli_authenticated(RuntimeKind::Codex, &out),
+        Err(_) => false,
+    };
 
     let sup_cfg = ManagedCodexConfig {
         binary,
@@ -273,48 +292,110 @@ async fn discover_codex_managed_local(
         mcp_bin: ctx.mcp_bin.clone(),
         ..ManagedCodexConfig::default()
     };
-    let (supervisor, prev) = {
-        let mut map = ctx
-            .managed_codex_agents
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(&ctx.agent_id)
-            && existing.config() == &sup_cfg
-        {
-            (Arc::clone(existing), None)
-        } else {
-            let fresh = Arc::new(
-                ManagedCodexSupervisor::with_transport(sup_cfg, Arc::clone(&ctx.codex_transport))
+
+    if authenticated {
+        let (supervisor, prev) = {
+            let mut map = ctx
+                .managed_codex_agents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&ctx.agent_id)
+                && existing.config() == &sup_cfg
+            {
+                (Arc::clone(existing), None)
+            } else {
+                let fresh = Arc::new(
+                    ManagedCodexSupervisor::with_transport(
+                        sup_cfg,
+                        Arc::clone(&ctx.codex_transport),
+                    )
                     .with_tracked_ports(Arc::clone(&ctx.active_managed_ports)),
-            );
-            let old = map.insert(ctx.agent_id.clone(), Arc::clone(&fresh));
-            (fresh, old)
+                );
+                let old = map.insert(ctx.agent_id.clone(), Arc::clone(&fresh));
+                (fresh, old)
+            }
+        };
+        if let Some(old) = prev {
+            old.shutdown().await;
         }
-    };
-    if let Some(old) = prev {
-        old.shutdown().await;
+
+        let start_rem = match remaining_budget(deadline) {
+            Ok(r) => r,
+            Err(res) => return res,
+        };
+        let (ws_url, auth_token) =
+            match tokio::time::timeout(start_rem, supervisor.ensure_ws_endpoint()).await {
+                Ok(Ok(ep)) => ep,
+                Ok(Err(err)) => {
+                    return RemoteModelsListResult {
+                        status: AgentModelsStatus::Error,
+                        models: Vec::new(),
+                        error: Some(sanitize_model_error(
+                            &format!("Failed starting managed Codex app-server: {err}"),
+                            secrets,
+                        )),
+                    };
+                }
+                Err(_) => {
+                    return RemoteModelsListResult {
+                        status: AgentModelsStatus::Error,
+                        models: Vec::new(),
+                        error: Some(
+                            "Timed out while starting managed Codex app-server.".to_string(),
+                        ),
+                    };
+                }
+            };
+
+        let rem = match remaining_budget(deadline) {
+            Ok(r) => r,
+            Err(res) => return res,
+        };
+        let token_str = auth_token.as_ref().map(|t| t.expose());
+        return codex_ws_list_models(&ws_url, token_str, true, &[], rem).await;
     }
 
-    let (ws_url, auth_token) = match supervisor.ensure_ws_endpoint().await {
-        Ok(ep) => ep,
-        Err(err) => {
-            return RemoteModelsListResult {
-                status: AgentModelsStatus::Error,
-                models: Vec::new(),
-                error: Some(sanitize_model_error(
-                    &format!("Failed starting managed Codex app-server: {err}"),
-                    secrets,
-                )),
-            };
-        }
+    // Unauthenticated path: `codex app-server` often serves its full model catalog before OAuth
+    // sign-in. Query via an ephemeral supervisor (never stored in `ctx.managed_codex_agents`) and
+    // always shut it down before returning; fall back cleanly to `AuthRequired` if empty or failed.
+    let ephemeral =
+        ManagedCodexSupervisor::with_transport(sup_cfg, Arc::clone(&ctx.codex_transport))
+            .with_tracked_ports(Arc::clone(&ctx.active_managed_ports));
+
+    let auth_required_fallback = || RemoteModelsListResult {
+        status: AgentModelsStatus::AuthRequired,
+        models: Vec::new(),
+        error: Some(
+            "Sign in to this agent's harness first to discover available models.".to_string(),
+        ),
     };
 
-    let rem = match remaining_budget(deadline) {
-        Ok(r) => r,
-        Err(res) => return res,
+    let Ok(start_rem) = remaining_budget(deadline) else {
+        ephemeral.shutdown().await;
+        return auth_required_fallback();
     };
-    let token_str = auth_token.as_ref().map(|t| t.expose());
-    codex_ws_list_models(&ws_url, token_str, true, &[], rem).await
+    let ep_res = tokio::time::timeout(start_rem, ephemeral.ensure_ws_endpoint()).await;
+    let outcome = match ep_res {
+        Ok(Ok((ws_url, auth_token))) => match remaining_budget(deadline) {
+            Ok(rem) => {
+                let token_str = auth_token.as_ref().map(|t| t.expose());
+                let listed = codex_ws_list_models(&ws_url, token_str, true, &[], rem).await;
+                if listed.status == AgentModelsStatus::Ok && !listed.models.is_empty() {
+                    RemoteModelsListResult {
+                        status: AgentModelsStatus::Ok,
+                        models: listed.models,
+                        error: None,
+                    }
+                } else {
+                    auth_required_fallback()
+                }
+            }
+            Err(_) => auth_required_fallback(),
+        },
+        _ => auth_required_fallback(),
+    };
+    ephemeral.shutdown().await;
+    outcome
 }
 
 async fn discover_codex_external_ws(
@@ -1387,15 +1468,41 @@ fn probe_acp_available_models_blocking(
     .map_err(|e| e.to_string())?;
 
     write_acp_line(&mut stdin, &init_line, deadline)?;
-    let init_res = read_acp_jsonrpc_response(&mut reader, 1, deadline)?;
-    if let Err(rpc_err) = init_res {
-        guard.terminate_now();
-        return Err(rpc_err);
-    }
+    let init_val = match read_acp_jsonrpc_response(&mut reader, 1, deadline)? {
+        Ok(val) => val,
+        Err(rpc_err) => {
+            guard.terminate_now();
+            return Err(rpc_err);
+        }
+    };
+
+    // Cursor ACP (`cursor-agent acp`) advertises `cursor_login` in `initialize.result.authMethods`
+    // and requires an explicit `authenticate` call before `session/new`.
+    let session_new_id: u64 = if runtime_kind == RuntimeKind::CursorCloud
+        && acp_advertises_auth_method(&init_val, "cursor_login")
+    {
+        let auth_line = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "authenticate",
+            "params": {
+                "methodId": "cursor_login",
+            }
+        }))
+        .map_err(|e| e.to_string())?;
+        write_acp_line(&mut stdin, &auth_line, deadline)?;
+        if let Err(rpc_err) = read_acp_jsonrpc_response(&mut reader, 2, deadline)? {
+            guard.terminate_now();
+            return Err(rpc_err);
+        }
+        3
+    } else {
+        2
+    };
 
     let session_new_line = serde_json::to_string(&json!({
         "jsonrpc": "2.0",
-        "id": 2,
+        "id": session_new_id,
         "method": "session/new",
         "params": {
             "cwd": resolved_home.to_string_lossy(),
@@ -1405,7 +1512,7 @@ fn probe_acp_available_models_blocking(
     .map_err(|e| e.to_string())?;
 
     write_acp_line(&mut stdin, &session_new_line, deadline)?;
-    let session_res = read_acp_jsonrpc_response(&mut reader, 2, deadline)?;
+    let session_res = read_acp_jsonrpc_response(&mut reader, session_new_id, deadline)?;
     guard.terminate_now();
 
     match session_res {
@@ -1414,6 +1521,22 @@ fn probe_acp_available_models_blocking(
         ))),
         Err(rpc_err) => Err(rpc_err),
     }
+}
+
+fn acp_advertises_auth_method(init_result: &Value, method_id: &str) -> bool {
+    init_result
+        .get("authMethods")
+        .or_else(|| init_result.get("auth_methods"))
+        .and_then(Value::as_array)
+        .is_some_and(|methods| {
+            methods.iter().any(|entry| {
+                entry
+                    .get("id")
+                    .or_else(|| entry.get("methodId"))
+                    .and_then(Value::as_str)
+                    == Some(method_id)
+            })
+        })
 }
 
 fn write_acp_line(
@@ -2338,7 +2461,7 @@ done
         let pid_file = dir.path().join("stalled.pid");
         let script_path = dir.path().join("stalled-acp.sh");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\n' \"$$\" > \"{}\"\nsleep 30\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{}\"\nexec sleep 30\n",
             pid_file.display()
         );
         std::fs::write(&script_path, script).expect("write script");
@@ -2387,5 +2510,317 @@ done
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_acp_available_models_cursor_authenticates_with_cursor_login_before_session_new()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script_path = dir.path().join("mock-cursor-acp.sh");
+        let script = r#"#!/bin/sh
+authed=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"cursor_login","name":"Cursor Login"}]}}\n'
+      ;;
+    *'"method":"authenticate"'*'"methodId":"cursor_login"'*)
+      authed=1
+      printf '{"jsonrpc":"2.0","id":2,"result":{"authenticated":true}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      if [ "$authed" -eq 1 ]; then
+        printf '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s_cur","models":{"currentModelId":"claude-4-sonnet","availableModels":[{"modelId":"claude-4-sonnet","name":"Claude 4 Sonnet"},{"modelId":"gpt-5","name":"GPT-5"}]}}}\n'
+      else
+        printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required. Call authenticate(cursor_login) first."}}\n'
+      fi
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&script_path, script).expect("write script");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+
+        let models = probe_acp_available_models(
+            RuntimeKind::CursorCloud,
+            script_path.to_str().unwrap(),
+            &[],
+            dir.path(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("cursor ACP probe must call authenticate(cursor_login) before session/new");
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "claude-4-sonnet");
+        assert!(models[0].is_default);
+        assert_eq!(models[1].id, "gpt-5");
+    }
+
+    struct UnauthenticatedMockCli;
+
+    #[async_trait::async_trait]
+    impl ProviderCliTransport for UnauthenticatedMockCli {
+        fn binary_exists(&self, binary: &str) -> bool {
+            binary == "codex"
+        }
+
+        async fn run_command(
+            &self,
+            _spec: CliCommandSpec,
+        ) -> Result<crate::runtime::CliCommandOutput, crate::runtime::ProviderAuthError> {
+            Ok(crate::runtime::CliCommandOutput {
+                exit_code: Some(1),
+                stdout: "Not logged in\n".to_string(),
+                stderr: String::new(),
+            })
+        }
+
+        async fn spawn_login(
+            &self,
+            _spec: crate::runtime::CliLoginSpec,
+        ) -> Result<Box<dyn crate::runtime::ProviderAuthProcess>, crate::runtime::ProviderAuthError>
+        {
+            Err(crate::runtime::ProviderAuthError::CommandFailed(
+                "not used".to_string(),
+            ))
+        }
+    }
+
+    struct MockEphemeralCodexProcess {
+        ws_url: String,
+        terminated: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::runtime::ManagedCodexProcess for MockEphemeralCodexProcess {
+        fn ws_url(&self) -> &str {
+            &self.ws_url
+        }
+
+        fn is_alive(&self) -> bool {
+            !self.terminated.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn terminate(&self) {
+            self.terminated
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct MockEphemeralCodexTransport {
+        ws_url: Option<String>,
+        terminated: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl ManagedCodexTransport for MockEphemeralCodexTransport {
+        async fn spawn(
+            &self,
+            _config: &ManagedCodexConfig,
+        ) -> Result<Box<dyn crate::runtime::ManagedCodexProcess>, crate::runtime::ChatProviderError>
+        {
+            match &self.ws_url {
+                Some(url) => Ok(Box::new(MockEphemeralCodexProcess {
+                    ws_url: url.clone(),
+                    terminated: Arc::clone(&self.terminated),
+                })),
+                None => Err(crate::runtime::ChatProviderError::Unavailable {
+                    reason: "spawn failed".to_string(),
+                    retryable: false,
+                }),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_codex_managed_local_unauthenticated_uses_ephemeral_supervisor_without_caching()
+     {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("ws accept");
+            while let Some(Ok(WsMessage::Text(txt))) = ws.next().await {
+                let msg: Value = serde_json::from_str(txt.as_str()).expect("json");
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "serverInfo": { "name": "mock-codex" } }
+                        });
+                        ws.send(WsMessage::Text(resp.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    "model/list" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "data": [
+                                    {
+                                        "id": "gpt-5.3-codex",
+                                        "displayName": "GPT-5.3 Codex",
+                                        "isDefault": true
+                                    }
+                                ]
+                            }
+                        });
+                        ws.send(WsMessage::Text(resp.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let terminated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let managed_map = Arc::new(StdMutex::new(HashMap::new()));
+        let res = discover_agent_models(ModelDiscoveryContext {
+            agent_id: AgentId::new("agt_unauth_codex").unwrap(),
+            runtime_kind: RuntimeKind::Codex,
+            mode: MODE_MANAGED_LOCAL.to_string(),
+            binary_path: None,
+            ws_url: None,
+            api_base_url: None,
+            api_secret: None,
+            data_dir: dir.path().to_path_buf(),
+            mcp_bin: "dispatch-mcp".to_string(),
+            allow_custom_binaries: false,
+            allow_local_external_ws: false,
+            allow_insecure_local_urls: false,
+            allowed_codex_ws_hosts: Vec::new(),
+            allowed_cursor_api_hosts: Vec::new(),
+            cli_transport: Arc::new(UnauthenticatedMockCli),
+            codex_transport: Arc::new(MockEphemeralCodexTransport {
+                ws_url: Some(format!("ws://{addr}")),
+                terminated: Arc::clone(&terminated),
+            }),
+            managed_codex_agents: Arc::clone(&managed_map),
+            active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
+        })
+        .await;
+
+        assert_eq!(res.status, AgentModelsStatus::Ok);
+        assert_eq!(res.models.len(), 1);
+        assert_eq!(res.models[0].id, "gpt-5.3-codex");
+        assert!(
+            managed_map.lock().unwrap().is_empty(),
+            "unauthenticated ephemeral supervisor must not be persisted in managed_codex_agents"
+        );
+        assert!(
+            terminated.load(std::sync::atomic::Ordering::SeqCst),
+            "ephemeral supervisor must be shut down before returning"
+        );
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn discover_codex_managed_local_unauthenticated_falls_back_to_auth_required_on_empty_or_error()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let managed_map = Arc::new(StdMutex::new(HashMap::new()));
+
+        // Case 1: Ephemeral supervisor fails to spawn -> falls back to AuthRequired.
+        let res_err = discover_agent_models(ModelDiscoveryContext {
+            agent_id: AgentId::new("agt_unauth_err").unwrap(),
+            runtime_kind: RuntimeKind::Codex,
+            mode: MODE_MANAGED_LOCAL.to_string(),
+            binary_path: None,
+            ws_url: None,
+            api_base_url: None,
+            api_secret: None,
+            data_dir: dir.path().to_path_buf(),
+            mcp_bin: "dispatch-mcp".to_string(),
+            allow_custom_binaries: false,
+            allow_local_external_ws: false,
+            allow_insecure_local_urls: false,
+            allowed_codex_ws_hosts: Vec::new(),
+            allowed_cursor_api_hosts: Vec::new(),
+            cli_transport: Arc::new(UnauthenticatedMockCli),
+            codex_transport: Arc::new(MockEphemeralCodexTransport {
+                ws_url: None,
+                terminated: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }),
+            managed_codex_agents: Arc::clone(&managed_map),
+            active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
+        })
+        .await;
+        assert_eq!(res_err.status, AgentModelsStatus::AuthRequired);
+        assert!(res_err.models.is_empty());
+        assert!(managed_map.lock().unwrap().is_empty());
+
+        // Case 2: Ephemeral supervisor returns empty model list -> falls back to AuthRequired.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("ws accept");
+            while let Some(Ok(WsMessage::Text(txt))) = ws.next().await {
+                let msg: Value = serde_json::from_str(txt.as_str()).expect("json");
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = msg.get("id").cloned();
+                if method == "initialize" {
+                    ws.send(WsMessage::Text(
+                        json!({"jsonrpc":"2.0","id":id,"result":{}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                } else if method == "model/list" {
+                    ws.send(WsMessage::Text(
+                        json!({"jsonrpc":"2.0","id":id,"result":{"data":[]}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+            }
+        });
+        let terminated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let res_empty = discover_agent_models(ModelDiscoveryContext {
+            agent_id: AgentId::new("agt_unauth_empty").unwrap(),
+            runtime_kind: RuntimeKind::Codex,
+            mode: MODE_MANAGED_LOCAL.to_string(),
+            binary_path: None,
+            ws_url: None,
+            api_base_url: None,
+            api_secret: None,
+            data_dir: dir.path().to_path_buf(),
+            mcp_bin: "dispatch-mcp".to_string(),
+            allow_custom_binaries: false,
+            allow_local_external_ws: false,
+            allow_insecure_local_urls: false,
+            allowed_codex_ws_hosts: Vec::new(),
+            allowed_cursor_api_hosts: Vec::new(),
+            cli_transport: Arc::new(UnauthenticatedMockCli),
+            codex_transport: Arc::new(MockEphemeralCodexTransport {
+                ws_url: Some(format!("ws://{addr}")),
+                terminated: Arc::clone(&terminated),
+            }),
+            managed_codex_agents: Arc::clone(&managed_map),
+            active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
+        })
+        .await;
+        assert_eq!(res_empty.status, AgentModelsStatus::AuthRequired);
+        assert!(res_empty.models.is_empty());
+        assert!(managed_map.lock().unwrap().is_empty());
+        assert!(terminated.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = server.await;
     }
 }

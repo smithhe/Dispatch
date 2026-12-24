@@ -1027,7 +1027,11 @@ export function AgentsTeamsView({
                                   <select
                                     id={`rt-${agent.id}`}
                                     className="field-select inbox-field-control"
-                                    value={editRuntime}
+                                    value={
+                                      agent.active_execution
+                                        ? agent.runtime
+                                        : editRuntime
+                                    }
                                     disabled={Boolean(agent.active_execution)}
                                     onChange={(e) => {
                                       const nextRuntime = e.target
@@ -1118,20 +1122,30 @@ export function AgentsTeamsView({
                                   <select
                                     id={`host-${agent.id}`}
                                     className="field-select inbox-field-control"
-                                    value={editHostId || LOCAL_HOST_ID}
+                                    value={
+                                      agent.active_execution
+                                        ? (agent.host_id ?? LOCAL_HOST_ID)
+                                        : editHostId || LOCAL_HOST_ID
+                                    }
                                     disabled={Boolean(agent.active_execution)}
                                     onChange={(e) =>
                                       setEditHostId(e.target.value)
                                     }
                                   >
-                                    {editHostId &&
-                                    editHostId !== LOCAL_HOST_ID &&
-                                    !hostsById.has(editHostId) ? (
-                                      <option value={editHostId}>
-                                        {agent.host_name ?? editHostId} (Offline
-                                        / Revoked)
-                                      </option>
-                                    ) : null}
+                                    {(() => {
+                                      const effectiveHostId =
+                                        agent.active_execution
+                                          ? (agent.host_id ?? LOCAL_HOST_ID)
+                                          : editHostId || LOCAL_HOST_ID;
+                                      return effectiveHostId &&
+                                        effectiveHostId !== LOCAL_HOST_ID &&
+                                        !hostsById.has(effectiveHostId) ? (
+                                        <option value={effectiveHostId}>
+                                          {agent.host_name ?? effectiveHostId}{" "}
+                                          (Offline / Revoked)
+                                        </option>
+                                      ) : null;
+                                    })()}
                                     {hosts.length > 0 ? (
                                       hosts.map((h) => (
                                         <option key={h.id} value={h.id}>
@@ -1159,6 +1173,16 @@ export function AgentsTeamsView({
                                 </p>
                               ) : null}
 
+                              <AgentHarnessAuthCard
+                                agent={agent}
+                                onNavigateHosts={() =>
+                                  void navigate({
+                                    to: "/settings",
+                                    search: { tab: "hosts" },
+                                  })
+                                }
+                              />
+
                               <div className="form-field">
                                 {(() => {
                                   const liveModels =
@@ -1180,6 +1204,27 @@ export function AgentsTeamsView({
                                   const allowlistActive = Boolean(
                                     agentModelsQuery.data?.allowlist_active,
                                   );
+                                  const modelStatus =
+                                    agentModelsQuery.data?.status;
+                                  const blockedStatus =
+                                    liveModels.length === 0 &&
+                                    !hasSyntheticCurrent &&
+                                    (modelStatus === "auth_required" ||
+                                      modelStatus === "host_offline" ||
+                                      modelStatus === "binary_missing" ||
+                                      modelStatus === "error")
+                                      ? modelStatus
+                                      : null;
+                                  const blockedPlaceholder =
+                                    blockedStatus === "auth_required"
+                                      ? "Sign in to load available models…"
+                                      : blockedStatus === "host_offline"
+                                        ? "Host offline — reconnect to load models…"
+                                        : blockedStatus === "binary_missing"
+                                          ? "Harness CLI not found on host…"
+                                          : blockedStatus === "error"
+                                            ? "Unable to load models — click Refresh…"
+                                            : null;
                                   const targetHostLabel =
                                     agentModelsQuery.data?.host_name ??
                                     agent.host_name ??
@@ -1222,12 +1267,17 @@ export function AgentsTeamsView({
                                         }
                                         disabled={
                                           pendingRuntimeChange ||
+                                          Boolean(blockedStatus) ||
                                           (agentModelsQuery.isLoading &&
                                             !agentModelsQuery.data &&
                                             !trimmedCurrent)
                                         }
                                       >
-                                        {allowlistActive ? (
+                                        {blockedPlaceholder ? (
+                                          <option value="">
+                                            {blockedPlaceholder}
+                                          </option>
+                                        ) : allowlistActive ? (
                                           !trimmedCurrent ? (
                                             <option value="" disabled>
                                               Select an allowed model…
@@ -1275,7 +1325,7 @@ export function AgentsTeamsView({
                                         "auth_required" ? (
                                         <span className="chat-hub-field-hint">
                                           Sign in to this agent&apos;s harness
-                                          below to load available models.
+                                          above to load available models.
                                         </span>
                                       ) : agentModelsQuery.data?.status ===
                                         "host_offline" ? (
@@ -1309,34 +1359,52 @@ export function AgentsTeamsView({
                                 })()}
                               </div>
 
-                              <div className="form-field">
-                                <label htmlFor={`autonomy-${agent.id}`}>
-                                  Chat Autonomy Mode
-                                </label>
-                                <select
-                                  id={`autonomy-${agent.id}`}
-                                  className="field-select inbox-field-control"
-                                  value={editChatAutonomyMode}
-                                  onChange={(e) =>
-                                    setEditChatAutonomyMode(
-                                      e.target.value as ChatAutonomyMode,
-                                    )
-                                  }
-                                >
-                                  {getSupportedAutonomyModes(editRuntime).map(
-                                    (opt) => (
-                                      <option key={opt.value} value={opt.value}>
-                                        {opt.label}
-                                      </option>
-                                    ),
-                                  )}
-                                </select>
-                                <span className="chat-hub-field-hint">
-                                  Product safety policies and Review-vs-Trust
-                                  settings always cap an agent&apos;s effective
-                                  authority.
-                                </span>
-                              </div>
+                              {(() => {
+                                const effectiveRuntime: RuntimeKind =
+                                  agent.active_execution
+                                    ? agent.runtime
+                                    : editRuntime;
+                                const effectiveAutonomyMode: ChatAutonomyMode =
+                                  editChatAutonomyMode === "auto_approve" &&
+                                  !supportsAutoApproveForRuntime(
+                                    effectiveRuntime,
+                                  )
+                                    ? "approval_required"
+                                    : editChatAutonomyMode;
+                                return (
+                                  <div className="form-field">
+                                    <label htmlFor={`autonomy-${agent.id}`}>
+                                      Chat Autonomy Mode
+                                    </label>
+                                    <select
+                                      id={`autonomy-${agent.id}`}
+                                      className="field-select inbox-field-control"
+                                      value={effectiveAutonomyMode}
+                                      onChange={(e) =>
+                                        setEditChatAutonomyMode(
+                                          e.target.value as ChatAutonomyMode,
+                                        )
+                                      }
+                                    >
+                                      {getSupportedAutonomyModes(
+                                        effectiveRuntime,
+                                      ).map((opt) => (
+                                        <option
+                                          key={opt.value}
+                                          value={opt.value}
+                                        >
+                                          {opt.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <span className="chat-hub-field-hint">
+                                      Product safety policies and
+                                      Review-vs-Trust settings always cap an
+                                      agent&apos;s effective authority.
+                                    </span>
+                                  </div>
+                                );
+                              })()}
 
                               {editError ? (
                                 <div className="form-error" role="alert">
@@ -1371,6 +1439,17 @@ export function AgentsTeamsView({
                                       editRuntime !== agent.runtime;
                                     const willSwitchRuntime =
                                       !hasActiveExec && runtimeChanged;
+                                    const effectiveRuntime: RuntimeKind =
+                                      hasActiveExec
+                                        ? agent.runtime
+                                        : editRuntime;
+                                    const effectiveAutonomyMode: ChatAutonomyMode =
+                                      editChatAutonomyMode === "auto_approve" &&
+                                      !supportsAutoApproveForRuntime(
+                                        effectiveRuntime,
+                                      )
+                                        ? "approval_required"
+                                        : editChatAutonomyMode;
                                     const prevModel = (
                                       agent.model ?? ""
                                     ).trim();
@@ -1410,7 +1489,7 @@ export function AgentsTeamsView({
                                         trimmedHost.length === 0 &&
                                         Boolean(agent.host_id),
                                       availability: editAvailability,
-                                      chat_autonomy_mode: editChatAutonomyMode,
+                                      chat_autonomy_mode: effectiveAutonomyMode,
                                       model:
                                         !willSwitchRuntime &&
                                         modelChanged &&
@@ -1439,16 +1518,6 @@ export function AgentsTeamsView({
                                   Close Settings
                                 </button>
                               </div>
-
-                              <AgentHarnessAuthCard
-                                agent={agent}
-                                onNavigateHosts={() =>
-                                  void navigate({
-                                    to: "/settings",
-                                    search: { tab: "hosts" },
-                                  })
-                                }
-                              />
                             </div>
                           ) : (
                             <div className="roster-card-footer">
