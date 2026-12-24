@@ -894,6 +894,42 @@ async fn discover_cursor_local(
         return res;
     }
 
+    // Prefer live ACP `session/new` discovery first because `cursor-agent acp` requires exact
+    // bracket-parameterized ACP `modelId`s (which `cursor-agent --list-models` does not emit).
+    // Cap the ACP probe at 10s (within remaining budget) so fallback still has budget if needed.
+    let acp_rem = match remaining_budget(deadline) {
+        Ok(r) => r.min(Duration::from_secs(10)),
+        Err(res) => return res,
+    };
+    let mut acp_error: Option<String> = None;
+    let mut acp_auth_required = false;
+    match probe_acp_available_models(
+        RuntimeKind::CursorCloud,
+        &binary,
+        DEFAULT_CURSOR_ACP_ARGS,
+        &isolated_home,
+        acp_rem,
+    )
+    .await
+    {
+        Ok(models) if !models.is_empty() => {
+            return RemoteModelsListResult {
+                status: AgentModelsStatus::Ok,
+                models,
+                error: None,
+            };
+        }
+        Ok(_) => {}
+        Err(probe_err) => {
+            if looks_like_auth_error(&probe_err) {
+                acp_auth_required = true;
+            } else {
+                acp_error = Some(probe_err);
+            }
+        }
+    }
+
+    // Fallback: `cursor-agent --list-models` (e.g., when ACP probe is unavailable or mocked).
     let cli_rem = match remaining_budget(deadline) {
         Ok(r) => r,
         Err(res) => return res,
@@ -907,8 +943,6 @@ async fn discover_cursor_local(
         timeout: cli_rem,
     };
 
-    let mut cli_error: Option<String> = None;
-    let mut cli_auth_required = false;
     match ctx.cli_transport.run_command(spec).await {
         Ok(out) => {
             let models = parse_cursor_models_output(&out.stdout, &out.stderr);
@@ -920,69 +954,46 @@ async fn discover_cursor_local(
                 };
             }
             let combined = format!("{}\n{}", out.stdout, out.stderr);
-            if looks_like_auth_error(&combined) {
-                cli_auth_required = true;
+            if acp_auth_required || looks_like_auth_error(&combined) {
+                RemoteModelsListResult {
+                    status: AgentModelsStatus::AuthRequired,
+                    models: Vec::new(),
+                    error: Some("Sign in to Cursor for this agent to discover models.".to_string()),
+                }
             } else if !out.success() {
-                cli_error = Some(format!(
+                let err_msg = format!(
                     "Cursor `--list-models` exited with code {:?}.",
                     out.exit_code
-                ));
+                );
+                RemoteModelsListResult {
+                    status: AgentModelsStatus::Error,
+                    models: Vec::new(),
+                    error: Some(sanitize_model_error(&err_msg, secrets)),
+                }
+            } else if let Some(err_msg) = acp_error {
+                RemoteModelsListResult {
+                    status: AgentModelsStatus::Error,
+                    models: Vec::new(),
+                    error: Some(sanitize_model_error(&err_msg, secrets)),
+                }
+            } else {
+                RemoteModelsListResult {
+                    status: AgentModelsStatus::Ok,
+                    models: Vec::new(),
+                    error: None,
+                }
             }
         }
         Err(err) => {
-            cli_error = Some(format!("Cursor `--list-models` failed: {err}"));
-        }
-    }
-
-    let acp_rem = match remaining_budget(deadline) {
-        Ok(r) => r,
-        Err(res) => return res,
-    };
-    // Fallback: bounded ACP stdio `initialize` -> `session/new` probe sharing the single deadline.
-    match probe_acp_available_models(
-        RuntimeKind::CursorCloud,
-        &binary,
-        DEFAULT_CURSOR_ACP_ARGS,
-        &isolated_home,
-        acp_rem,
-    )
-    .await
-    {
-        Ok(models) if !models.is_empty() => RemoteModelsListResult {
-            status: AgentModelsStatus::Ok,
-            models,
-            error: None,
-        },
-        Ok(_) => {
-            if cli_auth_required {
+            if acp_auth_required {
                 RemoteModelsListResult {
                     status: AgentModelsStatus::AuthRequired,
                     models: Vec::new(),
                     error: Some("Sign in to Cursor for this agent to discover models.".to_string()),
                 }
             } else {
-                RemoteModelsListResult {
-                    status: AgentModelsStatus::Ok,
-                    models: Vec::new(),
-                    error: None,
-                }
-            }
-        }
-        Err(probe_err) => {
-            if cli_auth_required || looks_like_auth_error(&probe_err) {
-                RemoteModelsListResult {
-                    status: AgentModelsStatus::AuthRequired,
-                    models: Vec::new(),
-                    error: Some("Sign in to Cursor for this agent to discover models.".to_string()),
-                }
-            } else if cli_error.is_none() {
-                RemoteModelsListResult {
-                    status: AgentModelsStatus::Ok,
-                    models: Vec::new(),
-                    error: None,
-                }
-            } else {
-                let err_msg = cli_error.unwrap_or(probe_err);
+                let err_msg =
+                    acp_error.unwrap_or_else(|| format!("Cursor `--list-models` failed: {err}"));
                 RemoteModelsListResult {
                     status: AgentModelsStatus::Error,
                     models: Vec::new(),
@@ -1650,15 +1661,15 @@ pub fn parse_acp_session_new_models(result_val: &Value) -> Vec<AgentModelOption>
         else {
             continue;
         };
-        let display_name = item
+        let raw_display_name = item
             .get("name")
             .or_else(|| item.get("displayName"))
             .or_else(|| item.get("display_name"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(id)
-            .to_string();
+            .unwrap_or(id);
+        let display_name = format_acp_model_display_name(id, raw_display_name);
         let description = item
             .get("description")
             .and_then(Value::as_str)
@@ -1680,6 +1691,31 @@ pub fn parse_acp_session_new_models(result_val: &Value) -> Vec<AgentModelOption>
         });
     }
     normalize_and_cap_models(out)
+}
+
+/// Formats bracket-parameterized ACP model IDs (e.g. `grok-4.6[effort=high,fast=true]`) into
+/// readable dropdown labels (`grok-4.6 (effort=high, fast=true)`) when `raw_display_name` omits
+/// the parameter suffix, while keeping `<option value>` bound to the exact ACP `modelId`.
+fn format_acp_model_display_name(id: &str, raw_display_name: &str) -> String {
+    if !raw_display_name.contains('[')
+        && !raw_display_name.contains('(')
+        && let Some((_base, rest)) = id.split_once('[')
+        && let Some(params) = rest.strip_suffix(']')
+    {
+        let trimmed_params = params.trim();
+        if !trimmed_params.is_empty() {
+            let formatted_params = trimmed_params
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !formatted_params.is_empty() {
+                return format!("{raw_display_name} ({formatted_params})");
+            }
+        }
+    }
+    raw_display_name.to_string()
 }
 
 /// Parses structured JSON model lists from Codex `model/list`, Cursor Cloud `/v0/models`,
@@ -2900,5 +2936,181 @@ done
             res.error
         );
         assert!(managed_map.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_acp_session_new_models_formats_cursor_bracket_params_into_display_names() {
+        let val = json!({
+            "sessionId": "s_cursor",
+            "models": {
+                "currentModelId": "auto-smart[optimize_for=balanced]",
+                "availableModels": [
+                    {
+                        "modelId": "auto-smart[optimize_for=balanced]",
+                        "name": "Auto"
+                    },
+                    {
+                        "modelId": "grok-4.6[effort=high,fast=true]",
+                        "name": "grok-4.6"
+                    },
+                    {
+                        "modelId": "grok-4.6[effort=low]",
+                        "name": "grok-4.6 (Low)"
+                    }
+                ]
+            }
+        });
+        let models = parse_acp_session_new_models(&val);
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].id, "auto-smart[optimize_for=balanced]");
+        assert_eq!(models[0].display_name, "Auto (optimize_for=balanced)");
+        assert!(models[0].is_default);
+        assert_eq!(models[1].id, "grok-4.6[effort=high,fast=true]");
+        assert_eq!(models[1].display_name, "grok-4.6 (effort=high, fast=true)");
+        assert_eq!(models[2].id, "grok-4.6[effort=low]");
+        assert_eq!(models[2].display_name, "grok-4.6 (Low)");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discover_cursor_local_prefers_acp_models_and_falls_back_to_list_models() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct AuthenticatedCursorMockCli {
+            binary: String,
+        }
+
+        #[async_trait::async_trait]
+        impl ProviderCliTransport for AuthenticatedCursorMockCli {
+            fn binary_exists(&self, binary: &str) -> bool {
+                binary == self.binary
+            }
+
+            async fn run_command(
+                &self,
+                spec: CliCommandSpec,
+            ) -> Result<crate::runtime::CliCommandOutput, crate::runtime::ProviderAuthError>
+            {
+                if spec.args.first().map(String::as_str) == Some("--list-models") {
+                    return Ok(crate::runtime::CliCommandOutput {
+                        exit_code: Some(0),
+                        stdout: "cursor-cli-fallback - CLI Fallback Model (default)\n".to_string(),
+                        stderr: String::new(),
+                    });
+                }
+                Ok(crate::runtime::CliCommandOutput {
+                    exit_code: Some(0),
+                    stdout: "Logged in as dev@example.com\n".to_string(),
+                    stderr: String::new(),
+                })
+            }
+
+            async fn spawn_login(
+                &self,
+                _spec: crate::runtime::CliLoginSpec,
+            ) -> Result<
+                Box<dyn crate::runtime::ProviderAuthProcess>,
+                crate::runtime::ProviderAuthError,
+            > {
+                Err(crate::runtime::ProviderAuthError::CommandFailed(
+                    "not used".to_string(),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. When ACP binary succeeds, `discover_cursor_local` returns ACP `modelId`s (NOT `--list-models`).
+        let acp_script = dir.path().join("mock-cursor-agent");
+        std::fs::write(
+            &acp_script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"cursor_login"}]}}\n'
+      ;;
+    *'"method":"authenticate"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"authenticated":true}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1","models":{"currentModelId":"grok-4.6[effort=high,fast=true]","availableModels":[{"modelId":"grok-4.6[effort=high,fast=true]","name":"grok-4.6"}]}}}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&acp_script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let acp_bin = acp_script.to_string_lossy().to_string();
+
+        let acp_res = discover_agent_models(ModelDiscoveryContext {
+            agent_id: AgentId::new("agt_cur_acp").unwrap(),
+            runtime_kind: RuntimeKind::CursorCloud,
+            mode: MODE_LOCAL_ACP.to_string(),
+            binary_path: Some(acp_bin.clone()),
+            ws_url: None,
+            api_base_url: None,
+            api_secret: None,
+            data_dir: dir.path().to_path_buf(),
+            mcp_bin: "dispatch-mcp".to_string(),
+            allow_custom_binaries: true,
+            allow_local_external_ws: false,
+            allow_insecure_local_urls: false,
+            allowed_codex_ws_hosts: Vec::new(),
+            allowed_cursor_api_hosts: Vec::new(),
+            cli_transport: Arc::new(AuthenticatedCursorMockCli { binary: acp_bin }),
+            codex_transport: Arc::new(MockEphemeralCodexTransport {
+                ws_url: None,
+                terminated: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }),
+            managed_codex_agents: Arc::new(StdMutex::new(HashMap::new())),
+            active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
+        })
+        .await;
+        assert_eq!(acp_res.status, AgentModelsStatus::Ok);
+        assert_eq!(acp_res.models.len(), 1);
+        assert_eq!(acp_res.models[0].id, "grok-4.6[effort=high,fast=true]");
+        assert_eq!(
+            acp_res.models[0].display_name,
+            "grok-4.6 (effort=high, fast=true)"
+        );
+
+        // 2. When ACP probe fails (e.g. non-existent binary on disk while mock cli_transport reports it),
+        //    `discover_cursor_local` falls back cleanly to `--list-models`.
+        let fallback_bin = dir
+            .path()
+            .join("missing-acp-binary")
+            .to_string_lossy()
+            .to_string();
+        let fallback_res = discover_agent_models(ModelDiscoveryContext {
+            agent_id: AgentId::new("agt_cur_fb").unwrap(),
+            runtime_kind: RuntimeKind::CursorCloud,
+            mode: MODE_LOCAL_ACP.to_string(),
+            binary_path: Some(fallback_bin.clone()),
+            ws_url: None,
+            api_base_url: None,
+            api_secret: None,
+            data_dir: dir.path().to_path_buf(),
+            mcp_bin: "dispatch-mcp".to_string(),
+            allow_custom_binaries: true,
+            allow_local_external_ws: false,
+            allow_insecure_local_urls: false,
+            allowed_codex_ws_hosts: Vec::new(),
+            allowed_cursor_api_hosts: Vec::new(),
+            cli_transport: Arc::new(AuthenticatedCursorMockCli {
+                binary: fallback_bin,
+            }),
+            codex_transport: Arc::new(MockEphemeralCodexTransport {
+                ws_url: None,
+                terminated: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }),
+            managed_codex_agents: Arc::new(StdMutex::new(HashMap::new())),
+            active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
+        })
+        .await;
+        assert_eq!(fallback_res.status, AgentModelsStatus::Ok);
+        assert_eq!(fallback_res.models.len(), 1);
+        assert_eq!(fallback_res.models[0].id, "cursor-cli-fallback");
     }
 }

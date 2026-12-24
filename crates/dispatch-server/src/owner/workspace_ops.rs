@@ -3125,9 +3125,6 @@ impl OwnerService {
         if let Some(host_id) = agent.host_id() {
             context_lines.push(format!("Agent Host: {host_id}"));
         }
-        if let Some(m) = meta.and_then(|m| m.model.as_deref()) {
-            context_lines.push(format!("Agent Model: {m}"));
-        }
         if let Some(p) = meta.and_then(|m| m.profile.as_deref()) {
             context_lines.push(format!("Agent Profile: {p}"));
         }
