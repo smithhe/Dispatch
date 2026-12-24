@@ -1147,6 +1147,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         super::validate_runtime_chat_autonomy(next_runtime, next_autonomy)?;
         let next_model_candidate: Option<String> = match &mutation.model {
             Some(opt) => opt.clone(),
+            None if runtime_changes => None,
             None => guard.agent_metadata.get(&key).and_then(|m| m.model.clone()),
         };
         if (mutation.model.is_some() || runtime_changes)
@@ -1160,11 +1161,12 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                None => {
+                None if !runtime_changes => {
                     return Err(OwnerError::BadRequest(
                         "organization model policy requires selecting an allowlisted model",
                     ));
                 }
+                None => {}
                 Some(m) if !policy.allowed_models.iter().any(|allowed| allowed == m) => {
                     return Err(OwnerError::BadRequest(
                         "selected model is not permitted by organization model policy",
@@ -1225,6 +1227,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
         let meta = guard.agent_metadata.entry(key).or_default();
         if let Some(ref model_opt) = mutation.model {
             meta.model = model_opt.clone();
+        } else if runtime_changes {
+            meta.model = None;
         }
         if let Some(ref profile_opt) = mutation.profile {
             meta.profile = profile_opt.clone();

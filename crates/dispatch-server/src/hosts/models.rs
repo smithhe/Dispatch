@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader as StdBufReader, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use dispatch_core::{AgentId, RuntimeKind};
@@ -1082,48 +1082,94 @@ async fn discover_cursor_cloud_api(
 struct AcpProbeCancelState {
     cancelled: bool,
     pgid: Option<u32>,
+    in_flight_signals: usize,
+}
+
+type SharedAcpProbeCancel = Arc<(StdMutex<AcpProbeCancelState>, Condvar)>;
+
+/// Decrements `in_flight_signals` and wakes any waiter in [`AcpProbeProcessGuard::terminate_now`]
+/// once a `terminate_probe_pgid` call finishes (even on unwind).
+struct SignalFlightGuard {
+    shared: SharedAcpProbeCancel,
+}
+
+impl Drop for SignalFlightGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight_signals = st.in_flight_signals.saturating_sub(1);
+        cvar.notify_all();
+    }
 }
 
 /// Async-future drop guard guaranteeing that cancelling or timing out
-/// [`probe_acp_available_models`] marks the probe cancelled and immediately terminates any
-/// spawned ACP process group (eliminating orphan processes on abort/timeout).
+/// [`probe_acp_available_models`] marks the probe cancelled and dispatches PGID termination onto
+/// the blocking pool without blocking a Tokio worker thread.
 struct AcpProbeAsyncCancelGuard {
-    state: Arc<StdMutex<AcpProbeCancelState>>,
+    shared: SharedAcpProbeCancel,
 }
 
 impl Drop for AcpProbeAsyncCancelGuard {
     fn drop(&mut self) {
+        let (lock, _cvar) = &*self.shared;
         let pgid = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             st.cancelled = true;
-            st.pgid.take()
+            match st.pgid.take() {
+                Some(pgid) => {
+                    st.in_flight_signals += 1;
+                    Some(pgid)
+                }
+                None => None,
+            }
         };
         if let Some(pgid) = pgid {
-            terminate_probe_pgid(pgid);
+            let shared = Arc::clone(&self.shared);
+            let work = move || {
+                let _flight = SignalFlightGuard { shared };
+                terminate_probe_pgid(pgid);
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(work);
+            } else {
+                work();
+            }
         }
     }
 }
 
 /// RAII process-group terminator for short-lived ACP stdio probe subprocesses.
-/// Consumes `pgid` and `child` strictly once-only and clears shared `pgid` BEFORE `wait()` so a
-/// reaped PID/PGID is never signaled a second time.
+/// Uses `st.pgid.take()` as the sole permission to signal the PGID and waits for all in-flight
+/// PGID signals to finish BEFORE reaping `child` via `wait()`, preventing PID-reuse races.
 struct AcpProbeProcessGuard {
-    cancel_state: Arc<StdMutex<AcpProbeCancelState>>,
-    pgid: Option<u32>,
+    shared: SharedAcpProbeCancel,
     child: Option<Child>,
 }
 
 impl AcpProbeProcessGuard {
     fn terminate_now(&mut self) {
-        // Clear shared pgid BEFORE reaping so neither an async cancel guard nor a subsequent
-        // Drop can ever signal a reaped / reused PID.
-        let shared_pgid = {
-            let mut st = self.cancel_state.lock().unwrap_or_else(|e| e.into_inner());
-            st.pgid.take()
+        let (lock, cvar) = &*self.shared;
+        let pgid = {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            match st.pgid.take() {
+                Some(pgid) => {
+                    st.in_flight_signals += 1;
+                    Some(pgid)
+                }
+                None => None,
+            }
         };
-        let local_pgid = self.pgid.take();
-        if let Some(pgid) = local_pgid.or(shared_pgid) {
+        if let Some(pgid) = pgid {
+            let _flight = SignalFlightGuard {
+                shared: Arc::clone(&self.shared),
+            };
             terminate_probe_pgid(pgid);
+        }
+        {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while st.in_flight_signals > 0 {
+                st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
         }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
@@ -1158,12 +1204,14 @@ pub async fn probe_acp_available_models(
     let binary_owned = binary.to_string();
     let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
     let home_owned = isolated_home.to_path_buf();
-    let cancel_state: Arc<StdMutex<AcpProbeCancelState>> =
-        Arc::new(StdMutex::new(AcpProbeCancelState::default()));
+    let cancel_shared: SharedAcpProbeCancel = Arc::new((
+        StdMutex::new(AcpProbeCancelState::default()),
+        Condvar::new(),
+    ));
     let _async_cancel_guard = AcpProbeAsyncCancelGuard {
-        state: Arc::clone(&cancel_state),
+        shared: Arc::clone(&cancel_shared),
     };
-    let worker_state = Arc::clone(&cancel_state);
+    let worker_shared = Arc::clone(&cancel_shared);
 
     let handle = tokio::task::spawn_blocking(move || {
         probe_acp_available_models_blocking(
@@ -1172,7 +1220,7 @@ pub async fn probe_acp_available_models(
             &args_owned,
             &home_owned,
             timeout,
-            worker_state,
+            worker_shared,
         )
     });
 
@@ -1189,9 +1237,10 @@ fn probe_acp_available_models_blocking(
     args: &[String],
     isolated_home: &Path,
     timeout: Duration,
-    cancel_state: Arc<StdMutex<AcpProbeCancelState>>,
+    cancel_shared: SharedAcpProbeCancel,
 ) -> Result<Vec<AgentModelOption>, String> {
-    if cancel_state
+    if cancel_shared
+        .0
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .cancelled
@@ -1250,7 +1299,8 @@ fn probe_acp_available_models_blocking(
     }
 
     // Re-check cancellation right before spawning.
-    if cancel_state
+    if cancel_shared
+        .0
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .cancelled
@@ -1265,7 +1315,7 @@ fn probe_acp_available_models_blocking(
 
     // Atomically register `pgid` OR immediately reap if cancelled while `spawn()` was in flight.
     {
-        let mut st = cancel_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = cancel_shared.0.lock().unwrap_or_else(|e| e.into_inner());
         if st.cancelled {
             drop(st);
             if let Some(p) = pgid {
@@ -1287,8 +1337,7 @@ fn probe_acp_available_models_blocking(
         .take()
         .ok_or_else(|| "ACP probe child missing stdout".to_string())?;
     let mut guard = AcpProbeProcessGuard {
-        cancel_state,
-        pgid,
+        shared: cancel_shared,
         child: Some(child),
     };
 

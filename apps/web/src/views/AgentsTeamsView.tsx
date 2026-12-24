@@ -1361,6 +1361,8 @@ export function AgentsTeamsView({
                                       nextEffectiveHost !== prevEffectiveHost;
                                     const runtimeChanged =
                                       editRuntime !== agent.runtime;
+                                    const willSwitchRuntime =
+                                      !hasActiveExec && runtimeChanged;
                                     const trimmedModel = editModel.trim();
                                     updateAgentMutation.mutate({
                                       agent,
@@ -1380,10 +1382,9 @@ export function AgentsTeamsView({
                                         editTeamId !== agent.team_id
                                           ? editTeamId
                                           : undefined,
-                                      runtime_kind:
-                                        !hasActiveExec && runtimeChanged
-                                          ? editRuntime
-                                          : undefined,
+                                      runtime_kind: willSwitchRuntime
+                                        ? editRuntime
+                                        : undefined,
                                       host_id:
                                         !hasActiveExec &&
                                         hostChanged &&
@@ -1398,12 +1399,14 @@ export function AgentsTeamsView({
                                       availability: editAvailability,
                                       chat_autonomy_mode: editChatAutonomyMode,
                                       model:
+                                        !willSwitchRuntime &&
                                         trimmedModel.length > 0
                                           ? trimmedModel
                                           : undefined,
-                                      clear_model:
-                                        trimmedModel.length === 0 &&
-                                        Boolean(agent.model),
+                                      clear_model: willSwitchRuntime
+                                        ? Boolean(agent.model)
+                                        : trimmedModel.length === 0 &&
+                                          Boolean(agent.model),
                                     });
                                   }}
                                 >

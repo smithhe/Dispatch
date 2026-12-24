@@ -6342,5 +6342,28 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(
       await within(codexCard).findByText(/Host Worker 1 is offline/i),
     ).toBeInTheDocument();
+
+    // Switching Harness on an idle agent with a pinned model (`agent_cursor`, pinned to `gpt-5`)
+    // does NOT forward the old runtime's model string (omits `model` and sends `clear_model: true`).
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+    );
+    await user.selectOptions(
+      within(agentCard).getByLabelText("Harness"),
+      "antigravity",
+    );
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_cursor",
+        expect.objectContaining({
+          runtime_kind: "antigravity",
+          model: undefined,
+          clear_model: true,
+        }),
+      );
+    });
   });
 });

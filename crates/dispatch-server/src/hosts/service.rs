@@ -3571,4 +3571,82 @@ mod tests {
             "remote model discovery error must never leak api_secret: {err_text}"
         );
     }
+
+    #[tokio::test]
+    async fn switching_harness_resets_model_under_active_allowlist_while_same_runtime_clear_model_fails()
+     {
+        let (owner, auth, hosts, org_id, agent_id) = seeded_local_agent().await;
+
+        // Pin `gpt-5.3-codex` on Codex and configure active allowlists for both Codex & Antigravity.
+        hosts
+            .update_model_policy(
+                &owner,
+                Some(org_id.as_str()),
+                UpdateModelPolicyRequest {
+                    runtime_kind: RuntimeKind::Codex,
+                    allowed_models: vec!["gpt-5.3-codex".to_string()],
+                },
+            )
+            .await
+            .unwrap();
+        hosts
+            .update_model_policy(
+                &owner,
+                Some(org_id.as_str()),
+                UpdateModelPolicyRequest {
+                    runtime_kind: RuntimeKind::Antigravity,
+                    allowed_models: vec!["gemini-2.5-pro".to_string()],
+                },
+            )
+            .await
+            .unwrap();
+
+        owner
+            .update_agent_config(
+                &auth,
+                Some(org_id.as_str()),
+                &agent_id,
+                UpdateAgentConfigRequest {
+                    model: Some("gpt-5.3-codex".to_string()),
+                    ..UpdateAgentConfigRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Clearing model on the SAME runtime while an allowlist is active MUST fail with BadRequest.
+        let clear_same_runtime = owner
+            .update_agent_config(
+                &auth,
+                Some(org_id.as_str()),
+                &agent_id,
+                UpdateAgentConfigRequest {
+                    clear_model: true,
+                    ..UpdateAgentConfigRequest::default()
+                },
+            )
+            .await;
+        assert!(matches!(clear_same_runtime, Err(OwnerError::BadRequest(_))));
+
+        // Switching from Codex (pinned `gpt-5.3-codex`) to Antigravity (active allowlist)
+        // without specifying a new model MUST succeed and reset `model` to `None`.
+        let switched = owner
+            .update_agent_config(
+                &auth,
+                Some(org_id.as_str()),
+                &agent_id,
+                UpdateAgentConfigRequest {
+                    runtime_kind: Some(RuntimeKind::Antigravity),
+                    ..UpdateAgentConfigRequest::default()
+                },
+            )
+            .await
+            .expect("switching harness under active allowlist must succeed and reset model");
+        assert_eq!(switched.runtime, RuntimeKind::Antigravity);
+        assert!(
+            switched.model.is_none(),
+            "switching harness must reset stale model pin to None, got {:?}",
+            switched.model
+        );
+    }
 }

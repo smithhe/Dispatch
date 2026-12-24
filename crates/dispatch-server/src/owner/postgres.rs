@@ -1102,6 +1102,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         let next_role: &str = mutation.role.as_deref().unwrap_or(current_role.as_str());
         let next_model: Option<&str> = match &mutation.model {
             Some(opt) => opt.as_deref(),
+            None if runtime_changes => None,
             None => current_model.as_deref(),
         };
         let next_profile: Option<&str> = match &mutation.profile {
@@ -1135,11 +1136,12 @@ impl OwnerBackend for PostgresOwnerBackend {
                     .map_err(|e| map_db_err(e.into()))?;
                 if !allowed.is_empty() {
                     match next_model.map(str::trim).filter(|s| !s.is_empty()) {
-                        None => {
+                        None if !runtime_changes => {
                             return Err(OwnerError::BadRequest(
                                 "organization model policy requires selecting an allowlisted model",
                             ));
                         }
+                        None => {}
                         Some(m) if !allowed.iter().any(|item| item == m) => {
                             return Err(OwnerError::BadRequest(
                                 "selected model is not permitted by organization model policy",

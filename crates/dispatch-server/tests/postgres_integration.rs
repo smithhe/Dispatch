@@ -8767,6 +8767,51 @@ async fn postgres_migration_0014_linked_hosts_and_agent_auth_roundtrip() {
         .await
         .unwrap();
 
+    // Switching harness from Codex (pinned `gpt-5.3-codex`) to Antigravity (active allowlist)
+    // without providing a new model MUST succeed and reset `model` to `None`.
+    backend
+        .upsert_org_runtime_model_policy(
+            &dispatch_server::owner::backend::OrgRuntimeModelPolicyRecord {
+                org_id: org_id.clone(),
+                runtime_kind: RuntimeKind::Antigravity,
+                allowed_models: vec!["gemini-2.5-pro".to_string()],
+                updated_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                runtime_kind: Some(RuntimeKind::Antigravity),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let switched_meta = backend.list_agent_metadata_for_org(&org_id).await.unwrap();
+    assert!(
+        switched_meta
+            .get(&agent_id)
+            .and_then(|m| m.model.as_deref())
+            .is_none(),
+        "switching harness under active allowlist must reset stale model to None"
+    );
+    // Switch back to Codex for the remaining allowlist clear check.
+    backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                runtime_kind: Some(RuntimeKind::Codex),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
     // Clearing the allowlist (`[]`) permits any model again.
     backend
         .upsert_org_runtime_model_policy(
