@@ -1170,11 +1170,13 @@ export function AgentsTeamsView({
                                       (m) => m.id === trimmedCurrent,
                                     );
                                   const pendingRuntimeChange =
+                                    !agent.active_execution &&
                                     editRuntime !== agent.runtime;
                                   const pendingTargetChange =
                                     pendingRuntimeChange ||
-                                    (editHostId.trim() || LOCAL_HOST_ID) !==
-                                      (agent.host_id ?? LOCAL_HOST_ID);
+                                    (!agent.active_execution &&
+                                      (editHostId.trim() || LOCAL_HOST_ID) !==
+                                        (agent.host_id ?? LOCAL_HOST_ID));
                                   const allowlistActive = Boolean(
                                     agentModelsQuery.data?.allowlist_active,
                                   );

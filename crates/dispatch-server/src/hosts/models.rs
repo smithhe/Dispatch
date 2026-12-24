@@ -1140,42 +1140,35 @@ impl Drop for AcpProbeAsyncCancelGuard {
             }
         };
         if let Some(pgid) = pgid {
-            let flight = SignalFlightGuard {
-                shared: Arc::clone(&self.shared),
-                pgid: Some(pgid),
-            };
+            let shared = Arc::clone(&self.shared);
             let spawn_res = std::thread::Builder::new()
                 .name("acp-probe-cancel".to_string())
-                .spawn(move || {
-                    flight.run_and_finish();
+                .spawn({
+                    let shared = Arc::clone(&shared);
+                    move || {
+                        SignalFlightGuard {
+                            shared,
+                            pgid: Some(pgid),
+                        }
+                        .run_and_finish();
+                    }
                 });
             if spawn_res.is_err() {
-                // `flight` was dropped on spawn failure and restored `st.pgid`; re-claim inline.
-                let fallback_pgid = {
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    match st.pgid.take() {
-                        Some(p) => {
-                            st.in_flight_signals += 1;
-                            Some(p)
-                        }
-                        None => None,
-                    }
-                };
-                if let Some(p) = fallback_pgid {
-                    SignalFlightGuard {
-                        shared: Arc::clone(&self.shared),
-                        pgid: Some(p),
-                    }
-                    .run_and_finish();
+                // `in_flight_signals` stayed held across the failed spawn; run cleanup inline now.
+                SignalFlightGuard {
+                    shared,
+                    pgid: Some(pgid),
                 }
+                .run_and_finish();
             }
         }
     }
 }
 
 /// RAII process-group terminator for short-lived ACP stdio probe subprocesses.
-/// Uses `st.pgid.take()` as the sole permission to signal the PGID and waits for all in-flight
-/// PGID signals to finish BEFORE reaping `child` via `wait()`, preventing PID-reuse races.
+/// Uses `st.pgid.take()` as the sole permission to signal the PGID and loops until BOTH
+/// `st.pgid.is_none()` AND `st.in_flight_signals == 0` BEFORE reaping `child` via `wait()`,
+/// preventing PID-reuse races and draining any restored `pgid`.
 struct AcpProbeProcessGuard {
     shared: SharedAcpProbeCancel,
     child: Option<Child>,
@@ -1184,27 +1177,25 @@ struct AcpProbeProcessGuard {
 impl AcpProbeProcessGuard {
     fn terminate_now(&mut self) {
         let (lock, cvar) = &*self.shared;
-        let pgid = {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            match st.pgid.take() {
-                Some(pgid) => {
+        loop {
+            let pgid = {
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pgid) = st.pgid.take() {
                     st.in_flight_signals += 1;
                     Some(pgid)
+                } else if st.in_flight_signals > 0 {
+                    let _st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                } else {
+                    break;
                 }
-                None => None,
-            }
-        };
-        if let Some(pgid) = pgid {
-            SignalFlightGuard {
-                shared: Arc::clone(&self.shared),
-                pgid: Some(pgid),
-            }
-            .run_and_finish();
-        }
-        {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while st.in_flight_signals > 0 {
-                st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+            };
+            if let Some(pgid) = pgid {
+                SignalFlightGuard {
+                    shared: Arc::clone(&self.shared),
+                    pgid: Some(pgid),
+                }
+                .run_and_finish();
             }
         }
         if let Some(mut child) = self.child.take() {
@@ -2344,25 +2335,57 @@ done
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("stalled.pid");
         let script_path = dir.path().join("stalled-acp.sh");
-        let script = "#!/bin/sh\nsleep 30\n";
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\n' \"$$\" > \"{}\"\nsleep 30\n",
+            pid_file.display()
+        );
         std::fs::write(&script_path, script).expect("write script");
         std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
             .expect("chmod");
 
-        let start = Instant::now();
-        let res = probe_acp_available_models(
-            RuntimeKind::Antigravity,
-            script_path.to_str().unwrap(),
-            &[],
-            dir.path(),
-            Duration::from_millis(150),
-        )
-        .await;
-        assert!(res.is_err(), "stalled ACP probe must time out cleanly");
-        assert!(
-            start.elapsed() < Duration::from_secs(3),
-            "cancelled ACP probe must return promptly without deadlocking"
-        );
+        let binary = script_path.to_string_lossy().to_string();
+        let home = dir.path().to_path_buf();
+        let probe_handle = tokio::spawn(async move {
+            probe_acp_available_models(
+                RuntimeKind::Antigravity,
+                &binary,
+                &[],
+                &home,
+                Duration::from_secs(30),
+            )
+            .await
+        });
+
+        // Wait until the child actually spawns and writes its PID/PGID to disk.
+        let pid: u32 = {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                    && let Ok(parsed) = raw.trim().parse::<u32>()
+                {
+                    break parsed;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "stalled ACP child failed to spawn and write PID file"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+
+        // Abort/drop the probe future mid-flight -> AcpProbeAsyncCancelGuard must terminate PGID.
+        probe_handle.abort();
+        let _ = probe_handle.await;
+
+        let cleanup_deadline = Instant::now() + Duration::from_secs(3);
+        while !process_group_is_empty(pid) {
+            assert!(
+                Instant::now() < cleanup_deadline,
+                "cancelled ACP probe process group {pid} was not terminated promptly"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
