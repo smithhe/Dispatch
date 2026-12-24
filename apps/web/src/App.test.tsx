@@ -6355,13 +6355,26 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(pauseCallPayload?.model).toBeUndefined();
     expect(pauseCallPayload?.clear_model).toBeUndefined();
 
-    // Opening an agent on an offline host displays the offline hint without failing.
+    // Opening an agent on an offline host displays the offline hint without failing,
+    // and selecting "Default (harness default)" on a saved-model agent keeps the select
+    // enabled and retains the `(Current)` option until saved.
     const codexCard = await screen.findByLabelText("Agent Codex Builder");
     await user.click(
       within(codexCard).getByRole("button", { name: "Agent Settings" }),
     );
     expect(
       await within(codexCard).findByText(/Host Worker 1 is offline/i),
+    ).toBeInTheDocument();
+    const codexModelSelect = within(codexCard).getByLabelText(
+      "Model",
+    ) as HTMLSelectElement;
+    expect(codexModelSelect).not.toBeDisabled();
+    await user.selectOptions(codexModelSelect, "");
+    expect(codexModelSelect).not.toBeDisabled();
+    expect(
+      within(codexModelSelect).getByRole("option", {
+        name: "codex-default (Current)",
+      }),
     ).toBeInTheDocument();
 
     // Switching Harness on an idle agent with a pinned model (`agent_cursor`, pinned to `gpt-5`)

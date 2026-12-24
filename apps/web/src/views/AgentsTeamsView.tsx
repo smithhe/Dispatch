@@ -255,10 +255,30 @@ export function AgentsTeamsView({
     setEditRuntime(agent.runtime);
     setEditHostId(agent.host_id ?? LOCAL_HOST_ID);
     setEditAvailability(agent.status);
-    setEditChatAutonomyMode(agent.chat_autonomy_mode ?? "approval_required");
+    const initialAutonomy = agent.chat_autonomy_mode ?? "approval_required";
+    setEditChatAutonomyMode(
+      initialAutonomy === "auto_approve" &&
+        !supportsAutoApproveForRuntime(agent.runtime)
+        ? "approval_required"
+        : initialAutonomy,
+    );
     setEditModel(agent.model ?? "");
     setEditError(null);
   }
+
+  useEffect(() => {
+    if (
+      editingAgent?.active_execution &&
+      editChatAutonomyMode === "auto_approve" &&
+      !supportsAutoApproveForRuntime(editingAgent.runtime)
+    ) {
+      setEditChatAutonomyMode("approval_required");
+    }
+  }, [
+    editingAgent?.active_execution,
+    editingAgent?.runtime,
+    editChatAutonomyMode,
+  ]);
 
   function cancelEditing() {
     editingSessionRef.current += 1;
@@ -1187,12 +1207,23 @@ export function AgentsTeamsView({
                                 {(() => {
                                   const liveModels =
                                     agentModelsQuery.data?.models ?? [];
+                                  const persistedModel = (
+                                    agent.model ?? ""
+                                  ).trim();
                                   const trimmedCurrent = editModel.trim();
-                                  const hasSyntheticCurrent =
+                                  const hasPersistedSynthetic =
+                                    persistedModel.length > 0 &&
+                                    !liveModels.some(
+                                      (m) => m.id === persistedModel,
+                                    );
+                                  const hasDraftSynthetic =
                                     trimmedCurrent.length > 0 &&
+                                    trimmedCurrent !== persistedModel &&
                                     !liveModels.some(
                                       (m) => m.id === trimmedCurrent,
                                     );
+                                  const hasSyntheticCurrent =
+                                    hasPersistedSynthetic || hasDraftSynthetic;
                                   const pendingRuntimeChange =
                                     !agent.active_execution &&
                                     editRuntime !== agent.runtime;
@@ -1207,6 +1238,7 @@ export function AgentsTeamsView({
                                   const modelStatus =
                                     agentModelsQuery.data?.status;
                                   const blockedStatus =
+                                    persistedModel.length === 0 &&
                                     liveModels.length === 0 &&
                                     !hasSyntheticCurrent &&
                                     (modelStatus === "auth_required" ||
@@ -1270,7 +1302,8 @@ export function AgentsTeamsView({
                                           Boolean(blockedStatus) ||
                                           (agentModelsQuery.isLoading &&
                                             !agentModelsQuery.data &&
-                                            !trimmedCurrent)
+                                            !trimmedCurrent &&
+                                            persistedModel.length === 0)
                                         }
                                       >
                                         {blockedPlaceholder ? (
@@ -1288,7 +1321,12 @@ export function AgentsTeamsView({
                                             Default (harness default)
                                           </option>
                                         )}
-                                        {hasSyntheticCurrent ? (
+                                        {hasPersistedSynthetic ? (
+                                          <option value={persistedModel}>
+                                            {persistedModel} (Current)
+                                          </option>
+                                        ) : null}
+                                        {hasDraftSynthetic ? (
                                           <option value={editModel}>
                                             {editModel} (Current)
                                           </option>

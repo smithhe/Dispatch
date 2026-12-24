@@ -283,7 +283,16 @@ async fn discover_codex_managed_local(
     status_spec.timeout = status_spec.timeout.min(status_rem);
     let authenticated = match ctx.cli_transport.run_command(status_spec).await {
         Ok(out) => is_cli_authenticated(RuntimeKind::Codex, &out),
-        Err(_) => false,
+        Err(err) => {
+            return RemoteModelsListResult {
+                status: AgentModelsStatus::Error,
+                models: Vec::new(),
+                error: Some(sanitize_model_error(
+                    &format!("Failed probing harness auth status: {err}"),
+                    secrets,
+                )),
+            };
+        }
     };
 
     let sup_cfg = ManagedCodexConfig {
@@ -2822,5 +2831,74 @@ done
         assert!(managed_map.lock().unwrap().is_empty());
         assert!(terminated.load(std::sync::atomic::Ordering::SeqCst));
         let _ = server.await;
+    }
+
+    struct FailingStatusMockCli;
+
+    #[async_trait::async_trait]
+    impl ProviderCliTransport for FailingStatusMockCli {
+        fn binary_exists(&self, binary: &str) -> bool {
+            binary == "codex"
+        }
+
+        async fn run_command(
+            &self,
+            _spec: CliCommandSpec,
+        ) -> Result<crate::runtime::CliCommandOutput, crate::runtime::ProviderAuthError> {
+            Err(crate::runtime::ProviderAuthError::CommandFailed(
+                "status probe timed out".to_string(),
+            ))
+        }
+
+        async fn spawn_login(
+            &self,
+            _spec: crate::runtime::CliLoginSpec,
+        ) -> Result<Box<dyn crate::runtime::ProviderAuthProcess>, crate::runtime::ProviderAuthError>
+        {
+            Err(crate::runtime::ProviderAuthError::CommandFailed(
+                "not used".to_string(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_codex_managed_local_propagates_status_probe_transport_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let managed_map = Arc::new(StdMutex::new(HashMap::new()));
+        let res = discover_agent_models(ModelDiscoveryContext {
+            agent_id: AgentId::new("agt_status_err").unwrap(),
+            runtime_kind: RuntimeKind::Codex,
+            mode: MODE_MANAGED_LOCAL.to_string(),
+            binary_path: None,
+            ws_url: None,
+            api_base_url: None,
+            api_secret: None,
+            data_dir: dir.path().to_path_buf(),
+            mcp_bin: "dispatch-mcp".to_string(),
+            allow_custom_binaries: false,
+            allow_local_external_ws: false,
+            allow_insecure_local_urls: false,
+            allowed_codex_ws_hosts: Vec::new(),
+            allowed_cursor_api_hosts: Vec::new(),
+            cli_transport: Arc::new(FailingStatusMockCli),
+            codex_transport: Arc::new(MockEphemeralCodexTransport {
+                ws_url: None,
+                terminated: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }),
+            managed_codex_agents: Arc::clone(&managed_map),
+            active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
+        })
+        .await;
+        assert_eq!(res.status, AgentModelsStatus::Error);
+        assert!(res.models.is_empty());
+        assert!(
+            res.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Failed probing harness auth status"),
+            "unexpected error: {:?}",
+            res.error
+        );
+        assert!(managed_map.lock().unwrap().is_empty());
     }
 }
