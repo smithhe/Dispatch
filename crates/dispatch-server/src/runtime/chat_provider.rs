@@ -3499,31 +3499,55 @@ fn is_acp_set_model_session_expired_error(code: Option<i64>, message: &str) -> b
     if matches!(code, Some(-32601 | -32602)) {
         return false;
     }
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("model") {
-        return false;
-    }
-    matches!(code, Some(-32001 | -32002))
-        || lower.contains("unknown session")
+    let lower = message.trim().to_ascii_lowercase();
+    if lower.contains("unknown session")
         || lower.contains("session not found")
         || lower.contains("session expired")
-        || lower.contains("invalid session")
         || lower.contains("no such session")
+        || lower.contains("invalid session")
         || lower.contains("session does not exist")
+        || lower.contains("expired session")
+    {
+        return true;
+    }
+    if matches!(code, Some(-32001 | -32002)) {
+        return lower.is_empty() || (lower.contains("session") && !lower.contains("auth"));
+    }
+    false
 }
 
 fn is_acp_model_rejection_error(code: Option<i64>, message: &str) -> bool {
+    if code == Some(-32603) || is_acp_set_model_session_expired_error(code, message) {
+        return false;
+    }
     if code == Some(-32602) {
         return true;
     }
     let lower = message.to_ascii_lowercase();
+    if lower.contains("invalid model")
+        || lower.contains("unknown model")
+        || lower.contains("unsupported model")
+        || lower.contains("model not found")
+        || lower.contains("model not allowed")
+        || lower.contains("unrecognized model")
+        || lower.contains("invalid config")
+        || lower.contains("invalid option")
+        || lower.contains("invalid value")
+        || lower.contains("unsupported option")
+        || lower.contains("unknown option")
+    {
+        return true;
+    }
     lower.contains("model")
-        || lower.contains("invalid")
-        || lower.contains("unsupported")
-        || lower.contains("unknown")
-        || lower.contains("not found")
-        || lower.contains("not allowed")
-        || lower.contains("unrecognized")
+        && (lower.contains("invalid")
+            || lower.contains("unsupported")
+            || lower.contains("unknown")
+            || lower.contains("not found")
+            || lower.contains("not allowed")
+            || lower.contains("unrecognized")
+            || lower.contains("rejected")
+            || lower.contains("disallowed")
+            || lower.contains("no such"))
 }
 
 fn classify_acp_set_model_error(
@@ -15185,5 +15209,69 @@ done
             }
             other => panic!("expected Unavailable(retryable=true), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn acp_set_model_error_classification_distinguishes_transient_auth_and_session_expiry() {
+        // -32603 mentioning "model" is a transient internal error, never a permanent bad-model rejection.
+        assert!(!is_acp_model_rejection_error(
+            Some(-32603),
+            "Model service temporarily unavailable"
+        ));
+        let transient = classify_acp_set_model_error(
+            "cursor",
+            "grok-4.6[effort=high]",
+            true,
+            Some(-32603),
+            "Model service temporarily unavailable",
+            &[],
+        );
+        assert!(matches!(
+            transient,
+            ChatProviderError::Unavailable {
+                retryable: true,
+                ..
+            }
+        ));
+
+        // -32001 auth failure is NOT session expiration.
+        assert!(!is_acp_set_model_session_expired_error(
+            Some(-32001),
+            "Authentication required: please log in"
+        ));
+        let auth_err = classify_acp_set_model_error(
+            "cursor",
+            "grok-4.6[effort=high]",
+            true,
+            Some(-32001),
+            "Authentication required: please log in",
+            &[],
+        );
+        assert!(matches!(
+            auth_err,
+            ChatProviderError::Unavailable {
+                retryable: true,
+                ..
+            }
+        ));
+
+        // -32002 contextual message mentioning "model" AND "session not found" IS session expiration.
+        assert!(is_acp_set_model_session_expired_error(
+            Some(-32002),
+            "Cannot set model: session not found"
+        ));
+        assert!(!is_acp_model_rejection_error(
+            Some(-32002),
+            "Cannot set model: session not found"
+        ));
+        let expired = classify_acp_set_model_error(
+            "cursor",
+            "grok-4.6[effort=high]",
+            true,
+            Some(-32002),
+            "Cannot set model: session not found",
+            &[],
+        );
+        assert!(matches!(expired, ChatProviderError::HandleExpired { .. }));
     }
 }

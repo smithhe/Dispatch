@@ -896,9 +896,9 @@ async fn discover_cursor_local(
 
     // Prefer live ACP `session/new` discovery first because `cursor-agent acp` requires exact
     // bracket-parameterized ACP `modelId`s (which `cursor-agent --list-models` does not emit).
-    // Cap the ACP probe at 10s (within remaining budget) so fallback still has budget if needed.
+    // Give the ACP probe the full remaining deadline budget since ACP timeouts fail closed.
     let acp_rem = match remaining_budget(deadline) {
-        Ok(r) => r.min(Duration::from_secs(10)),
+        Ok(r) => r,
         Err(res) => return res,
     };
     let mut acp_error: Option<String> = None;
