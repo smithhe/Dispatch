@@ -1197,6 +1197,9 @@ export function AgentsTeamsView({
                                     editRuntime !== agent.runtime ||
                                     (editHostId.trim() || LOCAL_HOST_ID) !==
                                       (agent.host_id ?? LOCAL_HOST_ID);
+                                  const allowlistActive = Boolean(
+                                    agentModelsQuery.data?.allowlist_active,
+                                  );
                                   const targetHostLabel =
                                     agentModelsQuery.data?.host_name ??
                                     agent.host_name ??
@@ -1216,9 +1219,17 @@ export function AgentsTeamsView({
                                           !trimmedCurrent
                                         }
                                       >
-                                        <option value="">
-                                          Default (harness default)
-                                        </option>
+                                        {allowlistActive ? (
+                                          !trimmedCurrent ? (
+                                            <option value="" disabled>
+                                              Select an allowed model…
+                                            </option>
+                                          ) : null
+                                        ) : (
+                                          <option value="">
+                                            Default (harness default)
+                                          </option>
+                                        )}
                                         {hasSyntheticCurrent ? (
                                           <option value={editModel}>
                                             {editModel} (Current)

@@ -1150,16 +1150,28 @@ impl OwnerBackend for InMemoryOwnerBackend {
             None => guard.agent_metadata.get(&key).and_then(|m| m.model.clone()),
         };
         if (mutation.model.is_some() || runtime_changes)
-            && let Some(ref m) = next_model_candidate
             && let Some(policy) = guard
                 .org_runtime_model_policies
                 .get(&(org_id.clone(), next_runtime))
             && !policy.allowed_models.is_empty()
-            && !policy.allowed_models.iter().any(|allowed| allowed == m)
         {
-            return Err(OwnerError::BadRequest(
-                "selected model is not permitted by organization model policy",
-            ));
+            match next_model_candidate
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => {
+                    return Err(OwnerError::BadRequest(
+                        "organization model policy requires selecting an allowlisted model",
+                    ));
+                }
+                Some(m) if !policy.allowed_models.iter().any(|allowed| allowed == m) => {
+                    return Err(OwnerError::BadRequest(
+                        "selected model is not permitted by organization model policy",
+                    ));
+                }
+                Some(_) => {}
+            }
         }
 
         let mut rebuilt = match next_host {

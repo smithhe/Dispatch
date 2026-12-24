@@ -10,7 +10,7 @@
 //! - Scrubs secrets from all error messages via [`Redactor`] and [`redact_secrets`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufRead, BufReader as StdBufReader, Write};
+use std::io::{BufRead, BufReader as StdBufReader, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -37,9 +37,10 @@ use crate::runtime::cursor_cloud::DEFAULT_CURSOR_CLOUD_API_URL;
 use crate::runtime::{
     CliCommandSpec, DEFAULT_CURSOR_ACP_ARGS, ManagedCodexConfig, ManagedCodexSupervisor,
     ManagedCodexTransport, ProviderCliTransport, build_official_status_spec,
-    build_pinned_cursor_http_client, connect_pinned_ws, ensure_persistent_restricted_dir_under,
-    is_cli_authenticated, process_group_is_empty, read_bounded_http_body, redact_secrets,
-    resolve_and_validate_ws_addrs, sanitized_absolute_path_env, signal_process_group,
+    build_pinned_cursor_http_client, connect_pinned_ws, ensure_persistent_restricted_dir,
+    ensure_persistent_restricted_dir_under, is_cli_authenticated, process_group_is_empty,
+    read_bounded_http_body, redact_secrets, resolve_and_validate_ws_addrs,
+    sanitized_absolute_path_env, signal_process_group,
 };
 use crate::storage::Redactor;
 use crate::writing::config::DEFAULT_ACP_ARGS;
@@ -56,8 +57,10 @@ pub const MAX_MODELS_HTTP_BODY_BYTES: usize = 1024 * 1024;
 const MAX_MODELS_WS_FRAME_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum line length accepted during ACP stdio model probing.
 const MAX_ACP_PROBE_LINE_BYTES: usize = 512 * 1024;
-/// Maximum model ID length accepted from discovery outputs and policies.
-pub const MAX_MODEL_ID_LEN: usize = 160;
+/// Maximum cumulative stdout bytes read across all lines during a single ACP stdio probe.
+const MAX_ACP_PROBE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum model ID length accepted from discovery outputs, model policies, and agent config.
+pub const MAX_MODEL_ID_LEN: usize = 128;
 const MAX_MODEL_DISPLAY_NAME_LEN: usize = 200;
 const MAX_MODEL_DESCRIPTION_LEN: usize = 400;
 const MAX_ERROR_LEN: usize = 400;
@@ -99,9 +102,10 @@ pub async fn discover_agent_models(ctx: ModelDiscoveryContext) -> RemoteModelsLi
         vec![secret_owned.as_str()]
     };
 
-    let result = match tokio::time::timeout(
-        MODEL_DISCOVERY_TIMEOUT + Duration::from_secs(2),
-        discover_agent_models_inner(&ctx, &secrets),
+    let deadline = tokio::time::Instant::now() + MODEL_DISCOVERY_TIMEOUT;
+    let result = match tokio::time::timeout_at(
+        deadline,
+        discover_agent_models_inner(&ctx, &secrets, deadline),
     )
     .await
     {
@@ -116,24 +120,43 @@ pub async fn discover_agent_models(ctx: ModelDiscoveryContext) -> RemoteModelsLi
     RemoteModelsListResult {
         status: result.status,
         models: normalize_and_cap_models(result.models),
-        error: result.error.map(|e| sanitize_error(&e, &secrets)),
+        error: result.error.map(|e| sanitize_model_error(&e, &secrets)),
     }
+}
+
+fn remaining_budget(deadline: tokio::time::Instant) -> Result<Duration, RemoteModelsListResult> {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem.is_zero() {
+        return Err(RemoteModelsListResult {
+            status: AgentModelsStatus::Error,
+            models: Vec::new(),
+            error: Some("Timed out while discovering live models from the agent harness.".into()),
+        });
+    }
+    Ok(rem)
 }
 
 async fn discover_agent_models_inner(
     ctx: &ModelDiscoveryContext,
     secrets: &[&str],
+    deadline: tokio::time::Instant,
 ) -> RemoteModelsListResult {
     match (ctx.runtime_kind, ctx.mode.as_str()) {
         (RuntimeKind::Codex, MODE_MANAGED_LOCAL) => {
-            discover_codex_managed_local(ctx, secrets).await
+            discover_codex_managed_local(ctx, secrets, deadline).await
         }
-        (RuntimeKind::Codex, MODE_EXTERNAL_WS) => discover_codex_external_ws(ctx, secrets).await,
+        (RuntimeKind::Codex, MODE_EXTERNAL_WS) => {
+            discover_codex_external_ws(ctx, secrets, deadline).await
+        }
         (RuntimeKind::Antigravity, MODE_LOCAL_ACP) => {
-            discover_antigravity_local(ctx, secrets).await
+            discover_antigravity_local(ctx, secrets, deadline).await
         }
-        (RuntimeKind::CursorCloud, MODE_LOCAL_ACP) => discover_cursor_local(ctx, secrets).await,
-        (RuntimeKind::CursorCloud, MODE_CLOUD_API) => discover_cursor_cloud_api(ctx, secrets).await,
+        (RuntimeKind::CursorCloud, MODE_LOCAL_ACP) => {
+            discover_cursor_local(ctx, secrets, deadline).await
+        }
+        (RuntimeKind::CursorCloud, MODE_CLOUD_API) => {
+            discover_cursor_cloud_api(ctx, secrets, deadline).await
+        }
         _ => RemoteModelsListResult {
             status: AgentModelsStatus::Error,
             models: Vec::new(),
@@ -188,6 +211,7 @@ async fn verify_cli_binary_and_auth(
     ctx: &ModelDiscoveryContext,
     binary: &str,
     isolated_home: &Path,
+    deadline: tokio::time::Instant,
 ) -> Result<(), RemoteModelsListResult> {
     if !ctx.cli_transport.binary_exists(binary) {
         return Err(RemoteModelsListResult {
@@ -196,11 +220,13 @@ async fn verify_cli_binary_and_auth(
             error: Some(format!("CLI binary `{binary}` was not found on this host.")),
         });
     }
-    let status_spec = build_official_status_spec(
+    let rem = remaining_budget(deadline)?;
+    let mut status_spec = build_official_status_spec(
         ctx.runtime_kind,
         binary.to_string(),
         Some(isolated_home.to_path_buf()),
     );
+    status_spec.timeout = status_spec.timeout.min(rem);
     match ctx.cli_transport.run_command(status_spec).await {
         Ok(out) => {
             if is_cli_authenticated(ctx.runtime_kind, &out) {
@@ -227,6 +253,7 @@ async fn verify_cli_binary_and_auth(
 async fn discover_codex_managed_local(
     ctx: &ModelDiscoveryContext,
     secrets: &[&str],
+    deadline: tokio::time::Instant,
 ) -> RemoteModelsListResult {
     let binary = match resolve_validated_binary(ctx) {
         Ok(b) => b,
@@ -236,7 +263,7 @@ async fn discover_codex_managed_local(
         Ok(dir) => dir,
         Err(res) => return res,
     };
-    if let Err(res) = verify_cli_binary_and_auth(ctx, &binary, &isolated_home).await {
+    if let Err(res) = verify_cli_binary_and_auth(ctx, &binary, &isolated_home, deadline).await {
         return res;
     }
 
@@ -274,7 +301,7 @@ async fn discover_codex_managed_local(
             return RemoteModelsListResult {
                 status: AgentModelsStatus::Error,
                 models: Vec::new(),
-                error: Some(sanitize_error(
+                error: Some(sanitize_model_error(
                     &format!("Failed starting managed Codex app-server: {err}"),
                     secrets,
                 )),
@@ -282,13 +309,18 @@ async fn discover_codex_managed_local(
         }
     };
 
+    let rem = match remaining_budget(deadline) {
+        Ok(r) => r,
+        Err(res) => return res,
+    };
     let token_str = auth_token.as_ref().map(|t| t.expose());
-    codex_ws_list_models(&ws_url, token_str, true, &[], MODEL_DISCOVERY_TIMEOUT).await
+    codex_ws_list_models(&ws_url, token_str, true, &[], rem).await
 }
 
 async fn discover_codex_external_ws(
     ctx: &ModelDiscoveryContext,
     secrets: &[&str],
+    deadline: tokio::time::Instant,
 ) -> RemoteModelsListResult {
     let Some(ws_url) = ctx
         .ws_url
@@ -323,16 +355,20 @@ async fn discover_codex_external_ws(
         return RemoteModelsListResult {
             status: AgentModelsStatus::Error,
             models: Vec::new(),
-            error: Some(sanitize_error(&err.to_string(), secrets)),
+            error: Some(sanitize_model_error(&err.to_string(), secrets)),
         };
     }
 
+    let rem = match remaining_budget(deadline) {
+        Ok(r) => r,
+        Err(res) => return res,
+    };
     codex_ws_list_models(
         ws_url,
         ctx.api_secret.as_ref().map(|s| s.expose()),
         ctx.allow_local_external_ws,
         &managed_ports,
-        MODEL_DISCOVERY_TIMEOUT,
+        rem,
     )
     .await
 }
@@ -370,7 +406,7 @@ pub async fn codex_ws_list_models(
             return RemoteModelsListResult {
                 status: AgentModelsStatus::Error,
                 models: Vec::new(),
-                error: Some(sanitize_error(&reason, &secrets)),
+                error: Some(sanitize_model_error(&reason, &secrets)),
             };
         }
     };
@@ -381,7 +417,7 @@ pub async fn codex_ws_list_models(
             return RemoteModelsListResult {
                 status: AgentModelsStatus::Error,
                 models: Vec::new(),
-                error: Some(sanitize_error(&err.to_string(), &secrets)),
+                error: Some(sanitize_model_error(&err.to_string(), &secrets)),
             };
         }
     };
@@ -414,7 +450,7 @@ pub async fn codex_ws_list_models(
             return RemoteModelsListResult {
                 status,
                 models: Vec::new(),
-                error: Some(sanitize_error(&reason, &secrets)),
+                error: Some(sanitize_model_error(&reason, &secrets)),
             };
         }
     };
@@ -439,7 +475,7 @@ pub async fn codex_ws_list_models(
         return RemoteModelsListResult {
             status: AgentModelsStatus::Error,
             models: Vec::new(),
-            error: Some(sanitize_error(&err, &secrets)),
+            error: Some(sanitize_model_error(&err, &secrets)),
         };
     }
     match read_ws_jsonrpc_response(&mut ws, 1, deadline).await {
@@ -454,7 +490,7 @@ pub async fn codex_ws_list_models(
             return RemoteModelsListResult {
                 status,
                 models: Vec::new(),
-                error: Some(sanitize_error(&rpc_err, &secrets)),
+                error: Some(sanitize_model_error(&rpc_err, &secrets)),
             };
         }
         Err(err) => {
@@ -462,7 +498,7 @@ pub async fn codex_ws_list_models(
             return RemoteModelsListResult {
                 status: AgentModelsStatus::Error,
                 models: Vec::new(),
-                error: Some(sanitize_error(&err, &secrets)),
+                error: Some(sanitize_model_error(&err, &secrets)),
             };
         }
     }
@@ -477,7 +513,7 @@ pub async fn codex_ws_list_models(
         return RemoteModelsListResult {
             status: AgentModelsStatus::Error,
             models: Vec::new(),
-            error: Some(sanitize_error(&err, &secrets)),
+            error: Some(sanitize_model_error(&err, &secrets)),
         };
     }
 
@@ -507,7 +543,7 @@ pub async fn codex_ws_list_models(
             return RemoteModelsListResult {
                 status: AgentModelsStatus::Error,
                 models: Vec::new(),
-                error: Some(sanitize_error(&err, &secrets)),
+                error: Some(sanitize_model_error(&err, &secrets)),
             };
         }
 
@@ -538,7 +574,7 @@ pub async fn codex_ws_list_models(
                 return RemoteModelsListResult {
                     status,
                     models: Vec::new(),
-                    error: Some(sanitize_error(&rpc_err, &secrets)),
+                    error: Some(sanitize_model_error(&rpc_err, &secrets)),
                 };
             }
             Err(err) => {
@@ -546,7 +582,7 @@ pub async fn codex_ws_list_models(
                 return RemoteModelsListResult {
                     status: AgentModelsStatus::Error,
                     models: Vec::new(),
-                    error: Some(sanitize_error(&err, &secrets)),
+                    error: Some(sanitize_model_error(&err, &secrets)),
                 };
             }
         }
@@ -632,6 +668,7 @@ async fn read_ws_jsonrpc_response(
 async fn discover_antigravity_local(
     ctx: &ModelDiscoveryContext,
     secrets: &[&str],
+    deadline: tokio::time::Instant,
 ) -> RemoteModelsListResult {
     let binary = match resolve_validated_binary(ctx) {
         Ok(b) => b,
@@ -641,17 +678,21 @@ async fn discover_antigravity_local(
         Ok(dir) => dir,
         Err(res) => return res,
     };
-    if let Err(res) = verify_cli_binary_and_auth(ctx, &binary, &isolated_home).await {
+    if let Err(res) = verify_cli_binary_and_auth(ctx, &binary, &isolated_home, deadline).await {
         return res;
     }
 
+    let cli_rem = match remaining_budget(deadline) {
+        Ok(r) => r,
+        Err(res) => return res,
+    };
     let spec = CliCommandSpec {
         runtime_kind: RuntimeKind::Antigravity,
         binary: binary.clone(),
         args: vec!["models".to_string()],
         isolated_home_dir: Some(isolated_home.clone()),
         extra_env: BTreeMap::new(),
-        timeout: MODEL_DISCOVERY_TIMEOUT,
+        timeout: cli_rem,
     };
 
     let mut cli_error: Option<String> = None;
@@ -681,13 +722,17 @@ async fn discover_antigravity_local(
         }
     }
 
-    // Fallback: bounded ACP stdio `initialize` -> `session/new` probe.
+    let acp_rem = match remaining_budget(deadline) {
+        Ok(r) => r,
+        Err(res) => return res,
+    };
+    // Fallback: bounded ACP stdio `initialize` -> `session/new` probe sharing the single deadline.
     match probe_acp_available_models(
         RuntimeKind::Antigravity,
         &binary,
         DEFAULT_ACP_ARGS,
         &isolated_home,
-        MODEL_DISCOVERY_TIMEOUT,
+        acp_rem,
     )
     .await
     {
@@ -735,7 +780,7 @@ async fn discover_antigravity_local(
                 RemoteModelsListResult {
                     status: AgentModelsStatus::Error,
                     models: Vec::new(),
-                    error: Some(sanitize_error(&err_msg, secrets)),
+                    error: Some(sanitize_model_error(&err_msg, secrets)),
                 }
             }
         }
@@ -745,6 +790,7 @@ async fn discover_antigravity_local(
 async fn discover_cursor_local(
     ctx: &ModelDiscoveryContext,
     secrets: &[&str],
+    deadline: tokio::time::Instant,
 ) -> RemoteModelsListResult {
     let binary = match resolve_validated_binary(ctx) {
         Ok(b) => b,
@@ -754,17 +800,21 @@ async fn discover_cursor_local(
         Ok(dir) => dir,
         Err(res) => return res,
     };
-    if let Err(res) = verify_cli_binary_and_auth(ctx, &binary, &isolated_home).await {
+    if let Err(res) = verify_cli_binary_and_auth(ctx, &binary, &isolated_home, deadline).await {
         return res;
     }
 
+    let cli_rem = match remaining_budget(deadline) {
+        Ok(r) => r,
+        Err(res) => return res,
+    };
     let spec = CliCommandSpec {
         runtime_kind: RuntimeKind::CursorCloud,
         binary: binary.clone(),
         args: vec!["--list-models".to_string()],
         isolated_home_dir: Some(isolated_home.clone()),
         extra_env: BTreeMap::new(),
-        timeout: MODEL_DISCOVERY_TIMEOUT,
+        timeout: cli_rem,
     };
 
     let mut cli_error: Option<String> = None;
@@ -794,13 +844,17 @@ async fn discover_cursor_local(
         }
     }
 
-    // Fallback: bounded ACP stdio `initialize` -> `session/new` probe.
+    let acp_rem = match remaining_budget(deadline) {
+        Ok(r) => r,
+        Err(res) => return res,
+    };
+    // Fallback: bounded ACP stdio `initialize` -> `session/new` probe sharing the single deadline.
     match probe_acp_available_models(
         RuntimeKind::CursorCloud,
         &binary,
         DEFAULT_CURSOR_ACP_ARGS,
         &isolated_home,
-        MODEL_DISCOVERY_TIMEOUT,
+        acp_rem,
     )
     .await
     {
@@ -842,7 +896,7 @@ async fn discover_cursor_local(
                 RemoteModelsListResult {
                     status: AgentModelsStatus::Error,
                     models: Vec::new(),
-                    error: Some(sanitize_error(&err_msg, secrets)),
+                    error: Some(sanitize_model_error(&err_msg, secrets)),
                 }
             }
         }
@@ -852,6 +906,7 @@ async fn discover_cursor_local(
 async fn discover_cursor_cloud_api(
     ctx: &ModelDiscoveryContext,
     secrets: &[&str],
+    deadline: tokio::time::Instant,
 ) -> RemoteModelsListResult {
     let Some(secret) = ctx
         .api_secret
@@ -884,7 +939,7 @@ async fn discover_cursor_cloud_api(
         return RemoteModelsListResult {
             status: AgentModelsStatus::Error,
             models: Vec::new(),
-            error: Some(sanitize_error(&err.to_string(), secrets)),
+            error: Some(sanitize_model_error(&err.to_string(), secrets)),
         };
     }
 
@@ -899,9 +954,13 @@ async fn discover_cursor_cloud_api(
         }
     };
 
+    let http_rem = match remaining_budget(deadline) {
+        Ok(r) => r,
+        Err(res) => return res,
+    };
     let client = match build_pinned_cursor_http_client(
         &endpoint,
-        MODEL_DISCOVERY_TIMEOUT,
+        http_rem,
         "dispatch-server",
         !ctx.allow_insecure_local_urls,
         &ctx.allowed_cursor_api_hosts,
@@ -913,7 +972,7 @@ async fn discover_cursor_cloud_api(
             return RemoteModelsListResult {
                 status: AgentModelsStatus::Error,
                 models: Vec::new(),
-                error: Some(sanitize_error(&reason, secrets)),
+                error: Some(sanitize_model_error(&reason, secrets)),
             };
         }
     };
@@ -948,7 +1007,7 @@ async fn discover_cursor_cloud_api(
             return RemoteModelsListResult {
                 status: AgentModelsStatus::Error,
                 models: Vec::new(),
-                error: Some(sanitize_error(
+                error: Some(sanitize_model_error(
                     &format!("Cursor Cloud API request failed: {err}"),
                     secrets,
                 )),
@@ -997,7 +1056,7 @@ async fn discover_cursor_cloud_api(
             return RemoteModelsListResult {
                 status: AgentModelsStatus::Error,
                 models: Vec::new(),
-                error: Some(sanitize_error(&err.to_string(), secrets)),
+                error: Some(sanitize_model_error(&err.to_string(), secrets)),
             };
         }
     };
@@ -1011,7 +1070,7 @@ async fn discover_cursor_cloud_api(
         Err(err) => RemoteModelsListResult {
             status: AgentModelsStatus::Error,
             models: Vec::new(),
-            error: Some(sanitize_error(
+            error: Some(sanitize_model_error(
                 &format!("Failed parsing Cursor Cloud API models JSON: {err}"),
                 secrets,
             )),
@@ -1019,23 +1078,57 @@ async fn discover_cursor_cloud_api(
     }
 }
 
+#[derive(Default)]
+struct AcpProbeCancelState {
+    cancelled: bool,
+    pgid: Option<u32>,
+}
+
+/// Async-future drop guard guaranteeing that cancelling or timing out
+/// [`probe_acp_available_models`] marks the probe cancelled and immediately terminates any
+/// spawned ACP process group (eliminating orphan processes on abort/timeout).
+struct AcpProbeAsyncCancelGuard {
+    state: Arc<StdMutex<AcpProbeCancelState>>,
+}
+
+impl Drop for AcpProbeAsyncCancelGuard {
+    fn drop(&mut self) {
+        let pgid = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.cancelled = true;
+            st.pgid.take()
+        };
+        if let Some(pgid) = pgid {
+            terminate_probe_pgid(pgid);
+        }
+    }
+}
+
 /// RAII process-group terminator for short-lived ACP stdio probe subprocesses.
+/// Consumes `pgid` and `child` strictly once-only and clears shared `pgid` BEFORE `wait()` so a
+/// reaped PID/PGID is never signaled a second time.
 struct AcpProbeProcessGuard {
-    shared_pgid: Arc<StdMutex<Option<u32>>>,
+    cancel_state: Arc<StdMutex<AcpProbeCancelState>>,
     pgid: Option<u32>,
     child: Option<Child>,
 }
 
 impl AcpProbeProcessGuard {
     fn terminate_now(&mut self) {
-        if let Some(pgid) = self.pgid {
+        // Clear shared pgid BEFORE reaping so neither an async cancel guard nor a subsequent
+        // Drop can ever signal a reaped / reused PID.
+        let shared_pgid = {
+            let mut st = self.cancel_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pgid.take()
+        };
+        let local_pgid = self.pgid.take();
+        if let Some(pgid) = local_pgid.or(shared_pgid) {
             terminate_probe_pgid(pgid);
         }
-        if let Some(ref mut child) = self.child {
+        if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        *self.shared_pgid.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -1065,8 +1158,12 @@ pub async fn probe_acp_available_models(
     let binary_owned = binary.to_string();
     let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
     let home_owned = isolated_home.to_path_buf();
-    let shared_pgid: Arc<StdMutex<Option<u32>>> = Arc::new(StdMutex::new(None));
-    let worker_pgid = Arc::clone(&shared_pgid);
+    let cancel_state: Arc<StdMutex<AcpProbeCancelState>> =
+        Arc::new(StdMutex::new(AcpProbeCancelState::default()));
+    let _async_cancel_guard = AcpProbeAsyncCancelGuard {
+        state: Arc::clone(&cancel_state),
+    };
+    let worker_state = Arc::clone(&cancel_state);
 
     let handle = tokio::task::spawn_blocking(move || {
         probe_acp_available_models_blocking(
@@ -1075,24 +1172,14 @@ pub async fn probe_acp_available_models(
             &args_owned,
             &home_owned,
             timeout,
-            worker_pgid,
+            worker_state,
         )
     });
 
     match tokio::time::timeout(timeout, handle).await {
         Ok(Ok(res)) => res,
-        Ok(Err(_)) => {
-            if let Some(pgid) = *shared_pgid.lock().unwrap_or_else(|e| e.into_inner()) {
-                terminate_probe_pgid(pgid);
-            }
-            Err("ACP model probe task terminated unexpectedly".to_string())
-        }
-        Err(_) => {
-            if let Some(pgid) = *shared_pgid.lock().unwrap_or_else(|e| e.into_inner()) {
-                terminate_probe_pgid(pgid);
-            }
-            Err("Timed out awaiting ACP model probe response".to_string())
-        }
+        Ok(Err(_)) => Err("ACP model probe task terminated unexpectedly".to_string()),
+        Err(_) => Err("Timed out awaiting ACP model probe response".to_string()),
     }
 }
 
@@ -1102,11 +1189,34 @@ fn probe_acp_available_models_blocking(
     args: &[String],
     isolated_home: &Path,
     timeout: Duration,
-    shared_pgid: Arc<StdMutex<Option<u32>>>,
+    cancel_state: Arc<StdMutex<AcpProbeCancelState>>,
 ) -> Result<Vec<AgentModelOption>, String> {
+    if cancel_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cancelled
+    {
+        return Err("ACP model probe cancelled".to_string());
+    }
+
+    let resolved_home = if isolated_home.is_relative() {
+        std::env::current_dir()
+            .map_err(|err| format!("failed resolving isolated home working directory: {err}"))?
+            .join(isolated_home)
+    } else {
+        isolated_home.to_path_buf()
+    };
+    let xdg_config = resolved_home.join("config");
+    let xdg_cache = resolved_home.join("cache");
+    let tmp_dir = resolved_home.join("tmp");
+    for dir in [&resolved_home, &xdg_config, &xdg_cache, &tmp_dir] {
+        ensure_persistent_restricted_dir(dir)
+            .map_err(|err| format!("failed preparing isolated ACP probe directory: {err}"))?;
+    }
+
     let mut cmd = Command::new(binary);
     cmd.args(args)
-        .current_dir(isolated_home)
+        .current_dir(&resolved_home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -1121,21 +1231,16 @@ fn probe_acp_available_models_blocking(
             cmd.env(key, val);
         }
     }
-    let config_dir = isolated_home.join(".config");
-    let data_dir = isolated_home.join(".local").join("share");
-    let cache_dir = isolated_home.join(".cache");
-    let _ = std::fs::create_dir_all(&config_dir);
-    let _ = std::fs::create_dir_all(&data_dir);
-    let _ = std::fs::create_dir_all(&cache_dir);
-    cmd.env("HOME", isolated_home)
-        .env("XDG_CONFIG_HOME", &config_dir)
-        .env("XDG_DATA_HOME", &data_dir)
-        .env("XDG_CACHE_HOME", &cache_dir)
+    cmd.env("HOME", &resolved_home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_CACHE_HOME", &xdg_cache)
+        .env("TMPDIR", &tmp_dir)
         .env("NO_COLOR", "1");
-    if runtime_kind == RuntimeKind::Antigravity {
-        let gemini_dir = isolated_home.join(".gemini");
-        let _ = std::fs::create_dir_all(&gemini_dir);
-        cmd.env("GEMINI_CLI_HOME", isolated_home);
+    if runtime_kind == RuntimeKind::Codex {
+        let codex_home = resolved_home.join(".codex");
+        ensure_persistent_restricted_dir(&codex_home)
+            .map_err(|err| format!("failed preparing isolated CODEX_HOME directory: {err}"))?;
+        cmd.env("CODEX_HOME", &codex_home);
     }
 
     #[cfg(unix)]
@@ -1144,11 +1249,35 @@ fn probe_acp_available_models_blocking(
         cmd.process_group(0);
     }
 
+    // Re-check cancellation right before spawning.
+    if cancel_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cancelled
+    {
+        return Err("ACP model probe cancelled".to_string());
+    }
+
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("failed spawning ACP model probe `{binary}`: {err}"))?;
     let pgid = Some(child.id());
-    *shared_pgid.lock().unwrap_or_else(|e| e.into_inner()) = pgid;
+
+    // Atomically register `pgid` OR immediately reap if cancelled while `spawn()` was in flight.
+    {
+        let mut st = cancel_state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.cancelled {
+            drop(st);
+            if let Some(p) = pgid {
+                terminate_probe_pgid(p);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("ACP model probe cancelled".to_string());
+        }
+        st.pgid = pgid;
+    }
+
     let mut stdin = child
         .stdin
         .take()
@@ -1158,7 +1287,7 @@ fn probe_acp_available_models_blocking(
         .take()
         .ok_or_else(|| "ACP probe child missing stdout".to_string())?;
     let mut guard = AcpProbeProcessGuard {
-        shared_pgid,
+        cancel_state,
         pgid,
         child: Some(child),
     };
@@ -1193,7 +1322,7 @@ fn probe_acp_available_models_blocking(
         "id": 2,
         "method": "session/new",
         "params": {
-            "cwd": isolated_home.to_string_lossy(),
+            "cwd": resolved_home.to_string_lossy(),
             "mcpServers": [],
         }
     }))
@@ -1228,18 +1357,21 @@ fn write_acp_line(
         .map_err(|err| format!("Failed writing to ACP model probe: {err}"))
 }
 
-fn read_acp_jsonrpc_response(
-    reader: &mut StdBufReader<std::process::ChildStdout>,
+fn read_acp_jsonrpc_response<R: BufRead>(
+    reader: &mut R,
     expected_id: u64,
     deadline: Instant,
 ) -> Result<Result<Value, String>, String> {
     let mut buf = Vec::new();
+    let mut total_bytes_read: usize = 0;
     loop {
         buf.clear();
         if Instant::now() >= deadline {
             return Err("Timed out awaiting ACP model probe response".to_string());
         }
         let n = reader
+            .by_ref()
+            .take((MAX_ACP_PROBE_LINE_BYTES + 1) as u64)
             .read_until(b'\n', &mut buf)
             .map_err(|err| format!("Failed reading ACP model probe output: {err}"))?;
         if n == 0 {
@@ -1247,6 +1379,10 @@ fn read_acp_jsonrpc_response(
         }
         if buf.len() > MAX_ACP_PROBE_LINE_BYTES {
             return Err("ACP model probe emitted an oversized JSON-RPC line".to_string());
+        }
+        total_bytes_read = total_bytes_read.saturating_add(n);
+        if total_bytes_read > MAX_ACP_PROBE_TOTAL_BYTES {
+            return Err("ACP model probe exceeded maximum output budget".to_string());
         }
         let Ok(line) = std::str::from_utf8(&buf) else {
             continue;
@@ -1471,7 +1607,11 @@ pub fn strip_ansi_codes(input: &str) -> String {
                     continue;
                 }
                 _ => {
-                    i += 2;
+                    if bytes[i + 1].is_ascii() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                     continue;
                 }
             }
@@ -1803,7 +1943,7 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
     }
 }
 
-fn sanitize_error(raw: &str, secrets: &[&str]) -> String {
+pub(crate) fn sanitize_model_error(raw: &str, secrets: &[&str]) -> String {
     let scrubbed = redact_secrets(raw, secrets);
     let redacted = Redactor::new()
         .redact_str(scrubbed.trim())
@@ -2040,5 +2180,39 @@ done
         assert!(models[0].is_default);
         assert_eq!(models[1].id, "gemini-2.5-flash");
         assert!(!models[1].is_default);
+        assert!(dir.path().join("config").is_dir());
+        assert!(dir.path().join("cache").is_dir());
+        assert!(dir.path().join("tmp").is_dir());
+    }
+
+    #[test]
+    fn strip_ansi_codes_handles_non_ascii_after_esc_without_panic() {
+        assert_eq!(strip_ansi_codes("\x1bé"), "é");
+        assert_eq!(strip_ansi_codes("\x1b[32mhéllo\x1b[0m\x1b🚀"), "héllo🚀");
+    }
+
+    #[test]
+    fn read_acp_jsonrpc_response_rejects_oversized_line_and_total_budget() {
+        let oversized = vec![b'a'; MAX_ACP_PROBE_LINE_BYTES + 64];
+        let mut cursor = std::io::Cursor::new(oversized);
+        let err =
+            read_acp_jsonrpc_response(&mut cursor, 1, Instant::now() + Duration::from_secs(5))
+                .expect_err("oversized ACP line must be rejected");
+        assert!(err.contains("oversized"), "unexpected error: {err}");
+
+        // Multiple skipped valid-length lines exceeding MAX_ACP_PROBE_TOTAL_BYTES must fail cleanly.
+        let mut spam = Vec::with_capacity(MAX_ACP_PROBE_TOTAL_BYTES + 4096);
+        let chunk = format!("{}\n", "x".repeat(64 * 1024));
+        while spam.len() <= MAX_ACP_PROBE_TOTAL_BYTES + 1024 {
+            spam.extend_from_slice(chunk.as_bytes());
+        }
+        let mut spam_cursor = std::io::Cursor::new(spam);
+        let budget_err =
+            read_acp_jsonrpc_response(&mut spam_cursor, 1, Instant::now() + Duration::from_secs(5))
+                .expect_err("cumulative ACP output exceeding budget must be rejected");
+        assert!(
+            budget_err.contains("output budget"),
+            "unexpected error: {budget_err}"
+        );
     }
 }

@@ -6284,7 +6284,8 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       "Model",
     )) as HTMLSelectElement;
 
-    // Live options plus Default and allowlist hint appear.
+    // Live options plus allowlist hint appear, and "Default (harness default)" is omitted
+    // while an organization allowlist is active.
     await waitFor(() => {
       expect(
         within(modelSelect).getByRole("option", {
@@ -6295,6 +6296,11 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
         within(modelSelect).getByRole("option", { name: "GPT-5" }),
       ).toBeInTheDocument();
     });
+    expect(
+      within(modelSelect).queryByRole("option", {
+        name: "Default (harness default)",
+      }),
+    ).not.toBeInTheDocument();
     expect(
       within(agentCard).getByText(/Filtered by organization model policy/i),
     ).toBeInTheDocument();

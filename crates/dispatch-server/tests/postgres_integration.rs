@@ -8740,6 +8740,21 @@ async fn postgres_migration_0014_linked_hosts_and_agent_auth_roundtrip() {
         Err(dispatch_server::owner::OwnerError::BadRequest(_))
     ));
 
+    let clear_under_policy_err = backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                model: Some(None),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(
+        clear_under_policy_err,
+        Err(dispatch_server::owner::OwnerError::BadRequest(_))
+    ));
+
     backend
         .mutate_agent_config(
             &org_id,

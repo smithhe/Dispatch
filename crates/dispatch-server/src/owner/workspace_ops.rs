@@ -498,7 +498,7 @@ impl OwnerService {
             Some(raw) => {
                 let trimmed = validate_non_empty_bounded(
                     &raw,
-                    MAX_SHORT_LABEL_LEN,
+                    crate::hosts::MAX_MODEL_ID_LEN,
                     "model must not be empty",
                     "model exceeds maximum length",
                 )?;
@@ -631,7 +631,7 @@ impl OwnerService {
         } else if let Some(raw) = req.model {
             let trimmed = validate_non_empty_bounded(
                 &raw,
-                MAX_SHORT_LABEL_LEN,
+                crate::hosts::MAX_MODEL_ID_LEN,
                 "model must not be empty",
                 "model exceeds maximum length",
             )?;

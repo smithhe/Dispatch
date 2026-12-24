@@ -767,7 +767,8 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
     assert_eq!(filtered_list.len(), 1);
     assert_eq!(filtered_list[0]["id"], "gemini-2.5-pro");
 
-    // PATCH agent with disallowed model fails with 400; allowed model succeeds with 200.
+    // PATCH agent with disallowed model fails with 400; clearing model while allowlist is active
+    // also fails with 400; allowed model succeeds with 200.
     let bad_model_patch = http
         .patch(format!("{base_url}/api/v1/agents/{agent_id_str}"))
         .bearer_auth(&owner_token)
@@ -776,6 +777,85 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
         .await
         .unwrap();
     assert_eq!(bad_model_patch.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let clear_under_policy = http
+        .patch(format!("{base_url}/api/v1/agents/{agent_id_str}"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "clear_model": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        clear_under_policy.status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    // Running a chat turn on an unpinned agent while a non-empty model allowlist is active
+    // MUST fail closed instead of falling back to the harness default!
+    let unpinned_policy_sess: Value = http
+        .post(format!("{base_url}/api/v1/chat/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "agent_id": agent_id_str,
+            "scope_kind": "workspace",
+            "title": "Unpinned Model Policy Guard"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let unpinned_policy_sess_id = unpinned_policy_sess["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let unpinned_turn: Value = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{unpinned_policy_sess_id}/turns"
+        ))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "content": "Should be blocked by active model allowlist" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let unpinned_turn_id = unpinned_turn["turn"]["id"].as_str().unwrap().to_string();
+    let mut unpinned_blocked = false;
+    for _ in 0..40 {
+        let turns: Value = http
+            .get(format!(
+                "{base_url}/api/v1/chat/sessions/{unpinned_policy_sess_id}/turns"
+            ))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(t) = turns["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == unpinned_turn_id && t["status"] == "failed")
+        {
+            let err_msg = t["error_summary"].as_str().unwrap_or_default();
+            assert!(
+                err_msg.contains("model policy") && err_msg.contains("allowlisted model"),
+                "unpinned turn under active allowlist must fail closed with policy error, got: {err_msg}"
+            );
+            unpinned_blocked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        unpinned_blocked,
+        "unpinned agent turn must fail closed when org model allowlist is active"
+    );
 
     let ok_model_patch = http
         .patch(format!("{base_url}/api/v1/agents/{agent_id_str}"))

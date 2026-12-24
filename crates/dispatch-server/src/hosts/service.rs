@@ -42,6 +42,7 @@ use crate::writing::config::{AcpHarnessConfig, DEFAULT_ACP_ARGS};
 
 use super::models::{
     MAX_DISCOVERED_MODELS, MAX_MODEL_ID_LEN, ModelDiscoveryContext, discover_agent_models,
+    normalize_and_cap_models, sanitize_model_error,
 };
 use super::protocol::{
     AgentModelsStatus, HostRpcErrorCode, HostRpcRequest, HostRpcResponse, InstalledRuntimesSummary,
@@ -2697,6 +2698,13 @@ impl HostService {
             None
         };
 
+        let secret_for_redaction = api_secret.as_ref().map(|s| s.expose().to_string());
+        let secret_refs: Vec<&str> = secret_for_redaction
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .into_iter()
+            .collect();
+
         let discovery: RemoteModelsListResult = if host_kind == HostKind::Remote {
             match self
                 .registry
@@ -2715,7 +2723,11 @@ impl HostService {
                 )
                 .await
             {
-                Ok(HostRpcResponse::ModelsList { result }) => result,
+                Ok(HostRpcResponse::ModelsList { result }) => RemoteModelsListResult {
+                    status: result.status,
+                    models: normalize_and_cap_models(result.models),
+                    error: result.error.map(|e| sanitize_model_error(&e, &secret_refs)),
+                },
                 Err(HostRegistryError::HostOffline) => {
                     host_status = HostConnectionStatus::Offline;
                     RemoteModelsListResult {
@@ -2727,9 +2739,10 @@ impl HostService {
                 Err(err) => RemoteModelsListResult {
                     status: AgentModelsStatus::Error,
                     models: Vec::new(),
-                    error: Some(sanitize_msg(&format!(
-                        "Failed querying models from host `{host_name}`: {err}"
-                    ))),
+                    error: Some(sanitize_model_error(
+                        &format!("Failed querying models from host `{host_name}`: {err}"),
+                        &secret_refs,
+                    )),
                 },
                 Ok(_) => RemoteModelsListResult {
                     status: AgentModelsStatus::Error,
@@ -2761,10 +2774,13 @@ impl HostService {
             .await
         };
 
-        let mut models = discovery.models;
+        let mut models = normalize_and_cap_models(discovery.models);
         if allowlist_active {
             models.retain(|m| allowed_models.iter().any(|allowed| allowed == &m.id));
         }
+        let sanitized_error = discovery
+            .error
+            .map(|e| sanitize_model_error(&e, &secret_refs));
 
         Ok(AgentModelsResponse {
             agent_id: agent.id().clone(),
@@ -2776,7 +2792,7 @@ impl HostService {
             models,
             allowlist_active,
             current_model,
-            error: discovery.error,
+            error: sanitized_error,
         })
     }
 
@@ -3400,6 +3416,159 @@ mod tests {
         assert!(
             blocked_after_reassign.is_none(),
             "stale Local Host probe must not persist after agent is reassigned to a remote host"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_models_list_renormalizes_models_and_redacts_api_secret_from_error() {
+        use crate::hosts::protocol::{AgentModelOption, HostRpcResult, TunnelFrame};
+        use crate::hosts::registry::LiveHostMetadata;
+        use crate::owner::types::CreateAgentRequest;
+
+        let (owner, auth, hosts, org_id, _local_agent_id) = seeded_local_agent().await;
+        let teams = owner.backend().list_teams_for_org(&org_id).await.unwrap();
+        let team_id = teams[0].id().clone();
+
+        let pairing = hosts
+            .create_pairing_token(
+                &owner,
+                Some(org_id.as_str()),
+                CreateHostPairingTokenRequest {
+                    org_id: Some(org_id.clone()),
+                    label: Some("Remote Models Host".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        let linked = hosts
+            .link_host(
+                &owner,
+                LinkHostRequest {
+                    token: pairing.token,
+                    name: Some("Remote Models Host".to_string()),
+                    hostname: Some("remote-models".to_string()),
+                    os: Some("linux".to_string()),
+                    arch: Some("x86_64".to_string()),
+                    daemon_version: Some("0.1.0".to_string()),
+                    installed_runtimes: InstalledRuntimesSummary::default(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let created = owner
+            .create_agent(
+                &auth,
+                CreateAgentRequest {
+                    org_id: Some(org_id.clone()),
+                    team_id,
+                    name: "Remote Cursor Agent".to_string(),
+                    role: "Engineer".to_string(),
+                    runtime_kind: RuntimeKind::CursorCloud,
+                    host_id: Some(linked.host_id.clone()),
+                    chat_autonomy_mode: dispatch_core::ChatAutonomyMode::ApprovalRequired,
+                    model: None,
+                    profile: None,
+                    reports_to: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let leaked_secret = "cur_super_secret_token_987654321";
+        hosts
+            .update_agent_auth(
+                &owner,
+                Some(org_id.as_str()),
+                &created.id,
+                UpdateAgentHarnessAuthRequest {
+                    mode: Some(MODE_CLOUD_API.to_string()),
+                    secret: Some(leaked_secret.to_string()),
+                    ..UpdateAgentHarnessAuthRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let now = Utc::now();
+        let mut registered = hosts.registry().register_connection(
+            linked.host_id.clone(),
+            LiveHostMetadata {
+                org_id: org_id.clone(),
+                hostname: Some("remote-models".to_string()),
+                os: Some("linux".to_string()),
+                arch: Some("x86_64".to_string()),
+                daemon_version: Some("0.1.0".to_string()),
+                installed_runtimes: InstalledRuntimesSummary::default(),
+                connected_at: now,
+                last_seen_at: now,
+            },
+        );
+        let conn_id = registered.connection_id;
+        let host_id_for_task = linked.host_id.clone();
+        let registry_clone = hosts.registry().clone();
+        let responder = tokio::spawn(async move {
+            if let Some(TunnelFrame::RpcRequest { request_id, .. }) =
+                registered.outbound_rx.recv().await
+            {
+                registry_clone
+                    .handle_inbound_frame(
+                        &host_id_for_task,
+                        conn_id,
+                        TunnelFrame::RpcResponse {
+                            request_id,
+                            result: HostRpcResult::Ok {
+                                payload: HostRpcResponse::ModelsList {
+                                    result: RemoteModelsListResult {
+                                        status: AgentModelsStatus::Error,
+                                        models: vec![
+                                            AgentModelOption {
+                                                id: "  claude-4-sonnet  ".to_string(),
+                                                display_name: "Claude\n4\tSonnet".to_string(),
+                                                description: Some("Primary\x07desc".to_string()),
+                                                is_default: true,
+                                            },
+                                            AgentModelOption {
+                                                id: "claude-4-sonnet".to_string(),
+                                                display_name: "Duplicate".to_string(),
+                                                description: None,
+                                                is_default: false,
+                                            },
+                                            AgentModelOption {
+                                                id: "bad id with spaces".to_string(),
+                                                display_name: "Invalid".to_string(),
+                                                description: None,
+                                                is_default: false,
+                                            },
+                                        ],
+                                        error: Some(format!(
+                                            "upstream failed using Bearer {leaked_secret} in request"
+                                        )),
+                                    },
+                                },
+                            },
+                        },
+                    )
+                    .await;
+            }
+        });
+
+        let resp = hosts
+            .list_agent_models(&owner, Some(org_id.as_str()), &created.id)
+            .await
+            .unwrap();
+        let _ = responder.await;
+        hosts
+            .registry()
+            .unregister_connection(&linked.host_id, conn_id);
+
+        assert_eq!(resp.models.len(), 1);
+        assert_eq!(resp.models[0].id, "claude-4-sonnet");
+        assert_eq!(resp.models[0].display_name, "Claude 4 Sonnet");
+        let err_text = resp.error.expect("error present");
+        assert!(
+            !err_text.contains(leaked_secret),
+            "remote model discovery error must never leak api_secret: {err_text}"
         );
     }
 }

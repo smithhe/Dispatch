@@ -1120,9 +1120,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                     map_db_err(DbError::InvalidData(e.to_string()))
                 })?;
         super::validate_runtime_chat_autonomy(parsed_next_runtime, parsed_next_autonomy)?;
-        if (mutation.model.is_some() || runtime_changes)
-            && let Some(m) = next_model.map(str::trim).filter(|s| !s.is_empty())
-        {
+        if mutation.model.is_some() || runtime_changes {
             let policy_row = sqlx::query(
                 "SELECT allowed_models FROM org_runtime_model_policies WHERE org_id = $1 AND runtime_kind = $2 FOR SHARE",
             )
@@ -1135,10 +1133,20 @@ impl OwnerBackend for PostgresOwnerBackend {
                 let allowed: Vec<String> = row
                     .try_get("allowed_models")
                     .map_err(|e| map_db_err(e.into()))?;
-                if !allowed.is_empty() && !allowed.iter().any(|item| item == m) {
-                    return Err(OwnerError::BadRequest(
-                        "selected model is not permitted by organization model policy",
-                    ));
+                if !allowed.is_empty() {
+                    match next_model.map(str::trim).filter(|s| !s.is_empty()) {
+                        None => {
+                            return Err(OwnerError::BadRequest(
+                                "organization model policy requires selecting an allowlisted model",
+                            ));
+                        }
+                        Some(m) if !allowed.iter().any(|item| item == m) => {
+                            return Err(OwnerError::BadRequest(
+                                "selected model is not permitted by organization model policy",
+                            ));
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
         }

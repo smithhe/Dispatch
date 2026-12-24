@@ -2465,36 +2465,33 @@ impl ChatRuntimeEngine {
         };
 
         // Enforce organization runtime model allowlist before dispatching a turn so a policy
-        // tightened after an agent was configured cannot be bypassed by an existing model pin.
-        let model_policy_error = if let Some(configured_model) = agent_meta
+        // tightened after an agent was configured cannot be bypassed by an existing model pin or
+        // an unpinned harness default.
+        let configured_model = agent_meta
             .as_ref()
             .and_then(|m| m.model.as_deref())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty());
+        let model_policy_error = match backend
+            .get_org_runtime_model_policy(org_id, runtime_kind)
+            .await
         {
-            match backend
-                .get_org_runtime_model_policy(org_id, runtime_kind)
-                .await
-            {
-                Ok(Some(policy))
-                    if !policy.allowed_models.is_empty()
-                        && !policy
-                            .allowed_models
-                            .iter()
-                            .any(|allowed| allowed == configured_model) =>
-                {
+            Ok(Some(policy)) if !policy.allowed_models.is_empty() => match configured_model {
+                None => Some(format!(
+                    "Organization model policy requires an explicitly allowlisted model for {}; select a model in Agent Settings.",
+                    crate::db::runtime_kind_to_str(runtime_kind)
+                )),
+                Some(m) if !policy.allowed_models.iter().any(|allowed| allowed == m) => {
                     Some(format!(
-                        "Model `{configured_model}` is not permitted by the organization model policy for this runtime. Update the agent's model in Agent Settings."
+                        "Model `{m}` is not permitted by the organization model policy for this runtime. Update the agent's model in Agent Settings."
                     ))
                 }
-                Ok(_) => None,
-                Err(_) => Some(
-                    "Unable to verify organization model policy before running this turn."
-                        .to_string(),
-                ),
-            }
-        } else {
-            None
+                Some(_) => None,
+            },
+            Ok(_) => None,
+            Err(_) => Some(
+                "Unable to verify organization model policy before running this turn.".to_string(),
+            ),
         };
 
         // Provision scoped short-lived MCP worker token ONLY when the live provider supports MCP
