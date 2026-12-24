@@ -258,6 +258,8 @@ pub struct ChatRuntimeEngine {
     session_wait_notifiers: SessionWaitNotifiersMap,
     shutting_down: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
+    #[cfg(test)]
+    test_fail_post_acquire_get_agent_remaining: Arc<StdMutex<usize>>,
     active_turns: Arc<StdMutex<ActiveTurnState>>,
     pending_approvals: PendingApprovalsMap,
     turn_timeout: Duration,
@@ -312,6 +314,8 @@ impl ChatRuntimeEngine {
             session_wait_notifiers: Arc::new(StdMutex::new(HashMap::new())),
             shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
+            #[cfg(test)]
+            test_fail_post_acquire_get_agent_remaining: Arc::new(StdMutex::new(0)),
             active_turns: Arc::new(StdMutex::new(ActiveTurnState::default())),
             pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
@@ -2617,6 +2621,26 @@ impl ChatRuntimeEngine {
         }
     }
 
+    async fn load_agent_after_host_slot_wait(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+    ) -> Result<Option<dispatch_core::Agent>, OwnerError> {
+        #[cfg(test)]
+        {
+            let mut rem = self
+                .test_fail_post_acquire_get_agent_remaining
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *rem > 0 {
+                *rem -= 1;
+                return Err(OwnerError::Internal);
+            }
+        }
+        backend.get_agent(org_id, agent_id).await
+    }
+
     async fn emit_and_finalize_interrupted_turn(
         &self,
         backend: &dyn OwnerBackend,
@@ -2864,6 +2888,11 @@ impl ChatRuntimeEngine {
                             error = ?err,
                             "transient DB error reading chat session before host-slot re-acquisition"
                         );
+                        if interrupt_flag.load(Ordering::SeqCst)
+                            || self.shutting_down.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
                         if reacquire_db_retries >= REACQUIRE_DB_RETRY_LIMIT {
                             self.emit_and_finalize_failed_turn(
                                 backend.as_ref(),
@@ -2909,6 +2938,11 @@ impl ChatRuntimeEngine {
                             error = ?err,
                             "transient DB error reading assigned agent before host-slot re-acquisition"
                         );
+                        if interrupt_flag.load(Ordering::SeqCst)
+                            || self.shutting_down.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
                         if reacquire_db_retries >= REACQUIRE_DB_RETRY_LIMIT {
                             self.emit_and_finalize_failed_turn(
                                 backend.as_ref(),
@@ -2969,6 +3003,11 @@ impl ChatRuntimeEngine {
                             error = ?err,
                             "transient DB error reading host concurrency limit during host-reassignment permit re-acquisition"
                         );
+                        if interrupt_flag.load(Ordering::SeqCst)
+                            || self.shutting_down.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
                         if reacquire_db_retries >= REACQUIRE_DB_RETRY_LIMIT {
                             self.emit_and_finalize_failed_turn(
                                 backend.as_ref(),
@@ -2992,7 +3031,6 @@ impl ChatRuntimeEngine {
                     }
                 };
 
-                reacquire_db_retries = 0;
                 match hosts
                     .scheduler()
                     .acquire(
@@ -3039,6 +3077,11 @@ impl ChatRuntimeEngine {
                             "transient DB error reading chat session after host-slot wait"
                         );
                         drop(host_slot_permit.take());
+                        if interrupt_flag.load(Ordering::SeqCst)
+                            || self.shutting_down.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
                         if reacquire_db_retries >= REACQUIRE_DB_RETRY_LIMIT {
                             self.emit_and_finalize_failed_turn(
                                 backend.as_ref(),
@@ -3060,51 +3103,61 @@ impl ChatRuntimeEngine {
                         continue;
                     }
                 };
-                let refreshed_agent =
-                    match backend.get_agent(org_id, &refreshed_session.agent_id).await {
-                        Ok(Some(a)) => a,
-                        Ok(None) => {
-                            drop(host_slot_permit.take());
+                let refreshed_agent = match self
+                    .load_agent_after_host_slot_wait(
+                        backend.as_ref(),
+                        org_id,
+                        &refreshed_session.agent_id,
+                    )
+                    .await
+                {
+                    Ok(Some(a)) => a,
+                    Ok(None) => {
+                        drop(host_slot_permit.take());
+                        self.emit_and_finalize_failed_turn(
+                            backend.as_ref(),
+                            org_id,
+                            session_id,
+                            &turn.id,
+                            "Assigned agent unavailable after host slot wait".to_string(),
+                        )
+                        .await;
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            session_id = %session_id,
+                            error = ?err,
+                            "transient DB error reading assigned agent after host-slot wait"
+                        );
+                        drop(host_slot_permit.take());
+                        if interrupt_flag.load(Ordering::SeqCst)
+                            || self.shutting_down.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
+                        if reacquire_db_retries >= REACQUIRE_DB_RETRY_LIMIT {
                             self.emit_and_finalize_failed_turn(
                                 backend.as_ref(),
                                 org_id,
                                 session_id,
                                 &turn.id,
-                                "Assigned agent unavailable after host slot wait".to_string(),
+                                "Unable to verify assigned agent after host slot wait".to_string(),
                             )
                             .await;
                             return;
                         }
-                        Err(err) => {
-                            tracing::warn!(
-                                org_id = %org_id,
-                                session_id = %session_id,
-                                error = ?err,
-                                "transient DB error reading assigned agent after host-slot wait"
-                            );
-                            drop(host_slot_permit.take());
-                            if reacquire_db_retries >= REACQUIRE_DB_RETRY_LIMIT {
-                                self.emit_and_finalize_failed_turn(
-                                    backend.as_ref(),
-                                    org_id,
-                                    session_id,
-                                    &turn.id,
-                                    "Unable to verify assigned agent after host slot wait"
-                                        .to_string(),
-                                )
-                                .await;
-                                return;
-                            }
-                            let _ = self
-                                .wait_host_slot_db_backoff_with_cancel(
-                                    &mut reacquire_db_retries,
-                                    Some(&interrupt_flag),
-                                    Some(&wait_notify),
-                                )
-                                .await;
-                            continue;
-                        }
-                    };
+                        let _ = self
+                            .wait_host_slot_db_backoff_with_cancel(
+                                &mut reacquire_db_retries,
+                                Some(&interrupt_flag),
+                                Some(&wait_notify),
+                            )
+                            .await;
+                        continue;
+                    }
+                };
                 reacquire_db_retries = 0;
                 session = refreshed_session;
                 agent = refreshed_agent;
@@ -6417,5 +6470,194 @@ mod tests {
             "shutdown wakeup should be immediate, took {:?}",
             wake_start.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn execute_single_turn_post_acquire_get_agent_errors_escalate_and_hit_retry_limit() {
+        use crate::auth::SecretCipher;
+        use crate::hosts::HostService;
+        use crate::owner::backend::NewChatSessionInput;
+        use crate::runtime::{
+            ManagedCodexConfig, ManagedCodexTransport, ProviderAuthManager, ProviderCliTransport,
+        };
+        use dispatch_core::{
+            Agent, AgentId, ChatScopeKind, HostId, Organization, ServerConfig, Team, TeamId,
+        };
+
+        struct NoopCli;
+        #[async_trait::async_trait]
+        impl ProviderCliTransport for NoopCli {
+            fn binary_exists(&self, _binary: &str) -> bool {
+                false
+            }
+            async fn run_command(
+                &self,
+                _spec: crate::runtime::CliCommandSpec,
+            ) -> Result<crate::runtime::CliCommandOutput, crate::runtime::ProviderAuthError>
+            {
+                Err(crate::runtime::ProviderAuthError::BinaryNotFound(
+                    "x".into(),
+                ))
+            }
+            async fn spawn_login(
+                &self,
+                _spec: crate::runtime::CliLoginSpec,
+            ) -> Result<
+                Box<dyn crate::runtime::ProviderAuthProcess>,
+                crate::runtime::ProviderAuthError,
+            > {
+                Err(crate::runtime::ProviderAuthError::BinaryNotFound(
+                    "x".into(),
+                ))
+            }
+        }
+
+        struct NoopCodex;
+        #[async_trait::async_trait]
+        impl ManagedCodexTransport for NoopCodex {
+            async fn spawn(
+                &self,
+                _config: &ManagedCodexConfig,
+            ) -> Result<Box<dyn crate::runtime::ManagedCodexProcess>, ChatProviderError>
+            {
+                Err(ChatProviderError::Unconfigured)
+            }
+        }
+
+        let org_id = OrgId::new("org_post_acq_err").unwrap();
+        let team_id = TeamId::new("team_post_acq_err").unwrap();
+        let agent_id = AgentId::new("agent_post_acq_err").unwrap();
+        let host = HostId::local();
+
+        let backend = Arc::new(crate::owner::InMemoryOwnerBackend::new());
+        backend
+            .seed_organization(
+                Organization::new(org_id.clone(), "PostAcq Org", "post-acq-org").unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_id.clone(),
+                    org_id.clone(),
+                    team_id,
+                    "PostAcq Agent",
+                    "Engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend.clone(), Arc::clone(&cfg));
+        let auth = AuthService::in_memory(cfg);
+        let ai_service = WorkspaceAiService::unconfigured();
+        let tmp = tempfile::tempdir().unwrap();
+        let hosts = HostService::new(
+            SecretCipher::generate_ephemeral().unwrap(),
+            Arc::new(ProviderAuthManager::with_transport(
+                Arc::new(NoopCli),
+                Duration::from_secs(60),
+            )),
+            Arc::new(NoopCodex),
+            tmp.path().to_path_buf(),
+            "dispatch-mcp".to_string(),
+        );
+
+        let engine = ChatRuntimeEngine::new(
+            HarnessProviderRegistry::default_unconfigured(),
+            Arc::new(NoopChatWorktreeManager),
+        )
+        .with_host_service(hosts.clone());
+
+        let sess_id = ChatSessionId::new("chat_post_acq_err").unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sess_id.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_id.clone(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: "Post-Acquire DB Error Test".into(),
+                pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: Some(ChatAutonomyMode::PlanReadOnly),
+            })
+            .await
+            .unwrap();
+        let turn_id = ChatTurnId::new("turn_post_acq_err").unwrap();
+        let (_, _, turn_rec) = backend
+            .enqueue_chat_turn(&EnqueueChatTurnInput {
+                turn_id: turn_id.clone(),
+                owner_message_id: ChatMessageId::new("cmsg_post_acq_err").unwrap(),
+                org_id: org_id.clone(),
+                session_id: sess_id.clone(),
+                mode: ChatTurnMode::Send,
+                initial_status: ChatTurnStatus::Running,
+                content: "Trigger post-acquire errors".into(),
+            })
+            .await
+            .unwrap();
+
+        // Repeatedly fail ONLY the post-acquire `get_agent` refresh while pre-acquire reads and
+        // `scheduler.acquire` succeed: backoff must escalate (100+200+400+800+1600 = 3100ms) and
+        // hit `REACQUIRE_DB_RETRY_LIMIT` cleanly on attempt 6 instead of resetting and looping forever.
+        *engine
+            .test_fail_post_acquire_get_agent_remaining
+            .lock()
+            .unwrap() = 100;
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            engine.execute_single_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                &org_id,
+                "PostAcq Org",
+                &sess_id,
+                turn_rec,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(StdMutex::new(None)),
+                None,
+            ),
+        )
+        .await
+        .expect("post-acquire DB errors must terminate at REACQUIRE_DB_RETRY_LIMIT");
+
+        assert!(
+            started.elapsed() >= Duration::from_millis(2_800),
+            "exponential backoff across 5 retries should sleep ~3.1s, elapsed={:?}",
+            started.elapsed()
+        );
+        // 5 retried failures + 1 final failure reaching REACQUIRE_DB_RETRY_LIMIT = 6 calls.
+        assert_eq!(
+            *engine
+                .test_fail_post_acquire_get_agent_remaining
+                .lock()
+                .unwrap(),
+            94
+        );
+        let finalized = backend
+            .get_chat_turn(&org_id, &sess_id, &turn_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(finalized.status, ChatTurnStatus::Failed);
+        assert_eq!(
+            finalized.error_summary.as_deref(),
+            Some("Unable to verify assigned agent after host slot wait")
+        );
+        assert_eq!(hosts.scheduler().snapshot(&org_id, &host).active_runs, 0);
     }
 }
