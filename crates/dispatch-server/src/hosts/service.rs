@@ -298,6 +298,8 @@ impl AgentAuthProbeContext {
     }
 }
 
+type HostLockMap = Arc<StdMutex<HashMap<(OrgId, HostId), Arc<AsyncMutex<()>>>>>;
+
 /// Coordinates linked remote hosts, live WebSocket tunnels, per-agent single-harness auth
 /// (for both `Local Host` and remote hosts), and per-agent live [`HarnessProvider`] resolution.
 #[derive(Clone)]
@@ -317,6 +319,7 @@ pub struct HostService {
     managed_codex_agents: Arc<StdMutex<HashMap<AgentId, Arc<ManagedCodexSupervisor>>>>,
     active_managed_ports: Arc<StdMutex<HashMap<u16, usize>>>,
     op_locks: Arc<StdMutex<HashMap<AgentId, Arc<AsyncMutex<()>>>>>,
+    host_locks: HostLockMap,
     auth_mutation_epochs: Arc<StdMutex<HashMap<AgentId, u64>>>,
     auth_probe_epochs: Arc<StdMutex<HashMap<AgentId, u64>>>,
 }
@@ -355,6 +358,7 @@ impl HostService {
             managed_codex_agents: Arc::new(StdMutex::new(HashMap::new())),
             active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
             op_locks: Arc::new(StdMutex::new(HashMap::new())),
+            host_locks: Arc::new(StdMutex::new(HashMap::new())),
             auth_mutation_epochs: Arc::new(StdMutex::new(HashMap::new())),
             auth_probe_epochs: Arc::new(StdMutex::new(HashMap::new())),
         }
@@ -538,6 +542,16 @@ impl HostService {
         let mut map = self.op_locks.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
             map.entry(agent_id.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    /// Returns the per-host async mutex used to serialize concurrent `PATCH`/`DELETE` mutations
+    /// across database persistence and in-memory scheduler limit updates.
+    pub fn lock_for_host(&self, org_id: &OrgId, host_id: &HostId) -> Arc<AsyncMutex<()>> {
+        let mut map = self.host_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry((org_id.clone(), host_id.clone()))
                 .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
         )
     }
@@ -887,6 +901,8 @@ impl HostService {
         let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
             return Err(OwnerError::NotFound("organization not found"));
         };
+        let host_lock = self.lock_for_host(&org_id, host_id);
+        let _host_guard = host_lock.lock().await;
         let Some(updated) = owner
             .backend()
             .update_linked_host(&UpdateLinkedHostInput {
@@ -903,6 +919,7 @@ impl HostService {
             self.scheduler
                 .update_limit(&org_id, host_id, updated.max_concurrent_runs);
         }
+        drop(_host_guard);
         let all = self.list_hosts(owner, Some(org_id.as_str())).await?;
         all.hosts
             .into_iter()
@@ -927,6 +944,8 @@ impl HostService {
         let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
             return Err(OwnerError::NotFound("organization not found"));
         };
+        let host_lock = self.lock_for_host(&org_id, host_id);
+        let _host_guard = host_lock.lock().await;
         let revoked = owner.backend().revoke_linked_host(&org_id, host_id).await?;
         if !revoked {
             return Err(OwnerError::NotFound("linked host not found"));

@@ -5681,7 +5681,19 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       await within(localCard).findByText("Limit: 1 concurrent"),
     ).toBeInTheDocument();
 
-    // Clicking Unlimited clears max_concurrent_runs cleanly.
+    // Failed Unlimited PATCH must preserve the input draft instead of blanking it out.
+    vi.mocked(client.updateHost).mockRejectedValueOnce(
+      new ApiError(500, "internal_error", "Transient host update failure"),
+    );
+    await user.click(
+      within(localCard).getByRole("button", { name: "Unlimited" }),
+    );
+    expect(
+      await within(localCard).findByText("Transient host update failure"),
+    ).toBeInTheDocument();
+    expect(localLimitInput).toHaveValue(1);
+
+    // Clicking Unlimited clears max_concurrent_runs cleanly once API succeeds.
     await user.click(
       within(localCard).getByRole("button", { name: "Unlimited" }),
     );

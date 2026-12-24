@@ -82,8 +82,13 @@ function HostCard({ host, highlighted, onMutated }: HostCardProps) {
 
   const concurrencyMutation = useMutation({
     mutationFn: (body: UpdateHostRequest) => api.updateHost(host.id, body),
-    onSuccess: () => {
+    onSuccess: (updated) => {
       setActionError(null);
+      setLimitDraft(
+        updated.max_concurrent_runs != null
+          ? String(updated.max_concurrent_runs)
+          : "",
+      );
       onMutated();
     },
     onError: (err) => {
@@ -274,7 +279,6 @@ function HostCard({ host, highlighted, onMutated }: HostCardProps) {
               disabled={concurrencyMutation.isPending}
               onClick={() => {
                 setActionError(null);
-                setLimitDraft("");
                 concurrencyMutation.mutate({
                   clear_max_concurrent_runs: true,
                 });
@@ -668,7 +672,8 @@ export function HostsPanel() {
   const hostsQuery = useQuery({
     queryKey: ["hosts"],
     queryFn: ({ signal }) => api.listHosts(undefined, signal),
-    staleTime: 10_000,
+    staleTime: 4_000,
+    refetchInterval: 5_000,
     retry: false,
   });
 

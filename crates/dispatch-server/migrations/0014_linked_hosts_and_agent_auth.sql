@@ -22,6 +22,7 @@ CREATE TABLE linked_hosts (
 );
 
 CREATE INDEX idx_linked_hosts_org_status ON linked_hosts (org_id, status);
+CREATE UNIQUE INDEX idx_linked_hosts_remote_id ON linked_hosts (id) WHERE kind = 'remote';
 CREATE INDEX idx_agents_org_host ON agents (org_id, host_id) WHERE host_id IS NOT NULL;
 
 CREATE TABLE host_pairing_tokens (

@@ -95,6 +95,11 @@ impl fmt::Debug for HostSlotPermit {
 }
 
 impl HostSlotPermit {
+    /// Returns the [`HostId`] this execution permit is bound to.
+    pub fn host_id(&self) -> &HostId {
+        &self.key.1
+    }
+
     /// Releases the permit early (idempotent).
     pub fn release(&mut self) {
         if self.released {
