@@ -519,6 +519,92 @@
         "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
         "type": "string"
       },
+      "AgentModelOption": {
+        "description": "Structured model option returned by live per-agent harness model discovery.",
+        "properties": {
+          "description": {
+            "description": "Optional short description reported by the harness.",
+            "type": "string"
+          },
+          "display_name": {
+            "description": "Human-friendly display label (falls back to `id`).",
+            "type": "string"
+          },
+          "id": {
+            "description": "Canonical model identifier sent to the harness on turns (e.g. `gpt-5.3-codex`).",
+            "type": "string"
+          },
+          "is_default": {
+            "description": "Whether this model is marked as the harness default or current model.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "display_name"
+        ],
+        "type": "object"
+      },
+      "AgentModelsResponse": {
+        "description": "Live per-agent model discovery response returned by `GET /api/v1/agents/{agent_id}/models`.",
+        "properties": {
+          "agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "allowlist_active": {
+            "type": "boolean"
+          },
+          "current_model": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          },
+          "host_id": {
+            "$ref": "#/components/schemas/HostId"
+          },
+          "host_name": {
+            "type": "string"
+          },
+          "host_status": {
+            "$ref": "#/components/schemas/HostConnectionStatus"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/components/schemas/AgentModelOption"
+            },
+            "type": "array"
+          },
+          "runtime_kind": {
+            "$ref": "#/components/schemas/RuntimeKind"
+          },
+          "status": {
+            "$ref": "#/components/schemas/AgentModelsStatus"
+          }
+        },
+        "required": [
+          "agent_id",
+          "runtime_kind",
+          "host_id",
+          "host_name",
+          "host_status",
+          "status",
+          "models",
+          "allowlist_active"
+        ],
+        "type": "object"
+      },
+      "AgentModelsStatus": {
+        "description": "Live model discovery status for an agent's single harness on its assigned host.",
+        "enum": [
+          "ok",
+          "auth_required",
+          "binary_missing",
+          "host_offline",
+          "error"
+        ],
+        "type": "string"
+      },
       "AgentPresenceState": {
         "description": "Live presence state derived for an agent in Agent Pulse.",
         "enum": [
@@ -3033,6 +3119,25 @@
         ],
         "type": "object"
       },
+      "ModelPolicyResponse": {
+        "description": "Response returned by `GET /api/v1/settings/model-policy` and `PUT /api/v1/settings/model-policy`.",
+        "properties": {
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "policies": {
+            "items": {
+              "$ref": "#/components/schemas/OrgRuntimeModelPolicyItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "org_id",
+          "policies"
+        ],
+        "type": "object"
+      },
       "ObjectStoreBackend": {
         "description": "Supported artifact storage backends compatible with the Rust `object_store` crate.",
         "enum": [
@@ -3142,6 +3247,29 @@
         "minLength": 1,
         "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
         "type": "string"
+      },
+      "OrgRuntimeModelPolicyItem": {
+        "description": "Per-runtime organization allowed-models policy entry.",
+        "properties": {
+          "allowed_models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "runtime_kind": {
+            "$ref": "#/components/schemas/RuntimeKind"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "runtime_kind",
+          "allowed_models"
+        ],
+        "type": "object"
       },
       "OwnerAgentDetail": {
         "description": "Detailed persistent agent roster entry returned by `GET /api/v1/agents` and `PATCH /api/v1/agents/{agent_id}`.",
@@ -5760,6 +5888,25 @@
         ],
         "type": "object"
       },
+      "UpdateModelPolicyRequest": {
+        "description": "Request payload for `PUT /api/v1/settings/model-policy`.",
+        "properties": {
+          "allowed_models": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "runtime_kind": {
+            "$ref": "#/components/schemas/RuntimeKind"
+          }
+        },
+        "required": [
+          "runtime_kind",
+          "allowed_models"
+        ],
+        "type": "object"
+      },
       "UpdateProductPolicyRequest": {
         "additionalProperties": false,
         "description": "Request body for `PATCH /api/v1/products/{product_id}/policy`.",
@@ -8187,6 +8334,75 @@
           }
         ],
         "summary": "`POST /api/v1/agents/{agent_id}/auth/test` — runs non-destructive connectivity/auth probe on the agent's host.",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/api/v1/agents/{agent_id}/models": {
+      "get": {
+        "operationId": "list_agent_models",
+        "parameters": [
+          {
+            "description": "Agent identifier",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/AgentId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentModelsResponse"
+                }
+              }
+            },
+            "description": "Live discovered models for the agent's harness"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Agent not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/agents/{agent_id}/models` — discovers live available models for a single agent\nstrictly from its assigned harness on its assigned host (`Local Host` or linked `dispatch-host`).",
         "tags": [
           "hosts"
         ]
@@ -13797,6 +14013,155 @@
         "summary": "`PATCH /api/v1/settings/linear-mappings/{team_id}` — atomically replaces a team's canonical\n6-stage Linear workflow state mappings.",
         "tags": [
           "owner"
+        ]
+      }
+    },
+    "/api/v1/settings/model-policy": {
+      "get": {
+        "operationId": "get_model_policy",
+        "parameters": [
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelPolicyResponse"
+                }
+              }
+            },
+            "description": "Organization runtime model policies"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/settings/model-policy` — returns organization-wide allowed-models policies per runtime.",
+        "tags": [
+          "hosts"
+        ]
+      },
+      "put": {
+        "operationId": "update_model_policy",
+        "parameters": [
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateModelPolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelPolicyResponse"
+                }
+              }
+            },
+            "description": "Updated organization runtime model policies"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid model policy payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`PUT /api/v1/settings/model-policy` — updates the organization-wide allowed-models policy for one runtime.",
+        "tags": [
+          "hosts"
         ]
       }
     },

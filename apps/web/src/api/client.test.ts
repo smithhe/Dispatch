@@ -1110,6 +1110,12 @@ describe("createApiClient", () => {
     await client.cancelAgentAuth("agt_1", { orgId: "org_1", sessionId: "asess_1" });
     await client.testAgentAuth("agt_1", { orgId: "org_1" });
     await client.signOutAgentAuth("agt_1", { orgId: "org_1" });
+    await client.listAgentModels("agt_1", "org_1");
+    await client.getModelPolicy("org_1");
+    await client.updateModelPolicy(
+      { runtime_kind: "codex", allowed_models: ["gpt-5.3-codex"] },
+      { orgId: "org_1" },
+    );
 
     const calls = fetchMock.mock.calls.map(([url, init]) => ({
       url: String(url),
@@ -1198,10 +1204,30 @@ describe("createApiClient", () => {
         csrf: "csrf_hosts_1",
       }),
     );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/agents/agt_1/models?org_id=org_1",
+        method: "GET",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/settings/model-policy?org_id=org_1",
+        method: "GET",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/settings/model-policy?org_id=org_1",
+        method: "PUT",
+        csrf: "csrf_hosts_1",
+      }),
+    );
 
     await expect(client.renameHost("../bad", { name: "x" })).rejects.toThrow(
       TypeError,
     );
     await expect(client.getAgentAuth("../bad")).rejects.toThrow(TypeError);
+    await expect(client.listAgentModels("../bad")).rejects.toThrow(TypeError);
   });
 });

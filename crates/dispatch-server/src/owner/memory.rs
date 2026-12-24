@@ -31,8 +31,8 @@ use super::backend::{
     AgentMetadata, AppendChatEventInput, AppendChatMessageInput, ChatSessionMutation,
     ClaimNextChatTurnResult, CompleteChatTurnInput, ConsumeHostPairingInput, DecisionCardRecord,
     DecisionCardResolutionPlan, EnqueueChatTurnInput, HostPairingTokenRecord, LinkedHostRecord,
-    NewChatSessionInput, OwnerBackend, ProductMutation, ProductPolicyMutation,
-    ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
+    NewChatSessionInput, OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation,
+    ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
     RuntimeProviderConfigRecord, TicketMutation, UpdateLinkedHostPresenceInput,
     format_chat_message_preview, merge_locked_product_policy, resolve_locked_decision_card,
     resolve_locked_workflow,
@@ -72,6 +72,7 @@ struct MemoryOwnerState {
     linked_hosts: HashMap<HostId, LinkedHostRecord>,
     host_pairing_tokens: HashMap<String, HostPairingTokenRecord>,
     agent_harness_auth: HashMap<(OrgId, AgentId), AgentHarnessAuthRecord>,
+    org_runtime_model_policies: HashMap<(OrgId, RuntimeKind), OrgRuntimeModelPolicyRecord>,
 }
 
 /// Reference in-memory [`OwnerBackend`] used by `AppState::new` and offline test harnesses.
@@ -1004,6 +1005,17 @@ impl OwnerBackend for InMemoryOwnerBackend {
             return Err(OwnerError::NotFound("organization not found"));
         }
         super::validate_runtime_chat_autonomy(agent.runtime(), agent.chat_autonomy_mode())?;
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(policy) = guard
+                .org_runtime_model_policies
+                .get(&(agent.org_id().clone(), agent.runtime()))
+            && !policy.allowed_models.is_empty()
+            && !policy.allowed_models.iter().any(|allowed| allowed == m)
+        {
+            return Err(OwnerError::BadRequest(
+                "selected model is not permitted by organization model policy",
+            ));
+        }
         if !guard
             .teams
             .contains_key(&(agent.org_id().clone(), agent.team_id().clone()))
@@ -1133,6 +1145,22 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .chat_autonomy_mode
             .unwrap_or_else(|| existing.chat_autonomy_mode());
         super::validate_runtime_chat_autonomy(next_runtime, next_autonomy)?;
+        let next_model_candidate: Option<String> = match &mutation.model {
+            Some(opt) => opt.clone(),
+            None => guard.agent_metadata.get(&key).and_then(|m| m.model.clone()),
+        };
+        if (mutation.model.is_some() || runtime_changes)
+            && let Some(ref m) = next_model_candidate
+            && let Some(policy) = guard
+                .org_runtime_model_policies
+                .get(&(org_id.clone(), next_runtime))
+            && !policy.allowed_models.is_empty()
+            && !policy.allowed_models.iter().any(|allowed| allowed == m)
+        {
+            return Err(OwnerError::BadRequest(
+                "selected model is not permitted by organization model policy",
+            ));
+        }
 
         let mut rebuilt = match next_host {
             Some(host) => Agent::new_with_host(
@@ -3451,6 +3479,47 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .agent_harness_auth
             .remove(&(org_id.clone(), agent_id.clone()))
             .is_some())
+    }
+
+    async fn list_org_runtime_model_policies(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<OrgRuntimeModelPolicyRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut out: Vec<OrgRuntimeModelPolicyRecord> = guard
+            .org_runtime_model_policies
+            .values()
+            .filter(|rec| rec.org_id == *org_id)
+            .cloned()
+            .collect();
+        out.sort_by_key(|rec| runtime_kind_sort_key(rec.runtime_kind));
+        Ok(out)
+    }
+
+    async fn get_org_runtime_model_policy(
+        &self,
+        org_id: &OrgId,
+        runtime_kind: RuntimeKind,
+    ) -> Result<Option<OrgRuntimeModelPolicyRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .org_runtime_model_policies
+            .get(&(org_id.clone(), runtime_kind))
+            .cloned())
+    }
+
+    async fn upsert_org_runtime_model_policy(
+        &self,
+        record: &OrgRuntimeModelPolicyRecord,
+    ) -> Result<OrgRuntimeModelPolicyRecord, OwnerError> {
+        let mut guard = self.inner.write().await;
+        if !guard.organizations.contains_key(&record.org_id) {
+            return Err(OwnerError::NotFound("organization not found"));
+        }
+        guard
+            .org_runtime_model_policies
+            .insert((record.org_id.clone(), record.runtime_kind), record.clone());
+        Ok(record.clone())
     }
 }
 

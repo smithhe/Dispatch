@@ -18,7 +18,7 @@ use crate::db::runtime_kind_to_str;
 use crate::owner::OwnerError;
 use crate::owner::backend::{
     AgentHarnessAuthRecord, ConsumeHostPairingInput, HostPairingTokenRecord, LinkedHostRecord,
-    UpdateLinkedHostPresenceInput,
+    OrgRuntimeModelPolicyRecord, UpdateLinkedHostPresenceInput,
 };
 use crate::owner::providers::{
     MODE_CLOUD_API, MODE_EXTERNAL_WS, MODE_LOCAL_ACP, MODE_MANAGED_LOCAL, available_modes_for,
@@ -40,16 +40,21 @@ use crate::runtime::{
 use crate::storage::Redactor;
 use crate::writing::config::{AcpHarnessConfig, DEFAULT_ACP_ARGS};
 
+use super::models::{
+    MAX_DISCOVERED_MODELS, MAX_MODEL_ID_LEN, ModelDiscoveryContext, discover_agent_models,
+};
 use super::protocol::{
-    HostRpcErrorCode, HostRpcRequest, HostRpcResponse, InstalledRuntimesSummary,
+    AgentModelsStatus, HostRpcErrorCode, HostRpcRequest, HostRpcResponse, InstalledRuntimesSummary,
+    RemoteModelsListResult,
 };
 use super::registry::{HostRegistry, HostRegistryError};
 use super::remote_provider::{RemoteHostHarnessProvider, RemoteHostProviderConfig};
 use super::{
-    AgentAuthStatusResponse, AgentHarnessAuthItem, AgentHarnessAuthStatus,
+    AgentAuthStatusResponse, AgentHarnessAuthItem, AgentHarnessAuthStatus, AgentModelsResponse,
     CreateHostPairingTokenRequest, CreateHostPairingTokenResponse, HostConnectionStatus, HostItem,
-    HostKind, HostsListResponse, LinkHostRequest, LinkHostResponse, RenameHostRequest,
-    UnlinkHostResponse, UpdateAgentHarnessAuthRequest,
+    HostKind, HostsListResponse, LinkHostRequest, LinkHostResponse, ModelPolicyResponse,
+    OrgRuntimeModelPolicyItem, RenameHostRequest, UnlinkHostResponse,
+    UpdateAgentHarnessAuthRequest, UpdateModelPolicyRequest,
 };
 
 /// Prefix for short-lived single-use host pairing tokens (`dpair_...`).
@@ -60,6 +65,7 @@ pub const HOST_BEARER_TOKEN_PREFIX: &str = "dhost_";
 pub const DEFAULT_PAIRING_TOKEN_TTL_SECS: i64 = 600;
 
 const REMOTE_AUTH_RPC_TIMEOUT: Duration = Duration::from_secs(20);
+const REMOTE_MODELS_RPC_TIMEOUT: Duration = Duration::from_secs(20);
 const REMOTE_SKILLS_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HOST_NAME_LEN: usize = 80;
 const MAX_AGENT_SECRET_BYTES: usize = 4096;
@@ -2595,6 +2601,266 @@ impl HostService {
             Ok(HostRpcResponse::SkillsList { catalog }) => Some(catalog),
             _ => None,
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Live Per-Agent Model Discovery & Organization Model Policy
+    // -----------------------------------------------------------------------
+
+    /// `GET /api/v1/agents/{agent_id}/models` — queries live models strictly for the target
+    /// agent's single harness on its assigned host (`Local Host` or linked `dispatch-host`),
+    /// then applies any non-empty org-level runtime allowlist.
+    pub async fn list_agent_models(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        agent_id: &AgentId,
+    ) -> Result<AgentModelsResponse, OwnerError> {
+        let (org_id, agent, host_id, host_name, host_kind, mut host_status) = self
+            .resolve_agent_and_host(owner, requested_org_id, agent_id)
+            .await?;
+        let runtime_kind = agent.runtime();
+
+        let current_model = owner
+            .backend()
+            .list_agent_metadata_for_org(&org_id)
+            .await?
+            .get(agent.id())
+            .and_then(|m| m.model.clone());
+
+        let allowed_models = owner
+            .backend()
+            .get_org_runtime_model_policy(&org_id, runtime_kind)
+            .await?
+            .map(|p| p.allowed_models)
+            .unwrap_or_default();
+        let allowlist_active = !allowed_models.is_empty();
+
+        if host_kind == HostKind::Remote && host_status == HostConnectionStatus::Offline {
+            return Ok(AgentModelsResponse {
+                agent_id: agent.id().clone(),
+                runtime_kind,
+                host_id,
+                host_name: host_name.clone(),
+                host_status: HostConnectionStatus::Offline,
+                status: AgentModelsStatus::HostOffline,
+                models: Vec::new(),
+                allowlist_active,
+                current_model,
+                error: Some(format!("Host `{host_name}` is currently offline.")),
+            });
+        }
+
+        let existing = owner
+            .backend()
+            .get_agent_harness_auth(&org_id, agent.id())
+            .await?
+            .filter(|r| r.runtime_kind == runtime_kind);
+        let mode = existing
+            .as_ref()
+            .map(|r| r.mode.clone())
+            .unwrap_or_else(|| default_mode_for(runtime_kind).to_string());
+        let cfg: StoredAgentHarnessConfigJson = existing
+            .as_ref()
+            .and_then(|r| serde_json::from_value(r.config_json.clone()).ok())
+            .unwrap_or_default();
+
+        // Only decrypt/transmit an API secret for modes that genuinely authenticate via bearer
+        // secret (`cloud_api` / `external_ws`); CLI OAuth tokens stay strictly on the host.
+        let needs_secret = matches!(mode.as_str(), MODE_CLOUD_API | MODE_EXTERNAL_WS);
+        let api_secret: Option<SecretToken> = if needs_secret {
+            if let Some(ref rec) = existing {
+                match self.decrypt_agent_secret(&org_id, agent.id(), runtime_kind, rec) {
+                    Ok(tok) => tok,
+                    Err(_) => {
+                        return Ok(AgentModelsResponse {
+                            agent_id: agent.id().clone(),
+                            runtime_kind,
+                            host_id,
+                            host_name,
+                            host_status,
+                            status: AgentModelsStatus::AuthRequired,
+                            models: Vec::new(),
+                            allowlist_active,
+                            current_model,
+                            error: Some(
+                                "Stored API credentials could not be decrypted; re-save credentials in Agent Settings."
+                                    .to_string(),
+                            ),
+                        });
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let discovery: RemoteModelsListResult = if host_kind == HostKind::Remote {
+            match self
+                .registry
+                .call_rpc(
+                    &host_id,
+                    HostRpcRequest::ModelsList {
+                        agent_id: agent.id().clone(),
+                        runtime_kind,
+                        mode,
+                        binary_path: cfg.binary_path.clone(),
+                        ws_url: cfg.ws_url.clone(),
+                        api_base_url: cfg.api_base_url.clone(),
+                        api_secret: api_secret.map(|s| s.expose().to_string()),
+                    },
+                    REMOTE_MODELS_RPC_TIMEOUT,
+                )
+                .await
+            {
+                Ok(HostRpcResponse::ModelsList { result }) => result,
+                Err(HostRegistryError::HostOffline) => {
+                    host_status = HostConnectionStatus::Offline;
+                    RemoteModelsListResult {
+                        status: AgentModelsStatus::HostOffline,
+                        models: Vec::new(),
+                        error: Some(format!("Host `{host_name}` is currently offline.")),
+                    }
+                }
+                Err(err) => RemoteModelsListResult {
+                    status: AgentModelsStatus::Error,
+                    models: Vec::new(),
+                    error: Some(sanitize_msg(&format!(
+                        "Failed querying models from host `{host_name}`: {err}"
+                    ))),
+                },
+                Ok(_) => RemoteModelsListResult {
+                    status: AgentModelsStatus::Error,
+                    models: Vec::new(),
+                    error: Some("Unexpected RPC response while querying models.".to_string()),
+                },
+            }
+        } else {
+            discover_agent_models(ModelDiscoveryContext {
+                agent_id: agent.id().clone(),
+                runtime_kind,
+                mode,
+                binary_path: cfg.binary_path,
+                ws_url: cfg.ws_url,
+                api_base_url: cfg.api_base_url,
+                api_secret,
+                data_dir: self.data_dir.clone(),
+                mcp_bin: self.mcp_bin.clone(),
+                allow_custom_binaries: self.allow_custom_binaries,
+                allow_local_external_ws: self.allow_local_external_ws,
+                allow_insecure_local_urls: self.allow_insecure_local_urls,
+                allowed_codex_ws_hosts: self.allowed_codex_ws_hosts.clone(),
+                allowed_cursor_api_hosts: self.allowed_cursor_api_hosts.clone(),
+                cli_transport: Arc::clone(self.cli_transport()),
+                codex_transport: Arc::clone(&self.codex_transport),
+                managed_codex_agents: Arc::clone(&self.managed_codex_agents),
+                active_managed_ports: Arc::clone(&self.active_managed_ports),
+            })
+            .await
+        };
+
+        let mut models = discovery.models;
+        if allowlist_active {
+            models.retain(|m| allowed_models.iter().any(|allowed| allowed == &m.id));
+        }
+
+        Ok(AgentModelsResponse {
+            agent_id: agent.id().clone(),
+            runtime_kind,
+            host_id,
+            host_name,
+            host_status,
+            status: discovery.status,
+            models,
+            allowlist_active,
+            current_model,
+            error: discovery.error,
+        })
+    }
+
+    /// `GET /api/v1/settings/model-policy` — returns organization-wide runtime model allowlists.
+    pub async fn get_model_policy(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+    ) -> Result<ModelPolicyResponse, OwnerError> {
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("organization not found"));
+        };
+        let persisted = owner
+            .backend()
+            .list_org_runtime_model_policies(&org_id)
+            .await?;
+        let by_runtime: HashMap<RuntimeKind, _> =
+            persisted.into_iter().map(|p| (p.runtime_kind, p)).collect();
+
+        let policies = RuntimeKind::ALL
+            .iter()
+            .map(|&rk| match by_runtime.get(&rk) {
+                Some(rec) => OrgRuntimeModelPolicyItem {
+                    runtime_kind: rk,
+                    allowed_models: rec.allowed_models.clone(),
+                    updated_at: Some(rec.updated_at),
+                },
+                None => OrgRuntimeModelPolicyItem {
+                    runtime_kind: rk,
+                    allowed_models: Vec::new(),
+                    updated_at: None,
+                },
+            })
+            .collect();
+
+        Ok(ModelPolicyResponse { org_id, policies })
+    }
+
+    /// `PUT /api/v1/settings/model-policy` — validates and persists the organization-wide
+    /// allowed-models allowlist for a single runtime (`[]` allows all models).
+    pub async fn update_model_policy(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        req: UpdateModelPolicyRequest,
+    ) -> Result<ModelPolicyResponse, OwnerError> {
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("organization not found"));
+        };
+        if req.allowed_models.len() > MAX_DISCOVERED_MODELS {
+            return Err(OwnerError::BadRequest(
+                "allowed_models exceeds maximum length (200 entries)",
+            ));
+        }
+
+        let mut seen = HashSet::new();
+        let mut cleaned = Vec::with_capacity(req.allowed_models.len());
+        for raw in req.allowed_models {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > MAX_MODEL_ID_LEN
+                || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(OwnerError::BadRequest(
+                    "allowed_models entries must be non-empty model IDs without whitespace or control characters",
+                ));
+            }
+            if seen.insert(trimmed.to_string()) {
+                cleaned.push(trimmed.to_string());
+            }
+        }
+
+        let policy_record = OrgRuntimeModelPolicyRecord {
+            org_id: org_id.clone(),
+            runtime_kind: req.runtime_kind,
+            allowed_models: cleaned,
+            updated_at: Utc::now(),
+        };
+        owner
+            .backend()
+            .upsert_org_runtime_model_policy(&policy_record)
+            .await?;
+
+        self.get_model_policy(owner, Some(org_id.as_str())).await
     }
 
     /// Returns a fast summary of `(host_id, host_name, host_kind, host_status, auth_status, account_hint)`

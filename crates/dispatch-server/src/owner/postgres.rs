@@ -33,10 +33,11 @@ use super::backend::{
     ClaimNextChatTurnResult, CompleteChatTurnInput, ConsumeHostPairingInput,
     DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord, DecisionCardResolutionPlan,
     EnqueueChatTurnInput, HostPairingTokenRecord, LinkedHostRecord, NewChatSessionInput,
-    OwnerBackend, ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput,
-    ResolveDecisionCardOutcome, RoutineMutation, RuntimeProviderConfigRecord, TicketMutation,
-    UpdateLinkedHostPresenceInput, format_chat_message_preview, merge_locked_product_policy,
-    resolve_locked_decision_card, resolve_locked_workflow,
+    OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation, ProductPolicyMutation,
+    ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
+    RuntimeProviderConfigRecord, TicketMutation, UpdateLinkedHostPresenceInput,
+    format_chat_message_preview, merge_locked_product_policy, resolve_locked_decision_card,
+    resolve_locked_workflow,
 };
 
 /// PostgreSQL-backed [`OwnerBackend`] wired into `AppState::with_postgres`.
@@ -896,6 +897,26 @@ impl OwnerBackend for PostgresOwnerBackend {
             .collect();
         let clean_model = model.map(str::trim).filter(|s| !s.is_empty());
         let clean_profile = profile.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(m) = clean_model {
+            let policy_row = sqlx::query(
+                "SELECT allowed_models FROM org_runtime_model_policies WHERE org_id = $1 AND runtime_kind = $2 FOR SHARE",
+            )
+            .bind(agent.org_id().as_str())
+            .bind(runtime_kind_to_str(agent.runtime()))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            if let Some(row) = policy_row {
+                let allowed: Vec<String> = row
+                    .try_get("allowed_models")
+                    .map_err(|e| map_db_err(e.into()))?;
+                if !allowed.is_empty() && !allowed.iter().any(|item| item == m) {
+                    return Err(OwnerError::BadRequest(
+                        "selected model is not permitted by organization model policy",
+                    ));
+                }
+            }
+        }
 
         sqlx::query(
             r#"
@@ -1099,6 +1120,28 @@ impl OwnerBackend for PostgresOwnerBackend {
                     map_db_err(DbError::InvalidData(e.to_string()))
                 })?;
         super::validate_runtime_chat_autonomy(parsed_next_runtime, parsed_next_autonomy)?;
+        if (mutation.model.is_some() || runtime_changes)
+            && let Some(m) = next_model.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let policy_row = sqlx::query(
+                "SELECT allowed_models FROM org_runtime_model_policies WHERE org_id = $1 AND runtime_kind = $2 FOR SHARE",
+            )
+            .bind(org_id.as_str())
+            .bind(next_runtime_str)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            if let Some(row) = policy_row {
+                let allowed: Vec<String> = row
+                    .try_get("allowed_models")
+                    .map_err(|e| map_db_err(e.into()))?;
+                if !allowed.is_empty() && !allowed.iter().any(|item| item == m) {
+                    return Err(OwnerError::BadRequest(
+                        "selected model is not permitted by organization model policy",
+                    ));
+                }
+            }
+        }
 
         sqlx::query(
             r#"
@@ -5334,6 +5377,100 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?;
         Ok(res.rows_affected() > 0)
     }
+
+    async fn list_org_runtime_model_policies(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<OrgRuntimeModelPolicyRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT org_id, runtime_kind, allowed_models, updated_at
+            FROM org_runtime_model_policies
+            WHERE org_id = $1
+            ORDER BY runtime_kind ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        rows.iter()
+            .map(map_org_runtime_model_policy_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn get_org_runtime_model_policy(
+        &self,
+        org_id: &OrgId,
+        runtime_kind: RuntimeKind,
+    ) -> Result<Option<OrgRuntimeModelPolicyRecord>, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            SELECT org_id, runtime_kind, allowed_models, updated_at
+            FROM org_runtime_model_policies
+            WHERE org_id = $1 AND runtime_kind = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(runtime_kind_to_str(runtime_kind))
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        row.as_ref()
+            .map(map_org_runtime_model_policy_row)
+            .transpose()
+            .map_err(map_db_err)
+    }
+
+    async fn upsert_org_runtime_model_policy(
+        &self,
+        record: &OrgRuntimeModelPolicyRecord,
+    ) -> Result<OrgRuntimeModelPolicyRecord, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO org_runtime_model_policies (org_id, runtime_kind, allowed_models, updated_at)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (org_id, runtime_kind)
+            DO UPDATE SET
+                allowed_models = EXCLUDED.allowed_models,
+                updated_at = EXCLUDED.updated_at
+            RETURNING org_id, runtime_kind, allowed_models, updated_at
+            "#,
+        )
+        .bind(record.org_id.as_str())
+        .bind(runtime_kind_to_str(record.runtime_kind))
+        .bind(&record.allowed_models)
+        .bind(record.updated_at)
+        .fetch_one(self.repos.pool())
+        .await
+        .map_err(|e| {
+            if let sqlx::Error::Database(ref db_err) = e
+                && db_err.code().as_deref() == Some("23503")
+            {
+                return OwnerError::NotFound("organization not found");
+            }
+            map_db_err(map_write_error(e))
+        })?;
+
+        map_org_runtime_model_policy_row(&row).map_err(map_db_err)
+    }
+}
+
+fn map_org_runtime_model_policy_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<OrgRuntimeModelPolicyRecord, DbError> {
+    let org_id_raw: String = row.try_get("org_id")?;
+    let runtime_raw: String = row.try_get("runtime_kind")?;
+    Ok(OrgRuntimeModelPolicyRecord {
+        org_id: OrgId::new(org_id_raw)
+            .map_err(|e| DbError::InvalidData(format!("invalid org_id: {e}")))?,
+        runtime_kind: runtime_kind_from_str(&runtime_raw)?,
+        allowed_models: row.try_get("allowed_models")?,
+        updated_at: row.try_get("updated_at")?,
+    })
 }
 
 fn map_linked_host_row(row: &sqlx::postgres::PgRow) -> Result<LinkedHostRecord, DbError> {

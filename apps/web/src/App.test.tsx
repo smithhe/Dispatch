@@ -1789,6 +1789,91 @@ function createMockClient() {
         return { ...next };
       },
     ),
+    listAgentModels: vi.fn<DispatchApiClient["listAgentModels"]>(
+      async (agentId) => {
+        const auth = getOrBuildAgentAuth(agentId);
+        const agent = agentsState.agents.find((a) => a.id === agentId);
+        const models =
+          auth.runtime_kind === "codex"
+            ? [
+                {
+                  id: "gpt-5.3-codex",
+                  display_name: "GPT-5.3 Codex",
+                  description: "Primary coding model",
+                  is_default: true,
+                },
+                {
+                  id: "o4-mini",
+                  display_name: "o4-mini",
+                  is_default: false,
+                },
+              ]
+            : auth.runtime_kind === "antigravity"
+              ? [
+                  {
+                    id: "gemini-2.5-pro",
+                    display_name: "Gemini 2.5 Pro",
+                    is_default: true,
+                  },
+                ]
+              : [
+                  {
+                    id: "claude-4-sonnet",
+                    display_name: "Claude 4 Sonnet",
+                    is_default: true,
+                  },
+                ];
+        return {
+          agent_id: agentId,
+          runtime_kind: auth.runtime_kind,
+          host_id: auth.host_id,
+          host_name: auth.host_name,
+          host_status: auth.host_status,
+          status:
+            auth.host_status === "offline"
+              ? "host_offline"
+              : auth.status === "connected"
+                ? "ok"
+                : "auth_required",
+          models:
+            auth.host_status === "online" && auth.status === "connected"
+              ? models
+              : [],
+          allowlist_active: false,
+          current_model: agent?.model,
+        };
+      },
+    ),
+    getModelPolicy: vi.fn<DispatchApiClient["getModelPolicy"]>(async () => ({
+      org_id: "org_demo",
+      policies: [
+        { runtime_kind: "codex", allowed_models: [] },
+        { runtime_kind: "antigravity", allowed_models: [] },
+        { runtime_kind: "cursor_cloud", allowed_models: [] },
+      ],
+    })),
+    updateModelPolicy: vi.fn<DispatchApiClient["updateModelPolicy"]>(
+      async (body) => ({
+        org_id: "org_demo",
+        policies: [
+          {
+            runtime_kind: "codex",
+            allowed_models:
+              body.runtime_kind === "codex" ? body.allowed_models : [],
+          },
+          {
+            runtime_kind: "antigravity",
+            allowed_models:
+              body.runtime_kind === "antigravity" ? body.allowed_models : [],
+          },
+          {
+            runtime_kind: "cursor_cloud",
+            allowed_models:
+              body.runtime_kind === "cursor_cloud" ? body.allowed_models : [],
+          },
+        ],
+      }),
+    ),
     createChatTurn: vi.fn<DispatchApiClient["createChatTurn"]>(
       async (sessionId, body) => {
         const existing = chatSessionsState.find((s) => s.id === sessionId)!;
@@ -6144,5 +6229,112 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
         }),
       );
     });
+  });
+
+  it("loads live per-agent models into the Agent Settings dropdown, handles auth/offline hints, and saves selected model", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    vi.mocked(client.listAgentModels).mockImplementation(async (agentId) => {
+      if (agentId === "agent_cursor") {
+        return {
+          agent_id: agentId,
+          runtime_kind: "cursor_cloud",
+          host_id: "host_local",
+          host_name: "Local Host",
+          host_status: "online",
+          status: "ok",
+          models: [
+            {
+              id: "claude-4-sonnet",
+              display_name: "Claude 4 Sonnet",
+              is_default: true,
+            },
+            {
+              id: "gpt-5",
+              display_name: "GPT-5",
+              is_default: false,
+            },
+          ],
+          allowlist_active: true,
+          current_model: "legacy-pinned-model",
+        };
+      }
+      return {
+        agent_id: agentId,
+        runtime_kind: "codex",
+        host_id: "host_worker_1",
+        host_name: "Worker 1",
+        host_status: "offline",
+        status: "host_offline",
+        models: [],
+        allowlist_active: false,
+      };
+    });
+
+    const history = createMemoryHistory({ initialEntries: ["/agents"] });
+    render(<App apiClient={client} history={history} />);
+
+    const agentCard = await screen.findByLabelText("Agent CursorCloud Reviewer");
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+    );
+
+    const modelSelect = (await within(agentCard).findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+
+    // Live options plus Default and allowlist hint appear.
+    await waitFor(() => {
+      expect(
+        within(modelSelect).getByRole("option", {
+          name: "Claude 4 Sonnet (default)",
+        }),
+      ).toBeInTheDocument();
+      expect(
+        within(modelSelect).getByRole("option", { name: "GPT-5" }),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(agentCard).getByText(/Filtered by organization model policy/i),
+    ).toBeInTheDocument();
+
+    // Selecting a live model and clicking Save Config persists the chosen model ID.
+    await user.selectOptions(modelSelect, "gpt-5");
+    expect(modelSelect.value).toBe("gpt-5");
+
+    // Clicking Refresh re-fetches live models from the agent's host.
+    const callsBeforeRefresh = vi.mocked(client.listAgentModels).mock.calls
+      .length;
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Refresh" }),
+    );
+    await waitFor(() => {
+      expect(vi.mocked(client.listAgentModels).mock.calls.length).toBeGreaterThan(
+        callsBeforeRefresh,
+      );
+    });
+
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_cursor",
+        expect.objectContaining({
+          model: "gpt-5",
+          clear_model: false,
+        }),
+      );
+    });
+
+    // Opening an agent on an offline host displays the offline hint without failing.
+    const codexCard = await screen.findByLabelText("Agent Codex Builder");
+    await user.click(
+      within(codexCard).getByRole("button", { name: "Agent Settings" }),
+    );
+    expect(
+      await within(codexCard).findByText(/Host Worker 1 is offline/i),
+    ).toBeInTheDocument();
   });
 });

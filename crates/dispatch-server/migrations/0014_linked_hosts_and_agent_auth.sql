@@ -92,3 +92,13 @@ ALTER TABLE agent_chat_sessions ADD CONSTRAINT agent_chat_sessions_autonomy_over
         'full_access'
     )
 );
+
+-- Org-wide per-harness allowed-models policy. Empty `allowed_models` (or no row) means
+-- unrestricted (all live models discovered from the harness are permitted).
+CREATE TABLE org_runtime_model_policies (
+    org_id TEXT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    runtime_kind TEXT NOT NULL CHECK (runtime_kind IN ('codex', 'cursor_cloud', 'antigravity')),
+    allowed_models TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (org_id, runtime_kind)
+);

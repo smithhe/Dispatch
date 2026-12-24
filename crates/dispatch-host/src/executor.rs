@@ -23,8 +23,9 @@ use dispatch_server::auth::SecretToken;
 use dispatch_server::auth::crypto::generate_public_id;
 use dispatch_server::hosts::{
     HostRpcErrorCode, HostRpcRequest, HostRpcResponse, HostRpcResult, InstalledRuntimesSummary,
-    RemoteTurnOutput, RemoteTurnStartPayload, TunnelFrame, agent_auth_scope_key,
-    agent_isolated_home_dir, clear_isolated_home_contents, run_isolated_cli_logout,
+    ModelDiscoveryContext, RemoteTurnOutput, RemoteTurnStartPayload, TunnelFrame,
+    agent_auth_scope_key, agent_isolated_home_dir, clear_isolated_home_contents,
+    discover_agent_models, run_isolated_cli_logout,
 };
 use dispatch_server::owner::providers::{
     MODE_CLOUD_API, MODE_EXTERNAL_WS, MODE_LOCAL_ACP, MODE_MANAGED_LOCAL, default_binary_for,
@@ -464,6 +465,26 @@ impl HostRuntimeExecutor {
                 self.handle_session_compact(&org_id, &session_id).await
             }
             HostRpcRequest::SkillsList { agent_id } => self.handle_skills_list(&agent_id).await,
+            HostRpcRequest::ModelsList {
+                agent_id,
+                runtime_kind,
+                mode,
+                binary_path,
+                ws_url,
+                api_base_url,
+                api_secret,
+            } => {
+                self.handle_models_list(
+                    &agent_id,
+                    runtime_kind,
+                    mode,
+                    binary_path,
+                    ws_url,
+                    api_base_url,
+                    api_secret,
+                )
+                .await
+            }
         }
     }
 
@@ -1207,6 +1228,43 @@ impl HostRuntimeExecutor {
                 partial_text: None,
                 retryable: true,
             },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_models_list(
+        &self,
+        agent_id: &AgentId,
+        runtime_kind: RuntimeKind,
+        mode: String,
+        binary_path: Option<String>,
+        ws_url: Option<String>,
+        api_base_url: Option<String>,
+        api_secret: Option<String>,
+    ) -> HostRpcResult {
+        let result = discover_agent_models(ModelDiscoveryContext {
+            agent_id: agent_id.clone(),
+            runtime_kind,
+            mode,
+            binary_path,
+            ws_url,
+            api_base_url,
+            api_secret: api_secret.map(SecretToken::new),
+            data_dir: self.data_dir.clone(),
+            mcp_bin: self.mcp_bin.clone(),
+            allow_custom_binaries: self.allow_custom_binaries,
+            allow_local_external_ws: self.allow_insecure_local_urls,
+            allow_insecure_local_urls: self.allow_insecure_local_urls,
+            allowed_codex_ws_hosts: Vec::new(),
+            allowed_cursor_api_hosts: Vec::new(),
+            cli_transport: Arc::clone(self.cli_transport()),
+            codex_transport: Arc::clone(&self.codex_transport),
+            managed_codex_agents: Arc::clone(&self.managed_codex_agents),
+            active_managed_ports: Arc::clone(&self.active_managed_ports),
+        })
+        .await;
+        HostRpcResult::Ok {
+            payload: HostRpcResponse::ModelsList { result },
         }
     }
 }

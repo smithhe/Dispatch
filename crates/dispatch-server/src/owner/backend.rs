@@ -872,6 +872,32 @@ pub trait OwnerBackend: Send + Sync {
         org_id: &OrgId,
         agent_id: &AgentId,
     ) -> Result<bool, OwnerError>;
+
+    async fn list_org_runtime_model_policies(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<OrgRuntimeModelPolicyRecord>, OwnerError>;
+
+    async fn get_org_runtime_model_policy(
+        &self,
+        org_id: &OrgId,
+        runtime_kind: RuntimeKind,
+    ) -> Result<Option<OrgRuntimeModelPolicyRecord>, OwnerError>;
+
+    async fn upsert_org_runtime_model_policy(
+        &self,
+        record: &OrgRuntimeModelPolicyRecord,
+    ) -> Result<OrgRuntimeModelPolicyRecord, OwnerError>;
+}
+
+/// Persisted org-wide allowed-models policy for a single harness (`org_runtime_model_policies`).
+/// An empty `allowed_models` vector means unrestricted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgRuntimeModelPolicyRecord {
+    pub org_id: OrgId,
+    pub runtime_kind: RuntimeKind,
+    pub allowed_models: Vec<String>,
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Persisted linked remote host record (`linked_hosts`).

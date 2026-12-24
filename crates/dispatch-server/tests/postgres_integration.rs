@@ -8697,5 +8697,84 @@ async fn postgres_migration_0014_linked_hosts_and_agent_auth_roundtrip() {
             .is_none()
     );
 
+    // Organization runtime model policy round-trip + enforcement on mutate_agent_config.
+    let saved_policy = backend
+        .upsert_org_runtime_model_policy(
+            &dispatch_server::owner::backend::OrgRuntimeModelPolicyRecord {
+                org_id: org_id.clone(),
+                runtime_kind: RuntimeKind::Codex,
+                allowed_models: vec!["gpt-5.3-codex".to_string()],
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved_policy.allowed_models, vec!["gpt-5.3-codex"]);
+    let fetched_policy = backend
+        .get_org_runtime_model_policy(&org_id, RuntimeKind::Codex)
+        .await
+        .unwrap()
+        .expect("policy persisted");
+    assert_eq!(fetched_policy.allowed_models, vec!["gpt-5.3-codex"]);
+    assert_eq!(
+        backend
+            .list_org_runtime_model_policies(&org_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let disallowed_model_err = backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                model: Some(Some("o4-mini".to_string())),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(
+        disallowed_model_err,
+        Err(dispatch_server::owner::OwnerError::BadRequest(_))
+    ));
+
+    backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                model: Some(Some("gpt-5.3-codex".to_string())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Clearing the allowlist (`[]`) permits any model again.
+    backend
+        .upsert_org_runtime_model_policy(
+            &dispatch_server::owner::backend::OrgRuntimeModelPolicyRecord {
+                org_id: org_id.clone(),
+                runtime_kind: RuntimeKind::Codex,
+                allowed_models: Vec::new(),
+                updated_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                model: Some(Some("o4-mini".to_string())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
     db.cleanup().await;
 }

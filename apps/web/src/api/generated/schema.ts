@@ -172,6 +172,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agents/{agent_id}/models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/agents/{agent_id}/models` — discovers live available models for a single agent
+         *     strictly from its assigned harness on its assigned host (`Local Host` or linked `dispatch-host`).
+         */
+        get: operations["list_agent_models"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/agents/{agent_id}/tokens/rotate": {
         parameters: {
             query?: never;
@@ -1280,6 +1300,24 @@ export interface paths {
         patch: operations["update_linear_mappings"];
         trace?: never;
     };
+    "/api/v1/settings/model-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/settings/model-policy` — returns organization-wide allowed-models policies per runtime. */
+        get: operations["get_model_policy"];
+        /** `PUT /api/v1/settings/model-policy` — updates the organization-wide allowed-models policy for one runtime. */
+        put: operations["update_model_policy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/tickets": {
         parameters: {
             query?: never;
@@ -1715,6 +1753,35 @@ export interface components {
         AgentHarnessAuthStatus: "connected" | "auth_required" | "binary_missing" | "host_offline" | "unconfigured" | "error";
         /** @description Strongly typed persistent agent identifier. */
         AgentId: string;
+        /** @description Structured model option returned by live per-agent harness model discovery. */
+        AgentModelOption: {
+            /** @description Optional short description reported by the harness. */
+            description?: string;
+            /** @description Human-friendly display label (falls back to `id`). */
+            display_name: string;
+            /** @description Canonical model identifier sent to the harness on turns (e.g. `gpt-5.3-codex`). */
+            id: string;
+            /** @description Whether this model is marked as the harness default or current model. */
+            is_default?: boolean;
+        };
+        /** @description Live per-agent model discovery response returned by `GET /api/v1/agents/{agent_id}/models`. */
+        AgentModelsResponse: {
+            agent_id: components["schemas"]["AgentId"];
+            allowlist_active: boolean;
+            current_model?: string;
+            error?: string;
+            host_id: components["schemas"]["HostId"];
+            host_name: string;
+            host_status: components["schemas"]["HostConnectionStatus"];
+            models: components["schemas"]["AgentModelOption"][];
+            runtime_kind: components["schemas"]["RuntimeKind"];
+            status: components["schemas"]["AgentModelsStatus"];
+        };
+        /**
+         * @description Live model discovery status for an agent's single harness on its assigned host.
+         * @enum {string}
+         */
+        AgentModelsStatus: "ok" | "auth_required" | "binary_missing" | "host_offline" | "error";
         /**
          * @description Live presence state derived for an agent in Agent Pulse.
          * @enum {string}
@@ -2474,6 +2541,11 @@ export interface components {
             stages: components["schemas"]["TicketStage"][];
             version: string;
         };
+        /** @description Response returned by `GET /api/v1/settings/model-policy` and `PUT /api/v1/settings/model-policy`. */
+        ModelPolicyResponse: {
+            org_id: components["schemas"]["OrgId"];
+            policies: components["schemas"]["OrgRuntimeModelPolicyItem"][];
+        };
         /**
          * @description Supported artifact storage backends compatible with the Rust `object_store` crate.
          * @enum {string}
@@ -2517,6 +2589,13 @@ export interface components {
         };
         /** @description Strongly typed organization identifier. */
         OrgId: string;
+        /** @description Per-runtime organization allowed-models policy entry. */
+        OrgRuntimeModelPolicyItem: {
+            allowed_models: string[];
+            runtime_kind: components["schemas"]["RuntimeKind"];
+            /** Format: date-time */
+            updated_at?: string;
+        };
         /** @description Detailed persistent agent roster entry returned by `GET /api/v1/agents` and `PATCH /api/v1/agents/{agent_id}`. */
         OwnerAgentDetail: {
             active_execution?: components["schemas"]["ActiveExecutionSummary"];
@@ -3335,6 +3414,11 @@ export interface components {
         /** @description Request body for `PATCH /api/v1/settings/linear-mappings/{team_id}`. */
         UpdateLinearMappingsRequest: {
             mappings: components["schemas"]["LinearStageMappingEntry"][];
+        };
+        /** @description Request payload for `PUT /api/v1/settings/model-policy`. */
+        UpdateModelPolicyRequest: {
+            allowed_models: string[];
+            runtime_kind: components["schemas"]["RuntimeKind"];
         };
         /** @description Request body for `PATCH /api/v1/products/{product_id}/policy`. */
         UpdateProductPolicyRequest: {
@@ -4432,6 +4516,50 @@ export interface operations {
             };
             /** @description CSRF verification failed */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Agent not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_agent_models: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Agent identifier */
+                agent_id: components["schemas"]["AgentId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Live discovered models for the agent's harness */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentModelsResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8288,6 +8416,110 @@ export interface operations {
                 };
             };
             /** @description Team or organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_model_policy: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Organization runtime model policies */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelPolicyResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    update_model_policy: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateModelPolicyRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated organization runtime model policies */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelPolicyResponse"];
+                };
+            };
+            /** @description Invalid model policy payload */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Organization not found */
             404: {
                 headers: {
                     [name: string]: unknown;

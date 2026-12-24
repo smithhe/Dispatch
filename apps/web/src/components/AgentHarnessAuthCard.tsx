@@ -588,6 +588,9 @@ export function AgentHarnessAuthCard({
 
   const refreshAll = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ["agent-auth", agent.id] });
+    void queryClient.invalidateQueries({
+      queryKey: ["agent-models", agent.id],
+    });
     void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
   }, [agent.id, queryClient]);
 

@@ -24,10 +24,12 @@ use crate::auth::handlers::{
 use crate::auth::{CSRF_HEADER_NAME, ErrorResponse, SESSION_COOKIE_NAME, SessionKind};
 use crate::db::{BoardLayoutMode, SavedViewFilters};
 use crate::hosts::{
-    AgentAuthStatusResponse, AgentHarnessAuthItem, AgentHarnessAuthStatus,
-    CreateHostPairingTokenRequest, CreateHostPairingTokenResponse, HostConnectionStatus, HostItem,
-    HostKind, HostsListResponse, InstalledRuntimesSummary, LinkHostRequest, LinkHostResponse,
-    RenameHostRequest, UnlinkHostResponse, UpdateAgentHarnessAuthRequest,
+    AgentAuthStatusResponse, AgentHarnessAuthItem, AgentHarnessAuthStatus, AgentModelOption,
+    AgentModelsResponse, AgentModelsStatus, CreateHostPairingTokenRequest,
+    CreateHostPairingTokenResponse, HostConnectionStatus, HostItem, HostKind, HostsListResponse,
+    InstalledRuntimesSummary, LinkHostRequest, LinkHostResponse, ModelPolicyResponse,
+    OrgRuntimeModelPolicyItem, RenameHostRequest, UnlinkHostResponse,
+    UpdateAgentHarnessAuthRequest, UpdateModelPolicyRequest,
 };
 use crate::owner::providers::{
     ProviderAuthStatusResponse, RuntimeProviderCapabilities, RuntimeProviderItem,
@@ -137,6 +139,8 @@ use crate::{HealthResponse, MetaResponse};
         crate::owner::handlers::update_product_policy,
         crate::owner::handlers::get_settings,
         crate::owner::handlers::update_linear_mappings,
+        crate::hosts::get_model_policy,
+        crate::hosts::update_model_policy,
         crate::owner::handlers::list_providers,
         crate::owner::handlers::update_provider,
         crate::owner::handlers::start_provider_auth,
@@ -159,6 +163,7 @@ use crate::{HealthResponse, MetaResponse};
         crate::hosts::cancel_agent_auth,
         crate::hosts::test_agent_auth,
         crate::hosts::sign_out_agent_auth,
+        crate::hosts::list_agent_models,
         crate::owner::handlers::workspace_ai_chat,
         crate::owner::handlers::list_chat_sessions,
         crate::owner::handlers::create_chat_session,
@@ -424,7 +429,13 @@ use crate::{HealthResponse, MetaResponse};
             AgentHarnessAuthStatus,
             AgentHarnessAuthItem,
             UpdateAgentHarnessAuthRequest,
-            AgentAuthStatusResponse
+            AgentAuthStatusResponse,
+            AgentModelOption,
+            AgentModelsStatus,
+            AgentModelsResponse,
+            OrgRuntimeModelPolicyItem,
+            ModelPolicyResponse,
+            UpdateModelPolicyRequest
         )
     ),
     modifiers(&SecurityAddon),

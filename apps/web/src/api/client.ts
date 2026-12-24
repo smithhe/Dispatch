@@ -750,6 +750,19 @@ export interface DispatchApiClient {
     agentId: components["schemas"]["AgentId"],
     options?: MutationRequestOptions & { orgId?: string },
   ): Promise<JsonResponse<"/api/v1/agents/{agent_id}/auth", "delete">>;
+  listAgentModels(
+    agentId: components["schemas"]["AgentId"],
+    orgId?: string,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/agents/{agent_id}/models", "get">>;
+  getModelPolicy(
+    orgId?: string,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/settings/model-policy", "get">>;
+  updateModelPolicy(
+    body: JsonRequestBody<"/api/v1/settings/model-policy", "put">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/settings/model-policy", "put">>;
 
   // Workspace AI Assistant
   sendAiChat(
@@ -1973,6 +1986,36 @@ export function createApiClient(
           signal: opts?.signal,
         },
       );
+    },
+    async listAgentModels(agentId, orgId, signal) {
+      assertValidDomainId(agentId, "agentId");
+      const qs = buildQueryString({ org_id: orgId });
+      return requestJson(
+        `/api/v1/agents/${encodeURIComponent(agentId)}/models${qs}`,
+        {
+          method: "GET",
+          auth: "owner",
+          signal,
+        },
+      );
+    },
+    getModelPolicy(orgId, signal) {
+      const qs = buildQueryString({ org_id: orgId });
+      return requestJson(`/api/v1/settings/model-policy${qs}`, {
+        method: "GET",
+        auth: "owner",
+        signal,
+      });
+    },
+    updateModelPolicy(body, opts) {
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(`/api/v1/settings/model-policy${qs}`, {
+        method: "PUT",
+        auth: "owner",
+        body,
+        csrfToken: opts?.csrfToken,
+        signal: opts?.signal,
+      });
     },
 
     sendAiChat(body, opts) {

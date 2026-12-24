@@ -344,6 +344,19 @@ pub enum HostRpcRequest {
     SkillsList {
         agent_id: AgentId,
     },
+    ModelsList {
+        agent_id: AgentId,
+        runtime_kind: RuntimeKind,
+        mode: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binary_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ws_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_base_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_secret: Option<String>,
+    },
 }
 
 impl fmt::Debug for HostRpcRequest {
@@ -437,6 +450,24 @@ impl fmt::Debug for HostRpcRequest {
             Self::SkillsList { agent_id } => f
                 .debug_struct("SkillsList")
                 .field("agent_id", agent_id)
+                .finish(),
+            Self::ModelsList {
+                agent_id,
+                runtime_kind,
+                mode,
+                binary_path,
+                ws_url,
+                api_base_url,
+                api_secret,
+            } => f
+                .debug_struct("ModelsList")
+                .field("agent_id", agent_id)
+                .field("runtime_kind", runtime_kind)
+                .field("mode", mode)
+                .field("binary_path", binary_path)
+                .field("ws_url", ws_url)
+                .field("api_base_url", api_base_url)
+                .field("has_api_secret", &api_secret.is_some())
                 .finish(),
         }
     }
@@ -591,6 +622,43 @@ pub enum HostRpcResult {
     },
 }
 
+/// Structured model option returned by live per-agent harness model discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentModelOption {
+    /// Canonical model identifier sent to the harness on turns (e.g. `gpt-5.3-codex`).
+    pub id: String,
+    /// Human-friendly display label (falls back to `id`).
+    pub display_name: String,
+    /// Optional short description reported by the harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub description: Option<String>,
+    /// Whether this model is marked as the harness default or current model.
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+/// Live model discovery status for an agent's single harness on its assigned host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentModelsStatus {
+    Ok,
+    AuthRequired,
+    BinaryMissing,
+    HostOffline,
+    Error,
+}
+
+/// Wire payload returned by `dispatch-host` for `HostRpcRequest::ModelsList`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteModelsListResult {
+    pub status: AgentModelsStatus,
+    #[serde(default)]
+    pub models: Vec<AgentModelOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Secret-free RPC responses produced by `dispatch-host`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -632,6 +700,9 @@ pub enum HostRpcResponse {
     },
     SkillsList {
         catalog: ChatSkillsCatalogResponse,
+    },
+    ModelsList {
+        result: RemoteModelsListResult,
     },
 }
 

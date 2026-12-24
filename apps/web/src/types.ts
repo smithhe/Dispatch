@@ -232,6 +232,14 @@ export type ChatSkillsCatalogResponse =
   components["schemas"]["ChatSkillsCatalogResponse"];
 export type CompactChatSessionResponse =
   components["schemas"]["CompactChatSessionResponse"];
+export type AgentModelOption = components["schemas"]["AgentModelOption"];
+export type AgentModelsStatus = components["schemas"]["AgentModelsStatus"];
+export type AgentModelsResponse = components["schemas"]["AgentModelsResponse"];
+export type OrgRuntimeModelPolicyItem =
+  components["schemas"]["OrgRuntimeModelPolicyItem"];
+export type ModelPolicyResponse = components["schemas"]["ModelPolicyResponse"];
+export type UpdateModelPolicyRequest =
+  components["schemas"]["UpdateModelPolicyRequest"];
 
 export const ALL_ACTION_TYPES: readonly ActionType[] = [
   "read_repo",

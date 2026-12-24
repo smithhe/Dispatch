@@ -552,6 +552,16 @@ define_api_routes!(
         "/api/v1/settings/linear-mappings/{team_id}",
         owner::handlers::update_linear_mappings
     ),
+    (
+        get,
+        "/api/v1/settings/model-policy",
+        hosts::get_model_policy
+    ),
+    (
+        put,
+        "/api/v1/settings/model-policy",
+        hosts::update_model_policy
+    ),
     (get, "/api/v1/providers", owner::handlers::list_providers),
     (
         put,
@@ -633,6 +643,11 @@ define_api_routes!(
         delete,
         "/api/v1/agents/{agent_id}/auth",
         hosts::sign_out_agent_auth
+    ),
+    (
+        get,
+        "/api/v1/agents/{agent_id}/models",
+        hosts::list_agent_models
     ),
     (post, "/api/v1/ai/chat", owner::handlers::workspace_ai_chat),
     (

@@ -1,6 +1,7 @@
 //! First-class Linked Remote Hosts (`dispatch-host`), authenticated outbound WebSocket tunnel
 //! protocol, live connection registry, and per-agent single-harness authentication.
 
+pub mod models;
 pub mod protocol;
 pub mod registry;
 pub mod remote_provider;
@@ -31,10 +32,17 @@ use crate::owner::types::{CancelProviderAuthQuery, OrgScopeQuery};
 use crate::runtime::ProviderAuthSessionSnapshot;
 
 pub use dispatch_core::LOCAL_HOST_ID;
+pub use models::{
+    MAX_DISCOVERED_MODELS, MAX_MODEL_ID_LEN, MODEL_DISCOVERY_TIMEOUT, ModelDiscoveryContext,
+    codex_ws_list_models, discover_agent_models, parse_acp_session_new_models,
+    parse_agy_models_output, parse_cursor_models_output, parse_models_json_value,
+    probe_acp_available_models, strip_ansi_codes,
+};
 pub use protocol::{
-    DEFAULT_HEARTBEAT_INTERVAL_SECS, HostRpcErrorCode, HostRpcRequest, HostRpcResponse,
-    HostRpcResult, InstalledRuntimesSummary, MAX_TUNNEL_MESSAGE_BYTES, RemoteCancelApprovalOutcome,
-    RemoteMcpBridgePayload, RemoteTurnOutput, RemoteTurnStartPayload, TunnelFrame,
+    AgentModelOption, AgentModelsStatus, DEFAULT_HEARTBEAT_INTERVAL_SECS, HostRpcErrorCode,
+    HostRpcRequest, HostRpcResponse, HostRpcResult, InstalledRuntimesSummary,
+    MAX_TUNNEL_MESSAGE_BYTES, RemoteCancelApprovalOutcome, RemoteMcpBridgePayload,
+    RemoteModelsListResult, RemoteTurnOutput, RemoteTurnStartPayload, TunnelFrame,
     decode_tunnel_frame, encode_tunnel_frame,
 };
 pub use registry::{
@@ -325,6 +333,49 @@ pub struct AgentAuthStatusResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub session: Option<ProviderAuthSessionSnapshot>,
+}
+
+/// Live per-agent model discovery response returned by `GET /api/v1/agents/{agent_id}/models`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentModelsResponse {
+    pub agent_id: AgentId,
+    pub runtime_kind: RuntimeKind,
+    pub host_id: HostId,
+    pub host_name: String,
+    pub host_status: HostConnectionStatus,
+    pub status: AgentModelsStatus,
+    pub models: Vec<AgentModelOption>,
+    pub allowlist_active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub current_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub error: Option<String>,
+}
+
+/// Per-runtime organization allowed-models policy entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OrgRuntimeModelPolicyItem {
+    pub runtime_kind: RuntimeKind,
+    pub allowed_models: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// Response returned by `GET /api/v1/settings/model-policy` and `PUT /api/v1/settings/model-policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ModelPolicyResponse {
+    pub org_id: OrgId,
+    pub policies: Vec<OrgRuntimeModelPolicyItem>,
+}
+
+/// Request payload for `PUT /api/v1/settings/model-policy`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct UpdateModelPolicyRequest {
+    pub runtime_kind: RuntimeKind,
+    pub allowed_models: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1035,6 +1086,92 @@ pub async fn sign_out_agent_auth(
     let resp = state
         .hosts
         .sign_out_agent_auth(&state.owner, query.org_id.as_deref(), &agent_id)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, resp))
+}
+
+/// `GET /api/v1/agents/{agent_id}/models` — discovers live available models for a single agent
+/// strictly from its assigned harness on its assigned host (`Local Host` or linked `dispatch-host`).
+#[utoipa::path(
+    get,
+    path = "/api/v1/agents/{agent_id}/models",
+    tag = "hosts",
+    security(("owner_cookie" = []), ("owner_bearer" = [])),
+    params(("agent_id" = AgentId, Path, description = "Agent identifier"), OrgScopeQuery),
+    responses(
+        (status = 200, description = "Live discovered models for the agent's harness", body = AgentModelsResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Agent not found", body = ErrorResponse)
+    )
+)]
+pub async fn list_agent_models(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let agent_id = parse_agent_id(path)?;
+    let query = parse_query(query)?;
+    let resp = state
+        .hosts
+        .list_agent_models(&state.owner, query.org_id.as_deref(), &agent_id)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, resp))
+}
+
+/// `GET /api/v1/settings/model-policy` — returns organization-wide allowed-models policies per runtime.
+#[utoipa::path(
+    get,
+    path = "/api/v1/settings/model-policy",
+    tag = "hosts",
+    security(("owner_cookie" = []), ("owner_bearer" = [])),
+    params(OrgScopeQuery),
+    responses(
+        (status = 200, description = "Organization runtime model policies", body = ModelPolicyResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 404, description = "Organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn get_model_policy(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+) -> Result<Response, OwnerError> {
+    let query = parse_query(query)?;
+    let resp = state
+        .hosts
+        .get_model_policy(&state.owner, query.org_id.as_deref())
+        .await?;
+    Ok(no_store_json(StatusCode::OK, resp))
+}
+
+/// `PUT /api/v1/settings/model-policy` — updates the organization-wide allowed-models policy for one runtime.
+#[utoipa::path(
+    put,
+    path = "/api/v1/settings/model-policy",
+    tag = "hosts",
+    security(("owner_cookie" = [], "csrf_token" = []), ("owner_bearer" = [])),
+    params(OrgScopeQuery),
+    request_body = UpdateModelPolicyRequest,
+    responses(
+        (status = 200, description = "Updated organization runtime model policies", body = ModelPolicyResponse),
+        (status = 400, description = "Invalid model policy payload", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Organization not found", body = ErrorResponse)
+    )
+)]
+pub async fn update_model_policy(
+    State(state): State<AppState>,
+    _owner: OwnerPrincipal,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    payload: Result<Json<UpdateModelPolicyRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let resp = state
+        .hosts
+        .update_model_policy(&state.owner, query.org_id.as_deref(), body)
         .await?;
     Ok(no_store_json(StatusCode::OK, resp))
 }

@@ -2464,10 +2464,45 @@ impl ChatRuntimeEngine {
             }
         };
 
+        // Enforce organization runtime model allowlist before dispatching a turn so a policy
+        // tightened after an agent was configured cannot be bypassed by an existing model pin.
+        let model_policy_error = if let Some(configured_model) = agent_meta
+            .as_ref()
+            .and_then(|m| m.model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match backend
+                .get_org_runtime_model_policy(org_id, runtime_kind)
+                .await
+            {
+                Ok(Some(policy))
+                    if !policy.allowed_models.is_empty()
+                        && !policy
+                            .allowed_models
+                            .iter()
+                            .any(|allowed| allowed == configured_model) =>
+                {
+                    Some(format!(
+                        "Model `{configured_model}` is not permitted by the organization model policy for this runtime. Update the agent's model in Agent Settings."
+                    ))
+                }
+                Ok(_) => None,
+                Err(_) => Some(
+                    "Unable to verify organization model policy before running this turn."
+                        .to_string(),
+                ),
+            }
+        } else {
+            None
+        };
+
         // Provision scoped short-lived MCP worker token ONLY when the live provider supports MCP
         // AND effective autonomy is not `plan_read_only` (never mint write-capable worker tokens
         // for read-only planning sessions).
-        let (live_provider, auth_required_error) = if let Some(ref hosts) = self.hosts {
+        let (live_provider, auth_required_error) = if model_policy_error.is_some() {
+            (None, None)
+        } else if let Some(ref hosts) = self.hosts {
             match hosts
                 .resolve_harness_provider_for_agent(owner, org_id, &agent)
                 .await
@@ -2619,6 +2654,15 @@ impl ChatRuntimeEngine {
                 Some(remote_wt_err.clone()),
                 None,
                 Some(remote_wt_err),
+                true,
+            )
+        } else if let Some(policy_err) = model_policy_error {
+            (
+                ChatTurnStatus::Failed,
+                ChatMessageStatus::Unavailable,
+                Some(policy_err.clone()),
+                None,
+                Some(policy_err),
                 true,
             )
         } else if let Some(auth_err) = auth_required_error {

@@ -1,0 +1,2044 @@
+//! Live per-agent model discovery shared between `dispatch-server` (Local Host) and
+//! `dispatch-host` (linked remote hosts).
+//!
+//! Security guarantees:
+//! - Queries ONLY the single requested agent's harness inside that agent's isolated `0700` home
+//!   directory (`<data_dir>/agents/<agent_id>/home`).
+//! - Enforces the exact same binary allowlist (`validate_official_binary_path`), SSRF/DNS-pinning
+//!   (`resolve_and_validate_ws_addrs`, `connect_pinned_ws`, `build_pinned_cursor_http_client`),
+//!   and bounded timeout/response-size caps as live turn execution.
+//! - Scrubs secrets from all error messages via [`Redactor`] and [`redact_secrets`].
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead, BufReader as StdBufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use dispatch_core::{AgentId, RuntimeKind};
+use futures_util::{SinkExt, StreamExt};
+use http::header::{AUTHORIZATION, HeaderValue};
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use url::Url;
+
+use crate::auth::SecretToken;
+use crate::hosts::protocol::{AgentModelOption, AgentModelsStatus, RemoteModelsListResult};
+use crate::hosts::service::agent_isolated_home_dir;
+use crate::owner::providers::{
+    MODE_CLOUD_API, MODE_EXTERNAL_WS, MODE_LOCAL_ACP, MODE_MANAGED_LOCAL, default_binary_for,
+    validate_codex_ws_url_for_policy, validate_cursor_api_base_url_for_policy,
+    validate_official_binary_path,
+};
+use crate::runtime::cursor_cloud::DEFAULT_CURSOR_CLOUD_API_URL;
+use crate::runtime::{
+    CliCommandSpec, DEFAULT_CURSOR_ACP_ARGS, ManagedCodexConfig, ManagedCodexSupervisor,
+    ManagedCodexTransport, ProviderCliTransport, build_official_status_spec,
+    build_pinned_cursor_http_client, connect_pinned_ws, ensure_persistent_restricted_dir_under,
+    is_cli_authenticated, process_group_is_empty, read_bounded_http_body, redact_secrets,
+    resolve_and_validate_ws_addrs, sanitized_absolute_path_env, signal_process_group,
+};
+use crate::storage::Redactor;
+use crate::writing::config::DEFAULT_ACP_ARGS;
+
+/// Maximum number of discovered model entries returned for a single agent.
+pub const MAX_DISCOVERED_MODELS: usize = 200;
+/// Maximum number of `model/list` pagination pages fetched from Codex app-server.
+pub const MAX_CODEX_MODEL_PAGES: usize = 5;
+/// Hard end-to-end timeout for a single live model discovery request.
+pub const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum HTTP response size read from Cursor Cloud `/v0/models`.
+pub const MAX_MODELS_HTTP_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum WebSocket frame size accepted during Codex `model/list`.
+const MAX_MODELS_WS_FRAME_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum line length accepted during ACP stdio model probing.
+const MAX_ACP_PROBE_LINE_BYTES: usize = 512 * 1024;
+/// Maximum model ID length accepted from discovery outputs and policies.
+pub const MAX_MODEL_ID_LEN: usize = 160;
+const MAX_MODEL_DISPLAY_NAME_LEN: usize = 200;
+const MAX_MODEL_DESCRIPTION_LEN: usize = 400;
+const MAX_ERROR_LEN: usize = 400;
+
+const SAFE_ACP_INHERITED_ENV: &[&str] = &["PATH", "LANG", "LC_ALL", "TERM", "TZ", "TMPDIR"];
+
+/// Execution context for live per-agent model discovery on either Local Host or `dispatch-host`.
+pub struct ModelDiscoveryContext {
+    pub agent_id: AgentId,
+    pub runtime_kind: RuntimeKind,
+    pub mode: String,
+    pub binary_path: Option<String>,
+    pub ws_url: Option<String>,
+    pub api_base_url: Option<String>,
+    pub api_secret: Option<SecretToken>,
+    pub data_dir: PathBuf,
+    pub mcp_bin: String,
+    pub allow_custom_binaries: bool,
+    pub allow_local_external_ws: bool,
+    pub allow_insecure_local_urls: bool,
+    pub allowed_codex_ws_hosts: Vec<String>,
+    pub allowed_cursor_api_hosts: Vec<String>,
+    pub cli_transport: Arc<dyn ProviderCliTransport>,
+    pub codex_transport: Arc<dyn ManagedCodexTransport>,
+    pub managed_codex_agents: Arc<StdMutex<HashMap<AgentId, Arc<ManagedCodexSupervisor>>>>,
+    pub active_managed_ports: Arc<StdMutex<HashMap<u16, usize>>>,
+}
+
+/// Discovers live models for a single agent strictly on its assigned host and isolated home dir.
+pub async fn discover_agent_models(ctx: ModelDiscoveryContext) -> RemoteModelsListResult {
+    let secret_owned = ctx
+        .api_secret
+        .as_ref()
+        .map(|s| s.expose().to_string())
+        .unwrap_or_default();
+    let secrets: Vec<&str> = if secret_owned.is_empty() {
+        Vec::new()
+    } else {
+        vec![secret_owned.as_str()]
+    };
+
+    let result = match tokio::time::timeout(
+        MODEL_DISCOVERY_TIMEOUT + Duration::from_secs(2),
+        discover_agent_models_inner(&ctx, &secrets),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => RemoteModelsListResult {
+            status: AgentModelsStatus::Error,
+            models: Vec::new(),
+            error: Some("Timed out while discovering live models from the agent harness.".into()),
+        },
+    };
+
+    RemoteModelsListResult {
+        status: result.status,
+        models: normalize_and_cap_models(result.models),
+        error: result.error.map(|e| sanitize_error(&e, &secrets)),
+    }
+}
+
+async fn discover_agent_models_inner(
+    ctx: &ModelDiscoveryContext,
+    secrets: &[&str],
+) -> RemoteModelsListResult {
+    match (ctx.runtime_kind, ctx.mode.as_str()) {
+        (RuntimeKind::Codex, MODE_MANAGED_LOCAL) => {
+            discover_codex_managed_local(ctx, secrets).await
+        }
+        (RuntimeKind::Codex, MODE_EXTERNAL_WS) => discover_codex_external_ws(ctx, secrets).await,
+        (RuntimeKind::Antigravity, MODE_LOCAL_ACP) => {
+            discover_antigravity_local(ctx, secrets).await
+        }
+        (RuntimeKind::CursorCloud, MODE_LOCAL_ACP) => discover_cursor_local(ctx, secrets).await,
+        (RuntimeKind::CursorCloud, MODE_CLOUD_API) => discover_cursor_cloud_api(ctx, secrets).await,
+        _ => RemoteModelsListResult {
+            status: AgentModelsStatus::Error,
+            models: Vec::new(),
+            error: Some(format!(
+                "Unsupported harness mode `{}` for model discovery.",
+                ctx.mode
+            )),
+        },
+    }
+}
+
+fn resolve_validated_binary(ctx: &ModelDiscoveryContext) -> Result<String, RemoteModelsListResult> {
+    let Some(raw) = ctx
+        .binary_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(default_binary_for(ctx.runtime_kind).to_string());
+    };
+    if let Err(reason) =
+        validate_official_binary_path(ctx.runtime_kind, raw, ctx.allow_custom_binaries)
+    {
+        return Err(RemoteModelsListResult {
+            status: AgentModelsStatus::Error,
+            models: Vec::new(),
+            error: Some(reason.to_string()),
+        });
+    }
+    Ok(raw.to_string())
+}
+
+fn prepare_isolated_home(ctx: &ModelDiscoveryContext) -> Result<PathBuf, RemoteModelsListResult> {
+    let isolated_home = agent_isolated_home_dir(&ctx.data_dir, &ctx.agent_id).map_err(|err| {
+        RemoteModelsListResult {
+            status: AgentModelsStatus::Error,
+            models: Vec::new(),
+            error: Some(err.to_string()),
+        }
+    })?;
+    ensure_persistent_restricted_dir_under(&ctx.data_dir, &isolated_home).map_err(|err| {
+        RemoteModelsListResult {
+            status: AgentModelsStatus::Error,
+            models: Vec::new(),
+            error: Some(format!("Failed securing isolated agent home: {err}")),
+        }
+    })?;
+    Ok(isolated_home)
+}
+
+async fn verify_cli_binary_and_auth(
+    ctx: &ModelDiscoveryContext,
+    binary: &str,
+    isolated_home: &Path,
+) -> Result<(), RemoteModelsListResult> {
+    if !ctx.cli_transport.binary_exists(binary) {
+        return Err(RemoteModelsListResult {
+            status: AgentModelsStatus::BinaryMissing,
+            models: Vec::new(),
+            error: Some(format!("CLI binary `{binary}` was not found on this host.")),
+        });
+    }
+    let status_spec = build_official_status_spec(
+        ctx.runtime_kind,
+        binary.to_string(),
+        Some(isolated_home.to_path_buf()),
+    );
+    match ctx.cli_transport.run_command(status_spec).await {
+        Ok(out) => {
+            if is_cli_authenticated(ctx.runtime_kind, &out) {
+                Ok(())
+            } else {
+                Err(RemoteModelsListResult {
+                    status: AgentModelsStatus::AuthRequired,
+                    models: Vec::new(),
+                    error: Some(
+                        "Sign in to this agent's harness first to discover available models."
+                            .to_string(),
+                    ),
+                })
+            }
+        }
+        Err(err) => Err(RemoteModelsListResult {
+            status: AgentModelsStatus::Error,
+            models: Vec::new(),
+            error: Some(format!("Failed probing harness auth status: {err}")),
+        }),
+    }
+}
+
+async fn discover_codex_managed_local(
+    ctx: &ModelDiscoveryContext,
+    secrets: &[&str],
+) -> RemoteModelsListResult {
+    let binary = match resolve_validated_binary(ctx) {
+        Ok(b) => b,
+        Err(res) => return res,
+    };
+    let isolated_home = match prepare_isolated_home(ctx) {
+        Ok(dir) => dir,
+        Err(res) => return res,
+    };
+    if let Err(res) = verify_cli_binary_and_auth(ctx, &binary, &isolated_home).await {
+        return res;
+    }
+
+    let sup_cfg = ManagedCodexConfig {
+        binary,
+        isolated_home_dir: Some(isolated_home),
+        mcp_bin: ctx.mcp_bin.clone(),
+        ..ManagedCodexConfig::default()
+    };
+    let (supervisor, prev) = {
+        let mut map = ctx
+            .managed_codex_agents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&ctx.agent_id)
+            && existing.config() == &sup_cfg
+        {
+            (Arc::clone(existing), None)
+        } else {
+            let fresh = Arc::new(
+                ManagedCodexSupervisor::with_transport(sup_cfg, Arc::clone(&ctx.codex_transport))
+                    .with_tracked_ports(Arc::clone(&ctx.active_managed_ports)),
+            );
+            let old = map.insert(ctx.agent_id.clone(), Arc::clone(&fresh));
+            (fresh, old)
+        }
+    };
+    if let Some(old) = prev {
+        old.shutdown().await;
+    }
+
+    let (ws_url, auth_token) = match supervisor.ensure_ws_endpoint().await {
+        Ok(ep) => ep,
+        Err(err) => {
+            return RemoteModelsListResult {
+                status: AgentModelsStatus::Error,
+                models: Vec::new(),
+                error: Some(sanitize_error(
+                    &format!("Failed starting managed Codex app-server: {err}"),
+                    secrets,
+                )),
+            };
+        }
+    };
+
+    let token_str = auth_token.as_ref().map(|t| t.expose());
+    codex_ws_list_models(&ws_url, token_str, true, &[], MODEL_DISCOVERY_TIMEOUT).await
+}
+
+async fn discover_codex_external_ws(
+    ctx: &ModelDiscoveryContext,
+    secrets: &[&str],
+) -> RemoteModelsListResult {
+    let Some(ws_url) = ctx
+        .ws_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return RemoteModelsListResult {
+            status: AgentModelsStatus::AuthRequired,
+            models: Vec::new(),
+            error: Some("Codex external WebSocket URL is not configured.".to_string()),
+        };
+    };
+
+    let managed_ports: Vec<u16> = ctx
+        .active_managed_ports
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .copied()
+        .collect();
+
+    if let Err(err) = validate_codex_ws_url_for_policy(
+        ws_url,
+        ctx.allow_local_external_ws,
+        &ctx.allowed_codex_ws_hosts,
+        &managed_ports,
+        true,
+    )
+    .await
+    {
+        return RemoteModelsListResult {
+            status: AgentModelsStatus::Error,
+            models: Vec::new(),
+            error: Some(sanitize_error(&err.to_string(), secrets)),
+        };
+    }
+
+    codex_ws_list_models(
+        ws_url,
+        ctx.api_secret.as_ref().map(|s| s.expose()),
+        ctx.allow_local_external_ws,
+        &managed_ports,
+        MODEL_DISCOVERY_TIMEOUT,
+    )
+    .await
+}
+
+/// Queries Codex App Server's `model/list` JSON-RPC method over a DNS-pinned WebSocket connection,
+/// paginating `nextCursor` up to [`MAX_CODEX_MODEL_PAGES`] and [`MAX_DISCOVERED_MODELS`].
+pub async fn codex_ws_list_models(
+    ws_url: &str,
+    auth_token: Option<&str>,
+    allow_local_or_private: bool,
+    forbidden_loopback_ports: &[u16],
+    timeout: Duration,
+) -> RemoteModelsListResult {
+    let secrets: Vec<&str> = auth_token.into_iter().filter(|s| !s.is_empty()).collect();
+    let parsed_ws = match Url::parse(ws_url) {
+        Ok(u) if matches!(u.scheme(), "ws" | "wss") => u,
+        _ => {
+            return RemoteModelsListResult {
+                status: AgentModelsStatus::Error,
+                models: Vec::new(),
+                error: Some("Invalid Codex WebSocket URL.".to_string()),
+            };
+        }
+    };
+
+    let validated_addrs = match resolve_and_validate_ws_addrs(
+        &parsed_ws,
+        allow_local_or_private,
+        forbidden_loopback_ports,
+    )
+    .await
+    {
+        Ok(addrs) => addrs,
+        Err(reason) => {
+            return RemoteModelsListResult {
+                status: AgentModelsStatus::Error,
+                models: Vec::new(),
+                error: Some(sanitize_error(&reason, &secrets)),
+            };
+        }
+    };
+
+    let mut ws_req = match parsed_ws.as_str().into_client_request() {
+        Ok(req) => req,
+        Err(err) => {
+            return RemoteModelsListResult {
+                status: AgentModelsStatus::Error,
+                models: Vec::new(),
+                error: Some(sanitize_error(&err.to_string(), &secrets)),
+            };
+        }
+    };
+    if let Some(token) = auth_token.filter(|t| !t.is_empty()) {
+        let Ok(mut val) = HeaderValue::from_str(&format!("Bearer {token}")) else {
+            return RemoteModelsListResult {
+                status: AgentModelsStatus::Error,
+                models: Vec::new(),
+                error: Some("Invalid Codex WebSocket authorization header.".to_string()),
+            };
+        };
+        val.set_sensitive(true);
+        ws_req.headers_mut().insert(AUTHORIZATION, val);
+    }
+
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(MAX_MODELS_WS_FRAME_BYTES);
+    ws_cfg.max_frame_size = Some(MAX_MODELS_WS_FRAME_BYTES);
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let mut ws = match connect_pinned_ws(ws_req, &validated_addrs, ws_cfg, rem).await {
+        Ok(stream) => stream,
+        Err(reason) => {
+            let status = if looks_like_auth_error(&reason) {
+                AgentModelsStatus::AuthRequired
+            } else {
+                AgentModelsStatus::Error
+            };
+            return RemoteModelsListResult {
+                status,
+                models: Vec::new(),
+                error: Some(sanitize_error(&reason, &secrets)),
+            };
+        }
+    };
+
+    // 1. JSON-RPC `initialize` + `initialized` handshake.
+    let init_msg = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "clientInfo": {
+                "name": "dispatch",
+                "title": "Dispatch",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "capabilities": {
+                "experimentalApi": true,
+            }
+        }
+    });
+    if let Err(err) = send_ws_json(&mut ws, &init_msg, deadline).await {
+        return RemoteModelsListResult {
+            status: AgentModelsStatus::Error,
+            models: Vec::new(),
+            error: Some(sanitize_error(&err, &secrets)),
+        };
+    }
+    match read_ws_jsonrpc_response(&mut ws, 1, deadline).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(rpc_err)) => {
+            let status = if looks_like_auth_error(&rpc_err) {
+                AgentModelsStatus::AuthRequired
+            } else {
+                AgentModelsStatus::Error
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(250), ws.close(None)).await;
+            return RemoteModelsListResult {
+                status,
+                models: Vec::new(),
+                error: Some(sanitize_error(&rpc_err, &secrets)),
+            };
+        }
+        Err(err) => {
+            let _ = tokio::time::timeout(Duration::from_millis(250), ws.close(None)).await;
+            return RemoteModelsListResult {
+                status: AgentModelsStatus::Error,
+                models: Vec::new(),
+                error: Some(sanitize_error(&err, &secrets)),
+            };
+        }
+    }
+
+    let initialized_notif = json!({
+        "jsonrpc": "2.0",
+        "method": "initialized",
+        "params": {}
+    });
+    if let Err(err) = send_ws_json(&mut ws, &initialized_notif, deadline).await {
+        let _ = tokio::time::timeout(Duration::from_millis(250), ws.close(None)).await;
+        return RemoteModelsListResult {
+            status: AgentModelsStatus::Error,
+            models: Vec::new(),
+            error: Some(sanitize_error(&err, &secrets)),
+        };
+    }
+
+    // 2. Paginated `model/list` queries (`includeHidden: false`).
+    let mut collected = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors: HashSet<String> = HashSet::new();
+
+    for page in 0..MAX_CODEX_MODEL_PAGES {
+        if collected.len() >= MAX_DISCOVERED_MODELS {
+            break;
+        }
+        let req_id = (page as u64) + 2;
+        let mut params = serde_json::Map::new();
+        params.insert("includeHidden".to_string(), Value::Bool(false));
+        if let Some(ref cur) = cursor {
+            params.insert("cursor".to_string(), Value::String(cur.clone()));
+        }
+        let req_msg = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "model/list",
+            "params": Value::Object(params),
+        });
+        if let Err(err) = send_ws_json(&mut ws, &req_msg, deadline).await {
+            let _ = tokio::time::timeout(Duration::from_millis(250), ws.close(None)).await;
+            return RemoteModelsListResult {
+                status: AgentModelsStatus::Error,
+                models: Vec::new(),
+                error: Some(sanitize_error(&err, &secrets)),
+            };
+        }
+
+        match read_ws_jsonrpc_response(&mut ws, req_id, deadline).await {
+            Ok(Ok(result_val)) => {
+                collected.extend(parse_models_json_value(&result_val));
+                let next = result_val
+                    .get("nextCursor")
+                    .or_else(|| result_val.get("next_cursor"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                match next {
+                    Some(next_cur) if seen_cursors.insert(next_cur.clone()) => {
+                        cursor = Some(next_cur);
+                    }
+                    _ => break,
+                }
+            }
+            Ok(Err(rpc_err)) => {
+                let status = if looks_like_auth_error(&rpc_err) {
+                    AgentModelsStatus::AuthRequired
+                } else {
+                    AgentModelsStatus::Error
+                };
+                let _ = tokio::time::timeout(Duration::from_millis(250), ws.close(None)).await;
+                return RemoteModelsListResult {
+                    status,
+                    models: Vec::new(),
+                    error: Some(sanitize_error(&rpc_err, &secrets)),
+                };
+            }
+            Err(err) => {
+                let _ = tokio::time::timeout(Duration::from_millis(250), ws.close(None)).await;
+                return RemoteModelsListResult {
+                    status: AgentModelsStatus::Error,
+                    models: Vec::new(),
+                    error: Some(sanitize_error(&err, &secrets)),
+                };
+            }
+        }
+    }
+
+    let _ = tokio::time::timeout(Duration::from_millis(250), ws.close(None)).await;
+    RemoteModelsListResult {
+        status: AgentModelsStatus::Ok,
+        models: normalize_and_cap_models(collected),
+        error: None,
+    }
+}
+
+async fn send_ws_json(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    payload: &Value,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem.is_zero() {
+        return Err("Timed out sending Codex model/list request".to_string());
+    }
+    let text = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+    tokio::time::timeout(rem, ws.send(WsMessage::Text(text.into())))
+        .await
+        .map_err(|_| "Timed out sending Codex model/list request".to_string())?
+        .map_err(|e| format!("Codex WebSocket send failed: {e}"))
+}
+
+async fn read_ws_jsonrpc_response(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    expected_id: u64,
+    deadline: tokio::time::Instant,
+) -> Result<Result<Value, String>, String> {
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err("Timed out awaiting Codex model/list response".to_string());
+        }
+        let next = tokio::time::timeout(rem, ws.next())
+            .await
+            .map_err(|_| "Timed out awaiting Codex model/list response".to_string())?;
+        match next {
+            Some(Ok(WsMessage::Text(txt))) => {
+                let Ok(val) = serde_json::from_str::<Value>(txt.as_str()) else {
+                    continue;
+                };
+                if val.get("id").and_then(Value::as_u64) != Some(expected_id) {
+                    continue;
+                }
+                if let Some(err_obj) = val.get("error") {
+                    let msg = err_obj
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Codex app-server returned an error");
+                    return Ok(Err(msg.to_string()));
+                }
+                return Ok(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
+            }
+            Some(Ok(WsMessage::Ping(payload))) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    ws.send(WsMessage::Pong(payload)),
+                )
+                .await;
+            }
+            Some(Ok(WsMessage::Pong(_))) => {}
+            Some(Ok(WsMessage::Close(_))) | None => {
+                return Err("Codex WebSocket closed before returning model list".to_string());
+            }
+            Some(Ok(WsMessage::Binary(_))) | Some(Ok(WsMessage::Frame(_))) => {}
+            Some(Err(err)) => {
+                return Err(format!("Codex WebSocket read error: {err}"));
+            }
+        }
+    }
+}
+
+async fn discover_antigravity_local(
+    ctx: &ModelDiscoveryContext,
+    secrets: &[&str],
+) -> RemoteModelsListResult {
+    let binary = match resolve_validated_binary(ctx) {
+        Ok(b) => b,
+        Err(res) => return res,
+    };
+    let isolated_home = match prepare_isolated_home(ctx) {
+        Ok(dir) => dir,
+        Err(res) => return res,
+    };
+    if let Err(res) = verify_cli_binary_and_auth(ctx, &binary, &isolated_home).await {
+        return res;
+    }
+
+    let spec = CliCommandSpec {
+        runtime_kind: RuntimeKind::Antigravity,
+        binary: binary.clone(),
+        args: vec!["models".to_string()],
+        isolated_home_dir: Some(isolated_home.clone()),
+        extra_env: BTreeMap::new(),
+        timeout: MODEL_DISCOVERY_TIMEOUT,
+    };
+
+    let mut cli_error: Option<String> = None;
+    let mut cli_auth_required = false;
+    match ctx.cli_transport.run_command(spec).await {
+        Ok(out) => {
+            let models = parse_agy_models_output(&out.stdout, &out.stderr);
+            if !models.is_empty() {
+                return RemoteModelsListResult {
+                    status: AgentModelsStatus::Ok,
+                    models,
+                    error: None,
+                };
+            }
+            let combined = format!("{}\n{}", out.stdout, out.stderr);
+            if looks_like_auth_error(&combined) {
+                cli_auth_required = true;
+            } else if !out.success() {
+                cli_error = Some(format!(
+                    "Antigravity `models` command exited with code {:?}.",
+                    out.exit_code
+                ));
+            }
+        }
+        Err(err) => {
+            cli_error = Some(format!("Antigravity `models` command failed: {err}"));
+        }
+    }
+
+    // Fallback: bounded ACP stdio `initialize` -> `session/new` probe.
+    match probe_acp_available_models(
+        RuntimeKind::Antigravity,
+        &binary,
+        DEFAULT_ACP_ARGS,
+        &isolated_home,
+        MODEL_DISCOVERY_TIMEOUT,
+    )
+    .await
+    {
+        Ok(models) if !models.is_empty() => RemoteModelsListResult {
+            status: AgentModelsStatus::Ok,
+            models,
+            error: None,
+        },
+        Ok(_) => {
+            if cli_auth_required {
+                RemoteModelsListResult {
+                    status: AgentModelsStatus::AuthRequired,
+                    models: Vec::new(),
+                    error: Some(
+                        "Sign in to Antigravity for this agent to discover models.".to_string(),
+                    ),
+                }
+            } else {
+                RemoteModelsListResult {
+                    status: AgentModelsStatus::Ok,
+                    models: Vec::new(),
+                    error: None,
+                }
+            }
+        }
+        Err(probe_err) => {
+            if cli_auth_required || looks_like_auth_error(&probe_err) {
+                RemoteModelsListResult {
+                    status: AgentModelsStatus::AuthRequired,
+                    models: Vec::new(),
+                    error: Some(
+                        "Sign in to Antigravity for this agent to discover models.".to_string(),
+                    ),
+                }
+            } else if cli_error.is_none() {
+                // `agy models` succeeded cleanly with 0 models; don't turn that into an error just
+                // because ACP fallback wasn't available (e.g., mock CLI transport in unit tests).
+                RemoteModelsListResult {
+                    status: AgentModelsStatus::Ok,
+                    models: Vec::new(),
+                    error: None,
+                }
+            } else {
+                let err_msg = cli_error.unwrap_or(probe_err);
+                RemoteModelsListResult {
+                    status: AgentModelsStatus::Error,
+                    models: Vec::new(),
+                    error: Some(sanitize_error(&err_msg, secrets)),
+                }
+            }
+        }
+    }
+}
+
+async fn discover_cursor_local(
+    ctx: &ModelDiscoveryContext,
+    secrets: &[&str],
+) -> RemoteModelsListResult {
+    let binary = match resolve_validated_binary(ctx) {
+        Ok(b) => b,
+        Err(res) => return res,
+    };
+    let isolated_home = match prepare_isolated_home(ctx) {
+        Ok(dir) => dir,
+        Err(res) => return res,
+    };
+    if let Err(res) = verify_cli_binary_and_auth(ctx, &binary, &isolated_home).await {
+        return res;
+    }
+
+    let spec = CliCommandSpec {
+        runtime_kind: RuntimeKind::CursorCloud,
+        binary: binary.clone(),
+        args: vec!["--list-models".to_string()],
+        isolated_home_dir: Some(isolated_home.clone()),
+        extra_env: BTreeMap::new(),
+        timeout: MODEL_DISCOVERY_TIMEOUT,
+    };
+
+    let mut cli_error: Option<String> = None;
+    let mut cli_auth_required = false;
+    match ctx.cli_transport.run_command(spec).await {
+        Ok(out) => {
+            let models = parse_cursor_models_output(&out.stdout, &out.stderr);
+            if !models.is_empty() {
+                return RemoteModelsListResult {
+                    status: AgentModelsStatus::Ok,
+                    models,
+                    error: None,
+                };
+            }
+            let combined = format!("{}\n{}", out.stdout, out.stderr);
+            if looks_like_auth_error(&combined) {
+                cli_auth_required = true;
+            } else if !out.success() {
+                cli_error = Some(format!(
+                    "Cursor `--list-models` exited with code {:?}.",
+                    out.exit_code
+                ));
+            }
+        }
+        Err(err) => {
+            cli_error = Some(format!("Cursor `--list-models` failed: {err}"));
+        }
+    }
+
+    // Fallback: bounded ACP stdio `initialize` -> `session/new` probe.
+    match probe_acp_available_models(
+        RuntimeKind::CursorCloud,
+        &binary,
+        DEFAULT_CURSOR_ACP_ARGS,
+        &isolated_home,
+        MODEL_DISCOVERY_TIMEOUT,
+    )
+    .await
+    {
+        Ok(models) if !models.is_empty() => RemoteModelsListResult {
+            status: AgentModelsStatus::Ok,
+            models,
+            error: None,
+        },
+        Ok(_) => {
+            if cli_auth_required {
+                RemoteModelsListResult {
+                    status: AgentModelsStatus::AuthRequired,
+                    models: Vec::new(),
+                    error: Some("Sign in to Cursor for this agent to discover models.".to_string()),
+                }
+            } else {
+                RemoteModelsListResult {
+                    status: AgentModelsStatus::Ok,
+                    models: Vec::new(),
+                    error: None,
+                }
+            }
+        }
+        Err(probe_err) => {
+            if cli_auth_required || looks_like_auth_error(&probe_err) {
+                RemoteModelsListResult {
+                    status: AgentModelsStatus::AuthRequired,
+                    models: Vec::new(),
+                    error: Some("Sign in to Cursor for this agent to discover models.".to_string()),
+                }
+            } else if cli_error.is_none() {
+                RemoteModelsListResult {
+                    status: AgentModelsStatus::Ok,
+                    models: Vec::new(),
+                    error: None,
+                }
+            } else {
+                let err_msg = cli_error.unwrap_or(probe_err);
+                RemoteModelsListResult {
+                    status: AgentModelsStatus::Error,
+                    models: Vec::new(),
+                    error: Some(sanitize_error(&err_msg, secrets)),
+                }
+            }
+        }
+    }
+}
+
+async fn discover_cursor_cloud_api(
+    ctx: &ModelDiscoveryContext,
+    secrets: &[&str],
+) -> RemoteModelsListResult {
+    let Some(secret) = ctx
+        .api_secret
+        .as_ref()
+        .map(|s| s.expose())
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return RemoteModelsListResult {
+            status: AgentModelsStatus::AuthRequired,
+            models: Vec::new(),
+            error: Some("Cursor Cloud API key is not configured for this agent.".to_string()),
+        };
+    };
+
+    let base_raw = ctx
+        .api_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_CURSOR_CLOUD_API_URL);
+
+    if let Err(err) = validate_cursor_api_base_url_for_policy(
+        base_raw,
+        ctx.allow_insecure_local_urls,
+        &ctx.allowed_cursor_api_hosts,
+        true,
+    )
+    .await
+    {
+        return RemoteModelsListResult {
+            status: AgentModelsStatus::Error,
+            models: Vec::new(),
+            error: Some(sanitize_error(&err.to_string(), secrets)),
+        };
+    }
+
+    let mut endpoint = match Url::parse(base_raw) {
+        Ok(u) => u,
+        Err(_) => {
+            return RemoteModelsListResult {
+                status: AgentModelsStatus::Error,
+                models: Vec::new(),
+                error: Some("Invalid Cursor Cloud API base URL.".to_string()),
+            };
+        }
+    };
+
+    let client = match build_pinned_cursor_http_client(
+        &endpoint,
+        MODEL_DISCOVERY_TIMEOUT,
+        "dispatch-server",
+        !ctx.allow_insecure_local_urls,
+        &ctx.allowed_cursor_api_hosts,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(reason) => {
+            return RemoteModelsListResult {
+                status: AgentModelsStatus::Error,
+                models: Vec::new(),
+                error: Some(sanitize_error(&reason, secrets)),
+            };
+        }
+    };
+
+    if let Ok(mut segs) = endpoint.path_segments_mut() {
+        segs.pop_if_empty().push("v0").push("models");
+    } else {
+        return RemoteModelsListResult {
+            status: AgentModelsStatus::Error,
+            models: Vec::new(),
+            error: Some("Invalid Cursor Cloud API base URL path.".to_string()),
+        };
+    }
+
+    let Ok(mut auth_val) = HeaderValue::from_str(&format!("Bearer {secret}")) else {
+        return RemoteModelsListResult {
+            status: AgentModelsStatus::Error,
+            models: Vec::new(),
+            error: Some("Invalid Cursor Cloud API key header.".to_string()),
+        };
+    };
+    auth_val.set_sensitive(true);
+
+    let mut response = match client
+        .get(endpoint)
+        .header(AUTHORIZATION, auth_val)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return RemoteModelsListResult {
+                status: AgentModelsStatus::Error,
+                models: Vec::new(),
+                error: Some(sanitize_error(
+                    &format!("Cursor Cloud API request failed: {err}"),
+                    secrets,
+                )),
+            };
+        }
+    };
+
+    let status_code = response.status();
+    if status_code == reqwest::StatusCode::UNAUTHORIZED
+        || status_code == reqwest::StatusCode::FORBIDDEN
+    {
+        return RemoteModelsListResult {
+            status: AgentModelsStatus::AuthRequired,
+            models: Vec::new(),
+            error: Some("Cursor Cloud API rejected the configured credentials.".to_string()),
+        };
+    }
+    if status_code == reqwest::StatusCode::NOT_FOUND {
+        return RemoteModelsListResult {
+            status: AgentModelsStatus::Ok,
+            models: Vec::new(),
+            error: None,
+        };
+    }
+    if !status_code.is_success() {
+        return RemoteModelsListResult {
+            status: AgentModelsStatus::Error,
+            models: Vec::new(),
+            error: Some(format!(
+                "Cursor Cloud API returned HTTP {} while listing models.",
+                status_code.as_u16()
+            )),
+        };
+    }
+
+    let body = match read_bounded_http_body(
+        &mut response,
+        MAX_MODELS_HTTP_BODY_BYTES,
+        RuntimeKind::CursorCloud,
+        secrets,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            return RemoteModelsListResult {
+                status: AgentModelsStatus::Error,
+                models: Vec::new(),
+                error: Some(sanitize_error(&err.to_string(), secrets)),
+            };
+        }
+    };
+
+    match serde_json::from_slice::<Value>(&body) {
+        Ok(val) => RemoteModelsListResult {
+            status: AgentModelsStatus::Ok,
+            models: normalize_and_cap_models(parse_models_json_value(&val)),
+            error: None,
+        },
+        Err(err) => RemoteModelsListResult {
+            status: AgentModelsStatus::Error,
+            models: Vec::new(),
+            error: Some(sanitize_error(
+                &format!("Failed parsing Cursor Cloud API models JSON: {err}"),
+                secrets,
+            )),
+        },
+    }
+}
+
+/// RAII process-group terminator for short-lived ACP stdio probe subprocesses.
+struct AcpProbeProcessGuard {
+    shared_pgid: Arc<StdMutex<Option<u32>>>,
+    pgid: Option<u32>,
+    child: Option<Child>,
+}
+
+impl AcpProbeProcessGuard {
+    fn terminate_now(&mut self) {
+        if let Some(pgid) = self.pgid {
+            terminate_probe_pgid(pgid);
+        }
+        if let Some(ref mut child) = self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        *self.shared_pgid.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+impl Drop for AcpProbeProcessGuard {
+    fn drop(&mut self) {
+        self.terminate_now();
+    }
+}
+
+fn terminate_probe_pgid(pgid: u32) {
+    let _ = signal_process_group(pgid, "TERM");
+    if !process_group_is_empty(pgid) {
+        let _ = signal_process_group(pgid, "KILL");
+    }
+}
+
+/// Spawns a bounded one-shot ACP stdio subprocess (`initialize` -> `session/new`) inside
+/// `isolated_home` to read `result.models.availableModels[]` as a fallback when CLI model listing
+/// is unavailable or empty.
+pub async fn probe_acp_available_models(
+    runtime_kind: RuntimeKind,
+    binary: &str,
+    args: &[&str],
+    isolated_home: &Path,
+    timeout: Duration,
+) -> Result<Vec<AgentModelOption>, String> {
+    let binary_owned = binary.to_string();
+    let args_owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let home_owned = isolated_home.to_path_buf();
+    let shared_pgid: Arc<StdMutex<Option<u32>>> = Arc::new(StdMutex::new(None));
+    let worker_pgid = Arc::clone(&shared_pgid);
+
+    let handle = tokio::task::spawn_blocking(move || {
+        probe_acp_available_models_blocking(
+            runtime_kind,
+            &binary_owned,
+            &args_owned,
+            &home_owned,
+            timeout,
+            worker_pgid,
+        )
+    });
+
+    match tokio::time::timeout(timeout, handle).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => {
+            if let Some(pgid) = *shared_pgid.lock().unwrap_or_else(|e| e.into_inner()) {
+                terminate_probe_pgid(pgid);
+            }
+            Err("ACP model probe task terminated unexpectedly".to_string())
+        }
+        Err(_) => {
+            if let Some(pgid) = *shared_pgid.lock().unwrap_or_else(|e| e.into_inner()) {
+                terminate_probe_pgid(pgid);
+            }
+            Err("Timed out awaiting ACP model probe response".to_string())
+        }
+    }
+}
+
+fn probe_acp_available_models_blocking(
+    runtime_kind: RuntimeKind,
+    binary: &str,
+    args: &[String],
+    isolated_home: &Path,
+    timeout: Duration,
+    shared_pgid: Arc<StdMutex<Option<u32>>>,
+) -> Result<Vec<AgentModelOption>, String> {
+    let mut cmd = Command::new(binary);
+    cmd.args(args)
+        .current_dir(isolated_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    cmd.env_clear();
+    for key in SAFE_ACP_INHERITED_ENV {
+        if *key == "PATH" {
+            if let Some(val) = sanitized_absolute_path_env() {
+                cmd.env("PATH", val);
+            }
+        } else if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    let config_dir = isolated_home.join(".config");
+    let data_dir = isolated_home.join(".local").join("share");
+    let cache_dir = isolated_home.join(".cache");
+    let _ = std::fs::create_dir_all(&config_dir);
+    let _ = std::fs::create_dir_all(&data_dir);
+    let _ = std::fs::create_dir_all(&cache_dir);
+    cmd.env("HOME", isolated_home)
+        .env("XDG_CONFIG_HOME", &config_dir)
+        .env("XDG_DATA_HOME", &data_dir)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .env("NO_COLOR", "1");
+    if runtime_kind == RuntimeKind::Antigravity {
+        let gemini_dir = isolated_home.join(".gemini");
+        let _ = std::fs::create_dir_all(&gemini_dir);
+        cmd.env("GEMINI_CLI_HOME", isolated_home);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("failed spawning ACP model probe `{binary}`: {err}"))?;
+    let pgid = Some(child.id());
+    *shared_pgid.lock().unwrap_or_else(|e| e.into_inner()) = pgid;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "ACP probe child missing stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ACP probe child missing stdout".to_string())?;
+    let mut guard = AcpProbeProcessGuard {
+        shared_pgid,
+        pgid,
+        child: Some(child),
+    };
+
+    let mut reader = StdBufReader::new(stdout);
+    let deadline = Instant::now() + timeout;
+
+    let init_line = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {},
+            "clientInfo": {
+                "name": "dispatch",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }
+    }))
+    .map_err(|e| e.to_string())?;
+
+    write_acp_line(&mut stdin, &init_line, deadline)?;
+    let init_res = read_acp_jsonrpc_response(&mut reader, 1, deadline)?;
+    if let Err(rpc_err) = init_res {
+        guard.terminate_now();
+        return Err(rpc_err);
+    }
+
+    let session_new_line = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": {
+            "cwd": isolated_home.to_string_lossy(),
+            "mcpServers": [],
+        }
+    }))
+    .map_err(|e| e.to_string())?;
+
+    write_acp_line(&mut stdin, &session_new_line, deadline)?;
+    let session_res = read_acp_jsonrpc_response(&mut reader, 2, deadline)?;
+    guard.terminate_now();
+
+    match session_res {
+        Ok(result_val) => Ok(normalize_and_cap_models(parse_acp_session_new_models(
+            &result_val,
+        ))),
+        Err(rpc_err) => Err(rpc_err),
+    }
+}
+
+fn write_acp_line(
+    stdin: &mut std::process::ChildStdin,
+    line: &str,
+    deadline: Instant,
+) -> Result<(), String> {
+    if Instant::now() >= deadline {
+        return Err("Timed out writing to ACP model probe".to_string());
+    }
+    let mut payload = String::with_capacity(line.len() + 1);
+    payload.push_str(line);
+    payload.push('\n');
+    stdin
+        .write_all(payload.as_bytes())
+        .and_then(|()| stdin.flush())
+        .map_err(|err| format!("Failed writing to ACP model probe: {err}"))
+}
+
+fn read_acp_jsonrpc_response(
+    reader: &mut StdBufReader<std::process::ChildStdout>,
+    expected_id: u64,
+    deadline: Instant,
+) -> Result<Result<Value, String>, String> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if Instant::now() >= deadline {
+            return Err("Timed out awaiting ACP model probe response".to_string());
+        }
+        let n = reader
+            .read_until(b'\n', &mut buf)
+            .map_err(|err| format!("Failed reading ACP model probe output: {err}"))?;
+        if n == 0 {
+            return Err("ACP model probe exited before returning a response".to_string());
+        }
+        if buf.len() > MAX_ACP_PROBE_LINE_BYTES {
+            return Err("ACP model probe emitted an oversized JSON-RPC line".to_string());
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if val.get("id").and_then(Value::as_u64) != Some(expected_id) {
+            continue;
+        }
+        if let Some(err_obj) = val.get("error") {
+            let msg = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("ACP server returned an error");
+            return Ok(Err(msg.to_string()));
+        }
+        return Ok(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
+    }
+}
+
+/// Parses ACP `session/new` `result.models.availableModels[]` (and `currentModelId`).
+pub fn parse_acp_session_new_models(result_val: &Value) -> Vec<AgentModelOption> {
+    let models_obj = result_val.get("models").unwrap_or(result_val);
+    let current_id = models_obj
+        .get("currentModelId")
+        .or_else(|| models_obj.get("current_model_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let Some(arr) = models_obj
+        .get("availableModels")
+        .or_else(|| models_obj.get("available_models"))
+        .and_then(Value::as_array)
+    else {
+        return parse_models_json_value(models_obj);
+    };
+
+    let mut out = Vec::new();
+    for item in arr {
+        if item.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(id) = item
+            .get("modelId")
+            .or_else(|| item.get("model_id"))
+            .or_else(|| item.get("id"))
+            .or_else(|| item.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let display_name = item
+            .get("name")
+            .or_else(|| item.get("displayName"))
+            .or_else(|| item.get("display_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let explicit_default = item
+            .get("isDefault")
+            .or_else(|| item.get("is_default"))
+            .or_else(|| item.get("default"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_default = explicit_default || current_id == Some(id);
+        out.push(AgentModelOption {
+            id: id.to_string(),
+            display_name,
+            description,
+            is_default,
+        });
+    }
+    normalize_and_cap_models(out)
+}
+
+/// Parses structured JSON model lists from Codex `model/list`, Cursor Cloud `/v0/models`,
+/// or JSON-formatted CLI output.
+pub fn parse_models_json_value(val: &Value) -> Vec<AgentModelOption> {
+    if let Some(models_obj) = val.get("models").and_then(Value::as_object)
+        && (models_obj.contains_key("availableModels")
+            || models_obj.contains_key("available_models"))
+    {
+        return parse_acp_session_new_models(val);
+    }
+
+    let items = if let Some(arr) = val.as_array() {
+        arr
+    } else if let Some(arr) = val.get("data").and_then(Value::as_array) {
+        arr
+    } else if let Some(arr) = val.get("models").and_then(Value::as_array) {
+        arr
+    } else if let Some(arr) = val.get("availableModels").and_then(Value::as_array) {
+        arr
+    } else if let Some(arr) = val.get("available_models").and_then(Value::as_array) {
+        arr
+    } else {
+        return Vec::new();
+    };
+
+    let current_id = val
+        .get("currentModelId")
+        .or_else(|| val.get("current_model_id"))
+        .or_else(|| val.get("defaultModel"))
+        .or_else(|| val.get("default_model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(id_str) = item.as_str() {
+            let trimmed = id_str.trim();
+            if !trimmed.is_empty() {
+                out.push(AgentModelOption {
+                    id: trimmed.to_string(),
+                    display_name: trimmed.to_string(),
+                    description: None,
+                    is_default: current_id == Some(trimmed),
+                });
+            }
+            continue;
+        }
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(id) = obj
+            .get("id")
+            .or_else(|| obj.get("model"))
+            .or_else(|| obj.get("modelId"))
+            .or_else(|| obj.get("model_id"))
+            .or_else(|| obj.get("slug"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let display_name = obj
+            .get("displayName")
+            .or_else(|| obj.get("display_name"))
+            .or_else(|| obj.get("name"))
+            .or_else(|| obj.get("label"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let explicit_default = obj
+            .get("isDefault")
+            .or_else(|| obj.get("is_default"))
+            .or_else(|| obj.get("default"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_default = explicit_default || current_id == Some(id);
+        out.push(AgentModelOption {
+            id: id.to_string(),
+            display_name,
+            description,
+            is_default,
+        });
+    }
+    normalize_and_cap_models(out)
+}
+
+/// Strips ANSI CSI and OSC escape sequences from CLI output.
+pub fn strip_ansi_codes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'[' => {
+                    i += 2;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        i += 1;
+                        if (0x40..=0x7e).contains(&b) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                b']' => {
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                _ => {
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Parses `cursor-agent --list-models` output (JSON or human-readable `id - Name (default)` lines).
+pub fn parse_cursor_models_output(stdout: &str, _stderr: &str) -> Vec<AgentModelOption> {
+    let clean = strip_ansi_codes(stdout);
+    let trimmed = clean.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+    {
+        return parse_models_json_value(&val);
+    }
+    parse_cli_model_lines(&clean)
+}
+
+/// Parses `agy models` output (JSON, `id - Name (default)`, or tabular human-readable lines).
+pub fn parse_agy_models_output(stdout: &str, _stderr: &str) -> Vec<AgentModelOption> {
+    let clean = strip_ansi_codes(stdout);
+    let trimmed = clean.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+    {
+        return parse_models_json_value(&val);
+    }
+    parse_cli_model_lines(&clean)
+}
+
+fn parse_cli_model_lines(clean: &str) -> Vec<AgentModelOption> {
+    let mut out = Vec::new();
+    for raw_line in clean.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // Skip box/table dividers.
+        if line
+            .chars()
+            .all(|c| matches!(c, '-' | '=' | '_' | '─' | '━' | '═' | '+' | '|' | ' '))
+        {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if is_cli_header_or_status_line(&lower) {
+            continue;
+        }
+
+        // Strip common leading bullet / selection markers (`* `, `• `, `- `, `▸ `, `> `, `✓ `).
+        let mut marked_default = false;
+        for prefix in ["* ", "• ", "- ", "▸ ", "> ", "✓ ", "✔ "] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                if matches!(prefix, "* " | "✓ " | "✔ ") {
+                    marked_default = true;
+                }
+                line = rest.trim_start();
+                break;
+            }
+        }
+        if line.is_empty() {
+            continue;
+        }
+
+        // Check for `(default)` / `(current)` / `[default]` tags anywhere on the line.
+        let (line_without_tags, tag_default) = strip_default_tags(line);
+        let is_default = marked_default || tag_default;
+        let line_clean = line_without_tags.trim();
+        if line_clean.is_empty() {
+            continue;
+        }
+
+        // Pattern 1: `model-id - Display Name` (also supports ` — ` and ` – `).
+        if let Some((left, right)) = split_dash_separator(line_clean) {
+            let id = left.trim();
+            if is_valid_model_slug(id) {
+                let display_name = right.trim();
+                out.push(AgentModelOption {
+                    id: id.to_string(),
+                    display_name: if display_name.is_empty() {
+                        id.to_string()
+                    } else {
+                        display_name.to_string()
+                    },
+                    description: None,
+                    is_default,
+                });
+                continue;
+            }
+        }
+
+        // Pattern 2: Tab or multi-space column layout (`model-id   Display Name   Description`).
+        let cols = split_columns(line_clean);
+        if cols.len() >= 2 && is_valid_model_slug(cols[0]) {
+            let id = cols[0];
+            let display_name = cols[1];
+            let description = if cols.len() >= 3 {
+                let joined = cols[2..].join(" — ");
+                if joined.is_empty() {
+                    None
+                } else {
+                    Some(joined)
+                }
+            } else {
+                None
+            };
+            out.push(AgentModelOption {
+                id: id.to_string(),
+                display_name: display_name.to_string(),
+                description,
+                is_default,
+            });
+            continue;
+        }
+
+        // Pattern 3: Single bare model slug on a line (e.g. `gemini-2.5-pro`).
+        if !line_clean.contains(char::is_whitespace) && is_valid_model_slug(line_clean) {
+            out.push(AgentModelOption {
+                id: line_clean.to_string(),
+                display_name: line_clean.to_string(),
+                description: None,
+                is_default,
+            });
+        }
+    }
+    normalize_and_cap_models(out)
+}
+
+fn is_cli_header_or_status_line(lower: &str) -> bool {
+    lower.starts_with("available models")
+        || lower.starts_with("fetching ")
+        || lower.starts_with("loading ")
+        || lower.starts_with("connecting ")
+        || lower.starts_with("tip:")
+        || lower.starts_with("note:")
+        || lower.starts_with("usage:")
+        || lower.starts_with("use ")
+        || lower.starts_with("run ")
+        || lower.starts_with("no models")
+        || lower.starts_with("error:")
+        || lower.starts_with("warning:")
+        || lower.starts_with("model ")
+        || lower.starts_with("model\t")
+        || lower.starts_with("id ")
+        || lower.starts_with("id\t")
+        || lower == "models:"
+        || lower == "models"
+}
+
+fn strip_default_tags(input: &str) -> (String, bool) {
+    let mut is_default = false;
+    let mut current = input.to_string();
+    for tag in [
+        "(default)",
+        "(Default)",
+        "(DEFAULT)",
+        "[default]",
+        "(current)",
+        "(Current)",
+        "(active)",
+        "(default, current)",
+        "(current, default)",
+    ] {
+        if current.contains(tag) {
+            if tag.to_ascii_lowercase().contains("default") {
+                is_default = true;
+            }
+            current = current.replace(tag, "");
+        }
+    }
+    (current, is_default)
+}
+
+fn split_dash_separator(line: &str) -> Option<(&str, &str)> {
+    for sep in [" - ", " — ", " – "] {
+        if let Some((l, r)) = line.split_once(sep) {
+            return Some((l, r));
+        }
+    }
+    None
+}
+
+fn split_columns(line: &str) -> Vec<&str> {
+    if line.contains('\t') {
+        return line
+            .split('\t')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    // Split on runs of 2 or more ASCII spaces.
+    let mut cols = Vec::new();
+    let mut start = 0usize;
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b' ' && i + 1 < bytes.len() && bytes[i + 1] == b' ' {
+            let seg = line[start..i].trim();
+            if !seg.is_empty() {
+                cols.push(seg);
+            }
+            while i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+            }
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    let tail = line[start..].trim();
+    if !tail.is_empty() {
+        cols.push(tail);
+    }
+    cols
+}
+
+fn is_valid_model_slug(candidate: &str) -> bool {
+    if candidate.is_empty() || candidate.len() > MAX_MODEL_ID_LEN {
+        return false;
+    }
+    let mut chars = candidate.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    // Require either a hyphen/dot/slash/underscore/colon OR be a known short slug like `auto`/`o3`/`o4`.
+    let has_separator = candidate
+        .chars()
+        .any(|c| matches!(c, '-' | '.' | '/' | '_' | ':' | '+'));
+    let all_allowed = candidate
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '/' | '_' | ':' | '+'));
+    if !all_allowed {
+        return false;
+    }
+    if has_separator {
+        return true;
+    }
+    // Allow short alphanumeric model IDs such as `auto`, `o1`, `o3`, `o4`, `sonnet`, `opus`, `haiku`
+    // while avoiding obvious English header/prose words.
+    let lower = candidate.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "auto" | "o1" | "o3" | "o4" | "sonnet" | "opus" | "haiku" | "composer" | "default"
+    ) || (candidate.len() <= 24 && candidate.chars().any(|c| c.is_ascii_digit()))
+}
+
+fn looks_like_auth_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("not logged in")
+        || lower.contains("not authenticated")
+        || lower.contains("unauthorized")
+        || lower.contains("unauthenticated")
+        || lower.contains("authentication required")
+        || lower.contains("please sign in")
+        || lower.contains("please login")
+        || lower.contains("invalid api key")
+        || lower.contains("401 ")
+        || lower.contains("http 401")
+}
+
+/// Deduplicates, sanitizes, and caps discovered model options.
+pub fn normalize_and_cap_models(raw: Vec<AgentModelOption>) -> Vec<AgentModelOption> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        if out.len() >= MAX_DISCOVERED_MODELS {
+            break;
+        }
+        let id = item.id.trim();
+        if id.is_empty()
+            || id.len() > MAX_MODEL_ID_LEN
+            || id.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            continue;
+        }
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        let display_raw = strip_control_chars(item.display_name.trim());
+        let display_name = if display_raw.is_empty() {
+            id.to_string()
+        } else {
+            truncate_chars(&display_raw, MAX_MODEL_DISPLAY_NAME_LEN)
+        };
+        let description = item
+            .description
+            .as_deref()
+            .map(str::trim)
+            .map(strip_control_chars)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(&s, MAX_MODEL_DESCRIPTION_LEN));
+        out.push(AgentModelOption {
+            id: id.to_string(),
+            display_name,
+            description,
+            is_default: item.is_default,
+        });
+    }
+    out
+}
+
+fn strip_control_chars(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        input.to_string()
+    } else {
+        let mut s: String = input.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn sanitize_error(raw: &str, secrets: &[&str]) -> String {
+    let scrubbed = redact_secrets(raw, secrets);
+    let redacted = Redactor::new()
+        .redact_str(scrubbed.trim())
+        .redacted_str()
+        .unwrap_or("model discovery failed")
+        .to_string();
+    truncate_chars(redacted.trim(), MAX_ERROR_LEN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn strip_ansi_codes_removes_csi_and_osc_sequences() {
+        let raw = "\x1b[1;32mgpt-5\x1b[0m - \x1b]0;title\x07GPT-5 \x1b[2m(default)\x1b[0m";
+        assert_eq!(strip_ansi_codes(raw), "gpt-5 - GPT-5 (default)");
+    }
+
+    #[test]
+    fn parse_cursor_models_output_handles_human_text_ansi_and_tags() {
+        let sample = "\
+\x1b[2mLoading models...\x1b[0m
+Available models
+
+\x1b[32mauto\x1b[0m - Auto
+gpt-5 - GPT-5 (default)
+claude-4-sonnet - Claude 4 Sonnet (current)
+claude-4-sonnet - Duplicate Ignored
+Tip: Use --model <id> to override.
+";
+        let models = parse_cursor_models_output(sample, "");
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].id, "auto");
+        assert_eq!(models[0].display_name, "Auto");
+        assert!(!models[0].is_default);
+        assert_eq!(models[1].id, "gpt-5");
+        assert_eq!(models[1].display_name, "GPT-5");
+        assert!(models[1].is_default);
+        assert_eq!(models[2].id, "claude-4-sonnet");
+        assert_eq!(models[2].display_name, "Claude 4 Sonnet");
+        assert!(!models[2].is_default);
+    }
+
+    #[test]
+    fn parse_agy_models_output_handles_table_bullets_and_json() {
+        let table = "\
+Fetching available models...
+MODEL                   NAME                  DESCRIPTION
+----------------------------------------------------------------
+* gemini-2.5-pro        Gemini 2.5 Pro        High reasoning model
+  gemini-2.5-flash      Gemini 2.5 Flash      Fast general model
+  claude-sonnet-4-5 - Claude Sonnet 4.5 (default)
+";
+        let models = parse_agy_models_output(table, "");
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].id, "gemini-2.5-pro");
+        assert_eq!(models[0].display_name, "Gemini 2.5 Pro");
+        assert_eq!(
+            models[0].description.as_deref(),
+            Some("High reasoning model")
+        );
+        assert!(models[0].is_default);
+        assert_eq!(models[1].id, "gemini-2.5-flash");
+        assert!(!models[1].is_default);
+        assert_eq!(models[2].id, "claude-sonnet-4-5");
+        assert_eq!(models[2].display_name, "Claude Sonnet 4.5");
+        assert!(models[2].is_default);
+
+        let json_out = r#"{"models":[{"id":"gemini-3-pro","displayName":"Gemini 3 Pro","isDefault":true},{"id":"internal-hidden","hidden":true}]}"#;
+        let json_models = parse_agy_models_output(json_out, "");
+        assert_eq!(json_models.len(), 1);
+        assert_eq!(json_models[0].id, "gemini-3-pro");
+        assert!(json_models[0].is_default);
+    }
+
+    #[test]
+    fn parse_acp_session_new_models_maps_available_models_and_current() {
+        let val = json!({
+            "sessionId": "sess_1",
+            "models": {
+                "currentModelId": "gemini-2.5-pro",
+                "availableModels": [
+                    {
+                        "modelId": "gemini-2.5-pro",
+                        "name": "Gemini 2.5 Pro",
+                        "description": "Primary reasoning model"
+                    },
+                    {
+                        "modelId": "gemini-2.5-flash",
+                        "name": "Gemini 2.5 Flash"
+                    }
+                ]
+            }
+        });
+        let models = parse_acp_session_new_models(&val);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-2.5-pro");
+        assert!(models[0].is_default);
+        assert_eq!(models[1].id, "gemini-2.5-flash");
+        assert!(!models[1].is_default);
+    }
+
+    #[tokio::test]
+    async fn codex_ws_list_models_paginates_filters_hidden_and_maps_defaults() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("ws accept");
+            while let Some(Ok(WsMessage::Text(txt))) = ws.next().await {
+                let msg: Value = serde_json::from_str(txt.as_str()).expect("json");
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => {
+                        let resp = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "serverInfo": { "name": "mock-codex" } }
+                        });
+                        ws.send(WsMessage::Text(resp.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    "initialized" => {}
+                    "model/list" => {
+                        let cursor = msg
+                            .get("params")
+                            .and_then(|p| p.get("cursor"))
+                            .and_then(Value::as_str);
+                        let resp = if cursor.is_none() {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "data": [
+                                        {
+                                            "id": "gpt-5.3-codex",
+                                            "displayName": "GPT-5.3 Codex",
+                                            "description": "Default coding model",
+                                            "isDefault": true,
+                                            "hidden": false
+                                        },
+                                        {
+                                            "id": "secret-hidden-model",
+                                            "displayName": "Hidden",
+                                            "hidden": true
+                                        }
+                                    ],
+                                    "nextCursor": "page-2"
+                                }
+                            })
+                        } else {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "data": [
+                                        {
+                                            "id": "gpt-5.3-codex",
+                                            "displayName": "Duplicate Page 2"
+                                        },
+                                        {
+                                            "id": "o4-mini",
+                                            "displayName": "o4-mini",
+                                            "isDefault": false
+                                        }
+                                    ],
+                                    "nextCursor": null
+                                }
+                            })
+                        };
+                        ws.send(WsMessage::Text(resp.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let ws_url = format!("ws://{addr}");
+        let res = codex_ws_list_models(&ws_url, None, true, &[], Duration::from_secs(5)).await;
+        assert_eq!(res.status, AgentModelsStatus::Ok);
+        assert!(res.error.is_none());
+        assert_eq!(res.models.len(), 2);
+        assert_eq!(res.models[0].id, "gpt-5.3-codex");
+        assert_eq!(res.models[0].display_name, "GPT-5.3 Codex");
+        assert!(res.models[0].is_default);
+        assert_eq!(res.models[1].id, "o4-mini");
+        assert!(!res.models[1].is_default);
+        let _ = server.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_acp_available_models_reads_session_new_and_exits_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script_path = dir.path().join("mock-acp.sh");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1","models":{"currentModelId":"gemini-2.5-pro","availableModels":[{"modelId":"gemini-2.5-pro","name":"Gemini 2.5 Pro"},{"modelId":"gemini-2.5-flash","name":"Gemini 2.5 Flash"}]}}}\n'
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&script_path, script).expect("write script");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+
+        let models = probe_acp_available_models(
+            RuntimeKind::Antigravity,
+            script_path.to_str().unwrap(),
+            &[],
+            dir.path(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("acp probe should succeed");
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-2.5-pro");
+        assert!(models[0].is_default);
+        assert_eq!(models[1].id, "gemini-2.5-flash");
+        assert!(!models[1].is_default);
+    }
+}

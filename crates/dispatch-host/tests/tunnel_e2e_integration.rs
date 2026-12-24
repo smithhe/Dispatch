@@ -119,6 +119,25 @@ impl ProviderCliTransport for MockRemoteCliTransport {
                 stderr: String::new(),
             });
         }
+        if spec.args.first().map(String::as_str) == Some("models") {
+            return Ok(CliCommandOutput {
+                exit_code: Some(0),
+                stdout: "\
+Fetching available models...
+* gemini-2.5-pro - Gemini 2.5 Pro (default)
+gemini-2.5-flash - Gemini 2.5 Flash
+"
+                .to_string(),
+                stderr: String::new(),
+            });
+        }
+        if spec.args.first().map(String::as_str) == Some("--list-models") {
+            return Ok(CliCommandOutput {
+                exit_code: Some(0),
+                stdout: "claude-4-sonnet - Claude 4 Sonnet (default)\ngpt-5 - GPT-5\n".to_string(),
+                stderr: String::new(),
+            });
+        }
         if self.authenticated.load(Ordering::SeqCst) {
             Ok(CliCommandOutput {
                 exit_code: Some(0),
@@ -586,6 +605,20 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
     assert_eq!(hired["host_status"], "online");
     assert_eq!(hired["harness_auth_status"], "auth_required");
 
+    // 5b. Unauthenticated live model discovery returns `auth_required` without failing the HTTP call.
+    let pre_auth_models: Value = http
+        .get(format!("{base_url}/api/v1/agents/{agent_id_str}/models"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pre_auth_models["status"], "auth_required");
+    assert_eq!(pre_auth_models["models"].as_array().unwrap().len(), 0);
+    assert_eq!(pre_auth_models["allowlist_active"], false);
+
     // 6. Per-agent single-harness browser OAuth flow over the tunnel (ZERO tokens on server!).
     let start_snap: Value = http
         .post(format!(
@@ -672,6 +705,107 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
         stored_auth.encrypted_secret_blob.is_none(),
         "ZERO CLI OAuth tokens may ever be persisted on dispatch-server"
     );
+
+    // 6b. Live per-agent model discovery over the real tunnel + org model policy enforcement!
+    let live_models: Value = http
+        .get(format!("{base_url}/api/v1/agents/{agent_id_str}/models"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(live_models["status"], "ok");
+    assert_eq!(live_models["host_id"], creds.host_id.as_str());
+    assert_eq!(live_models["allowlist_active"], false);
+    let model_list = live_models["models"].as_array().unwrap();
+    assert_eq!(model_list.len(), 2);
+    assert_eq!(model_list[0]["id"], "gemini-2.5-pro");
+    assert_eq!(model_list[0]["is_default"], true);
+    assert_eq!(model_list[1]["id"], "gemini-2.5-flash");
+    assert_eq!(
+        mock_cli.last_isolated_home.lock().unwrap().as_ref(),
+        Some(&expected_home)
+    );
+
+    // Tighten org model policy for Antigravity -> allow only `gemini-2.5-pro`.
+    let put_policy: Value = http
+        .put(format!("{base_url}/api/v1/settings/model-policy"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "runtime_kind": "antigravity",
+            "allowed_models": ["gemini-2.5-pro"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agy_policy = put_policy["policies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["runtime_kind"] == "antigravity")
+        .unwrap();
+    assert_eq!(agy_policy["allowed_models"], json!(["gemini-2.5-pro"]));
+
+    // Filtered discovery returns only allowed models + `allowlist_active: true`.
+    let filtered_models: Value = http
+        .get(format!("{base_url}/api/v1/agents/{agent_id_str}/models"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(filtered_models["status"], "ok");
+    assert_eq!(filtered_models["allowlist_active"], true);
+    let filtered_list = filtered_models["models"].as_array().unwrap();
+    assert_eq!(filtered_list.len(), 1);
+    assert_eq!(filtered_list[0]["id"], "gemini-2.5-pro");
+
+    // PATCH agent with disallowed model fails with 400; allowed model succeeds with 200.
+    let bad_model_patch = http
+        .patch(format!("{base_url}/api/v1/agents/{agent_id_str}"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "model": "gemini-2.5-flash" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_model_patch.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let ok_model_patch = http
+        .patch(format!("{base_url}/api/v1/agents/{agent_id_str}"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "model": "gemini-2.5-pro" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_model_patch.status(), reqwest::StatusCode::OK);
+
+    // Clear policy (`[]` = allow all) and clear agent model back to default.
+    let clear_policy = http
+        .put(format!("{base_url}/api/v1/settings/model-policy"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "runtime_kind": "antigravity",
+            "allowed_models": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_policy.status(), reqwest::StatusCode::OK);
+    let clear_model = http
+        .patch(format!("{base_url}/api/v1/agents/{agent_id_str}"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "clear_model": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_model.status(), reqwest::StatusCode::OK);
 
     // Test `host_local` rename & unlink rejection (`400`) and expired pairing token rejection (`401`).
     let rename_local = http
@@ -1371,6 +1505,21 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
         .unwrap();
     assert_eq!(offline_skills["skills"].as_array().unwrap().len(), 0);
     assert!(!offline_skills["commands"].as_array().unwrap().is_empty());
+
+    // Offline remote `/models` returns `host_offline` cleanly with empty models list.
+    let offline_models: Value = http
+        .get(format!(
+            "{base_url}/api/v1/agents/{offline_agent_id}/models"
+        ))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(offline_models["status"], "host_offline");
+    assert_eq!(offline_models["models"].as_array().unwrap().len(), 0);
 
     let _ = shutdown_tx.send(true);
     server_handle.abort();

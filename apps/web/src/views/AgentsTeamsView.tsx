@@ -138,6 +138,25 @@ export function AgentsTeamsView({
 
   // Inline runtime config editor state
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
+  const editingAgent =
+    editingAgentId && agentsQuery.data
+      ? (agentsQuery.data.agents.find((a) => a.id === editingAgentId) ?? null)
+      : null;
+
+  const agentModelsQuery = useQuery({
+    queryKey: [
+      "agent-models",
+      editingAgent?.id ?? null,
+      editingAgent?.runtime ?? null,
+      editingAgent?.host_id ?? LOCAL_HOST_ID,
+      editingAgent?.harness_auth_status ?? null,
+    ],
+    queryFn: ({ signal }) =>
+      api.listAgentModels(editingAgent!.id, agentsQuery.data?.org_id, signal),
+    enabled: Boolean(editingAgent),
+    staleTime: 30_000,
+    retry: false,
+  });
   const [editName, setEditName] = useState<string>("");
   const [editRole, setEditRole] = useState<string>("");
   const [editTeamId, setEditTeamId] = useState<string>("");
@@ -287,6 +306,7 @@ export function AgentsTeamsView({
       void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
       void queryClient.invalidateQueries({ queryKey: ["hosts"] });
       void queryClient.invalidateQueries({ queryKey: ["agent-auth"] });
+      void queryClient.invalidateQueries({ queryKey: ["agent-models"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       void queryClient.invalidateQueries({ queryKey: ["chat-session-detail"] });
@@ -1140,16 +1160,134 @@ export function AgentsTeamsView({
                               ) : null}
 
                               <div className="form-field">
-                                <label htmlFor={`model-${agent.id}`}>
-                                  Model
-                                </label>
-                                <input
-                                  id={`model-${agent.id}`}
-                                  className="field-input inbox-field-control"
-                                  value={editModel}
-                                  onChange={(e) => setEditModel(e.target.value)}
-                                  placeholder="default"
-                                />
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: "8px",
+                                  }}
+                                >
+                                  <label htmlFor={`model-${agent.id}`}>
+                                    Model
+                                  </label>
+                                  <button
+                                    type="button"
+                                    className="inbox-btn roster-btn-sm"
+                                    disabled={agentModelsQuery.isFetching}
+                                    onClick={() =>
+                                      void agentModelsQuery.refetch()
+                                    }
+                                  >
+                                    {agentModelsQuery.isFetching
+                                      ? "Refreshing…"
+                                      : "Refresh"}
+                                  </button>
+                                </div>
+                                {(() => {
+                                  const liveModels =
+                                    agentModelsQuery.data?.models ?? [];
+                                  const trimmedCurrent = editModel.trim();
+                                  const hasSyntheticCurrent =
+                                    trimmedCurrent.length > 0 &&
+                                    !liveModels.some(
+                                      (m) => m.id === trimmedCurrent,
+                                    );
+                                  const pendingTargetChange =
+                                    editRuntime !== agent.runtime ||
+                                    (editHostId.trim() || LOCAL_HOST_ID) !==
+                                      (agent.host_id ?? LOCAL_HOST_ID);
+                                  const targetHostLabel =
+                                    agentModelsQuery.data?.host_name ??
+                                    agent.host_name ??
+                                    "Local Host";
+                                  return (
+                                    <>
+                                      <select
+                                        id={`model-${agent.id}`}
+                                        className="field-select inbox-field-control"
+                                        value={editModel}
+                                        onChange={(e) =>
+                                          setEditModel(e.target.value)
+                                        }
+                                        disabled={
+                                          agentModelsQuery.isLoading &&
+                                          !agentModelsQuery.data &&
+                                          !trimmedCurrent
+                                        }
+                                      >
+                                        <option value="">
+                                          Default (harness default)
+                                        </option>
+                                        {hasSyntheticCurrent ? (
+                                          <option value={editModel}>
+                                            {editModel} (Current)
+                                          </option>
+                                        ) : null}
+                                        {liveModels.map((model) => (
+                                          <option
+                                            key={model.id}
+                                            value={model.id}
+                                          >
+                                            {model.display_name}
+                                            {model.is_default
+                                              ? " (default)"
+                                              : ""}
+                                          </option>
+                                        ))}
+                                      </select>
+                                      {pendingTargetChange ? (
+                                        <span className="chat-hub-field-hint">
+                                          Save Harness or Assigned Host changes
+                                          first to discover models for the new
+                                          target.
+                                        </span>
+                                      ) : agentModelsQuery.isLoading ? (
+                                        <span className="chat-hub-field-hint">
+                                          Loading models from {targetHostLabel}…
+                                        </span>
+                                      ) : agentModelsQuery.isError ? (
+                                        <span className="chat-hub-field-hint">
+                                          Unable to load live models from{" "}
+                                          {targetHostLabel}. Click Refresh to
+                                          retry.
+                                        </span>
+                                      ) : agentModelsQuery.data?.status ===
+                                        "auth_required" ? (
+                                        <span className="chat-hub-field-hint">
+                                          Sign in to this agent&apos;s harness
+                                          below to load available models.
+                                        </span>
+                                      ) : agentModelsQuery.data?.status ===
+                                        "host_offline" ? (
+                                        <span className="chat-hub-field-hint">
+                                          Host {targetHostLabel} is offline.
+                                          Reconnect dispatch-host to load live
+                                          models.
+                                        </span>
+                                      ) : agentModelsQuery.data?.status ===
+                                        "binary_missing" ? (
+                                        <span className="chat-hub-field-hint">
+                                          Install the harness CLI on{" "}
+                                          {targetHostLabel} to discover
+                                          available models.
+                                        </span>
+                                      ) : agentModelsQuery.data?.status ===
+                                        "error" ? (
+                                        <span className="chat-hub-field-hint">
+                                          {agentModelsQuery.data.error ??
+                                            `Unable to discover models on ${targetHostLabel}.`}
+                                        </span>
+                                      ) : agentModelsQuery.data
+                                          ?.allowlist_active ? (
+                                        <span className="chat-hub-field-hint">
+                                          Filtered by organization model policy
+                                          ({liveModels.length} allowed).
+                                        </span>
+                                      ) : null}
+                                    </>
+                                  );
+                                })()}
                               </div>
 
                               <div className="form-field">
