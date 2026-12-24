@@ -1088,23 +1088,39 @@ struct AcpProbeCancelState {
 type SharedAcpProbeCancel = Arc<(StdMutex<AcpProbeCancelState>, Condvar)>;
 
 /// Decrements `in_flight_signals` and wakes any waiter in [`AcpProbeProcessGuard::terminate_now`]
-/// once a `terminate_probe_pgid` call finishes (even on unwind).
+/// once a `terminate_probe_pgid` call finishes (even on unwind). If dropped BEFORE termination
+/// ran (e.g., cleanup thread failed to spawn or was dropped during shutdown), restores `st.pgid`
+/// so [`AcpProbeProcessGuard::terminate_now`] never deadlocks and still terminates descendants.
 struct SignalFlightGuard {
     shared: SharedAcpProbeCancel,
+    pgid: Option<u32>,
+}
+
+impl SignalFlightGuard {
+    fn run_and_finish(mut self) {
+        if let Some(pgid) = self.pgid.take() {
+            terminate_probe_pgid(pgid);
+        }
+        // `Drop` decrements `in_flight_signals` and wakes waiters without restoring `pgid`.
+    }
 }
 
 impl Drop for SignalFlightGuard {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pgid) = self.pgid.take() {
+            st.pgid.get_or_insert(pgid);
+        }
         st.in_flight_signals = st.in_flight_signals.saturating_sub(1);
         cvar.notify_all();
     }
 }
 
 /// Async-future drop guard guaranteeing that cancelling or timing out
-/// [`probe_acp_available_models`] marks the probe cancelled and dispatches PGID termination onto
-/// the blocking pool without blocking a Tokio worker thread.
+/// [`probe_acp_available_models`] marks the probe cancelled and dispatches PGID termination on a
+/// dedicated OS thread (avoiding blocking Tokio workers or starving Tokio's blocking pool), with
+/// an inline fallback if thread creation fails.
 struct AcpProbeAsyncCancelGuard {
     shared: SharedAcpProbeCancel,
 }
@@ -1124,15 +1140,34 @@ impl Drop for AcpProbeAsyncCancelGuard {
             }
         };
         if let Some(pgid) = pgid {
-            let shared = Arc::clone(&self.shared);
-            let work = move || {
-                let _flight = SignalFlightGuard { shared };
-                terminate_probe_pgid(pgid);
+            let flight = SignalFlightGuard {
+                shared: Arc::clone(&self.shared),
+                pgid: Some(pgid),
             };
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn_blocking(work);
-            } else {
-                work();
+            let spawn_res = std::thread::Builder::new()
+                .name("acp-probe-cancel".to_string())
+                .spawn(move || {
+                    flight.run_and_finish();
+                });
+            if spawn_res.is_err() {
+                // `flight` was dropped on spawn failure and restored `st.pgid`; re-claim inline.
+                let fallback_pgid = {
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    match st.pgid.take() {
+                        Some(p) => {
+                            st.in_flight_signals += 1;
+                            Some(p)
+                        }
+                        None => None,
+                    }
+                };
+                if let Some(p) = fallback_pgid {
+                    SignalFlightGuard {
+                        shared: Arc::clone(&self.shared),
+                        pgid: Some(p),
+                    }
+                    .run_and_finish();
+                }
             }
         }
     }
@@ -1160,10 +1195,11 @@ impl AcpProbeProcessGuard {
             }
         };
         if let Some(pgid) = pgid {
-            let _flight = SignalFlightGuard {
+            SignalFlightGuard {
                 shared: Arc::clone(&self.shared),
-            };
-            terminate_probe_pgid(pgid);
+                pgid: Some(pgid),
+            }
+            .run_and_finish();
         }
         {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2262,6 +2298,71 @@ done
         assert!(
             budget_err.contains("output budget"),
             "unexpected error: {budget_err}"
+        );
+    }
+
+    #[test]
+    fn signal_flight_guard_drop_before_run_restores_pgid_and_wakes_condvar() {
+        let shared: SharedAcpProbeCancel = Arc::new((
+            StdMutex::new(AcpProbeCancelState {
+                cancelled: true,
+                pgid: None,
+                in_flight_signals: 1,
+            }),
+            Condvar::new(),
+        ));
+
+        let waiter_shared = Arc::clone(&shared);
+        let waiter = std::thread::spawn(move || {
+            let (lock, cvar) = &*waiter_shared;
+            let mut st = lock.lock().unwrap();
+            let (guard, timeout_res) = cvar
+                .wait_timeout_while(st, Duration::from_secs(3), |s| s.in_flight_signals > 0)
+                .unwrap();
+            st = guard;
+            assert!(
+                !timeout_res.timed_out(),
+                "condvar waiter must wake when SignalFlightGuard drops"
+            );
+            assert_eq!(st.in_flight_signals, 0);
+            assert_eq!(st.pgid, Some(424242));
+        });
+
+        // Drop without running `run_and_finish()` -> simulates cleanup closure dropped before exec.
+        let guard = SignalFlightGuard {
+            shared: Arc::clone(&shared),
+            pgid: Some(424242),
+        };
+        drop(guard);
+
+        waiter.join().expect("waiter thread completes cleanly");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_acp_cancel_drop_terminates_stalled_probe_without_deadlock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script_path = dir.path().join("stalled-acp.sh");
+        let script = "#!/bin/sh\nsleep 30\n";
+        std::fs::write(&script_path, script).expect("write script");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+
+        let start = Instant::now();
+        let res = probe_acp_available_models(
+            RuntimeKind::Antigravity,
+            script_path.to_str().unwrap(),
+            &[],
+            dir.path(),
+            Duration::from_millis(150),
+        )
+        .await;
+        assert!(res.is_err(), "stalled ACP probe must time out cleanly");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "cancelled ACP probe must return promptly without deadlocking"
         );
     }
 }

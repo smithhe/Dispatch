@@ -280,7 +280,7 @@ export function AgentsTeamsView({
       availability: OwnerAgentStatus;
       chat_autonomy_mode?: ChatAutonomyMode;
       model?: string;
-      clear_model: boolean;
+      clear_model?: boolean;
     }) =>
       api.updateAgentConfig(payload.agent.id, {
         name: payload.name,
@@ -1160,30 +1160,6 @@ export function AgentsTeamsView({
                               ) : null}
 
                               <div className="form-field">
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    justifyContent: "space-between",
-                                    gap: "8px",
-                                  }}
-                                >
-                                  <label htmlFor={`model-${agent.id}`}>
-                                    Model
-                                  </label>
-                                  <button
-                                    type="button"
-                                    className="inbox-btn roster-btn-sm"
-                                    disabled={agentModelsQuery.isFetching}
-                                    onClick={() =>
-                                      void agentModelsQuery.refetch()
-                                    }
-                                  >
-                                    {agentModelsQuery.isFetching
-                                      ? "Refreshing…"
-                                      : "Refresh"}
-                                  </button>
-                                </div>
                                 {(() => {
                                   const liveModels =
                                     agentModelsQuery.data?.models ?? [];
@@ -1193,8 +1169,10 @@ export function AgentsTeamsView({
                                     !liveModels.some(
                                       (m) => m.id === trimmedCurrent,
                                     );
+                                  const pendingRuntimeChange =
+                                    editRuntime !== agent.runtime;
                                   const pendingTargetChange =
-                                    editRuntime !== agent.runtime ||
+                                    pendingRuntimeChange ||
                                     (editHostId.trim() || LOCAL_HOST_ID) !==
                                       (agent.host_id ?? LOCAL_HOST_ID);
                                   const allowlistActive = Boolean(
@@ -1206,6 +1184,33 @@ export function AgentsTeamsView({
                                     "Local Host";
                                   return (
                                     <>
+                                      <div
+                                        style={{
+                                          display: "flex",
+                                          alignItems: "center",
+                                          justifyContent: "space-between",
+                                          gap: "8px",
+                                        }}
+                                      >
+                                        <label htmlFor={`model-${agent.id}`}>
+                                          Model
+                                        </label>
+                                        <button
+                                          type="button"
+                                          className="inbox-btn roster-btn-sm"
+                                          disabled={
+                                            agentModelsQuery.isFetching ||
+                                            pendingRuntimeChange
+                                          }
+                                          onClick={() =>
+                                            void agentModelsQuery.refetch()
+                                          }
+                                        >
+                                          {agentModelsQuery.isFetching
+                                            ? "Refreshing…"
+                                            : "Refresh"}
+                                        </button>
+                                      </div>
                                       <select
                                         id={`model-${agent.id}`}
                                         className="field-select inbox-field-control"
@@ -1214,9 +1219,10 @@ export function AgentsTeamsView({
                                           setEditModel(e.target.value)
                                         }
                                         disabled={
-                                          agentModelsQuery.isLoading &&
-                                          !agentModelsQuery.data &&
-                                          !trimmedCurrent
+                                          pendingRuntimeChange ||
+                                          (agentModelsQuery.isLoading &&
+                                            !agentModelsQuery.data &&
+                                            !trimmedCurrent)
                                         }
                                       >
                                         {allowlistActive ? (
@@ -1363,7 +1369,12 @@ export function AgentsTeamsView({
                                       editRuntime !== agent.runtime;
                                     const willSwitchRuntime =
                                       !hasActiveExec && runtimeChanged;
+                                    const prevModel = (
+                                      agent.model ?? ""
+                                    ).trim();
                                     const trimmedModel = editModel.trim();
+                                    const modelChanged =
+                                      trimmedModel !== prevModel;
                                     updateAgentMutation.mutate({
                                       agent,
                                       sessionId: editingSessionRef.current,
@@ -1400,13 +1411,19 @@ export function AgentsTeamsView({
                                       chat_autonomy_mode: editChatAutonomyMode,
                                       model:
                                         !willSwitchRuntime &&
+                                        modelChanged &&
                                         trimmedModel.length > 0
                                           ? trimmedModel
                                           : undefined,
                                       clear_model: willSwitchRuntime
-                                        ? Boolean(agent.model)
-                                        : trimmedModel.length === 0 &&
-                                          Boolean(agent.model),
+                                        ? prevModel.length > 0
+                                          ? true
+                                          : undefined
+                                        : modelChanged &&
+                                            trimmedModel.length === 0 &&
+                                            prevModel.length > 0
+                                          ? true
+                                          : undefined,
                                     });
                                   }}
                                 >

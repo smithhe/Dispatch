@@ -6329,10 +6329,31 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
         "agent_cursor",
         expect.objectContaining({
           model: "gpt-5",
-          clear_model: false,
+          clear_model: undefined,
         }),
       );
     });
+
+    // Saving an unrelated change (pausing) on an agent with an unchanged pinned model
+    // omits BOTH `model` and `clear_model` from PATCH /api/v1/agents/{id}.
+    vi.mocked(client.updateAgentConfig).mockClear();
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+    );
+    await user.selectOptions(
+      within(agentCard).getByLabelText("Availability"),
+      "paused",
+    );
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledTimes(1);
+    });
+    const pauseCallPayload = vi.mocked(client.updateAgentConfig).mock.calls[0]?.[1];
+    expect(pauseCallPayload?.availability).toBe("paused");
+    expect(pauseCallPayload?.model).toBeUndefined();
+    expect(pauseCallPayload?.clear_model).toBeUndefined();
 
     // Opening an agent on an offline host displays the offline hint without failing.
     const codexCard = await screen.findByLabelText("Agent Codex Builder");
@@ -6344,14 +6365,26 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     ).toBeInTheDocument();
 
     // Switching Harness on an idle agent with a pinned model (`agent_cursor`, pinned to `gpt-5`)
-    // does NOT forward the old runtime's model string (omits `model` and sends `clear_model: true`).
+    // disables Model select & Refresh while pending, and Save Config omits `model` and sends `clear_model: true`.
     await user.click(
       within(agentCard).getByRole("button", { name: "Agent Settings" }),
     );
+    const modelSelectBeforeSwitch = within(agentCard).getByLabelText(
+      "Model",
+    ) as HTMLSelectElement;
+    const refreshBtnBeforeSwitch = within(agentCard).getByRole("button", {
+      name: "Refresh",
+    });
+    expect(modelSelectBeforeSwitch).not.toBeDisabled();
+    expect(refreshBtnBeforeSwitch).not.toBeDisabled();
+
     await user.selectOptions(
       within(agentCard).getByLabelText("Harness"),
       "antigravity",
     );
+    expect(modelSelectBeforeSwitch).toBeDisabled();
+    expect(refreshBtnBeforeSwitch).toBeDisabled();
+
     await user.click(
       within(agentCard).getByRole("button", { name: "Save Config" }),
     );
