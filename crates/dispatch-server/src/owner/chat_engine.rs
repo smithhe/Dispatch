@@ -239,6 +239,57 @@ struct PendingSessionApprovalEntry {
 type PendingSessionApprovalsMap =
     Arc<StdMutex<HashMap<(OrgId, ChatSessionId, DecisionCardId), PendingSessionApprovalEntry>>>;
 
+#[cfg(test)]
+type TestResolvePauseGate = Arc<StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>;
+
+struct ResolvingApprovalGuard {
+    map: PendingSessionApprovalsMap,
+    key: (OrgId, ChatSessionId, DecisionCardId),
+    tx: Option<oneshot::Sender<ChatApprovalDecision>>,
+    done: Arc<Notify>,
+}
+
+impl ResolvingApprovalGuard {
+    fn commit(mut self) -> (oneshot::Sender<ChatApprovalDecision>, Arc<Notify>) {
+        let tx = self
+            .tx
+            .take()
+            .expect("ResolvingApprovalGuard committed at most once");
+        {
+            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&self.key) {
+                entry.state = SessionApprovalState::Resolved;
+                entry.waiter_claimed_by_owner = true;
+            }
+        }
+        (tx, Arc::clone(&self.done))
+    }
+}
+
+impl Drop for ResolvingApprovalGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            {
+                let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = map.get_mut(&self.key)
+                    && matches!(
+                        &entry.state,
+                        SessionApprovalState::Resolving { done }
+                            if Arc::ptr_eq(done, &self.done)
+                    )
+                {
+                    if entry.dropped {
+                        entry.state = SessionApprovalState::Cancelled;
+                    } else {
+                        entry.state = SessionApprovalState::Pending { tx };
+                    }
+                }
+            }
+            self.done.notify_waiters();
+        }
+    }
+}
+
 fn prune_terminal_session_approvals(
     map: &mut HashMap<(OrgId, ChatSessionId, DecisionCardId), PendingSessionApprovalEntry>,
 ) {
@@ -314,6 +365,8 @@ pub struct ChatRuntimeEngine {
     test_fail_session_approval_resolve_append_remaining: Arc<StdMutex<usize>>,
     #[cfg(test)]
     test_fail_session_approval_request_append_remaining: Arc<StdMutex<usize>>,
+    #[cfg(test)]
+    test_pause_session_approval_resolve_append: TestResolvePauseGate,
     active_turns: Arc<StdMutex<ActiveTurnState>>,
     pending_approvals: PendingApprovalsMap,
     pending_session_approvals: PendingSessionApprovalsMap,
@@ -375,6 +428,8 @@ impl ChatRuntimeEngine {
             test_fail_session_approval_resolve_append_remaining: Arc::new(StdMutex::new(0)),
             #[cfg(test)]
             test_fail_session_approval_request_append_remaining: Arc::new(StdMutex::new(0)),
+            #[cfg(test)]
+            test_pause_session_approval_resolve_append: Arc::new(StdMutex::new(None)),
             active_turns: Arc::new(StdMutex::new(ActiveTurnState::default())),
             pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
             pending_session_approvals: Arc::new(StdMutex::new(HashMap::new())),
@@ -1918,48 +1973,85 @@ impl ChatRuntimeEngine {
         enum SessionApprovalClaim {
             Claimed {
                 turn_id: ChatTurnId,
-                tx: oneshot::Sender<ChatApprovalDecision>,
-                done: Arc<Notify>,
+                guard: ResolvingApprovalGuard,
             },
+            Wait(Arc<Notify>),
             AlreadyTerminal,
             NotFound,
         }
 
         let key = (org_id.clone(), session_id.clone(), decision_card_id.clone());
-        let claim = {
-            let mut map = self
-                .pending_session_approvals
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            match map.get_mut(&key) {
-                Some(entry) => {
-                    let done = Arc::new(Notify::new());
-                    match std::mem::replace(
-                        &mut entry.state,
-                        SessionApprovalState::Resolving {
-                            done: Arc::clone(&done),
-                        },
-                    ) {
-                        SessionApprovalState::Pending { tx } => SessionApprovalClaim::Claimed {
-                            turn_id: entry.turn_id.clone(),
-                            tx,
-                            done,
-                        },
-                        prev => {
-                            entry.state = prev;
+        let claim = loop {
+            let step = {
+                let mut map = self
+                    .pending_session_approvals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match map.get_mut(&key) {
+                    Some(entry) => match &entry.state {
+                        SessionApprovalState::Pending { .. } => {
+                            let done = Arc::new(Notify::new());
+                            let prev = std::mem::replace(
+                                &mut entry.state,
+                                SessionApprovalState::Resolving {
+                                    done: Arc::clone(&done),
+                                },
+                            );
+                            let SessionApprovalState::Pending { tx } = prev else {
+                                unreachable!("matched Pending above");
+                            };
+                            SessionApprovalClaim::Claimed {
+                                turn_id: entry.turn_id.clone(),
+                                guard: ResolvingApprovalGuard {
+                                    map: Arc::clone(&self.pending_session_approvals),
+                                    key: key.clone(),
+                                    tx: Some(tx),
+                                    done,
+                                },
+                            }
+                        }
+                        SessionApprovalState::Resolving { done } => {
+                            SessionApprovalClaim::Wait(Arc::clone(done))
+                        }
+                        SessionApprovalState::Resolved | SessionApprovalState::Cancelled => {
                             SessionApprovalClaim::AlreadyTerminal
                         }
+                    },
+                    None => SessionApprovalClaim::NotFound,
+                }
+            };
+            match step {
+                SessionApprovalClaim::Wait(done) => {
+                    let notified = done.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let still_resolving = {
+                        let map = self
+                            .pending_session_approvals
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        map.get(&key).is_some_and(|e| {
+                            matches!(
+                                &e.state,
+                                SessionApprovalState::Resolving { done: cur }
+                                    if Arc::ptr_eq(cur, &done)
+                            )
+                        })
+                    };
+                    if still_resolving {
+                        notified.await;
                     }
                 }
-                None => SessionApprovalClaim::NotFound,
+                other => break other,
             }
         };
 
         match claim {
+            SessionApprovalClaim::Wait(_) => unreachable!("Wait handled in loop"),
             SessionApprovalClaim::AlreadyTerminal => Err(OwnerError::Conflict(
                 "approval request has already been resolved",
             )),
-            SessionApprovalClaim::Claimed { turn_id, tx, done } => {
+            SessionApprovalClaim::Claimed { turn_id, guard } => {
                 let safe_note = req.note.as_deref().and_then(|raw| {
                     let (redacted, _) = ai_service.redact_text(raw);
                     let clean = truncate_utf8_bytes(redacted.replace('\0', "").trim(), 256);
@@ -1974,14 +2066,27 @@ impl ChatRuntimeEngine {
                 let baseline_seq = session_rec.latest_event_seq;
 
                 // Append durable `ApprovalResolved` BEFORE finalizing state and waking the paused
-                // harness so transcript event ordering stays strictly consistent AND a transient
-                // storage error restores `Pending { tx }` cleanly for retry.
+                // harness so transcript event ordering stays strictly consistent. If this fails or
+                // the HTTP future is dropped mid-await, `guard` rolls back `Resolving -> Pending`
+                // (or `Cancelled` if the harness waiter already dropped) and notifies `done`.
                 let ev = ChatTurnEvent::ApprovalResolved {
                     decision_card_id: Some(decision_card_id.clone()),
                     approved: req.approve,
                     resolution: resolution.clone(),
                     reason: safe_note.clone(),
                 };
+                #[cfg(test)]
+                {
+                    let gate = self
+                        .test_pause_session_approval_resolve_append
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some((entered_tx, release_rx)) = gate {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.await;
+                    }
+                }
                 #[cfg(test)]
                 let injected_err = {
                     let mut rem = self
@@ -1998,8 +2103,8 @@ impl ChatRuntimeEngine {
                 #[cfg(not(test))]
                 let injected_err = false;
 
-                let append_res = if injected_err {
-                    Err(OwnerError::Internal)
+                let persisted = if injected_err {
+                    return Err(OwnerError::Internal);
                 } else {
                     owner
                         .backend()
@@ -2011,44 +2116,30 @@ impl ChatRuntimeEngine {
                             payload_json: ev.to_payload_json(),
                             mark_needs_attention: false,
                         })
-                        .await
+                        .await?
                 };
 
-                let persisted = match append_res {
-                    Ok(persisted) => persisted,
-                    Err(err) => {
-                        {
-                            let mut map = self
-                                .pending_session_approvals
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            if let Some(entry) = map.get_mut(&key) {
-                                if entry.dropped {
-                                    entry.state = SessionApprovalState::Cancelled;
-                                } else {
-                                    entry.state = SessionApprovalState::Pending { tx };
-                                }
-                            }
-                        }
-                        done.notify_waiters();
-                        return Err(err);
-                    }
-                };
-
-                {
-                    let mut map = self
-                        .pending_session_approvals
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if let Some(entry) = map.get_mut(&key) {
-                        entry.state = SessionApprovalState::Resolved;
-                        entry.waiter_claimed_by_owner = true;
-                    }
-                }
-                done.notify_waiters();
-
+                // Commit state, publish session event, deliver the decision to the paused harness,
+                // and ONLY THEN wake `Resolving` waiters — all BEFORE any post-commit DB awaits.
+                let (tx, done) = guard.commit();
                 let item = format_chat_event(persisted);
                 self.publish_session_event(&item);
+
+                let decision = if req.approve {
+                    ChatApprovalDecision::Approved {
+                        decision_card_id: decision_card_id.clone(),
+                        resolution: resolution.clone(),
+                    }
+                } else {
+                    ChatApprovalDecision::Rejected {
+                        decision_card_id: Some(decision_card_id.clone()),
+                        resolution: resolution.clone(),
+                        reason: safe_note,
+                    }
+                };
+                let _ = tx.send(decision);
+                done.notify_waiters();
+
                 let refreshed = if was_caught_up {
                     match owner
                         .backend()
@@ -2084,20 +2175,6 @@ impl ChatRuntimeEngine {
                         None,
                     ));
                 }
-
-                let decision = if req.approve {
-                    ChatApprovalDecision::Approved {
-                        decision_card_id: decision_card_id.clone(),
-                        resolution: resolution.clone(),
-                    }
-                } else {
-                    ChatApprovalDecision::Rejected {
-                        decision_card_id: Some(decision_card_id.clone()),
-                        resolution: resolution.clone(),
-                        reason: safe_note,
-                    }
-                };
-                let _ = tx.send(decision);
 
                 Ok(ResolveChatApprovalResponse {
                     session_id: session_id.clone(),
@@ -8215,5 +8292,285 @@ mod tests {
             }),
             "timed-out session approval must persist durable approval_resolved(resolution=timed_out)"
         );
+    }
+
+    #[tokio::test]
+    async fn session_approval_resolving_guard_rolls_back_on_drop_and_concurrent_resolve_waits() {
+        use crate::auth::{OwnerPrincipal, SessionKind};
+        use crate::owner::backend::NewChatSessionInput;
+        use crate::owner::types::ResolveChatApprovalRequest;
+        use dispatch_core::{
+            ActionType, Agent, AgentId, ChatScopeKind, Organization, ServerConfig, Team, TeamId,
+        };
+
+        let org_id = OrgId::new("org_res_guard").unwrap();
+        let team_id = TeamId::new("team_res_guard").unwrap();
+        let agent_id = AgentId::new("agent_res_guard").unwrap();
+        let sess_id = ChatSessionId::new("chat_res_guard").unwrap();
+        let turn_id = ChatTurnId::new("turn_res_guard").unwrap();
+
+        let backend = Arc::new(crate::owner::InMemoryOwnerBackend::new());
+        backend
+            .seed_organization(Organization::new(org_id.clone(), "Guard Org", "guard-org").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_id.clone(),
+                    org_id.clone(),
+                    team_id,
+                    "Guard Agent",
+                    "Engineer",
+                    RuntimeKind::Antigravity,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sess_id.clone(),
+                org_id: org_id.clone(),
+                agent_id,
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: "Resolving Guard Test".into(),
+                pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: Some(ChatAutonomyMode::ApprovalRequired),
+            })
+            .await
+            .unwrap();
+        backend
+            .enqueue_chat_turn(&EnqueueChatTurnInput {
+                turn_id: turn_id.clone(),
+                owner_message_id: ChatMessageId::new("cmsg_res_guard").unwrap(),
+                org_id: org_id.clone(),
+                session_id: sess_id.clone(),
+                mode: ChatTurnMode::Send,
+                initial_status: ChatTurnStatus::Running,
+                content: "Guard turn".into(),
+            })
+            .await
+            .unwrap();
+
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend.clone(), cfg);
+        let ai_service = WorkspaceAiService::unconfigured();
+        let principal = OwnerPrincipal {
+            session_id: "sess_guard_owner".to_string(),
+            subject: "guard_owner".to_string(),
+            email: Some("owner@example.test".to_string()),
+            name: Some("Guard Owner".to_string()),
+            kind: SessionKind::WebCookie,
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        };
+        let engine = ChatRuntimeEngine::new(
+            HarnessProviderRegistry::default_unconfigured(),
+            Arc::new(NoopChatWorktreeManager),
+        );
+        let sess_rec = backend
+            .get_chat_session(&org_id, &sess_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let bridge = Arc::new(EngineChatApprovalBridge {
+            engine: engine.clone(),
+            backend: backend.clone(),
+            ai_service: ai_service.clone(),
+            org_id: org_id.clone(),
+            session: sess_rec,
+            turn_id,
+        });
+
+        // 1. Dropping a `resolve_chat_approval` future mid-`append_chat_event` rolls back
+        //    `Resolving -> Pending` AND wakes a concurrent `cancel_approval` waiter without deadlock!
+        let mut p1 = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Drop mid-resolve with concurrent cancel".to_string(),
+                repository: None,
+            })
+            .await
+            .expect("approval 1 created");
+        let card1 = p1.decision_card_id().clone();
+
+        let (entered_tx1, entered_rx1) = oneshot::channel();
+        let (_release_tx1, release_rx1) = oneshot::channel();
+        *engine
+            .test_pause_session_approval_resolve_append
+            .lock()
+            .unwrap() = Some((entered_tx1, release_rx1));
+
+        let resolve_task1 = tokio::spawn({
+            let engine = engine.clone();
+            let owner = owner.clone();
+            let ai_service = ai_service.clone();
+            let principal = principal.clone();
+            let org_str = org_id.as_str().to_string();
+            let sess_id = sess_id.clone();
+            let card1 = card1.clone();
+            async move {
+                engine
+                    .resolve_chat_approval(
+                        &owner,
+                        &ai_service,
+                        &principal,
+                        Some(&org_str),
+                        &sess_id,
+                        &card1,
+                        ResolveChatApprovalRequest {
+                            approve: true,
+                            note: None,
+                            org_id: None,
+                        },
+                    )
+                    .await
+            }
+        });
+        entered_rx1
+            .await
+            .expect("resolve_task1 entered Resolving state");
+
+        let cancel_task = tokio::spawn({
+            let bridge = Arc::clone(&bridge);
+            let card1 = card1.clone();
+            async move {
+                bridge
+                    .cancel_approval(&card1, "timed_out", "approval timed out")
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+
+        // Abort/drop the in-flight HTTP resolve future while paused inside `Resolving`.
+        resolve_task1.abort();
+        let _ = resolve_task1.await;
+
+        // Concurrent `cancel_approval` must wake promptly and cancel the restored Pending entry!
+        let cancel_outcome = tokio::time::timeout(Duration::from_secs(1), cancel_task)
+            .await
+            .expect("dropping resolve future must wake concurrent cancel_approval without deadlock")
+            .expect("cancel task join");
+        assert_eq!(cancel_outcome, CancelApprovalOutcome::Cancelled);
+        assert!(
+            p1.take_waiter(),
+            "after rolled-back resolve + cancel, take_waiter must return true"
+        );
+        drop(p1);
+
+        // 2. Concurrent `resolve_chat_approval` arriving while first is `Resolving` waits on
+        //    `done` and succeeds cleanly when the first `append_chat_event` fails!
+        let mut p2 = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Concurrent resolve waits and wins after first fails".to_string(),
+                repository: None,
+            })
+            .await
+            .expect("approval 2 created");
+        let card2 = p2.decision_card_id().clone();
+
+        let (entered_tx2, entered_rx2) = oneshot::channel();
+        let (release_tx2, release_rx2) = oneshot::channel();
+        *engine
+            .test_pause_session_approval_resolve_append
+            .lock()
+            .unwrap() = Some((entered_tx2, release_rx2));
+        *engine
+            .test_fail_session_approval_resolve_append_remaining
+            .lock()
+            .unwrap() = 1;
+
+        let first_resolve = tokio::spawn({
+            let engine = engine.clone();
+            let owner = owner.clone();
+            let ai_service = ai_service.clone();
+            let principal = principal.clone();
+            let org_str = org_id.as_str().to_string();
+            let sess_id = sess_id.clone();
+            let card2 = card2.clone();
+            async move {
+                engine
+                    .resolve_chat_approval(
+                        &owner,
+                        &ai_service,
+                        &principal,
+                        Some(&org_str),
+                        &sess_id,
+                        &card2,
+                        ResolveChatApprovalRequest {
+                            approve: false,
+                            note: Some("first attempt fails".to_string()),
+                            org_id: None,
+                        },
+                    )
+                    .await
+            }
+        });
+        entered_rx2
+            .await
+            .expect("first_resolve entered Resolving state");
+
+        let second_resolve = tokio::spawn({
+            let engine = engine.clone();
+            let owner = owner.clone();
+            let ai_service = ai_service.clone();
+            let principal = principal.clone();
+            let org_str = org_id.as_str().to_string();
+            let sess_id = sess_id.clone();
+            let card2 = card2.clone();
+            async move {
+                engine
+                    .resolve_chat_approval(
+                        &owner,
+                        &ai_service,
+                        &principal,
+                        Some(&org_str),
+                        &sess_id,
+                        &card2,
+                        ResolveChatApprovalRequest {
+                            approve: true,
+                            note: None,
+                            org_id: None,
+                        },
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !second_resolve.is_finished(),
+            "concurrent resolve_chat_approval must await Resolving instead of immediately returning 409"
+        );
+
+        // Release first resolve -> fails with Internal, rolls back to Pending, wakes second!
+        let _ = release_tx2.send(());
+        let first_res = first_resolve.await.expect("first task join");
+        assert!(matches!(first_res, Err(OwnerError::Internal)));
+
+        let second_res = tokio::time::timeout(Duration::from_secs(1), second_resolve)
+            .await
+            .expect("second resolve must wake and finish promptly")
+            .expect("second task join")
+            .expect("second resolve must succeed after first rolled back");
+        assert!(second_res.approved);
+        assert_eq!(second_res.resolution, "approved");
+
+        let delivered = p2
+            .receiver_mut()
+            .await
+            .expect("waiter must receive second resolve decision");
+        assert!(delivered.is_approved());
+        assert!(!p2.take_waiter());
+        drop(p2);
     }
 }

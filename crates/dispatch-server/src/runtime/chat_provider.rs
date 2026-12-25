@@ -5360,16 +5360,19 @@ impl HarnessProvider for AcpChatProvider {
                                                 approved
                                             }
                                             AcpApprovalWaitOutcome::Interrupted(reason) => {
-                                                let removed_waiter = pending.take_waiter();
-                                                drop(pending);
-                                                let _ = bridge
+                                                let cancel_outcome = bridge
                                                     .cancel_approval(
                                                         &card_id,
                                                         "cancelled",
                                                         "approval cancelled because turn was interrupted",
                                                     )
                                                     .await;
-                                                if removed_waiter {
+                                                let removed_waiter = pending.take_waiter();
+                                                drop(pending);
+                                                if removed_waiter
+                                                    && cancel_outcome
+                                                        != CancelApprovalOutcome::AlreadyResolved
+                                                {
                                                     let _ = event_tx
                                                         .send(ChatTurnEvent::ApprovalResolved {
                                                             decision_card_id: Some(card_id),
@@ -5399,16 +5402,19 @@ impl HarnessProvider for AcpChatProvider {
                                                 .await);
                                             }
                                             AcpApprovalWaitOutcome::TransportClosed(err) => {
-                                                let removed_waiter = pending.take_waiter();
-                                                drop(pending);
-                                                let _ = bridge
+                                                let cancel_outcome = bridge
                                                     .cancel_approval(
                                                         &card_id,
                                                         "cancelled",
                                                         "approval cancelled because ACP process closed",
                                                     )
                                                     .await;
-                                                if removed_waiter {
+                                                let removed_waiter = pending.take_waiter();
+                                                drop(pending);
+                                                if removed_waiter
+                                                    && cancel_outcome
+                                                        != CancelApprovalOutcome::AlreadyResolved
+                                                {
                                                     let _ = event_tx
                                                         .send(ChatTurnEvent::ApprovalResolved {
                                                             decision_card_id: Some(card_id),
@@ -6878,16 +6884,19 @@ impl HarnessProvider for CodexChatProvider {
                                                     }
                                                 }
                                                 CodexApprovalWaitOutcome::Interrupted(cmd) => {
-                                                    let removed_waiter = pending.take_waiter();
-                                                    drop(pending);
-                                                    let _ = bridge
+                                                    let cancel_outcome = bridge
                                                         .cancel_approval(
                                                             &card_id,
                                                             "cancelled",
                                                             "approval cancelled because turn was interrupted",
                                                         )
                                                         .await;
-                                                    if removed_waiter {
+                                                    let removed_waiter = pending.take_waiter();
+                                                    drop(pending);
+                                                    if removed_waiter
+                                                        && cancel_outcome
+                                                            != CancelApprovalOutcome::AlreadyResolved
+                                                    {
                                                         let _ = event_tx
                                                             .send(ChatTurnEvent::ApprovalResolved {
                                                                 decision_card_id: Some(card_id),
@@ -6904,16 +6913,19 @@ impl HarnessProvider for CodexChatProvider {
                                                     "decline"
                                                 }
                                                 CodexApprovalWaitOutcome::WsClosed(err) => {
-                                                    let removed_waiter = pending.take_waiter();
-                                                    drop(pending);
-                                                    let _ = bridge
+                                                    let cancel_outcome = bridge
                                                         .cancel_approval(
                                                             &card_id,
                                                             "cancelled",
                                                             "approval cancelled because codex websocket closed",
                                                         )
                                                         .await;
-                                                    if removed_waiter {
+                                                    let removed_waiter = pending.take_waiter();
+                                                    drop(pending);
+                                                    if removed_waiter
+                                                        && cancel_outcome
+                                                            != CancelApprovalOutcome::AlreadyResolved
+                                                    {
                                                         let _ = event_tx
                                                             .send(ChatTurnEvent::ApprovalResolved {
                                                                 decision_card_id: Some(card_id),
