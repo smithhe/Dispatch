@@ -4508,7 +4508,10 @@ impl ChatApprovalBridge for EngineChatApprovalBridge {
         let Some((card_id, card, inbox_metadata)) = prepared else {
             // Privileged / infrastructure / deploy actions MUST still require an explicit Product
             // Policy + Environment target and fail closed when absent.
-            if req.action.requires_exact_plan_approval() || req.action.requires_environment() {
+            if req.action.is_privileged()
+                || req.action.requires_exact_plan_approval()
+                || req.action.requires_environment()
+            {
                 self.emit_blocked_approval(
                     "approval request blocked: missing required product or policy target context",
                 )
