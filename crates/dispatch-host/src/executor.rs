@@ -1492,7 +1492,6 @@ impl ChatApprovalBridge for TunnelChatApprovalBridge {
         match tokio::time::timeout(APPROVAL_CANCEL_ACK_TIMEOUT, ack_rx).await {
             Ok(Ok(outcome)) => {
                 if outcome == CancelApprovalOutcome::AlreadyResolved
-                    && resolution != "timed_out"
                     && let Some(flag) = server_claimed_flag
                 {
                     flag.store(true, Ordering::SeqCst);
@@ -1666,7 +1665,8 @@ mod tests {
                 other => panic!("expected TurnApprovalCancel, got {other:?}"),
             }
 
-            // Third approval: `timed_out` + `AlreadyResolved` ACK with NO delivered response.
+            // Third approval: `timed_out` + authoritative `AlreadyResolved` ACK (even if host
+            // drain exits before reading `TurnApprovalResponse`, `take_waiter()` must return false).
             let approval_id3 = match out_rx.recv().await.expect("TurnApprovalRequest 3") {
                 TunnelFrame::TurnApprovalRequest { approval_id, .. } => approval_id,
                 other => panic!("expected TurnApprovalRequest, got {other:?}"),
@@ -1676,9 +1676,7 @@ mod tests {
                 .unwrap()
                 .remove(&approval_id3)
                 .unwrap()
-                .send(Some(
-                    DecisionCardId::new("card_remote_to_undelivered").unwrap(),
-                ))
+                .send(Some(DecisionCardId::new("card_remote_to_already").unwrap()))
                 .unwrap();
 
             match out_rx.recv().await.expect("TurnApprovalCancel 3") {
@@ -1700,18 +1698,20 @@ mod tests {
                 other => panic!("expected TurnApprovalCancel, got {other:?}"),
             }
 
-            // Fourth approval: `timed_out` + `AlreadyResolved` ACK WITH delivered response.
+            // Fourth approval: `timed_out` + authoritative `Cancelled` ACK (server drain expired
+            // and stole waiter -> host must emit `ApprovalResolved(timed_out)`).
             let approval_id4 = match out_rx.recv().await.expect("TurnApprovalRequest 4") {
                 TunnelFrame::TurnApprovalRequest { approval_id, .. } => approval_id,
                 other => panic!("expected TurnApprovalRequest, got {other:?}"),
             };
-            let card4 = DecisionCardId::new("card_remote_to_delivered").unwrap();
             regs1
                 .lock()
                 .unwrap()
                 .remove(&approval_id4)
                 .unwrap()
-                .send(Some(card4.clone()))
+                .send(Some(
+                    DecisionCardId::new("card_remote_to_cancelled").unwrap(),
+                ))
                 .unwrap();
 
             match out_rx.recv().await.expect("TurnApprovalCancel 4") {
@@ -1727,18 +1727,51 @@ mod tests {
                         .unwrap()
                         .remove(&cancel_id)
                         .unwrap()
-                        .send(CancelApprovalOutcome::AlreadyResolved)
+                        .send(CancelApprovalOutcome::Cancelled)
                         .unwrap();
-                    // Simulate `TurnApprovalResponse` arriving during the drain window.
+                }
+                other => panic!("expected TurnApprovalCancel, got {other:?}"),
+            }
+
+            // Fifth approval: `timed_out` + delivered `TurnApprovalResponse` before `AlreadyResolved` ACK.
+            let approval_id5 = match out_rx.recv().await.expect("TurnApprovalRequest 5") {
+                TunnelFrame::TurnApprovalRequest { approval_id, .. } => approval_id,
+                other => panic!("expected TurnApprovalRequest, got {other:?}"),
+            };
+            let card5 = DecisionCardId::new("card_remote_to_delivered").unwrap();
+            regs1
+                .lock()
+                .unwrap()
+                .remove(&approval_id5)
+                .unwrap()
+                .send(Some(card5.clone()))
+                .unwrap();
+
+            match out_rx.recv().await.expect("TurnApprovalCancel 5") {
+                TunnelFrame::TurnApprovalCancel {
+                    approval_id: cancel_id,
+                    resolution,
+                    ..
+                } => {
+                    assert_eq!(cancel_id, approval_id5);
+                    assert_eq!(resolution, "timed_out");
+                    // Strict FIFO order: `TurnApprovalResponse` arrives BEFORE `TurnApprovalCancelAck`.
                     appr1
                         .lock()
                         .unwrap()
-                        .remove(&approval_id4)
+                        .remove(&approval_id5)
                         .unwrap()
                         .send(ChatApprovalDecision::Approved {
-                            decision_card_id: card4,
+                            decision_card_id: card5,
                             resolution: "approved".to_string(),
                         })
+                        .unwrap();
+                    acks1
+                        .lock()
+                        .unwrap()
+                        .remove(&cancel_id)
+                        .unwrap()
+                        .send(CancelApprovalOutcome::AlreadyResolved)
                         .unwrap();
                 }
                 other => panic!("expected TurnApprovalCancel, got {other:?}"),
@@ -1785,8 +1818,8 @@ mod tests {
         );
         drop(p2);
 
-        // 3. `timed_out` + `AlreadyResolved` ACK with NO delivered `TurnApprovalResponse`:
-        //    `take_waiter()` MUST return `true` so `ApprovalResolved(timed_out)` is not suppressed!
+        // 3. `timed_out` + authoritative `AlreadyResolved` ACK (even if host drain exits before
+        //    reading a response): `take_waiter()` MUST return `false` to prevent duplicate events!
         let mut p3 = bridge
             .request_approval(ChatApprovalRequest {
                 action: ActionType::RunTests,
@@ -1801,13 +1834,13 @@ mod tests {
             .await;
         assert_eq!(outcome3, CancelApprovalOutcome::AlreadyResolved);
         assert!(
-            p3.take_waiter(),
-            "timed_out + AlreadyResolved with no delivered response must return true from take_waiter"
+            !p3.take_waiter(),
+            "timed_out + authoritative AlreadyResolved must return false from take_waiter"
         );
         drop(p3);
 
-        // 4. `timed_out` + `AlreadyResolved` ACK WITH delivered `TurnApprovalResponse`:
-        //    receiver delivers decision AND `take_waiter()` returns `false`!
+        // 4. `timed_out` + authoritative `Cancelled` ACK (server drain expired and stole waiter):
+        //    `take_waiter()` MUST return `true` so host emits `ApprovalResolved(timed_out)` cleanly!
         let mut p4 = bridge
             .request_approval(ChatApprovalRequest {
                 action: ActionType::RunTests,
@@ -1820,17 +1853,38 @@ mod tests {
         let outcome4 = bridge
             .cancel_approval(&card4, "timed_out", "approval timed out")
             .await;
-        assert_eq!(outcome4, CancelApprovalOutcome::AlreadyResolved);
-        let dec4 = p4
+        assert_eq!(outcome4, CancelApprovalOutcome::Cancelled);
+        assert!(
+            p4.take_waiter(),
+            "timed_out + authoritative Cancelled must return true from take_waiter"
+        );
+        drop(p4);
+
+        // 5. `timed_out` + FIFO `TurnApprovalResponse` followed by `AlreadyResolved` ACK:
+        //    receiver delivers decision AND `take_waiter()` returns `false`!
+        let mut p5 = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Run tests 5".to_string(),
+                repository: None,
+            })
+            .await
+            .expect("pending 5");
+        let card5 = p5.decision_card_id().clone();
+        let outcome5 = bridge
+            .cancel_approval(&card5, "timed_out", "approval timed out")
+            .await;
+        assert_eq!(outcome5, CancelApprovalOutcome::AlreadyResolved);
+        let dec5 = p5
             .receiver_mut()
             .await
             .expect("delivered TurnApprovalResponse");
-        assert!(dec4.is_approved());
+        assert!(dec5.is_approved());
         assert!(
-            !p4.take_waiter(),
+            !p5.take_waiter(),
             "timed_out + delivered TurnApprovalResponse must return false from take_waiter"
         );
-        drop(p4);
+        drop(p5);
 
         srv1.await.unwrap();
         assert!(pending_approvals.lock().unwrap().is_empty());
