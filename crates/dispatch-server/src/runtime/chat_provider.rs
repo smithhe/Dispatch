@@ -5360,7 +5360,7 @@ impl HarnessProvider for AcpChatProvider {
                                                 approved
                                             }
                                             AcpApprovalWaitOutcome::Interrupted(reason) => {
-                                                let cancel_outcome = bridge
+                                                let _ = bridge
                                                     .cancel_approval(
                                                         &card_id,
                                                         "cancelled",
@@ -5369,10 +5369,7 @@ impl HarnessProvider for AcpChatProvider {
                                                     .await;
                                                 let removed_waiter = pending.take_waiter();
                                                 drop(pending);
-                                                if removed_waiter
-                                                    && cancel_outcome
-                                                        != CancelApprovalOutcome::AlreadyResolved
-                                                {
+                                                if removed_waiter {
                                                     let _ = event_tx
                                                         .send(ChatTurnEvent::ApprovalResolved {
                                                             decision_card_id: Some(card_id),
@@ -5402,7 +5399,7 @@ impl HarnessProvider for AcpChatProvider {
                                                 .await);
                                             }
                                             AcpApprovalWaitOutcome::TransportClosed(err) => {
-                                                let cancel_outcome = bridge
+                                                let _ = bridge
                                                     .cancel_approval(
                                                         &card_id,
                                                         "cancelled",
@@ -5411,10 +5408,7 @@ impl HarnessProvider for AcpChatProvider {
                                                     .await;
                                                 let removed_waiter = pending.take_waiter();
                                                 drop(pending);
-                                                if removed_waiter
-                                                    && cancel_outcome
-                                                        != CancelApprovalOutcome::AlreadyResolved
-                                                {
+                                                if removed_waiter {
                                                     let _ = event_tx
                                                         .send(ChatTurnEvent::ApprovalResolved {
                                                             decision_card_id: Some(card_id),
@@ -6884,7 +6878,7 @@ impl HarnessProvider for CodexChatProvider {
                                                     }
                                                 }
                                                 CodexApprovalWaitOutcome::Interrupted(cmd) => {
-                                                    let cancel_outcome = bridge
+                                                    let _ = bridge
                                                         .cancel_approval(
                                                             &card_id,
                                                             "cancelled",
@@ -6893,10 +6887,7 @@ impl HarnessProvider for CodexChatProvider {
                                                         .await;
                                                     let removed_waiter = pending.take_waiter();
                                                     drop(pending);
-                                                    if removed_waiter
-                                                        && cancel_outcome
-                                                            != CancelApprovalOutcome::AlreadyResolved
-                                                    {
+                                                    if removed_waiter {
                                                         let _ = event_tx
                                                             .send(ChatTurnEvent::ApprovalResolved {
                                                                 decision_card_id: Some(card_id),
@@ -6913,7 +6904,7 @@ impl HarnessProvider for CodexChatProvider {
                                                     "decline"
                                                 }
                                                 CodexApprovalWaitOutcome::WsClosed(err) => {
-                                                    let cancel_outcome = bridge
+                                                    let _ = bridge
                                                         .cancel_approval(
                                                             &card_id,
                                                             "cancelled",
@@ -6922,10 +6913,7 @@ impl HarnessProvider for CodexChatProvider {
                                                         .await;
                                                     let removed_waiter = pending.take_waiter();
                                                     drop(pending);
-                                                    if removed_waiter
-                                                        && cancel_outcome
-                                                            != CancelApprovalOutcome::AlreadyResolved
-                                                    {
+                                                    if removed_waiter {
                                                         let _ = event_tx
                                                             .send(ChatTurnEvent::ApprovalResolved {
                                                                 decision_card_id: Some(card_id),

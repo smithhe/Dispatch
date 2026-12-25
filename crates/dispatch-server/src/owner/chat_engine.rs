@@ -2065,66 +2065,26 @@ impl ChatRuntimeEngine {
                 let was_caught_up = session_rec.last_read_seq >= session_rec.latest_event_seq;
                 let baseline_seq = session_rec.latest_event_seq;
 
-                // Append durable `ApprovalResolved` BEFORE finalizing state and waking the paused
-                // harness so transcript event ordering stays strictly consistent. If this fails or
-                // the HTTP future is dropped mid-await, `guard` rolls back `Resolving -> Pending`
-                // (or `Cancelled` if the harness waiter already dropped) and notifies `done`.
+                // Append durable `ApprovalResolved`, commit `Resolved` + `waiter_claimed_by_owner`,
+                // publish the session event, wake the paused harness, and notify `Resolving`
+                // waiters inside a cancellation-shielded `tokio::spawn` task so dropping the outer
+                // HTTP future after Postgres commits can NEVER roll back a committed resolution.
+                // On a genuine DB error or panic, `guard`'s `Drop` restores `Pending { tx }` (or
+                // `Cancelled` if the harness waiter already dropped) and calls `done.notify_waiters()`.
                 let ev = ChatTurnEvent::ApprovalResolved {
                     decision_card_id: Some(decision_card_id.clone()),
                     approved: req.approve,
                     resolution: resolution.clone(),
                     reason: safe_note.clone(),
                 };
-                #[cfg(test)]
-                {
-                    let gate = self
-                        .test_pause_session_approval_resolve_append
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take();
-                    if let Some((entered_tx, release_rx)) = gate {
-                        let _ = entered_tx.send(());
-                        let _ = release_rx.await;
-                    }
-                }
-                #[cfg(test)]
-                let injected_err = {
-                    let mut rem = self
-                        .test_fail_session_approval_resolve_append_remaining
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if *rem > 0 {
-                        *rem -= 1;
-                        true
-                    } else {
-                        false
-                    }
+                let event_input = AppendChatEventInput {
+                    org_id: org_id.clone(),
+                    session_id: session_id.clone(),
+                    turn_id: Some(turn_id),
+                    event_type: ev.kind().as_str().to_string(),
+                    payload_json: ev.to_payload_json(),
+                    mark_needs_attention: false,
                 };
-                #[cfg(not(test))]
-                let injected_err = false;
-
-                let persisted = if injected_err {
-                    return Err(OwnerError::Internal);
-                } else {
-                    owner
-                        .backend()
-                        .append_chat_event(&AppendChatEventInput {
-                            org_id: org_id.clone(),
-                            session_id: session_id.clone(),
-                            turn_id: Some(turn_id),
-                            event_type: ev.kind().as_str().to_string(),
-                            payload_json: ev.to_payload_json(),
-                            mark_needs_attention: false,
-                        })
-                        .await?
-                };
-
-                // Commit state, publish session event, deliver the decision to the paused harness,
-                // and ONLY THEN wake `Resolving` waiters — all BEFORE any post-commit DB awaits.
-                let (tx, done) = guard.commit();
-                let item = format_chat_event(persisted);
-                self.publish_session_event(&item);
-
                 let decision = if req.approve {
                     ChatApprovalDecision::Approved {
                         decision_card_id: decision_card_id.clone(),
@@ -2137,8 +2097,52 @@ impl ChatRuntimeEngine {
                         reason: safe_note,
                     }
                 };
-                let _ = tx.send(decision);
-                done.notify_waiters();
+                let commit_backend = Arc::clone(owner.backend());
+                let commit_engine = self.clone();
+                let item = tokio::spawn(async move {
+                    #[cfg(test)]
+                    {
+                        let gate = commit_engine
+                            .test_pause_session_approval_resolve_append
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some((entered_tx, release_rx)) = gate {
+                            let _ = entered_tx.send(());
+                            let _ = release_rx.await;
+                        }
+                    }
+                    #[cfg(test)]
+                    let injected_err = {
+                        let mut rem = commit_engine
+                            .test_fail_session_approval_resolve_append_remaining
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if *rem > 0 {
+                            *rem -= 1;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    #[cfg(not(test))]
+                    let injected_err = false;
+
+                    let persisted = if injected_err {
+                        return Err(OwnerError::Internal);
+                    } else {
+                        commit_backend.append_chat_event(&event_input).await?
+                    };
+
+                    let (tx, done) = guard.commit();
+                    let item = format_chat_event(persisted);
+                    commit_engine.publish_session_event(&item);
+                    let _ = tx.send(decision);
+                    done.notify_waiters();
+                    Ok::<AgentChatEventItem, OwnerError>(item)
+                })
+                .await
+                .map_err(|_| OwnerError::Internal)??;
 
                 let refreshed = if was_caught_up {
                     match owner
@@ -8391,12 +8395,14 @@ mod tests {
             turn_id,
         });
 
-        // 1. Dropping a `resolve_chat_approval` future mid-`append_chat_event` rolls back
-        //    `Resolving -> Pending` AND wakes a concurrent `cancel_approval` waiter without deadlock!
+        // 1. Cancelling the outer HTTP `resolve_chat_approval` future mid-`append_chat_event`
+        //    must keep the spawned commit task running to completion: delivering the decision to
+        //    the paused harness and waking a concurrent `cancel_approval` as `AlreadyResolved`
+        //    (never rolling back a committed write or deadlocking!).
         let mut p1 = bridge
             .request_approval(ChatApprovalRequest {
                 action: ActionType::RunTests,
-                summary: "Drop mid-resolve with concurrent cancel".to_string(),
+                summary: "Outer HTTP cancel mid-commit completes cleanly".to_string(),
                 repository: None,
             })
             .await
@@ -8404,7 +8410,7 @@ mod tests {
         let card1 = p1.decision_card_id().clone();
 
         let (entered_tx1, entered_rx1) = oneshot::channel();
-        let (_release_tx1, release_rx1) = oneshot::channel();
+        let (release_tx1, release_rx1) = oneshot::channel();
         *engine
             .test_pause_session_approval_resolve_append
             .lock()
@@ -8438,7 +8444,7 @@ mod tests {
         });
         entered_rx1
             .await
-            .expect("resolve_task1 entered Resolving state");
+            .expect("resolve_task1 entered shielded commit task");
 
         let cancel_task = tokio::spawn({
             let bridge = Arc::clone(&bridge);
@@ -8451,19 +8457,26 @@ mod tests {
         });
         tokio::task::yield_now().await;
 
-        // Abort/drop the in-flight HTTP resolve future while paused inside `Resolving`.
+        // Abort/drop the outer HTTP resolve future while the DB commit is in flight.
         resolve_task1.abort();
         let _ = resolve_task1.await;
 
-        // Concurrent `cancel_approval` must wake promptly and cancel the restored Pending entry!
+        // Release the in-flight DB commit -> shielded task commits, delivers decision, and wakes
+        // concurrent `cancel_approval` with `AlreadyResolved`!
+        let _ = release_tx1.send(());
         let cancel_outcome = tokio::time::timeout(Duration::from_secs(1), cancel_task)
             .await
-            .expect("dropping resolve future must wake concurrent cancel_approval without deadlock")
+            .expect("shielded commit must wake concurrent cancel_approval without deadlock")
             .expect("cancel task join");
-        assert_eq!(cancel_outcome, CancelApprovalOutcome::Cancelled);
+        assert_eq!(cancel_outcome, CancelApprovalOutcome::AlreadyResolved);
+        let delivered1 = tokio::time::timeout(Duration::from_secs(1), p1.receiver_mut())
+            .await
+            .expect("shielded commit must deliver decision to paused harness")
+            .expect("decision received");
+        assert!(delivered1.is_approved());
         assert!(
-            p1.take_waiter(),
-            "after rolled-back resolve + cancel, take_waiter must return true"
+            !p1.take_waiter(),
+            "committed owner resolution must make take_waiter return false"
         );
         drop(p1);
 
