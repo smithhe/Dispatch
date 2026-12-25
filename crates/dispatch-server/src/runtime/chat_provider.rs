@@ -3171,9 +3171,9 @@ fn desired_acp_mode_for_autonomy(
         return None;
     }
     // Keep Antigravity/Cursor in their standard interactive mode ("default" / "agent") — NEVER
-    // switch into harness-level "accept-edits" so Dispatch's `session/request_permission`
-    // handling remains authoritative for ApprovalRequired, AutoEdit, and FullAccess.
-    if active_mode == Some("plan") {
+    // allow harness-level "plan", "accept-edits", or "ask" to override Dispatch's authoritative
+    // `session/request_permission` handling for ApprovalRequired, AutoEdit, and FullAccess.
+    if matches!(active_mode, Some("plan" | "accept-edits" | "ask")) {
         if available_modes.iter().any(|m| m == "default") {
             return Some("default");
         }
@@ -15994,6 +15994,112 @@ done
         cur.run_turn(req, ev_tx)
             .await
             .expect("cursor turn succeeds");
+
+        // 3. Antigravity starting in "accept-edits" under ApprovalRequired resets back to "default",
+        //    and Cursor starting in "ask" under ApprovalRequired resets back to "agent".
+        let agy_ae_transport = Arc::new(ScriptedAcpTransport::new());
+        agy_ae_transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(
+                json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }),
+            )
+            .await
+            .unwrap();
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": {
+                    "sessionId": "agy_reset_ae",
+                    "modes": {
+                        "currentModeId": "accept-edits",
+                        "availableModes": [
+                            { "id": "default" },
+                            { "id": "accept-edits" },
+                            { "id": "plan" }
+                        ]
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+            let set_mode = rx.recv().await.expect("session/set_mode");
+            assert_eq!(set_mode["method"], "session/set_mode");
+            assert_eq!(set_mode["params"]["modeId"], "default");
+            tx.send(json!({ "jsonrpc": "2.0", "id": set_mode["id"], "result": {} }))
+                .await
+                .unwrap();
+            let prompt = rx.recv().await.expect("session/prompt");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "Reset from accept-edits" }
+            }))
+            .await
+            .unwrap();
+        });
+        let agy_ae = AcpChatProvider::antigravity_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&agy_ae_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let (ev_tx_ae, _ev_rx_ae) = mpsc::channel(16);
+        agy_ae
+            .run_turn(
+                sample_turn_request("t_reset_ae", 1, ChatAutonomyMode::ApprovalRequired),
+                ev_tx_ae,
+            )
+            .await
+            .expect("agy reset from accept-edits succeeds");
+
+        let cur_ask_transport = Arc::new(ScriptedAcpTransport::new());
+        cur_ask_transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(
+                json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }),
+            )
+            .await
+            .unwrap();
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": {
+                    "sessionId": "cur_reset_ask",
+                    "modes": {
+                        "currentModeId": "ask",
+                        "availableModes": [{ "id": "agent" }, { "id": "plan" }, { "id": "ask" }]
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+            let set_mode = rx.recv().await.expect("session/set_mode");
+            assert_eq!(set_mode["method"], "session/set_mode");
+            assert_eq!(set_mode["params"]["modeId"], "agent");
+            tx.send(json!({ "jsonrpc": "2.0", "id": set_mode["id"], "result": {} }))
+                .await
+                .unwrap();
+            let prompt = rx.recv().await.expect("session/prompt");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "Reset from ask" }
+            }))
+            .await
+            .unwrap();
+        });
+        let cur_ask = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&cur_ask_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let (ev_tx_ask, _ev_rx_ask) = mpsc::channel(16);
+        cur_ask
+            .run_turn(
+                sample_turn_request("t_reset_ask", 1, ChatAutonomyMode::ApprovalRequired),
+                ev_tx_ask,
+            )
+            .await
+            .expect("cursor reset from ask succeeds");
     }
 
     #[tokio::test]

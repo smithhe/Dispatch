@@ -9168,8 +9168,10 @@ async fn chat_persistent_input_needed_and_non_repo_product_local_approvals() {
             "ls -la && git status",
             "ls -la && git status",
             "git push origin main",
+            "touch approval-test.txt",
             "terraform apply -auto-approve",
             "deploy release to production",
+            "gh pr merge 123",
         ];
         for (idx, cmd) in commands.iter().enumerate() {
             let (stream, _) = codex_listener.accept().await.unwrap();
@@ -9435,9 +9437,9 @@ async fn chat_persistent_input_needed_and_non_repo_product_local_approvals() {
     assert_eq!(res2_st, StatusCode::OK);
     wait_done(&app, &h.org_a, &h.owner_bearer, &sid, &t2_id).await;
 
-    // Turn 3: non-privileged `git push origin main` (`PushCode`) without bound repository
-    // creates a live session-scoped approval resolvable via
-    // `POST /api/v1/chat/sessions/{sid}/approvals/{card_id}/resolve`!
+    // Turn 3: `git push origin main` (`PushCode`) on a Product-scoped session without a bound
+    // repository MUST fail closed (`approval request blocked`, zero approval card created,
+    // "decline" sent) — never falling back to an ephemeral session-scoped approval!
     let (t3_st, t3_res) = send_json(
         &app,
         Method::POST,
@@ -9448,71 +9450,138 @@ async fn chat_persistent_input_needed_and_non_repo_product_local_approvals() {
     .await;
     assert_eq!(t3_st, StatusCode::ACCEPTED);
     let t3_id = t3_res["turn"]["id"].as_str().unwrap().to_string();
-    let card3 = wait_for_card_id(&app, &h.org_a, &h.owner_bearer, &sid, &t3_id).await;
-
-    let (read3_st, read3_res) = send_json(
-        &app,
-        Method::POST,
-        &format!("/api/v1/chat/sessions/{sid}/read?org_id={}", h.org_a),
-        Some(&h.owner_bearer),
-        Some(json!({})),
-    )
-    .await;
-    assert_eq!(read3_st, StatusCode::OK);
-    assert_eq!(read3_res["session"]["pending_approval_count"], 1);
-    assert_eq!(read3_res["session"]["needs_attention"], true);
-
-    let (res3_st, res3_body) = send_json(
-        &app,
-        Method::POST,
-        &format!(
-            "/api/v1/chat/sessions/{sid}/approvals/{card3}/resolve?org_id={}",
-            h.org_a
-        ),
-        Some(&h.owner_bearer),
-        Some(json!({ "approve": false, "note": "Decline push without repo" })),
-    )
-    .await;
-    assert_eq!(res3_st, StatusCode::OK);
-    assert_eq!(res3_body["approved"], false);
-    assert_eq!(res3_body["resolution"], "rejected");
     wait_done(&app, &h.org_a, &h.owner_bearer, &sid, &t3_id).await;
 
-    let (_, after3) = send_json(
+    let (_, evs3) = send_json(
         &app,
         Method::GET,
-        &format!("/api/v1/chat/sessions/{sid}?org_id={}", h.org_a),
+        &format!(
+            "/api/v1/chat/sessions/{sid}/events?org_id={}&since_seq=0",
+            h.org_a
+        ),
         Some(&h.owner_bearer),
         None,
     )
     .await;
-    assert_eq!(after3["session"]["pending_approval_count"], 0);
+    let t3_evs: Vec<&Value> = evs3["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["turn_id"] == t3_id.as_str())
+        .collect();
+    assert!(
+        !t3_evs
+            .iter()
+            .any(|e| e["event_type"] == "approval_requested"),
+        "PushCode on a Product-scoped session without bound repository must not create an approval card"
+    );
+    assert!(
+        t3_evs.iter().any(|e| {
+            e["event_type"] == "approval_resolved"
+                && e["payload"]["approved"] == false
+                && e["payload"].get("decision_card_id").is_none()
+                && e["payload"]["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("approval request blocked"))
+        }),
+        "PushCode on a Product-scoped session without bound repository must emit blocked approval_resolved"
+    );
 
-    // Turns 4 & 5: privileged `ModifyInfrastructure` (`terraform apply`) and `DeployProduction`
-    // (`deploy release to production`) without required product/environment policy context MUST
-    // STILL fail closed immediately (`approval request blocked`, zero approval card created,
-    // "decline" sent).
+    // Unattached Workspace chat (`product_id: None`):
+    // Turn 4: non-privileged `touch approval-test.txt` creates a live session-scoped approval
+    // resolvable via `POST /api/v1/chat/sessions/{ws_sid}/approvals/{card_id}/resolve`!
+    let (ws_st, ws_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "scope_kind": "workspace",
+            "title": "Workspace Live Approval Chat"
+        })),
+    )
+    .await;
+    assert_eq!(ws_st, StatusCode::CREATED);
+    let ws_sid = ws_res["session"]["id"].as_str().unwrap().to_string();
+
+    let (t4_st, t4_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{ws_sid}/turns?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Create local workspace file", "mode": "send" })),
+    )
+    .await;
+    assert_eq!(t4_st, StatusCode::ACCEPTED);
+    let t4_id = t4_res["turn"]["id"].as_str().unwrap().to_string();
+    let card4 = wait_for_card_id(&app, &h.org_a, &h.owner_bearer, &ws_sid, &t4_id).await;
+
+    let (read4_st, read4_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{ws_sid}/read?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(read4_st, StatusCode::OK);
+    assert_eq!(read4_res["session"]["pending_approval_count"], 1);
+    assert_eq!(read4_res["session"]["needs_attention"], true);
+
+    let (res4_st, res4_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{ws_sid}/approvals/{card4}/resolve?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "approve": true })),
+    )
+    .await;
+    assert_eq!(res4_st, StatusCode::OK);
+    assert_eq!(res4_body["approved"], true);
+    assert_eq!(res4_body["resolution"], "approved");
+    wait_done(&app, &h.org_a, &h.owner_bearer, &ws_sid, &t4_id).await;
+
+    let (_, after4) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{ws_sid}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(after4["session"]["pending_approval_count"], 0);
+
+    // Turns 5, 6 & 7: privileged `ModifyInfrastructure` (`terraform apply`), `DeployProduction`
+    // (`deploy release to production`), and `MergePullRequest` (`gh pr merge 123`) on an
+    // unattached Workspace session MUST fail closed immediately (`approval request blocked`, zero
+    // approval card created, "decline" sent).
     for (label, prompt) in [
         ("ModifyInfrastructure", "Apply terraform changes"),
         ("DeployProduction", "Deploy release to production"),
+        ("MergePullRequest", "Merge pull request #123"),
     ] {
         let (t_st, t_res) = send_json(
             &app,
             Method::POST,
-            &format!("/api/v1/chat/sessions/{sid}/turns?org_id={}", h.org_a),
+            &format!("/api/v1/chat/sessions/{ws_sid}/turns?org_id={}", h.org_a),
             Some(&h.owner_bearer),
             Some(json!({ "content": prompt, "mode": "send" })),
         )
         .await;
         assert_eq!(t_st, StatusCode::ACCEPTED);
         let t_id = t_res["turn"]["id"].as_str().unwrap().to_string();
-        wait_done(&app, &h.org_a, &h.owner_bearer, &sid, &t_id).await;
+        wait_done(&app, &h.org_a, &h.owner_bearer, &ws_sid, &t_id).await;
 
         let (_, evs_priv) = send_json(
             &app,
             Method::GET,
             &format!(
-                "/api/v1/chat/sessions/{sid}/events?org_id={}&since_seq=0",
+                "/api/v1/chat/sessions/{ws_sid}/events?org_id={}&since_seq=0",
                 h.org_a
             ),
             Some(&h.owner_bearer),
@@ -9548,7 +9617,9 @@ async fn chat_persistent_input_needed_and_non_repo_product_local_approvals() {
     let got = decisions.lock().unwrap().clone();
     assert_eq!(
         got,
-        vec!["accept", "decline", "decline", "decline", "decline"]
+        vec![
+            "accept", "decline", "decline", "accept", "decline", "decline", "decline"
+        ]
     );
 }
 

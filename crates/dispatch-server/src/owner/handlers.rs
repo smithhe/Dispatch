@@ -1649,7 +1649,7 @@ pub async fn update_chat_session(
     let query = parse_query(query)?;
     let body = parse_json(payload)?;
     let autonomy_changed = body.autonomy_override.is_some() || body.clear_autonomy_override;
-    let response = state
+    let mut response = state
         .owner
         .update_chat_session(query.org_id.as_deref(), &session_id, body)
         .await?;
@@ -1678,6 +1678,7 @@ pub async fn update_chat_session(
             .chat_runtime
             .publish_session_lifecycle_event(&rec, "session_updated");
     }
+    state.chat_runtime.enrich_session_summary(&mut response);
     Ok(no_store_json(StatusCode::OK, response))
 }
 
