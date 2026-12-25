@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -55,6 +55,7 @@ type PendingRegistrationMap =
     Arc<StdMutex<HashMap<String, oneshot::Sender<Option<DecisionCardId>>>>>;
 type PendingCancelAckMap = Arc<StdMutex<HashMap<String, oneshot::Sender<CancelApprovalOutcome>>>>;
 type CardToApprovalMap = Arc<StdMutex<HashMap<DecisionCardId, String>>>;
+type CardServerClaimedMap = Arc<StdMutex<HashMap<DecisionCardId, Arc<AtomicBool>>>>;
 type CachedProviderMap =
     Arc<StdMutex<HashMap<(AgentId, RuntimeKind, String), Arc<dyn HarnessProvider>>>>;
 
@@ -109,6 +110,7 @@ pub struct HostRuntimeExecutor {
     pending_approvals: PendingApprovalMap,
     pending_cancel_acks: PendingCancelAckMap,
     card_to_approval: CardToApprovalMap,
+    card_server_claimed: CardServerClaimedMap,
     custom_harness_factory: Option<CustomHarnessFactory>,
 }
 
@@ -144,6 +146,7 @@ impl HostRuntimeExecutor {
             pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
             pending_cancel_acks: Arc::new(StdMutex::new(HashMap::new())),
             card_to_approval: Arc::new(StdMutex::new(HashMap::new())),
+            card_server_claimed: Arc::new(StdMutex::new(HashMap::new())),
             custom_harness_factory: None,
         }
     }
@@ -298,6 +301,10 @@ impl HostRuntimeExecutor {
             let _ = tx.send(CancelApprovalOutcome::Failed);
         }
         self.card_to_approval
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.card_server_claimed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -1051,6 +1058,7 @@ impl HostRuntimeExecutor {
             active_turn_count: Arc::clone(&self.active_turn_count),
             turns_drained_notify: Arc::clone(&self.turns_drained_notify),
             card_to_approval: Arc::clone(&self.card_to_approval),
+            card_server_claimed: Arc::clone(&self.card_server_claimed),
             turn_cards: Arc::clone(&turn_cards),
             turn_id: turn_id.clone(),
         };
@@ -1080,6 +1088,7 @@ impl HostRuntimeExecutor {
             pending_approvals: Arc::clone(&self.pending_approvals),
             pending_cancel_acks: Arc::clone(&self.pending_cancel_acks),
             card_to_approval: Arc::clone(&self.card_to_approval),
+            card_server_claimed: Arc::clone(&self.card_server_claimed),
             turn_cards,
         });
 
@@ -1274,6 +1283,7 @@ struct ActiveTurnGuard {
     active_turn_count: Arc<AtomicUsize>,
     turns_drained_notify: Arc<Notify>,
     card_to_approval: CardToApprovalMap,
+    card_server_claimed: CardServerClaimedMap,
     turn_cards: Arc<StdMutex<Vec<DecisionCardId>>>,
     turn_id: ChatTurnId,
 }
@@ -1295,8 +1305,13 @@ impl Drop for ActiveTurnGuard {
                 .card_to_approval
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            let mut claimed = self
+                .card_server_claimed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             for cid in cards {
                 map.remove(&cid);
+                claimed.remove(&cid);
             }
         }
         if self.active_turn_count.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -1335,6 +1350,7 @@ struct TunnelChatApprovalBridge {
     pending_approvals: PendingApprovalMap,
     pending_cancel_acks: PendingCancelAckMap,
     card_to_approval: CardToApprovalMap,
+    card_server_claimed: CardServerClaimedMap,
     turn_cards: Arc<StdMutex<Vec<DecisionCardId>>>,
 }
 
@@ -1396,27 +1412,36 @@ impl ChatApprovalBridge for TunnelChatApprovalBridge {
             }
         };
 
+        let server_claimed_waiter = Arc::new(AtomicBool::new(false));
         self.card_to_approval
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(real_card_id.clone(), approval_id.clone());
+        self.card_server_claimed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(real_card_id.clone(), Arc::clone(&server_claimed_waiter));
         self.turn_cards
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(real_card_id.clone());
 
         // Do NOT remove `card_to_approval` inside `on_drop`: providers like `AcpChatProvider`
-        // and `CodexChatProvider` drop `PendingChatApproval` *before* calling `cancel_approval`.
+        // and `CodexChatProvider` may drop `PendingChatApproval` around `cancel_approval`.
         // `cancel_approval` removes the entry on cancel, and `ActiveTurnGuard::drop` prunes any
         // remaining per-turn mappings once the turn completes.
+        // Return `false` when `dispatch-server` already claimed/resolved the waiter
+        // (`AlreadyResolved`), preventing duplicate contradictory `ApprovalResolved(cancelled)`.
         let waiters_for_drop = Arc::clone(&self.pending_approvals);
         let key_for_drop = approval_id;
+        let server_claimed_for_drop = server_claimed_waiter;
         let pending = PendingChatApproval::new(real_card_id, dec_rx, move || {
-            waiters_for_drop
+            let removed = waiters_for_drop
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&key_for_drop)
-                .is_some()
+                .is_some();
+            removed && !server_claimed_for_drop.load(Ordering::SeqCst)
         });
 
         Some(pending)
@@ -1434,6 +1459,11 @@ impl ChatApprovalBridge for TunnelChatApprovalBridge {
             .unwrap_or_else(|e| e.into_inner())
             .remove(decision_card_id)
             .unwrap_or_else(|| decision_card_id.as_str().to_string());
+        let server_claimed_flag = self
+            .card_server_claimed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(decision_card_id);
 
         let (ack_tx, ack_rx) = oneshot::channel::<CancelApprovalOutcome>();
         self.pending_cancel_acks
@@ -1460,7 +1490,14 @@ impl ChatApprovalBridge for TunnelChatApprovalBridge {
         }
 
         match tokio::time::timeout(APPROVAL_CANCEL_ACK_TIMEOUT, ack_rx).await {
-            Ok(Ok(outcome)) => outcome,
+            Ok(Ok(outcome)) => {
+                if outcome == CancelApprovalOutcome::AlreadyResolved
+                    && let Some(flag) = server_claimed_flag
+                {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                outcome
+            }
             _ => {
                 self.pending_cancel_acks
                     .lock()
@@ -1530,5 +1567,147 @@ fn map_chat_err_to_rpc(err: ChatProviderError) -> HostRpcResult {
             partial_text: None,
             retryable,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dispatch_core::ActionType;
+
+    #[tokio::test]
+    async fn tunnel_approval_bridge_interrupt_with_already_resolved_suppresses_duplicate_cancelled_event()
+     {
+        let (out_tx, mut out_rx) = mpsc::channel::<TunnelFrame>(16);
+        let pending_registrations: PendingRegistrationMap = Arc::new(StdMutex::new(HashMap::new()));
+        let pending_approvals: PendingApprovalMap = Arc::new(StdMutex::new(HashMap::new()));
+        let pending_cancel_acks: PendingCancelAckMap = Arc::new(StdMutex::new(HashMap::new()));
+        let card_to_approval: CardToApprovalMap = Arc::new(StdMutex::new(HashMap::new()));
+        let card_server_claimed: CardServerClaimedMap = Arc::new(StdMutex::new(HashMap::new()));
+        let turn_cards: Arc<StdMutex<Vec<DecisionCardId>>> = Arc::new(StdMutex::new(Vec::new()));
+
+        let bridge = TunnelChatApprovalBridge {
+            turn_id: ChatTurnId::new("cturn_remote_cancel").unwrap(),
+            outbound_tx: out_tx,
+            pending_registrations: Arc::clone(&pending_registrations),
+            pending_approvals: Arc::clone(&pending_approvals),
+            pending_cancel_acks: Arc::clone(&pending_cancel_acks),
+            card_to_approval: Arc::clone(&card_to_approval),
+            card_server_claimed: Arc::clone(&card_server_claimed),
+            turn_cards: Arc::clone(&turn_cards),
+        };
+
+        // 1. Server responds `AlreadyResolved` to `TurnApprovalCancel` (owner already resolved
+        //    concurrently with remote Interrupt): `take_waiter()` MUST return `false` so the
+        //    harness emits ZERO duplicate `ApprovalResolved(cancelled)` events!
+        let card1 = DecisionCardId::new("card_remote_already").unwrap();
+        let card1_srv = card1.clone();
+        let regs1 = Arc::clone(&pending_registrations);
+        let acks1 = Arc::clone(&pending_cancel_acks);
+        let srv1 = tokio::spawn(async move {
+            let approval_id = match out_rx.recv().await.expect("TurnApprovalRequest") {
+                TunnelFrame::TurnApprovalRequest { approval_id, .. } => approval_id,
+                other => panic!("expected TurnApprovalRequest, got {other:?}"),
+            };
+            regs1
+                .lock()
+                .unwrap()
+                .remove(&approval_id)
+                .unwrap()
+                .send(Some(card1_srv))
+                .unwrap();
+
+            match out_rx.recv().await.expect("TurnApprovalCancel") {
+                TunnelFrame::TurnApprovalCancel {
+                    approval_id: cancel_id,
+                    ..
+                } => {
+                    assert_eq!(cancel_id, approval_id);
+                    acks1
+                        .lock()
+                        .unwrap()
+                        .remove(&cancel_id)
+                        .unwrap()
+                        .send(CancelApprovalOutcome::AlreadyResolved)
+                        .unwrap();
+                }
+                other => panic!("expected TurnApprovalCancel, got {other:?}"),
+            }
+
+            // Second approval: server responds `Cancelled`.
+            let approval_id2 = match out_rx.recv().await.expect("TurnApprovalRequest 2") {
+                TunnelFrame::TurnApprovalRequest { approval_id, .. } => approval_id,
+                other => panic!("expected TurnApprovalRequest, got {other:?}"),
+            };
+            regs1
+                .lock()
+                .unwrap()
+                .remove(&approval_id2)
+                .unwrap()
+                .send(Some(DecisionCardId::new("card_remote_cancelled").unwrap()))
+                .unwrap();
+
+            match out_rx.recv().await.expect("TurnApprovalCancel 2") {
+                TunnelFrame::TurnApprovalCancel {
+                    approval_id: cancel_id,
+                    ..
+                } => {
+                    assert_eq!(cancel_id, approval_id2);
+                    acks1
+                        .lock()
+                        .unwrap()
+                        .remove(&cancel_id)
+                        .unwrap()
+                        .send(CancelApprovalOutcome::Cancelled)
+                        .unwrap();
+                }
+                other => panic!("expected TurnApprovalCancel, got {other:?}"),
+            }
+        });
+
+        let mut p1 = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Run tests 1".to_string(),
+                repository: None,
+            })
+            .await
+            .expect("pending 1");
+        assert_eq!(p1.decision_card_id(), &card1);
+        let outcome1 = bridge
+            .cancel_approval(&card1, "cancelled", "turn interrupted")
+            .await;
+        assert_eq!(outcome1, CancelApprovalOutcome::AlreadyResolved);
+        assert!(
+            !p1.take_waiter(),
+            "take_waiter must return false when server reported AlreadyResolved"
+        );
+        drop(p1);
+
+        // 2. Server responds `Cancelled`: `take_waiter()` MUST return `true` so the harness emits
+        //    `ApprovalResolved(cancelled)` cleanly!
+        let mut p2 = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Run tests 2".to_string(),
+                repository: None,
+            })
+            .await
+            .expect("pending 2");
+        let card2 = p2.decision_card_id().clone();
+        let outcome2 = bridge
+            .cancel_approval(&card2, "cancelled", "turn interrupted")
+            .await;
+        assert_eq!(outcome2, CancelApprovalOutcome::Cancelled);
+        assert!(
+            p2.take_waiter(),
+            "take_waiter must return true when server reported Cancelled"
+        );
+        drop(p2);
+
+        srv1.await.unwrap();
+        assert!(pending_approvals.lock().unwrap().is_empty());
+        assert!(card_to_approval.lock().unwrap().is_empty());
+        assert!(card_server_claimed.lock().unwrap().is_empty());
     }
 }

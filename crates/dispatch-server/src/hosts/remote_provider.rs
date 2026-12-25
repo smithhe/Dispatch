@@ -42,6 +42,21 @@ async fn cancel_pending_approval_with_cas(
     let cancel_outcome = bridge.cancel_approval(card_id, resolution, reason).await;
     match cancel_outcome {
         CancelApprovalOutcome::AlreadyResolved => {
+            if resolution != "timed_out" {
+                let stole_waiter = pending.take_waiter();
+                let effective_outcome = if stole_waiter {
+                    // Server-side `on_decision_card_resolved` had NOT yet claimed the waiter and
+                    // will bail out on the dead turn; report `Cancelled` so `dispatch-host` emits
+                    // `ApprovalResolved(cancelled)` instead of leaving an orphaned card.
+                    CancelApprovalOutcome::Cancelled
+                } else {
+                    // Server-side owner resolution genuinely claimed the waiter and will emit
+                    // `ApprovalResolved`; report `AlreadyResolved` so `dispatch-host` suppresses
+                    // duplicate `ApprovalResolved(cancelled)`.
+                    CancelApprovalOutcome::AlreadyResolved
+                };
+                return (effective_outcome, None, false);
+            }
             // Send `TurnApprovalCancelAck(AlreadyResolved)` BEFORE draining so the remote host
             // immediately enters its own decision drain window.
             let ack_sent = if let Some((registry, host_id, conn_id, ack_id)) = early_ack {
@@ -495,8 +510,15 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                                     let o = bridge
                                                         .cancel_approval(&card_id, &resolution, &reason)
                                                         .await;
-                                                    let _ = pending.take_waiter();
-                                                    o
+                                                    let stole_waiter = pending.take_waiter();
+                                                    if o == CancelApprovalOutcome::AlreadyResolved
+                                                        && resolution != "timed_out"
+                                                        && stole_waiter
+                                                    {
+                                                        CancelApprovalOutcome::Cancelled
+                                                    } else {
+                                                        o
+                                                    }
                                                 };
                                                 {
                                                     let mut st = coord.lock().unwrap_or_else(|e| e.into_inner());
@@ -527,7 +549,15 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                                         "approval waiter closed before resolution",
                                                     )
                                                     .await;
-                                                let _ = pending.take_waiter();
+                                                let stole_waiter = pending.take_waiter();
+                                                let outcome = if outcome
+                                                    == CancelApprovalOutcome::AlreadyResolved
+                                                    && stole_waiter
+                                                {
+                                                    CancelApprovalOutcome::Cancelled
+                                                } else {
+                                                    outcome
+                                                };
                                                 let remote_outcome: RemoteCancelApprovalOutcome = outcome.into();
                                                 let late_cancel_ack_id = {
                                                     let mut st = coord.lock().unwrap_or_else(|e| e.into_inner());
@@ -1314,5 +1344,94 @@ mod tests {
             .await;
         let out = run_handle.await.unwrap().expect("turn should complete");
         assert_eq!(out.final_text.as_deref(), Some("cas ok"));
+    }
+
+    #[tokio::test]
+    async fn remote_cancel_non_timed_out_propagates_already_resolved_only_when_owner_claimed_waiter()
+     {
+        struct NonTimedOutCancelBridge {
+            card_id: DecisionCardId,
+            owner_claimed_waiter: bool,
+        }
+
+        #[async_trait]
+        impl ChatApprovalBridge for NonTimedOutCancelBridge {
+            async fn request_approval(
+                &self,
+                _req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                let (_tx, rx) = oneshot::channel();
+                let claimed = self.owner_claimed_waiter;
+                Some(PendingChatApproval::new(
+                    self.card_id.clone(),
+                    rx,
+                    move || !claimed,
+                ))
+            }
+
+            async fn cancel_approval(
+                &self,
+                _decision_card_id: &DecisionCardId,
+                _resolution: &str,
+                _reason: &str,
+            ) -> CancelApprovalOutcome {
+                CancelApprovalOutcome::AlreadyResolved
+            }
+        }
+
+        // Case A: owner genuinely claimed the waiter (`take_waiter() == false`) ->
+        // server reports `AlreadyResolved` so `dispatch-host` suppresses duplicate `cancelled`.
+        let bridge_claimed = NonTimedOutCancelBridge {
+            card_id: DecisionCardId::new("dec_claimed_1").unwrap(),
+            owner_claimed_waiter: true,
+        };
+        let mut pending_claimed = bridge_claimed
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "claimed".to_string(),
+                repository: None,
+            })
+            .await
+            .unwrap();
+        let (outcome_a, dec_a, ack_sent_a) = cancel_pending_approval_with_cas(
+            &bridge_claimed,
+            &mut pending_claimed,
+            &bridge_claimed.card_id,
+            "cancelled",
+            "turn interrupted",
+            None,
+        )
+        .await;
+        assert_eq!(outcome_a, CancelApprovalOutcome::AlreadyResolved);
+        assert!(dec_a.is_none());
+        assert!(!ack_sent_a);
+
+        // Case B: DB CAS returned `AlreadyResolved`, but `take_waiter()` stole the waiter (`true`)
+        // before `on_decision_card_resolved` ran -> server reports `Cancelled` so `dispatch-host`
+        // emits `ApprovalResolved(cancelled)` instead of leaving an orphaned card.
+        let bridge_stole = NonTimedOutCancelBridge {
+            card_id: DecisionCardId::new("dec_stole_1").unwrap(),
+            owner_claimed_waiter: false,
+        };
+        let mut pending_stole = bridge_stole
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "stole".to_string(),
+                repository: None,
+            })
+            .await
+            .unwrap();
+        let (outcome_b, dec_b, ack_sent_b) = cancel_pending_approval_with_cas(
+            &bridge_stole,
+            &mut pending_stole,
+            &bridge_stole.card_id,
+            "cancelled",
+            "turn interrupted",
+            None,
+        )
+        .await;
+        assert_eq!(outcome_b, CancelApprovalOutcome::Cancelled);
+        assert!(dec_b.is_none());
+        assert!(!ack_sent_b);
     }
 }

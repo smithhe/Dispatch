@@ -2099,7 +2099,9 @@ impl ChatRuntimeEngine {
                 };
                 let commit_backend = Arc::clone(owner.backend());
                 let commit_engine = self.clone();
-                let item = tokio::spawn(async move {
+                let commit_org_id = org_id.clone();
+                let commit_session_id = session_id.clone();
+                tokio::spawn(async move {
                     #[cfg(test)]
                     {
                         let gate = commit_engine
@@ -2139,46 +2141,46 @@ impl ChatRuntimeEngine {
                     commit_engine.publish_session_event(&item);
                     let _ = tx.send(decision);
                     done.notify_waiters();
-                    Ok::<AgentChatEventItem, OwnerError>(item)
+
+                    // Clear session attention & publish org SSE inside the same shielded task
+                    // immediately AFTER waking the harness and `Resolving` waiters, so outer HTTP
+                    // cancellation can never strand `needs_attention = true` or drop the org event.
+                    let refreshed = if was_caught_up {
+                        match commit_backend
+                            .clear_chat_session_attention_after_approval(
+                                &commit_org_id,
+                                &commit_session_id,
+                                baseline_seq,
+                                item.seq,
+                            )
+                            .await
+                        {
+                            Ok(Some(cleared)) => Some(cleared),
+                            _ => commit_backend
+                                .get_chat_session(&commit_org_id, &commit_session_id)
+                                .await
+                                .ok()
+                                .flatten(),
+                        }
+                    } else {
+                        commit_backend
+                            .get_chat_session(&commit_org_id, &commit_session_id)
+                            .await
+                            .ok()
+                            .flatten()
+                    };
+                    if let Some(updated_sess) = refreshed {
+                        commit_engine.publish_org_event(org_event_from_session(
+                            &updated_sess,
+                            "approval_resolved",
+                            None,
+                            None,
+                        ));
+                    }
+                    Ok::<(), OwnerError>(())
                 })
                 .await
                 .map_err(|_| OwnerError::Internal)??;
-
-                let refreshed = if was_caught_up {
-                    match owner
-                        .backend()
-                        .clear_chat_session_attention_after_approval(
-                            &org_id,
-                            session_id,
-                            baseline_seq,
-                            item.seq,
-                        )
-                        .await
-                    {
-                        Ok(Some(cleared)) => Some(cleared),
-                        _ => owner
-                            .backend()
-                            .get_chat_session(&org_id, session_id)
-                            .await
-                            .ok()
-                            .flatten(),
-                    }
-                } else {
-                    owner
-                        .backend()
-                        .get_chat_session(&org_id, session_id)
-                        .await
-                        .ok()
-                        .flatten()
-                };
-                if let Some(updated_sess) = refreshed {
-                    self.publish_org_event(org_event_from_session(
-                        &updated_sess,
-                        "approval_resolved",
-                        None,
-                        None,
-                    ));
-                }
 
                 Ok(ResolveChatApprovalResponse {
                     session_id: session_id.clone(),
@@ -2332,10 +2334,29 @@ impl ChatRuntimeEngine {
                 None => return,
             };
 
-        // Atomically claim the live approval waiter BEFORE appending `ApprovalResolved`.
-        // For live mid-turn pause cards, if no waiter remains (turn already timed out, was
-        // interrupted, or completed), skip appending a contradictory `approved: true` event onto
-        // the dead turn's stream.
+        let safe_rejection_reason = rejection_reason.as_deref().and_then(|r| {
+            let redacted =
+                String::from_utf8_lossy(&Redactor::new().redact_str(r).redacted_bytes).into_owned();
+            let clean = truncate_utf8_bytes(redacted.replace('\0', "").trim(), 512);
+            (!clean.is_empty()).then_some(clean)
+        });
+
+        // Capture caught-up read state AND baseline event sequence BEFORE claiming and waking
+        // the live provider waiter so there is no `.await` between removing the waiter and
+        // calling `tx.send(decision)`.
+        let (was_caught_up, baseline_seq) = owner
+            .backend()
+            .get_chat_session(&org_id, &session_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| (s.last_read_seq >= s.latest_event_seq, s.latest_event_seq))
+            .unwrap_or((false, 0));
+
+        // Atomically claim the live approval waiter and wake the provider turn immediately
+        // BEFORE awaiting DB persistence. For live mid-turn pause cards, if no waiter remains
+        // (or the receiver was already dropped), bail out before appending a contradictory
+        // `ApprovalResolved` event onto a dead turn's stream.
         let waiter = {
             let mut map = self
                 .pending_approvals
@@ -2346,29 +2367,6 @@ impl ChatRuntimeEngine {
         if is_live_pause && waiter.is_none() {
             return;
         }
-
-        let safe_rejection_reason = rejection_reason.as_deref().and_then(|r| {
-            let redacted =
-                String::from_utf8_lossy(&Redactor::new().redact_str(r).redacted_bytes).into_owned();
-            let clean = truncate_utf8_bytes(redacted.replace('\0', "").trim(), 512);
-            (!clean.is_empty()).then_some(clean)
-        });
-
-        // Capture caught-up read state AND baseline event sequence BEFORE waking the live provider
-        // turn so fast post-resume events cannot race ahead of the atomic attention-clear check.
-        let (was_caught_up, baseline_seq) = owner
-            .backend()
-            .get_chat_session(&org_id, &session_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|s| (s.last_read_seq >= s.latest_event_seq, s.latest_event_seq))
-            .unwrap_or((false, 0));
-
-        // Wake the live provider turn BEFORE awaiting DB persistence so the provider receives
-        // the owner's decision with zero DB-latency race. If the provider already dropped its
-        // receiver (turn aborted/completed), bail out before appending a contradictory
-        // `ApprovalResolved` event onto a dead turn's stream.
         if let Some(tx) = waiter {
             let decision = if approved {
                 ChatApprovalDecision::Approved {
@@ -8409,6 +8407,19 @@ mod tests {
             .expect("approval 1 created");
         let card1 = p1.decision_card_id().clone();
 
+        // Catch up read cursor while approval 1 is pending so `needs_attention` is set and
+        // `was_caught_up == true` when `resolve_chat_approval` runs.
+        let read_while_pending = engine
+            .mark_session_read(
+                &owner,
+                Some(org_id.as_str()),
+                &sess_id,
+                MarkChatSessionReadRequest { read_seq: None },
+            )
+            .await
+            .expect("mark session read while pending");
+        assert!(read_while_pending.session.needs_attention);
+
         let (entered_tx1, entered_rx1) = oneshot::channel();
         let (release_tx1, release_rx1) = oneshot::channel();
         *engine
@@ -8479,6 +8490,22 @@ mod tests {
             "committed owner resolution must make take_waiter return false"
         );
         drop(p1);
+
+        // Shielded task must also clear `needs_attention` after the outer HTTP future aborted!
+        let mut attention_cleared = false;
+        for _ in 0..50 {
+            if let Some(s) = backend.get_chat_session(&org_id, &sess_id).await.unwrap()
+                && !s.needs_attention
+            {
+                attention_cleared = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            attention_cleared,
+            "shielded resolve task must clear needs_attention even when outer HTTP future is aborted"
+        );
 
         // 2. Concurrent `resolve_chat_approval` arriving while first is `Resolving` waits on
         //    `done` and succeeds cleanly when the first `append_chat_event` fails!
