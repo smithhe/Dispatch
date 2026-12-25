@@ -20,7 +20,7 @@ use rand::rngs::OsRng;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 
-use crate::auth::AuthService;
+use crate::auth::{AuthService, OwnerPrincipal};
 use crate::hosts::{HostService, HostSlotAcquireOutcome, HostSlotPermit, effective_agent_host_id};
 use crate::runtime::{
     CancelApprovalOutcome, ChatApprovalBridge, ChatApprovalDecision, ChatApprovalRequest,
@@ -40,12 +40,14 @@ use super::backend::{
 };
 use super::service::OwnerService;
 use super::types::{
-    AgentChatEventItem, AgentChatMessageItem, AgentChatTurnItem, ChatContextUsage,
-    ChatEventsListResponse, ChatProvidersResponse, ChatTurnDiffResponse, ChatTurnListResponse,
-    CompactChatSessionResponse, CreateChatTurnRequest, CreateChatTurnResponse,
-    InboxResolutionAction, InterruptChatTurnRequest, InterruptChatTurnResponse,
-    MarkChatSessionReadRequest, MarkChatSessionReadResponse, OrgChatStreamEvent,
-    RollbackChatCheckpointResponse, SteerChatTurnRequest, SteerChatTurnResponse,
+    AgentChatEventItem, AgentChatMessageItem, AgentChatSessionSummary, AgentChatTurnItem,
+    ChatContextUsage, ChatEventsListResponse, ChatProvidersResponse, ChatTurnDiffResponse,
+    ChatTurnListResponse, CompactChatSessionResponse, CreateChatTurnRequest,
+    CreateChatTurnResponse, InboxResolutionAction, InterruptChatTurnRequest,
+    InterruptChatTurnResponse, MarkChatSessionReadRequest, MarkChatSessionReadResponse,
+    OrgChatStreamEvent, ResolveChatApprovalRequest, ResolveChatApprovalResponse,
+    ResolveInboxCardRequest, RollbackChatCheckpointResponse, SteerChatTurnRequest,
+    SteerChatTurnResponse,
 };
 use super::worktree::{
     ChatWorktreeConfig, ChatWorktreeManager, GitChatWorktreeManager, NoopChatWorktreeManager,
@@ -213,6 +215,43 @@ impl Drop for McpTokenRevokeGuard {
 type PendingApprovalsMap =
     Arc<StdMutex<HashMap<(OrgId, DecisionCardId), oneshot::Sender<ChatApprovalDecision>>>>;
 
+const MAX_TRACKED_SESSION_APPROVALS: usize = 256;
+
+enum SessionApprovalState {
+    Pending {
+        tx: oneshot::Sender<ChatApprovalDecision>,
+    },
+    Resolved,
+    Cancelled,
+}
+
+struct PendingSessionApprovalEntry {
+    turn_id: ChatTurnId,
+    created_at: std::time::Instant,
+    state: SessionApprovalState,
+}
+
+type PendingSessionApprovalsMap =
+    Arc<StdMutex<HashMap<(OrgId, ChatSessionId, DecisionCardId), PendingSessionApprovalEntry>>>;
+
+fn prune_terminal_session_approvals(
+    map: &mut HashMap<(OrgId, ChatSessionId, DecisionCardId), PendingSessionApprovalEntry>,
+) {
+    if map.len() <= MAX_TRACKED_SESSION_APPROVALS {
+        return;
+    }
+    let excess = map.len() - MAX_TRACKED_SESSION_APPROVALS;
+    let mut terminal_keys: Vec<((OrgId, ChatSessionId, DecisionCardId), std::time::Instant)> = map
+        .iter()
+        .filter(|(_, entry)| !matches!(entry.state, SessionApprovalState::Pending { .. }))
+        .map(|(k, entry)| (k.clone(), entry.created_at))
+        .collect();
+    terminal_keys.sort_by_key(|(_, ts)| *ts);
+    for (k, _) in terminal_keys.into_iter().take(excess) {
+        map.remove(&k);
+    }
+}
+
 #[derive(Clone)]
 struct WaitingSessionEntry {
     agent_id: AgentId,
@@ -262,6 +301,7 @@ pub struct ChatRuntimeEngine {
     test_fail_post_acquire_get_agent_remaining: Arc<StdMutex<usize>>,
     active_turns: Arc<StdMutex<ActiveTurnState>>,
     pending_approvals: PendingApprovalsMap,
+    pending_session_approvals: PendingSessionApprovalsMap,
     turn_timeout: Duration,
     approval_timeout: Duration,
 }
@@ -318,6 +358,7 @@ impl ChatRuntimeEngine {
             test_fail_post_acquire_get_agent_remaining: Arc::new(StdMutex::new(0)),
             active_turns: Arc::new(StdMutex::new(ActiveTurnState::default())),
             pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
+            pending_session_approvals: Arc::new(StdMutex::new(HashMap::new())),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
         }
@@ -486,13 +527,52 @@ impl ChatRuntimeEngine {
         }
     }
 
-    /// Returns the number of currently active live mid-turn approval waiters (primarily for
-    /// diagnostics and testing RAII waiter cleanup).
+    /// Returns the number of currently active live mid-turn approval waiters (both DB-backed
+    /// Decision Inbox cards and live session-scoped workspace approvals).
     pub fn pending_approval_count(&self) -> usize {
-        self.pending_approvals
+        let db_waiters = self
+            .pending_approvals
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .len()
+            .len();
+        let session_waiters = self
+            .pending_session_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|e| matches!(e.state, SessionApprovalState::Pending { .. }))
+            .count();
+        db_waiters + session_waiters
+    }
+
+    /// Returns the number of live pending session-scoped approval waiters for `(org_id, session_id)`.
+    pub fn pending_session_approval_count(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> u32 {
+        let count = self
+            .pending_session_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|((o, s, _), entry)| {
+                o == org_id
+                    && s == session_id
+                    && matches!(entry.state, SessionApprovalState::Pending { .. })
+            })
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    /// Enriches a chat session summary with live session-scoped pending approval counts.
+    pub fn enrich_session_summary(&self, summary: &mut AgentChatSessionSummary) {
+        let live_pending = self.pending_session_approval_count(&summary.org_id, &summary.id);
+        if live_pending > 0 {
+            summary.pending_approval_count =
+                summary.pending_approval_count.saturating_add(live_pending);
+            summary.needs_attention = true;
+        }
     }
 
     /// Returns descriptors for all registered chat harness providers.
@@ -759,7 +839,13 @@ impl ChatRuntimeEngine {
         }
     }
 
-    fn publish_org_event(&self, event: OrgChatStreamEvent) {
+    fn publish_org_event(&self, mut event: OrgChatStreamEvent) {
+        let live_pending = self.pending_session_approval_count(&event.org_id, &event.session_id);
+        if live_pending > 0 {
+            event.pending_approval_count =
+                event.pending_approval_count.saturating_add(live_pending);
+            event.needs_attention = true;
+        }
         let _ = self.org_bus.send(event);
     }
 
@@ -1319,7 +1405,8 @@ impl ChatRuntimeEngine {
         };
 
         self.publish_org_event(org_event_from_session(&updated, "session_read", None, None));
-        let summary = owner.format_chat_session(&org_id, &updated).await?;
+        let mut summary = owner.format_chat_session(&org_id, &updated).await?;
+        self.enrich_session_summary(&mut summary);
         Ok(MarkChatSessionReadResponse { session: summary })
     }
 
@@ -1753,6 +1840,234 @@ impl ChatRuntimeEngine {
     /// (called on session archive, autonomy change, or worktree checkpoint rollback).
     pub async fn evict_session_runtime(&self, org_id: &OrgId, session_id: &ChatSessionId) {
         self.providers.evict_session(org_id, session_id).await;
+    }
+
+    /// `POST /api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve`
+    ///
+    /// Resolves either a live session-scoped approval (workspace / non-repo chats) OR a DB-backed
+    /// Decision Inbox card linked to `session_id`, waking any paused local or remote harness turn.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_chat_approval(
+        &self,
+        owner: &OwnerService,
+        ai_service: &WorkspaceAiService,
+        principal: &OwnerPrincipal,
+        requested_org_id: Option<&str>,
+        session_id: &ChatSessionId,
+        decision_card_id: &DecisionCardId,
+        req: ResolveChatApprovalRequest,
+    ) -> Result<ResolveChatApprovalResponse, OwnerError> {
+        let body_org = req
+            .org_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let query_org = requested_org_id.map(str::trim).filter(|s| !s.is_empty());
+        if let (Some(b), Some(q)) = (body_org, query_org)
+            && b != q
+        {
+            return Err(OwnerError::BadRequest(
+                "org_id in query and body must match",
+            ));
+        }
+        let effective_org = body_org.or(query_org);
+        let Some((org_id, _)) = owner.resolve_org(effective_org).await? else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        let Some(session_rec) = owner
+            .backend()
+            .get_chat_session(&org_id, session_id)
+            .await?
+        else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+
+        enum SessionApprovalClaim {
+            Claimed {
+                turn_id: ChatTurnId,
+                tx: oneshot::Sender<ChatApprovalDecision>,
+            },
+            AlreadyTerminal,
+            NotFound,
+        }
+
+        let key = (org_id.clone(), session_id.clone(), decision_card_id.clone());
+        let claim = {
+            let mut map = self
+                .pending_session_approvals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match map.get_mut(&key) {
+                Some(entry) => {
+                    match std::mem::replace(&mut entry.state, SessionApprovalState::Resolved) {
+                        SessionApprovalState::Pending { tx } => SessionApprovalClaim::Claimed {
+                            turn_id: entry.turn_id.clone(),
+                            tx,
+                        },
+                        prev => {
+                            entry.state = prev;
+                            SessionApprovalClaim::AlreadyTerminal
+                        }
+                    }
+                }
+                None => SessionApprovalClaim::NotFound,
+            }
+        };
+
+        match claim {
+            SessionApprovalClaim::AlreadyTerminal => Err(OwnerError::Conflict(
+                "approval request has already been resolved",
+            )),
+            SessionApprovalClaim::Claimed { turn_id, tx } => {
+                let safe_note = req.note.as_deref().and_then(|raw| {
+                    let (redacted, _) = ai_service.redact_text(raw);
+                    let clean = truncate_utf8_bytes(redacted.replace('\0', "").trim(), 256);
+                    (!clean.is_empty()).then_some(clean)
+                });
+                let resolution = if req.approve {
+                    "approved".to_string()
+                } else {
+                    "rejected".to_string()
+                };
+                let was_caught_up = session_rec.last_read_seq >= session_rec.latest_event_seq;
+                let baseline_seq = session_rec.latest_event_seq;
+
+                // Append durable `ApprovalResolved` BEFORE waking the paused harness so transcript
+                // event ordering stays strictly consistent (`ApprovalRequested` -> `ApprovalResolved`
+                // -> resumed tool/text output).
+                let ev = ChatTurnEvent::ApprovalResolved {
+                    decision_card_id: Some(decision_card_id.clone()),
+                    approved: req.approve,
+                    resolution: resolution.clone(),
+                    reason: safe_note.clone(),
+                };
+                if let Ok(persisted) = owner
+                    .backend()
+                    .append_chat_event(&AppendChatEventInput {
+                        org_id: org_id.clone(),
+                        session_id: session_id.clone(),
+                        turn_id: Some(turn_id),
+                        event_type: ev.kind().as_str().to_string(),
+                        payload_json: ev.to_payload_json(),
+                        mark_needs_attention: false,
+                    })
+                    .await
+                {
+                    let item = format_chat_event(persisted);
+                    self.publish_session_event(&item);
+                    let refreshed = if was_caught_up {
+                        match owner
+                            .backend()
+                            .clear_chat_session_attention_after_approval(
+                                &org_id,
+                                session_id,
+                                baseline_seq,
+                                item.seq,
+                            )
+                            .await
+                        {
+                            Ok(Some(cleared)) => Some(cleared),
+                            _ => owner
+                                .backend()
+                                .get_chat_session(&org_id, session_id)
+                                .await
+                                .ok()
+                                .flatten(),
+                        }
+                    } else {
+                        owner
+                            .backend()
+                            .get_chat_session(&org_id, session_id)
+                            .await
+                            .ok()
+                            .flatten()
+                    };
+                    if let Some(updated_sess) = refreshed {
+                        self.publish_org_event(org_event_from_session(
+                            &updated_sess,
+                            "approval_resolved",
+                            None,
+                            None,
+                        ));
+                    }
+                }
+
+                let decision = if req.approve {
+                    ChatApprovalDecision::Approved {
+                        decision_card_id: decision_card_id.clone(),
+                        resolution: resolution.clone(),
+                    }
+                } else {
+                    ChatApprovalDecision::Rejected {
+                        decision_card_id: Some(decision_card_id.clone()),
+                        resolution: resolution.clone(),
+                        reason: safe_note,
+                    }
+                };
+                let _ = tx.send(decision);
+
+                Ok(ResolveChatApprovalResponse {
+                    session_id: session_id.clone(),
+                    decision_card_id: decision_card_id.clone(),
+                    approved: req.approve,
+                    resolution,
+                })
+            }
+            SessionApprovalClaim::NotFound => {
+                let Some(card_rec) = owner
+                    .backend()
+                    .get_decision_card_record(&org_id, decision_card_id)
+                    .await?
+                else {
+                    return Err(OwnerError::NotFound("approval request not found"));
+                };
+                let linked_session = card_rec
+                    .inbox_metadata
+                    .get("chat_approval")
+                    .and_then(|v| v.get("session_id"))
+                    .and_then(Value::as_str);
+                if linked_session != Some(session_id.as_str()) {
+                    return Err(OwnerError::NotFound("approval request not found"));
+                }
+                let inbox_req = ResolveInboxCardRequest {
+                    action: if req.approve {
+                        InboxResolutionAction::Accept
+                    } else {
+                        InboxResolutionAction::RequestChanges
+                    },
+                    selected_option: None,
+                    note: req.note,
+                    terminal_outcome: None,
+                };
+                owner
+                    .resolve_inbox_card(
+                        principal,
+                        Some(org_id.as_str()),
+                        decision_card_id,
+                        inbox_req,
+                    )
+                    .await?;
+                if let Ok(Some(resolved_record)) = owner
+                    .backend()
+                    .get_decision_card_record(&org_id, decision_card_id)
+                    .await
+                {
+                    self.on_decision_card_resolved(owner, &resolved_record)
+                        .await;
+                }
+                let resolution = if req.approve {
+                    "approved".to_string()
+                } else {
+                    "rejected".to_string()
+                };
+                Ok(ResolveChatApprovalResponse {
+                    session_id: session_id.clone(),
+                    decision_card_id: decision_card_id.clone(),
+                    approved: req.approve,
+                    resolution,
+                })
+            }
+        }
     }
 
     /// Hook invoked after an owner resolves a Decision Inbox card so any chat-linked approval
@@ -4191,11 +4506,103 @@ impl ChatApprovalBridge for EngineChatApprovalBridge {
         .await;
 
         let Some((card_id, card, inbox_metadata)) = prepared else {
-            self.emit_blocked_approval(
-                "approval request blocked: missing required product or policy target context",
-            )
-            .await;
-            return None;
+            // Privileged / infrastructure / deploy actions MUST still require an explicit Product
+            // Policy + Environment target and fail closed when absent.
+            if req.action.requires_exact_plan_approval() || req.action.requires_environment() {
+                self.emit_blocked_approval(
+                    "approval request blocked: missing required product or policy target context",
+                )
+                .await;
+                return None;
+            }
+
+            // Non-privileged workspace / non-repo chat approval: create a first-class live
+            // session-scoped approval resolvable directly from `/chat`.
+            let Ok(raw_card_id) = generate_random_hex_id("card_") else {
+                self.emit_blocked_approval(
+                    "approval request blocked: failed to generate approval identifier",
+                )
+                .await;
+                return None;
+            };
+            let Ok(card_id) = DecisionCardId::new(raw_card_id) else {
+                self.emit_blocked_approval(
+                    "approval request blocked: failed to generate approval identifier",
+                )
+                .await;
+                return None;
+            };
+
+            let (tx, rx) = oneshot::channel::<ChatApprovalDecision>();
+            let key = (
+                self.org_id.clone(),
+                self.session.id.clone(),
+                card_id.clone(),
+            );
+            {
+                let mut map = self
+                    .engine
+                    .pending_session_approvals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.insert(
+                    key.clone(),
+                    PendingSessionApprovalEntry {
+                        turn_id: self.turn_id.clone(),
+                        created_at: std::time::Instant::now(),
+                        state: SessionApprovalState::Pending { tx },
+                    },
+                );
+                prune_terminal_session_approvals(&mut map);
+            }
+            let map_ref = Arc::clone(&self.engine.pending_session_approvals);
+            let pending = PendingChatApproval::new(card_id.clone(), rx, move || {
+                let mut map = map_ref.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = map.get_mut(&key)
+                    && matches!(entry.state, SessionApprovalState::Pending { .. })
+                {
+                    entry.state = SessionApprovalState::Cancelled;
+                    true
+                } else {
+                    false
+                }
+            });
+
+            let ev = ChatTurnEvent::ApprovalRequested {
+                decision_card_id: Some(card_id),
+                action: req.action,
+                summary: safe_summary,
+                repository: safe_repo,
+            };
+            if let Ok(persisted) = self
+                .backend
+                .append_chat_event(&AppendChatEventInput {
+                    org_id: self.org_id.clone(),
+                    session_id: self.session.id.clone(),
+                    turn_id: Some(self.turn_id.clone()),
+                    event_type: ev.kind().as_str().to_string(),
+                    payload_json: ev.to_payload_json(),
+                    mark_needs_attention: true,
+                })
+                .await
+            {
+                let item = format_chat_event(persisted);
+                self.engine.publish_session_event(&item);
+                if let Ok(Some(s)) = self
+                    .backend
+                    .get_chat_session(&self.org_id, &self.session.id)
+                    .await
+                {
+                    self.engine.publish_org_event(org_event_from_session(
+                        &s,
+                        ev.kind().as_str(),
+                        Some(self.turn_id.clone()),
+                        Some(ChatTurnStatus::Running),
+                    ));
+                }
+            }
+
+            return Some(pending);
         };
 
         // Register the pending approval waiter and construct the RAII `PendingChatApproval`
@@ -4273,6 +4680,30 @@ impl ChatApprovalBridge for EngineChatApprovalBridge {
         _resolution: &str,
         reason: &str,
     ) -> CancelApprovalOutcome {
+        // First handle live session-scoped workspace approvals atomically.
+        {
+            let key = (
+                self.org_id.clone(),
+                self.session.id.clone(),
+                decision_card_id.clone(),
+            );
+            let mut map = self
+                .engine
+                .pending_session_approvals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&key) {
+                return match &entry.state {
+                    SessionApprovalState::Pending { .. } => {
+                        entry.state = SessionApprovalState::Cancelled;
+                        CancelApprovalOutcome::Cancelled
+                    }
+                    SessionApprovalState::Resolved => CancelApprovalOutcome::AlreadyResolved,
+                    SessionApprovalState::Cancelled => CancelApprovalOutcome::Cancelled,
+                };
+            }
+        }
+
         let (redacted_reason, _) = self.ai_service.redact_text(reason);
         let clean_reason = truncate_utf8_bytes(redacted_reason.replace('\0', "").trim(), 256);
         let note = if clean_reason.is_empty() {
@@ -6659,5 +7090,661 @@ mod tests {
             Some("Unable to verify assigned agent after host slot wait")
         );
         assert_eq!(hosts.scheduler().snapshot(&org_id, &host).active_runs, 0);
+    }
+
+    #[tokio::test]
+    async fn workspace_chat_session_scoped_approvals_approve_reject_cancel_and_block_privileged() {
+        use crate::auth::{OwnerPrincipal, SessionKind};
+        use crate::owner::backend::NewChatSessionInput;
+        use crate::owner::types::{CreateChatTurnRequest, ResolveChatApprovalRequest};
+        use crate::runtime::{
+            ChatProviderTurnOutput, HarnessCapabilities, HarnessProviderDescriptor,
+        };
+        use dispatch_core::{
+            ActionType, Agent, AgentId, ChatScopeKind, Organization, PolicyScope, Product,
+            ProductId, ProductPolicy, ProductStatus, ServerConfig, Team, TeamId,
+            clamp_autonomy_for_runtime,
+        };
+
+        struct ApprovalFlowProvider {
+            runtime_kind: RuntimeKind,
+            observed_decisions: Arc<StdMutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl HarnessProvider for ApprovalFlowProvider {
+            fn runtime_kind(&self) -> RuntimeKind {
+                self.runtime_kind
+            }
+            fn descriptor(&self) -> HarnessProviderDescriptor {
+                HarnessProviderDescriptor {
+                    runtime_kind: self.runtime_kind,
+                    provider_id: "approval-flow-mock".to_string(),
+                    display_name: "Approval Flow Mock".to_string(),
+                    configured: true,
+                    models: vec!["mock-v1".to_string()],
+                    capabilities: HarnessCapabilities {
+                        supports_streaming: true,
+                        supports_session_resume: false,
+                        supports_mcp: false,
+                        supports_steer: false,
+                        supports_interrupt: false,
+                        supports_worktree_edits: false,
+                    },
+                }
+            }
+            async fn run_turn(
+                &self,
+                req: ChatProviderTurnRequest,
+                event_tx: mpsc::Sender<ChatTurnEvent>,
+            ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+                let _ = event_tx
+                    .send(ChatTurnEvent::TurnStarted {
+                        runtime_kind: self.runtime_kind,
+                        model: Some("mock-v1".to_string()),
+                        resumed_session: false,
+                    })
+                    .await;
+                let bridge = req.approval_bridge.as_ref().expect("approval bridge wired");
+                let (action, summary) = if req.prompt.contains("DEPLOY_PROD") {
+                    (
+                        ActionType::DeployProduction,
+                        "Deploy release to production".to_string(),
+                    )
+                } else if req.prompt.contains("MODIFY_INFRA") {
+                    (
+                        ActionType::ModifyInfrastructure,
+                        "Run terraform apply".to_string(),
+                    )
+                } else if req.prompt.contains("RUN_TESTS") {
+                    (
+                        ActionType::RunTests,
+                        "Run touch approval-test.txt".to_string(),
+                    )
+                } else {
+                    (
+                        ActionType::PushCode,
+                        "Write workspace file approval-test.txt".to_string(),
+                    )
+                };
+                match bridge
+                    .request_approval(ChatApprovalRequest {
+                        action,
+                        summary,
+                        repository: req.repository.clone(),
+                    })
+                    .await
+                {
+                    None => {
+                        self.observed_decisions
+                            .lock()
+                            .unwrap()
+                            .push("blocked".to_string());
+                        Ok(ChatProviderTurnOutput {
+                            new_handle: None,
+                            final_text: Some("Blocked as expected".to_string()),
+                            model: Some("mock-v1".to_string()),
+                            interrupted: false,
+                        })
+                    }
+                    Some(mut pending) => {
+                        let decision = pending
+                            .receiver_mut()
+                            .await
+                            .expect("owner resolution must arrive");
+                        let label = if decision.is_approved() {
+                            "approved"
+                        } else {
+                            "rejected"
+                        };
+                        self.observed_decisions
+                            .lock()
+                            .unwrap()
+                            .push(label.to_string());
+                        Ok(ChatProviderTurnOutput {
+                            new_handle: None,
+                            final_text: Some(format!("Outcome: {label}")),
+                            model: Some("mock-v1".to_string()),
+                            interrupted: false,
+                        })
+                    }
+                }
+            }
+
+            async fn steer_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _guidance: &str,
+            ) -> Result<(), ChatProviderError> {
+                Err(ChatProviderError::UnsupportedCapability("steer"))
+            }
+
+            async fn interrupt_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _reason: &str,
+            ) -> Result<(), ChatProviderError> {
+                Ok(())
+            }
+        }
+
+        let org_id = OrgId::new("org_ws_appr").unwrap();
+        let team_id = TeamId::new("team_ws_appr").unwrap();
+        let agent_id = AgentId::new("agent_ws_appr").unwrap();
+        let prod_id = ProductId::new("prod_ws_appr").unwrap();
+
+        let backend = Arc::new(crate::owner::InMemoryOwnerBackend::new());
+        backend
+            .seed_organization(
+                Organization::new(org_id.clone(), "Workspace Approval Org", "ws-appr-org").unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+            .await
+            .unwrap();
+        let agent = Agent::new(
+            agent_id.clone(),
+            org_id.clone(),
+            team_id,
+            "Workspace Agent",
+            "Engineer",
+            RuntimeKind::Antigravity,
+        )
+        .unwrap();
+        assert_eq!(
+            agent.chat_autonomy_mode(),
+            ChatAutonomyMode::ApprovalRequired
+        );
+        backend.seed_agent(agent).await.unwrap();
+        backend
+            .seed_product(
+                Product::new(
+                    prod_id.clone(),
+                    org_id.clone(),
+                    "Core Product",
+                    "core-product",
+                    "Core product for approval delegation",
+                    ProductStatus::Active,
+                )
+                .unwrap(),
+            )
+            .await;
+        backend
+            .seed_product_policy(ProductPolicy::new(
+                org_id.clone(),
+                prod_id.clone(),
+                PolicyScope::default(),
+            ))
+            .await;
+
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend.clone(), Arc::clone(&cfg));
+        let auth = AuthService::in_memory(cfg);
+        let ai_service = WorkspaceAiService::unconfigured();
+        let principal = OwnerPrincipal {
+            session_id: "sess_owner_test".to_string(),
+            subject: "owner_test".to_string(),
+            email: Some("owner@example.test".to_string()),
+            name: Some("Test Owner".to_string()),
+            kind: SessionKind::WebCookie,
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        };
+
+        // Verify non-Codex AutoApprove rejection on config mutation and runtime clamp to AutoEdit.
+        let bad_auto_approve = owner
+            .update_agent_config(
+                &auth,
+                Some(org_id.as_str()),
+                &agent_id,
+                crate::owner::types::UpdateAgentConfigRequest {
+                    name: None,
+                    role: None,
+                    team_id: None,
+                    runtime_kind: None,
+                    availability: None,
+                    chat_autonomy_mode: Some(ChatAutonomyMode::AutoApprove),
+                    host_id: None,
+                    clear_host_id: false,
+                    model: None,
+                    clear_model: false,
+                    profile: None,
+                    clear_profile: false,
+                },
+            )
+            .await;
+        assert!(
+            matches!(bad_auto_approve, Err(OwnerError::BadRequest(_))),
+            "Antigravity must reject AutoApprove on config update"
+        );
+        assert_eq!(
+            clamp_autonomy_for_runtime(RuntimeKind::Antigravity, ChatAutonomyMode::AutoApprove),
+            ChatAutonomyMode::AutoEdit
+        );
+        assert_eq!(
+            clamp_autonomy_for_runtime(RuntimeKind::CursorCloud, ChatAutonomyMode::AutoApprove),
+            ChatAutonomyMode::AutoEdit
+        );
+        assert_eq!(
+            clamp_autonomy_for_runtime(RuntimeKind::Codex, ChatAutonomyMode::AutoApprove),
+            ChatAutonomyMode::AutoApprove
+        );
+
+        let observed = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let provider: Arc<dyn HarnessProvider> = Arc::new(ApprovalFlowProvider {
+            runtime_kind: RuntimeKind::Antigravity,
+            observed_decisions: Arc::clone(&observed),
+        });
+        let mut registry = HarnessProviderRegistry::default_unconfigured();
+        registry.register(provider);
+        let engine = ChatRuntimeEngine::new(registry, Arc::new(NoopChatWorktreeManager));
+
+        // 1. Workspace session (`product_id: None`, `repository: None`) in ApprovalRequired mode.
+        let ws_sess_id = ChatSessionId::new("chat_ws_appr_1").unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: ws_sess_id.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_id.clone(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: "Workspace Approval Test".into(),
+                pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: Some(ChatAutonomyMode::ApprovalRequired),
+            })
+            .await
+            .unwrap();
+
+        // 1a. Non-privileged action approved via `resolve_chat_approval`.
+        let t1 = engine
+            .submit_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                CreateChatTurnRequest {
+                    content: "Please edit workspace file".to_string(),
+                    mode: ChatTurnMode::Send,
+                },
+            )
+            .await
+            .expect("submit turn 1");
+
+        let mut card_id_1: Option<DecisionCardId> = None;
+        for _ in 0..50 {
+            let evs = engine
+                .list_events(&owner, Some(org_id.as_str()), &ws_sess_id, 0, false)
+                .await
+                .unwrap();
+            if let Some(id_str) = evs.events.iter().find_map(|e| {
+                (e.event_type == "approval_requested")
+                    .then(|| e.payload["decision_card_id"].as_str())
+                    .flatten()
+            }) {
+                card_id_1 = Some(DecisionCardId::new(id_str).unwrap());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let card_1 = card_id_1.expect("workspace approval_requested must emit decision_card_id");
+        assert_eq!(
+            engine.pending_session_approval_count(&org_id, &ws_sess_id),
+            1
+        );
+        let mut summary = owner
+            .get_chat_session(Some(org_id.as_str()), &ws_sess_id, Some(20), None)
+            .await
+            .unwrap()
+            .session;
+        engine.enrich_session_summary(&mut summary);
+        assert_eq!(summary.pending_approval_count, 1);
+
+        let res_1 = engine
+            .resolve_chat_approval(
+                &owner,
+                &ai_service,
+                &principal,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                &card_1,
+                ResolveChatApprovalRequest {
+                    approve: true,
+                    note: None,
+                    org_id: None,
+                },
+            )
+            .await
+            .expect("resolve workspace approval");
+        assert!(res_1.approved);
+        assert_eq!(res_1.resolution, "approved");
+        assert_eq!(
+            engine.pending_session_approval_count(&org_id, &ws_sess_id),
+            0
+        );
+
+        // Duplicate resolution must return 409 Conflict.
+        let dup = engine
+            .resolve_chat_approval(
+                &owner,
+                &ai_service,
+                &principal,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                &card_1,
+                ResolveChatApprovalRequest {
+                    approve: true,
+                    note: None,
+                    org_id: None,
+                },
+            )
+            .await;
+        assert!(matches!(dup, Err(OwnerError::Conflict(_))));
+
+        let mut t1_done = false;
+        for _ in 0..50 {
+            if let Some(rec) = backend
+                .get_chat_turn(&org_id, &ws_sess_id, &t1.turn.id)
+                .await
+                .unwrap()
+                && rec.status == ChatTurnStatus::Completed
+            {
+                t1_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(t1_done, "turn 1 must complete after workspace approval");
+
+        // 1b. Non-privileged action rejected via `resolve_chat_approval`.
+        let t2 = engine
+            .submit_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                CreateChatTurnRequest {
+                    content: "Please RUN_TESTS now".to_string(),
+                    mode: ChatTurnMode::Send,
+                },
+            )
+            .await
+            .expect("submit turn 2");
+        let mut card_id_2: Option<DecisionCardId> = None;
+        for _ in 0..50 {
+            let evs = engine
+                .list_events(&owner, Some(org_id.as_str()), &ws_sess_id, 0, false)
+                .await
+                .unwrap();
+            if let Some(id_str) = evs.events.iter().rev().find_map(|e| {
+                (e.event_type == "approval_requested" && e.turn_id.as_ref() == Some(&t2.turn.id))
+                    .then(|| e.payload["decision_card_id"].as_str())
+                    .flatten()
+            }) {
+                card_id_2 = Some(DecisionCardId::new(id_str).unwrap());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let card_2 = card_id_2.expect("turn 2 approval_requested must emit decision_card_id");
+        let res_2 = engine
+            .resolve_chat_approval(
+                &owner,
+                &ai_service,
+                &principal,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                &card_2,
+                ResolveChatApprovalRequest {
+                    approve: false,
+                    note: Some("Declined in workspace".to_string()),
+                    org_id: None,
+                },
+            )
+            .await
+            .expect("reject workspace approval");
+        assert!(!res_2.approved);
+        assert_eq!(res_2.resolution, "rejected");
+
+        let mut t2_done = false;
+        for _ in 0..50 {
+            if let Some(rec) = backend
+                .get_chat_turn(&org_id, &ws_sess_id, &t2.turn.id)
+                .await
+                .unwrap()
+                && rec.status == ChatTurnStatus::Completed
+            {
+                t2_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(t2_done, "turn 2 must complete after workspace rejection");
+
+        // 1c. Privileged actions (DeployProduction & ModifyInfrastructure) on Workspace session
+        //     MUST still fail closed!
+        for prompt in ["Please DEPLOY_PROD", "Please MODIFY_INFRA"] {
+            let t_priv = engine
+                .submit_turn(
+                    &owner,
+                    &auth,
+                    &ai_service,
+                    Some(org_id.as_str()),
+                    &ws_sess_id,
+                    CreateChatTurnRequest {
+                        content: prompt.to_string(),
+                        mode: ChatTurnMode::Send,
+                    },
+                )
+                .await
+                .expect("submit privileged turn");
+            let mut done = false;
+            for _ in 0..50 {
+                if let Some(rec) = backend
+                    .get_chat_turn(&org_id, &ws_sess_id, &t_priv.turn.id)
+                    .await
+                    .unwrap()
+                    && rec.status == ChatTurnStatus::Completed
+                {
+                    done = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(done, "privileged workspace turn must settle cleanly");
+        }
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec!["approved", "rejected", "blocked", "blocked"]
+        );
+
+        // 1d. Cancel-vs-resolve race on live session-scoped approval bridge.
+        let ws_sess_rec = backend
+            .get_chat_session(&org_id, &ws_sess_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let bridge = EngineChatApprovalBridge {
+            engine: engine.clone(),
+            backend: backend.clone(),
+            ai_service: ai_service.clone(),
+            org_id: org_id.clone(),
+            session: ws_sess_rec.clone(),
+            turn_id: ChatTurnId::new("turn_race_1").unwrap(),
+        };
+        let p_cancel = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Race cancel first".to_string(),
+                repository: None,
+            })
+            .await
+            .expect("session approval created");
+        let cancel_id = p_cancel.decision_card_id().clone();
+        assert_eq!(
+            bridge
+                .cancel_approval(&cancel_id, "timed_out", "timeout")
+                .await,
+            CancelApprovalOutcome::Cancelled
+        );
+        let late_resolve = engine
+            .resolve_chat_approval(
+                &owner,
+                &ai_service,
+                &principal,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                &cancel_id,
+                ResolveChatApprovalRequest {
+                    approve: true,
+                    note: None,
+                    org_id: None,
+                },
+            )
+            .await;
+        assert!(matches!(late_resolve, Err(OwnerError::Conflict(_))));
+        drop(p_cancel);
+
+        let p_resolve = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Race resolve first".to_string(),
+                repository: None,
+            })
+            .await
+            .expect("second session approval created");
+        let resolve_id = p_resolve.decision_card_id().clone();
+        engine
+            .resolve_chat_approval(
+                &owner,
+                &ai_service,
+                &principal,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                &resolve_id,
+                ResolveChatApprovalRequest {
+                    approve: true,
+                    note: None,
+                    org_id: None,
+                },
+            )
+            .await
+            .expect("resolve wins race");
+        assert_eq!(
+            bridge
+                .cancel_approval(&resolve_id, "timed_out", "timeout")
+                .await,
+            CancelApprovalOutcome::AlreadyResolved
+        );
+        drop(p_resolve);
+
+        // 2. Product-scoped session approval resolved via `resolve_chat_approval` delegates cleanly
+        //    to the durable `DecisionCard` and resumes the paused turn!
+        let prod_sess_id = ChatSessionId::new("chat_prod_appr_1").unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: prod_sess_id.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_id.clone(),
+                scope_kind: ChatScopeKind::Product,
+                product_id: Some(prod_id.clone()),
+                project_id: None,
+                ticket_id: None,
+                title: "Product Approval Delegation Test".into(),
+                pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: Some(ChatAutonomyMode::ApprovalRequired),
+            })
+            .await
+            .unwrap();
+        let t_prod = engine
+            .submit_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                Some(org_id.as_str()),
+                &prod_sess_id,
+                CreateChatTurnRequest {
+                    content: "Please RUN_TESTS in product scope".to_string(),
+                    mode: ChatTurnMode::Send,
+                },
+            )
+            .await
+            .expect("submit product turn");
+        let mut prod_card_id: Option<DecisionCardId> = None;
+        for _ in 0..50 {
+            let evs = engine
+                .list_events(&owner, Some(org_id.as_str()), &prod_sess_id, 0, false)
+                .await
+                .unwrap();
+            if let Some(id_str) = evs.events.iter().find_map(|e| {
+                (e.event_type == "approval_requested")
+                    .then(|| e.payload["decision_card_id"].as_str())
+                    .flatten()
+            }) {
+                prod_card_id = Some(DecisionCardId::new(id_str).unwrap());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let prod_card = prod_card_id.expect("product approval_requested emits decision_card_id");
+        // Verify cross-session isolation: resolving `prod_card` against `ws_sess_id` returns 404!
+        let wrong_session = engine
+            .resolve_chat_approval(
+                &owner,
+                &ai_service,
+                &principal,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                &prod_card,
+                ResolveChatApprovalRequest {
+                    approve: true,
+                    note: None,
+                    org_id: None,
+                },
+            )
+            .await;
+        assert!(matches!(wrong_session, Err(OwnerError::NotFound(_))));
+
+        let prod_res = engine
+            .resolve_chat_approval(
+                &owner,
+                &ai_service,
+                &principal,
+                Some(org_id.as_str()),
+                &prod_sess_id,
+                &prod_card,
+                ResolveChatApprovalRequest {
+                    approve: true,
+                    note: None,
+                    org_id: None,
+                },
+            )
+            .await
+            .expect("resolve product decision card via chat approval endpoint");
+        assert!(prod_res.approved);
+        let mut prod_done = false;
+        for _ in 0..50 {
+            if let Some(rec) = backend
+                .get_chat_turn(&org_id, &prod_sess_id, &t_prod.turn.id)
+                .await
+                .unwrap()
+                && rec.status == ChatTurnStatus::Completed
+            {
+                prod_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(prod_done, "product turn must complete after delegation");
     }
 }

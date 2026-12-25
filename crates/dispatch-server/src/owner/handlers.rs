@@ -50,16 +50,16 @@ use super::types::{
     MarkChatSessionReadRequest, MarkChatSessionReadResponse, OrgScopeQuery, OwnerAgentDetail,
     OwnerProductDetail, OwnerProjectDetail, OwnerRoutineItem, OwnerSettingsResponse,
     OwnerTicketDetailResponse, OwnerTicketSummary, PostChatMessageRequest, PostChatMessageResponse,
-    ProductListResponse, ProjectListQuery, ProjectListResponse, ResolveInboxCardRequest,
-    ResolveInboxCardResponse, ResumeProjectResponse, ResumeTicketResponse,
-    RollbackChatCheckpointResponse, RotateAgentTokenRequest, RotateAgentTokenResponse,
-    RoutineListResponse, SavedViewItem, SavedViewListResponse, SteerChatTurnRequest,
-    SteerChatTurnResponse, StopProjectRequest, StopProjectResponse, StopTicketRequest,
-    StopTicketResponse, TeamLinearMappingsItem, TicketListQuery, TicketListResponse,
-    TransitionTicketStageRequest, UpdateAgentConfigRequest, UpdateChatSessionRequest,
-    UpdateLinearMappingsRequest, UpdateProductPolicyRequest, UpdateProductRequest,
-    UpdateRoutineRequest, UpdateTicketRequest, WorkspaceAiChatRequest, WorkspaceAiChatResponse,
-    WorkspaceSearchQuery, WorkspaceSearchResponse,
+    ProductListResponse, ProjectListQuery, ProjectListResponse, ResolveChatApprovalRequest,
+    ResolveChatApprovalResponse, ResolveInboxCardRequest, ResolveInboxCardResponse,
+    ResumeProjectResponse, ResumeTicketResponse, RollbackChatCheckpointResponse,
+    RotateAgentTokenRequest, RotateAgentTokenResponse, RoutineListResponse, SavedViewItem,
+    SavedViewListResponse, SteerChatTurnRequest, SteerChatTurnResponse, StopProjectRequest,
+    StopProjectResponse, StopTicketRequest, StopTicketResponse, TeamLinearMappingsItem,
+    TicketListQuery, TicketListResponse, TransitionTicketStageRequest, UpdateAgentConfigRequest,
+    UpdateChatSessionRequest, UpdateLinearMappingsRequest, UpdateProductPolicyRequest,
+    UpdateProductRequest, UpdateRoutineRequest, UpdateTicketRequest, WorkspaceAiChatRequest,
+    WorkspaceAiChatResponse, WorkspaceSearchQuery, WorkspaceSearchResponse,
 };
 
 fn parse_ticket_id(path: Result<Path<String>, PathRejection>) -> Result<TicketId, OwnerError> {
@@ -135,6 +135,19 @@ fn parse_chat_session_and_turn_id(
     let turn_id =
         ChatTurnId::new(raw_turn).map_err(|_| OwnerError::BadRequest("invalid turn_id format"))?;
     Ok((session_id, turn_id))
+}
+
+fn parse_chat_session_and_card_id(
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> Result<(ChatSessionId, DecisionCardId), OwnerError> {
+    let Path((raw_session, raw_card)) = path.map_err(|_| {
+        OwnerError::BadRequest("invalid session_id or decision_card_id path parameter")
+    })?;
+    let session_id = ChatSessionId::new(raw_session)
+        .map_err(|_| OwnerError::BadRequest("invalid session_id format"))?;
+    let card_id = DecisionCardId::new(raw_card)
+        .map_err(|_| OwnerError::BadRequest("invalid decision_card_id format"))?;
+    Ok((session_id, card_id))
 }
 
 fn parse_optional_json_bytes<T: Default + serde::de::DeserializeOwned>(
@@ -1510,7 +1523,10 @@ pub async fn list_chat_sessions(
     query: Result<Query<ChatSessionListQuery>, QueryRejection>,
 ) -> Result<Response, OwnerError> {
     let query = parse_query(query)?;
-    let response = state.owner.list_chat_sessions(query).await?;
+    let mut response = state.owner.list_chat_sessions(query).await?;
+    for session in &mut response.sessions {
+        state.chat_runtime.enrich_session_summary(session);
+    }
     Ok(no_store_json(StatusCode::OK, response))
 }
 
@@ -1583,7 +1599,7 @@ pub async fn get_chat_session(
 ) -> Result<Response, OwnerError> {
     let session_id = parse_chat_session_id(path)?;
     let query = parse_query(query)?;
-    let response = state
+    let mut response = state
         .owner
         .get_chat_session(
             query.org_id.as_deref(),
@@ -1592,6 +1608,9 @@ pub async fn get_chat_session(
             query.before_seq,
         )
         .await?;
+    state
+        .chat_runtime
+        .enrich_session_summary(&mut response.session);
     Ok(no_store_json(StatusCode::OK, response))
 }
 
@@ -1932,6 +1951,57 @@ pub async fn steer_chat_turn(
             query.org_id.as_deref(),
             &session_id,
             &turn_id,
+            body,
+        )
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve` — resolves a
+/// live chat approval request (either session-scoped workspace approval or Decision Inbox card
+/// linked to the session), waking any paused harness turn.
+#[utoipa::path(
+    post,
+    path = "/api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
+        ("decision_card_id" = DecisionCardId, Path, description = "Pending approval or decision card identifier"),
+        OrgScopeQuery
+    ),
+    request_body = ResolveChatApprovalRequest,
+    responses(
+        (status = 200, description = "Chat approval resolved", body = ResolveChatApprovalResponse),
+        (status = 400, description = "Invalid path, query, or request body", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Chat session, approval request, or organization not found", body = ErrorResponse),
+        (status = 409, description = "Approval request has already been resolved", body = ErrorResponse)
+    )
+)]
+pub async fn resolve_chat_approval(
+    State(state): State<AppState>,
+    owner: OwnerPrincipal,
+    path: Result<Path<(String, String)>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    payload: Result<Json<ResolveChatApprovalRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let (session_id, decision_card_id) = parse_chat_session_and_card_id(path)?;
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let response = state
+        .chat_runtime
+        .resolve_chat_approval(
+            &state.owner,
+            &state.ai_chat,
+            &owner,
+            query.org_id.as_deref(),
+            &session_id,
+            &decision_card_id,
             body,
         )
         .await?;

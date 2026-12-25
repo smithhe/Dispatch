@@ -4421,6 +4421,55 @@
         "minLength": 3,
         "type": "string"
       },
+      "ResolveChatApprovalRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve`.",
+        "properties": {
+          "approve": {
+            "type": "boolean"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "approve"
+        ],
+        "type": "object"
+      },
+      "ResolveChatApprovalResponse": {
+        "description": "Response payload for `POST /api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve`.",
+        "properties": {
+          "approved": {
+            "type": "boolean"
+          },
+          "decision_card_id": {
+            "$ref": "#/components/schemas/DecisionCardId"
+          },
+          "resolution": {
+            "type": "string"
+          },
+          "session_id": {
+            "$ref": "#/components/schemas/ChatSessionId"
+          }
+        },
+        "required": [
+          "session_id",
+          "decision_card_id",
+          "approved",
+          "resolution"
+        ],
+        "type": "object"
+      },
       "ResolveInboxCardRequest": {
         "description": "Request body for `POST /api/v1/inbox/{card_id}/resolve`.",
         "properties": {
@@ -9644,6 +9693,125 @@
           }
         ],
         "summary": "`PATCH /api/v1/chat/sessions/{session_id}` — updates title, pinned state, and/or archived status\nof an interactive agent chat session.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve": {
+      "post": {
+        "operationId": "resolve_chat_approval",
+        "parameters": [
+          {
+            "description": "Interactive chat session identifier",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ChatSessionId"
+            }
+          },
+          {
+            "description": "Pending approval or decision card identifier",
+            "in": "path",
+            "name": "decision_card_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/DecisionCardId"
+            }
+          },
+          {
+            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveChatApprovalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolveChatApprovalResponse"
+                }
+              }
+            },
+            "description": "Chat approval resolved"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid path, query, or request body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Chat session, approval request, or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Approval request has already been resolved"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve` — resolves a\nlive chat approval request (either session-scoped workspace approval or Decision Inbox card\nlinked to the session), waking any paused harness turn.",
         "tags": [
           "owner"
         ]

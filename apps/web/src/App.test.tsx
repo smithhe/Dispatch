@@ -2022,6 +2022,14 @@ function createMockClient() {
         audit_event_seq: 1,
       }),
     ),
+    resolveChatApproval: vi.fn<DispatchApiClient["resolveChatApproval"]>(
+      async (sessionId, decisionCardId, body) => ({
+        session_id: sessionId,
+        decision_card_id: decisionCardId,
+        approved: body.approve,
+        resolution: body.approve ? "approved" : "rejected",
+      }),
+    ),
     chatSessionStreamUrl: vi.fn<DispatchApiClient["chatSessionStreamUrl"]>(
       (sessionId) => `/api/v1/chat/sessions/${sessionId}/stream`,
     ),

@@ -716,6 +716,11 @@ define_api_routes!(
         owner::handlers::steer_chat_turn
     ),
     (
+        post,
+        "/api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve",
+        owner::handlers::resolve_chat_approval
+    ),
+    (
         get,
         "/api/v1/chat/sessions/{session_id}/turns/{turn_id}/diff",
         owner::handlers::get_chat_turn_diff

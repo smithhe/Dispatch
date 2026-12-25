@@ -471,6 +471,27 @@ export interface paths {
         patch: operations["update_chat_session"];
         trace?: never;
     };
+    "/api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve` — resolves a
+         *     live chat approval request (either session-scoped workspace approval or Decision Inbox card
+         *     linked to the session), waking any paused harness turn.
+         */
+        post: operations["resolve_chat_approval"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/chat/sessions/{session_id}/checkpoints/{turn_id}/rollback": {
         parameters: {
             query?: never;
@@ -2968,6 +2989,19 @@ export interface components {
         };
         /** @description Canonical lowercase `<owner>/<repo>` repository identifier. */
         RepoIdentifier: string;
+        /** @description Request payload for `POST /api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve`. */
+        ResolveChatApprovalRequest: {
+            approve: boolean;
+            note?: string | null;
+            org_id?: string | null;
+        };
+        /** @description Response payload for `POST /api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve`. */
+        ResolveChatApprovalResponse: {
+            approved: boolean;
+            decision_card_id: components["schemas"]["DecisionCardId"];
+            resolution: string;
+            session_id: components["schemas"]["ChatSessionId"];
+        };
         /** @description Request body for `POST /api/v1/inbox/{card_id}/resolve`. */
         ResolveInboxCardRequest: {
             action: components["schemas"]["InboxResolutionAction"];
@@ -5429,6 +5463,83 @@ export interface operations {
                 };
             };
             /** @description Parent product is archived (only defensive archiving is permitted) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    resolve_chat_approval: {
+        parameters: {
+            query?: {
+                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Interactive chat session identifier */
+                session_id: components["schemas"]["ChatSessionId"];
+                /** @description Pending approval or decision card identifier */
+                decision_card_id: components["schemas"]["DecisionCardId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResolveChatApprovalRequest"];
+            };
+        };
+        responses: {
+            /** @description Chat approval resolved */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResolveChatApprovalResponse"];
+                };
+            };
+            /** @description Invalid path, query, or request body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Chat session, approval request, or organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Approval request has already been resolved */
             409: {
                 headers: {
                     [name: string]: unknown;

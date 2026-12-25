@@ -1958,6 +1958,26 @@ pub struct InterruptChatTurnRequest {
     pub reason: Option<String>,
 }
 
+/// Request payload for `POST /api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveChatApprovalRequest {
+    pub approve: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub org_id: Option<String>,
+}
+
+/// Response payload for `POST /api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ResolveChatApprovalResponse {
+    pub session_id: ChatSessionId,
+    pub decision_card_id: DecisionCardId,
+    pub approved: bool,
+    pub resolution: String,
+}
+
 /// Response returned by `POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/interrupt`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct InterruptChatTurnResponse {

@@ -2574,14 +2574,14 @@ export function AgentChatPanel({
       return next;
     });
     try {
-      await api.resolveInboxCard(
+      await api.resolveChatApproval(
+        targetSessionId,
         decisionCardId,
-        approve
-          ? { action: "accept" }
-          : {
-              action: "request_changes",
-              note: note?.trim() || "Rejected from chat",
-            },
+        {
+          approve,
+          note: approve ? undefined : note?.trim() || "Rejected from chat",
+          org_id: orgId,
+        },
         { orgId },
       );
       if (

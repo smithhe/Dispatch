@@ -64,6 +64,10 @@ export type ResolveInboxCardRequest =
   components["schemas"]["ResolveInboxCardRequest"];
 export type ResolveInboxCardResponse =
   components["schemas"]["ResolveInboxCardResponse"];
+export type ResolveChatApprovalRequest =
+  components["schemas"]["ResolveChatApprovalRequest"];
+export type ResolveChatApprovalResponse =
+  components["schemas"]["ResolveChatApprovalResponse"];
 
 export type OwnerAgentStatus = components["schemas"]["OwnerAgentStatus"];
 export type ChatAutonomyMode = components["schemas"]["ChatAutonomyMode"];

@@ -271,6 +271,24 @@ impl HarnessProvider for ScriptedRemoteHarness {
             })
             .await;
 
+        if req.prompt.contains("BLOCK_DEPLOY") {
+            let bridge = req
+                .approval_bridge
+                .as_ref()
+                .expect("remote approval bridge must be wired");
+            let pending = bridge
+                .request_approval(ChatApprovalRequest {
+                    action: ActionType::DeployProduction,
+                    summary: "Deploy production release from workspace chat".to_string(),
+                    repository: req.repository.clone(),
+                })
+                .await;
+            assert!(
+                pending.is_none(),
+                "privileged DeployProduction on a workspace session must fail closed over tunnel"
+            );
+        }
+
         if req.prompt.contains("NEED_APPROVAL") || req.prompt.contains("REJECT_APPROVAL") {
             let bridge = req
                 .approval_bridge
@@ -1155,6 +1173,165 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
     assert!(
         reject_completed,
         "remote turn must receive rejection resolution and complete cleanly"
+    );
+
+    // 7c. Verify Workspace (non-repo / no-product) chat approval over the remote tunnel using
+    //     `POST /api/v1/chat/sessions/{session_id}/approvals/{card_id}/resolve` (approve, reject,
+    //     and fail-closed DeployProduction)!
+    let ws_session_resp: Value = http
+        .post(format!("{base_url}/api/v1/chat/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "agent_id": agent_id_str,
+            "scope_kind": "workspace",
+            "title": "Remote Workspace Approval Chat"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_session_id = ws_session_resp["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ws_turn_resp: Value = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{ws_session_id}/turns"
+        ))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "content": "Workspace NEED_APPROVAL over tunnel" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_turn_id = ws_turn_resp["turn"]["id"].as_str().unwrap().to_string();
+
+    let mut ws_card_id: Option<String> = None;
+    for _ in 0..40 {
+        let evs: Value = http
+            .get(format!(
+                "{base_url}/api/v1/chat/sessions/{ws_session_id}/events"
+            ))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(id_str) = evs["events"].as_array().and_then(|arr| {
+            arr.iter().find_map(|e| {
+                (e["event_type"] == "approval_requested")
+                    .then(|| e["payload"]["decision_card_id"].as_str())
+                    .flatten()
+            })
+        }) {
+            ws_card_id = Some(id_str.to_string());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ws_card = ws_card_id.expect("remote workspace approval must emit decision_card_id");
+    let ws_detail_pending: Value = http
+        .get(format!("{base_url}/api/v1/chat/sessions/{ws_session_id}"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ws_detail_pending["session"]["pending_approval_count"], 1);
+
+    let ws_resolve_res = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{ws_session_id}/approvals/{ws_card}/resolve"
+        ))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "approve": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ws_resolve_res.status(), reqwest::StatusCode::OK);
+    let ws_resolve_body: Value = ws_resolve_res.json().await.unwrap();
+    assert_eq!(ws_resolve_body["approved"], true);
+    assert_eq!(ws_resolve_body["resolution"], "approved");
+
+    let mut ws_completed = false;
+    for _ in 0..40 {
+        let turns: Value = http
+            .get(format!(
+                "{base_url}/api/v1/chat/sessions/{ws_session_id}/turns"
+            ))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if turns["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == ws_turn_id && t["status"] == "completed")
+        {
+            ws_completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        ws_completed,
+        "remote workspace turn must complete cleanly after session-scoped approval"
+    );
+
+    // Privileged DeployProduction on workspace session must fail closed over the tunnel!
+    let ws_block_turn: Value = http
+        .post(format!(
+            "{base_url}/api/v1/chat/sessions/{ws_session_id}/turns"
+        ))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "content": "Workspace BLOCK_DEPLOY over tunnel" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_block_turn_id = ws_block_turn["turn"]["id"].as_str().unwrap().to_string();
+    let mut ws_block_done = false;
+    for _ in 0..40 {
+        let turns: Value = http
+            .get(format!(
+                "{base_url}/api/v1/chat/sessions/{ws_session_id}/turns"
+            ))
+            .bearer_auth(&owner_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if turns["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == ws_block_turn_id && t["status"] == "completed")
+        {
+            ws_block_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        ws_block_done,
+        "remote workspace turn with blocked DeployProduction must settle cleanly"
     );
 
     // 8. Test remote `interrupt` on Antigravity (steer returns 409 for ACP stdio) AND remote `steer` on Codex!

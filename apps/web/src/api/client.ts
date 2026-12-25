@@ -884,6 +884,20 @@ export interface DispatchApiClient {
       "post"
     >
   >;
+  resolveChatApproval(
+    sessionId: components["schemas"]["ChatSessionId"],
+    decisionCardId: components["schemas"]["DecisionCardId"],
+    body: JsonRequestBody<
+      "/api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve",
+      "post"
+    >,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<
+    JsonResponse<
+      "/api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve",
+      "post"
+    >
+  >;
   chatSessionStreamUrl(
     sessionId: components["schemas"]["ChatSessionId"],
     params?: { orgId?: string; sinceSeq?: number },
@@ -2285,6 +2299,21 @@ export function createApiClient(
         {
           method: "POST",
           auth: "owner",
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    async resolveChatApproval(sessionId, decisionCardId, body, opts) {
+      assertValidDomainId(sessionId, "sessionId");
+      assertValidDomainId(decisionCardId, "decisionCardId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(decisionCardId)}/resolve${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          body,
           csrfToken: opts?.csrfToken,
           signal: opts?.signal,
         },

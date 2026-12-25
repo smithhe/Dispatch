@@ -514,6 +514,17 @@ describe("createApiClient", () => {
       "https://dispatch.example.test/api/v1/chat/sessions/chat_live_1/checkpoints/turn_1/rollback?org_id=org_demo",
     );
 
+    await client.resolveChatApproval(
+      "chat_live_1",
+      "card_live_1",
+      { approve: true, org_id: "org_demo" },
+      { orgId: "org_demo" },
+    );
+    expect(String(fetchImpl.mock.calls[17]?.[0])).toBe(
+      "https://dispatch.example.test/api/v1/chat/sessions/chat_live_1/approvals/card_live_1/resolve?org_id=org_demo",
+    );
+    expect(fetchImpl.mock.calls[17]?.[1]?.method).toBe("POST");
+
     expect(
       client.chatSessionStreamUrl("chat_live_1", {
         orgId: "org_demo",
@@ -545,6 +556,9 @@ describe("createApiClient", () => {
     expect(readHeaders.get(CSRF_HEADER_NAME)).toBe("csrf_live_999");
     const rollbackHeaders = fetchImpl.mock.calls[15]?.[1]?.headers as Headers;
     expect(rollbackHeaders.get(CSRF_HEADER_NAME)).toBe("csrf_live_999");
+    const resolveApprovalHeaders = fetchImpl.mock.calls[17]?.[1]
+      ?.headers as Headers;
+    expect(resolveApprovalHeaders.get(CSRF_HEADER_NAME)).toBe("csrf_live_999");
 
     // Verify domain ID validation rejects malformed IDs on every new live chat method without calling fetch.
     fetchImpl.mockClear();
@@ -584,6 +598,12 @@ describe("createApiClient", () => {
       ).rejects.toBeInstanceOf(TypeError);
       await expect(
         client.rollbackChatCheckpoint("chat_1", badId),
+      ).rejects.toBeInstanceOf(TypeError);
+      await expect(
+        client.resolveChatApproval(badId, "card_1", { approve: true }),
+      ).rejects.toBeInstanceOf(TypeError);
+      await expect(
+        client.resolveChatApproval("chat_1", badId, { approve: true }),
       ).rejects.toBeInstanceOf(TypeError);
       expect(() => client.chatSessionStreamUrl(badId)).toThrow(TypeError);
       expect(() => client.chatSessionWsUrl(badId)).toThrow(TypeError);
