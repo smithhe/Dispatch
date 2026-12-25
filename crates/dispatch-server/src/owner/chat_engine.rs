@@ -2353,36 +2353,35 @@ impl ChatRuntimeEngine {
             .map(|s| (s.last_read_seq >= s.latest_event_seq, s.latest_event_seq))
             .unwrap_or((false, 0));
 
-        // Atomically claim the live approval waiter and wake the provider turn immediately
-        // BEFORE awaiting DB persistence. For live mid-turn pause cards, if no waiter remains
-        // (or the receiver was already dropped), bail out before appending a contradictory
+        // Atomically claim the live approval waiter and wake the provider turn while holding the
+        // `pending_approvals` lock so there is zero interleaving window between removing the waiter
+        // and calling `tx.send(decision)`. For live mid-turn pause cards, if no waiter remains (or
+        // the receiver was already dropped), bail out before appending a contradictory
         // `ApprovalResolved` event onto a dead turn's stream.
-        let waiter = {
+        let decision = if approved {
+            ChatApprovalDecision::Approved {
+                decision_card_id: record.card.id().clone(),
+                resolution: resolution_label.clone(),
+            }
+        } else {
+            ChatApprovalDecision::Rejected {
+                decision_card_id: Some(record.card.id().clone()),
+                resolution: resolution_label.clone(),
+                reason: safe_rejection_reason.clone(),
+            }
+        };
+        let send_outcome = {
             let mut map = self
                 .pending_approvals
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             map.remove(&(org_id.clone(), record.card.id().clone()))
+                .map(|tx| tx.send(decision))
         };
-        if is_live_pause && waiter.is_none() {
-            return;
-        }
-        if let Some(tx) = waiter {
-            let decision = if approved {
-                ChatApprovalDecision::Approved {
-                    decision_card_id: record.card.id().clone(),
-                    resolution: resolution_label.clone(),
-                }
-            } else {
-                ChatApprovalDecision::Rejected {
-                    decision_card_id: Some(record.card.id().clone()),
-                    resolution: resolution_label.clone(),
-                    reason: safe_rejection_reason.clone(),
-                }
-            };
-            if tx.send(decision).is_err() {
-                return;
-            }
+        match send_outcome {
+            None if is_live_pause => return,
+            Some(Err(_)) => return,
+            _ => {}
         }
 
         let event = ChatTurnEvent::ApprovalResolved {

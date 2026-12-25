@@ -512,7 +512,6 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                                                         .await;
                                                     let stole_waiter = pending.take_waiter();
                                                     if o == CancelApprovalOutcome::AlreadyResolved
-                                                        && resolution != "timed_out"
                                                         && stole_waiter
                                                     {
                                                         CancelApprovalOutcome::Cancelled
