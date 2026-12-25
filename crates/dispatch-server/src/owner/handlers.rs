@@ -50,16 +50,16 @@ use super::types::{
     MarkChatSessionReadRequest, MarkChatSessionReadResponse, OrgScopeQuery, OwnerAgentDetail,
     OwnerProductDetail, OwnerProjectDetail, OwnerRoutineItem, OwnerSettingsResponse,
     OwnerTicketDetailResponse, OwnerTicketSummary, PostChatMessageRequest, PostChatMessageResponse,
-    ProductListResponse, ProjectListQuery, ProjectListResponse, ResolveInboxCardRequest,
-    ResolveInboxCardResponse, ResumeProjectResponse, ResumeTicketResponse,
-    RollbackChatCheckpointResponse, RotateAgentTokenRequest, RotateAgentTokenResponse,
-    RoutineListResponse, SavedViewItem, SavedViewListResponse, SteerChatTurnRequest,
-    SteerChatTurnResponse, StopProjectRequest, StopProjectResponse, StopTicketRequest,
-    StopTicketResponse, TeamLinearMappingsItem, TicketListQuery, TicketListResponse,
-    TransitionTicketStageRequest, UpdateAgentConfigRequest, UpdateChatSessionRequest,
-    UpdateLinearMappingsRequest, UpdateProductPolicyRequest, UpdateProductRequest,
-    UpdateRoutineRequest, UpdateTicketRequest, WorkspaceAiChatRequest, WorkspaceAiChatResponse,
-    WorkspaceSearchQuery, WorkspaceSearchResponse,
+    ProductListResponse, ProjectListQuery, ProjectListResponse, ResolveChatApprovalRequest,
+    ResolveChatApprovalResponse, ResolveInboxCardRequest, ResolveInboxCardResponse,
+    ResumeProjectResponse, ResumeTicketResponse, RollbackChatCheckpointResponse,
+    RotateAgentTokenRequest, RotateAgentTokenResponse, RoutineListResponse, SavedViewItem,
+    SavedViewListResponse, SteerChatTurnRequest, SteerChatTurnResponse, StopProjectRequest,
+    StopProjectResponse, StopTicketRequest, StopTicketResponse, TeamLinearMappingsItem,
+    TicketListQuery, TicketListResponse, TransitionTicketStageRequest, UpdateAgentConfigRequest,
+    UpdateChatSessionRequest, UpdateLinearMappingsRequest, UpdateProductPolicyRequest,
+    UpdateProductRequest, UpdateRoutineRequest, UpdateTicketRequest, WorkspaceAiChatRequest,
+    WorkspaceAiChatResponse, WorkspaceSearchQuery, WorkspaceSearchResponse,
 };
 
 fn parse_ticket_id(path: Result<Path<String>, PathRejection>) -> Result<TicketId, OwnerError> {
@@ -135,6 +135,19 @@ fn parse_chat_session_and_turn_id(
     let turn_id =
         ChatTurnId::new(raw_turn).map_err(|_| OwnerError::BadRequest("invalid turn_id format"))?;
     Ok((session_id, turn_id))
+}
+
+fn parse_chat_session_and_card_id(
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> Result<(ChatSessionId, DecisionCardId), OwnerError> {
+    let Path((raw_session, raw_card)) = path.map_err(|_| {
+        OwnerError::BadRequest("invalid session_id or decision_card_id path parameter")
+    })?;
+    let session_id = ChatSessionId::new(raw_session)
+        .map_err(|_| OwnerError::BadRequest("invalid session_id format"))?;
+    let card_id = DecisionCardId::new(raw_card)
+        .map_err(|_| OwnerError::BadRequest("invalid decision_card_id format"))?;
+    Ok((session_id, card_id))
 }
 
 fn parse_optional_json_bytes<T: Default + serde::de::DeserializeOwned>(
@@ -735,6 +748,33 @@ pub async fn resolve_inbox_card(
 // Agents & Teams Handlers (`/api/v1/agents*`)
 // ---------------------------------------------------------------------------
 
+async fn enrich_agent_details_with_hosts(
+    state: &AppState,
+    org_id: &OrgId,
+    agents: &mut [OwnerAgentDetail],
+) {
+    if agents.is_empty() {
+        return;
+    }
+    let Ok(domain_agents) = state.owner.backend().list_agents_for_org(org_id).await else {
+        return;
+    };
+    let summaries = state
+        .hosts
+        .build_agent_host_and_auth_summaries(&state.owner, org_id, &domain_agents)
+        .await;
+    for detail in agents.iter_mut() {
+        if let Some(summary) = summaries.get(&detail.id) {
+            detail.host_id = Some(summary.host_id.clone());
+            detail.host_name = Some(summary.host_name.clone());
+            detail.host_kind = Some(summary.host_kind);
+            detail.host_status = Some(summary.host_status);
+            detail.harness_auth_status = Some(summary.harness_auth_status);
+            detail.harness_account_hint = summary.harness_account_hint.clone();
+        }
+    }
+}
+
 /// `GET /api/v1/agents` — returns org team hierarchy, persistent agent roster across the three
 /// supported runtimes, active execution pulse, and non-secret worker token metadata.
 #[utoipa::path(
@@ -759,10 +799,13 @@ pub async fn list_agents_and_teams(
     query: Result<Query<OrgScopeQuery>, QueryRejection>,
 ) -> Result<Response, OwnerError> {
     let query = parse_query(query)?;
-    let response = state
+    let mut response = state
         .owner
         .list_agents_and_teams(&state.auth, query.org_id.as_deref())
         .await?;
+    if let Some(ref org_id) = response.org_id {
+        enrich_agent_details_with_hosts(&state, org_id, &mut response.agents).await;
+    }
     Ok(no_store_json(StatusCode::OK, response))
 }
 
@@ -792,7 +835,9 @@ pub async fn create_agent(
     payload: Result<Json<CreateAgentRequest>, JsonRejection>,
 ) -> Result<Response, OwnerError> {
     let body = parse_json(payload)?;
-    let response = state.owner.create_agent(&state.auth, body).await?;
+    let mut response = state.owner.create_agent(&state.auth, body).await?;
+    let org_id = response.org_id.clone();
+    enrich_agent_details_with_hosts(&state, &org_id, std::slice::from_mut(&mut response)).await;
     Ok(no_store_json(StatusCode::CREATED, response))
 }
 
@@ -830,10 +875,68 @@ pub async fn update_agent_config(
     let agent_id = parse_agent_id(path)?;
     let query = parse_query(query)?;
     let body = parse_json(payload)?;
-    let response = state
+    let may_change_binding =
+        body.runtime_kind.is_some() || body.host_id.is_some() || body.clear_host_id;
+    let _agent_lock_guard = if may_change_binding {
+        let lock = state.hosts.lock_for_agent(&agent_id);
+        Some(lock.lock_owned().await)
+    } else {
+        None
+    };
+    let prev_binding: Option<(
+        dispatch_core::RuntimeKind,
+        dispatch_core::HostId,
+        dispatch_core::AgentStatus,
+    )> = if let Ok(Some((resolved_org, _))) = state.owner.resolve_org(query.org_id.as_deref()).await
+    {
+        state
+            .owner
+            .backend()
+            .get_agent(&resolved_org, &agent_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|a| {
+                (
+                    a.runtime(),
+                    crate::hosts::effective_agent_host_id(&a),
+                    a.status(),
+                )
+            })
+    } else {
+        None
+    };
+    let mut response = state
         .owner
         .update_agent_config(&state.auth, query.org_id.as_deref(), &agent_id, body)
         .await?;
+    let next_host_id = response
+        .host_id
+        .clone()
+        .unwrap_or_else(dispatch_core::HostId::local);
+    let binding_changed = prev_binding
+        .as_ref()
+        .is_some_and(|(prev_rt, prev_host, _)| {
+            *prev_rt != response.runtime || *prev_host != next_host_id
+        });
+    let host_or_status_changed = prev_binding.is_some_and(|(_, prev_host, prev_status)| {
+        prev_host != next_host_id || prev_status != response.status.into()
+    });
+    if binding_changed {
+        if _agent_lock_guard.is_some() {
+            state.hosts.cleanup_agent_runtime_locked(&agent_id).await;
+        } else {
+            state.hosts.cleanup_agent_runtime(&agent_id).await;
+        }
+    }
+    drop(_agent_lock_guard);
+    let org_id = response.org_id.clone();
+    if host_or_status_changed {
+        state
+            .chat_runtime
+            .notify_waiting_sessions_for_agent(&org_id, &agent_id);
+    }
+    enrich_agent_details_with_hosts(&state, &org_id, std::slice::from_mut(&mut response)).await;
     Ok(no_store_json(StatusCode::OK, response))
 }
 
@@ -1420,7 +1523,10 @@ pub async fn list_chat_sessions(
     query: Result<Query<ChatSessionListQuery>, QueryRejection>,
 ) -> Result<Response, OwnerError> {
     let query = parse_query(query)?;
-    let response = state.owner.list_chat_sessions(query).await?;
+    let mut response = state.owner.list_chat_sessions(query).await?;
+    for session in &mut response.sessions {
+        state.chat_runtime.enrich_session_summary(session);
+    }
     Ok(no_store_json(StatusCode::OK, response))
 }
 
@@ -1493,7 +1599,7 @@ pub async fn get_chat_session(
 ) -> Result<Response, OwnerError> {
     let session_id = parse_chat_session_id(path)?;
     let query = parse_query(query)?;
-    let response = state
+    let mut response = state
         .owner
         .get_chat_session(
             query.org_id.as_deref(),
@@ -1502,6 +1608,9 @@ pub async fn get_chat_session(
             query.before_seq,
         )
         .await?;
+    state
+        .chat_runtime
+        .enrich_session_summary(&mut response.session);
     Ok(no_store_json(StatusCode::OK, response))
 }
 
@@ -1540,7 +1649,7 @@ pub async fn update_chat_session(
     let query = parse_query(query)?;
     let body = parse_json(payload)?;
     let autonomy_changed = body.autonomy_override.is_some() || body.clear_autonomy_override;
-    let response = state
+    let mut response = state
         .owner
         .update_chat_session(query.org_id.as_deref(), &session_id, body)
         .await?;
@@ -1551,15 +1660,25 @@ pub async fn update_chat_session(
         .await
     {
         if rec.status.is_archived() || autonomy_changed {
+            if rec.status.is_archived() {
+                state
+                    .chat_runtime
+                    .notify_waiting_session(&rec.org_id, &rec.id);
+            }
             state
                 .chat_runtime
                 .evict_session_runtime(&rec.org_id, &rec.id)
+                .await;
+            state
+                .hosts
+                .evict_remote_session_for_agent(&state.owner, &rec.org_id, &rec.agent_id, &rec.id)
                 .await;
         }
         state
             .chat_runtime
             .publish_session_lifecycle_event(&rec, "session_updated");
     }
+    state.chat_runtime.enrich_session_summary(&mut response);
     Ok(no_store_json(StatusCode::OK, response))
 }
 
@@ -1833,6 +1952,57 @@ pub async fn steer_chat_turn(
             query.org_id.as_deref(),
             &session_id,
             &turn_id,
+            body,
+        )
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve` — resolves a
+/// live chat approval request (either session-scoped workspace approval or Decision Inbox card
+/// linked to the session), waking any paused harness turn.
+#[utoipa::path(
+    post,
+    path = "/api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("session_id" = ChatSessionId, Path, description = "Interactive chat session identifier"),
+        ("decision_card_id" = DecisionCardId, Path, description = "Pending approval or decision card identifier"),
+        OrgScopeQuery
+    ),
+    request_body = ResolveChatApprovalRequest,
+    responses(
+        (status = 200, description = "Chat approval resolved", body = ResolveChatApprovalResponse),
+        (status = 400, description = "Invalid path, query, or request body", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Chat session, approval request, or organization not found", body = ErrorResponse),
+        (status = 409, description = "Approval request has already been resolved", body = ErrorResponse)
+    )
+)]
+pub async fn resolve_chat_approval(
+    State(state): State<AppState>,
+    owner: OwnerPrincipal,
+    path: Result<Path<(String, String)>, PathRejection>,
+    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    payload: Result<Json<ResolveChatApprovalRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let (session_id, decision_card_id) = parse_chat_session_and_card_id(path)?;
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let response = state
+        .chat_runtime
+        .resolve_chat_approval(
+            &state.owner,
+            &state.ai_chat,
+            &owner,
+            query.org_id.as_deref(),
+            &session_id,
+            &decision_card_id,
             body,
         )
         .await?;
@@ -2473,6 +2643,8 @@ pub async fn list_chat_skills(
     query: Result<Query<ChatSkillsQuery>, QueryRejection>,
 ) -> Result<Response, OwnerError> {
     let query = parse_query(query)?;
+    let mut remote_target: Option<(dispatch_core::HostId, dispatch_core::AgentId)> = None;
+    let mut local_agent_home: Option<std::path::PathBuf> = None;
     let session_worktree: Option<std::path::PathBuf> =
         if let Some(raw_sid) = query.session_id.as_deref() {
             let sid = ChatSessionId::new(raw_sid)
@@ -2488,13 +2660,40 @@ pub async fn list_chat_skills(
             else {
                 return Err(OwnerError::NotFound("chat session not found"));
             };
+            if let Ok(Some(agent)) = state
+                .owner
+                .backend()
+                .get_agent(&org_id, &session_rec.agent_id)
+                .await
+            {
+                let host_id = crate::hosts::effective_agent_host_id(&agent);
+                if !host_id.is_local() {
+                    remote_target = Some((host_id, agent.id().clone()));
+                } else if let Ok(home) =
+                    crate::hosts::agent_isolated_home_dir(state.hosts.data_dir(), agent.id())
+                {
+                    local_agent_home = Some(home);
+                }
+            }
             session_rec.worktree_path.map(std::path::PathBuf::from)
         } else {
             None
         };
 
+    if let Some((host_id, agent_id)) = remote_target {
+        let catalog = state
+            .hosts
+            .list_remote_skills(&host_id, &agent_id)
+            .await
+            .unwrap_or_else(super::skills::builtin_chat_skills_catalog);
+        return Ok(no_store_json(StatusCode::OK, catalog));
+    }
+
     let catalog = tokio::task::spawn_blocking(move || {
-        super::skills::discover_chat_skills_catalog_for_workspace(session_worktree.as_deref())
+        super::skills::discover_chat_skills_catalog_for_agent_workspace(
+            session_worktree.as_deref(),
+            local_agent_home.as_deref(),
+        )
     })
     .await
     .map_err(|_| OwnerError::Internal)?;

@@ -23,6 +23,14 @@ use crate::auth::handlers::{
 };
 use crate::auth::{CSRF_HEADER_NAME, ErrorResponse, SESSION_COOKIE_NAME, SessionKind};
 use crate::db::{BoardLayoutMode, SavedViewFilters};
+use crate::hosts::{
+    AgentAuthStatusResponse, AgentHarnessAuthItem, AgentHarnessAuthStatus, AgentModelOption,
+    AgentModelsResponse, AgentModelsStatus, CreateHostPairingTokenRequest,
+    CreateHostPairingTokenResponse, HostConnectionStatus, HostItem, HostKind, HostsListResponse,
+    InstalledRuntimesSummary, LinkHostRequest, LinkHostResponse, ModelPolicyResponse,
+    OrgRuntimeModelPolicyItem, UnlinkHostResponse, UpdateAgentHarnessAuthRequest,
+    UpdateHostRequest, UpdateModelPolicyRequest,
+};
 use crate::owner::providers::{
     ProviderAuthStatusResponse, RuntimeProviderCapabilities, RuntimeProviderItem,
     RuntimeProviderStatus, RuntimeProvidersListResponse, SubmitProviderAuthCodeRequest,
@@ -48,7 +56,8 @@ use crate::owner::types::{
     OwnerProductSummary, OwnerProjectDetail, OwnerProjectStatus, OwnerQuestionStatus,
     OwnerRoutineItem, OwnerSettingsResponse, OwnerTeamItem, OwnerTicketDetailResponse,
     OwnerTicketSummary, PolicyScopeSummary, PostChatMessageRequest, PostChatMessageResponse,
-    ProductListResponse, ProjectListResponse, ResolveInboxCardRequest, ResolveInboxCardResponse,
+    ProductListResponse, ProjectListResponse, ResolveChatApprovalRequest,
+    ResolveChatApprovalResponse, ResolveInboxCardRequest, ResolveInboxCardResponse,
     ResumeProjectResponse, ResumeTicketResponse, ReviewGateStatusKind,
     RollbackChatCheckpointResponse, RosterChangeAction, RotateAgentTokenRequest,
     RotateAgentTokenResponse, RoutineListResponse, RuntimePulseSummary, SavedViewItem,
@@ -131,6 +140,8 @@ use crate::{HealthResponse, MetaResponse};
         crate::owner::handlers::update_product_policy,
         crate::owner::handlers::get_settings,
         crate::owner::handlers::update_linear_mappings,
+        crate::hosts::get_model_policy,
+        crate::hosts::update_model_policy,
         crate::owner::handlers::list_providers,
         crate::owner::handlers::update_provider,
         crate::owner::handlers::start_provider_auth,
@@ -139,6 +150,21 @@ use crate::{HealthResponse, MetaResponse};
         crate::owner::handlers::cancel_provider_auth,
         crate::owner::handlers::test_provider,
         crate::owner::handlers::delete_provider_credentials,
+        crate::hosts::list_hosts,
+        crate::hosts::create_host_pairing_token,
+        crate::hosts::link_host,
+        crate::hosts::ws_host_tunnel,
+        crate::hosts::rename_host,
+        crate::hosts::unlink_host,
+        crate::hosts::get_agent_auth,
+        crate::hosts::update_agent_auth,
+        crate::hosts::start_agent_auth,
+        crate::hosts::get_agent_auth_status,
+        crate::hosts::submit_agent_auth_code,
+        crate::hosts::cancel_agent_auth,
+        crate::hosts::test_agent_auth,
+        crate::hosts::sign_out_agent_auth,
+        crate::hosts::list_agent_models,
         crate::owner::handlers::workspace_ai_chat,
         crate::owner::handlers::list_chat_sessions,
         crate::owner::handlers::create_chat_session,
@@ -153,6 +179,7 @@ use crate::{HealthResponse, MetaResponse};
         crate::owner::handlers::list_chat_turns,
         crate::owner::handlers::interrupt_chat_turn,
         crate::owner::handlers::steer_chat_turn,
+        crate::owner::handlers::resolve_chat_approval,
         crate::owner::handlers::get_chat_turn_diff,
         crate::owner::handlers::rollback_chat_checkpoint,
         crate::owner::handlers::list_chat_events,
@@ -358,6 +385,8 @@ use crate::{HealthResponse, MetaResponse};
             InterruptChatTurnResponse,
             SteerChatTurnRequest,
             SteerChatTurnResponse,
+            ResolveChatApprovalRequest,
+            ResolveChatApprovalResponse,
             AgentChatEventItem,
             ChatEventsListResponse,
             MarkChatSessionReadRequest,
@@ -389,7 +418,28 @@ use crate::{HealthResponse, MetaResponse};
             WorkerUploadArtifactResponse,
             WorkerReportPullRequestRequest,
             WorkerReportPullRequestResponse,
-            WorkerReviewGateStatus
+            WorkerReviewGateStatus,
+            HostKind,
+            HostConnectionStatus,
+            InstalledRuntimesSummary,
+            HostItem,
+            HostsListResponse,
+            CreateHostPairingTokenRequest,
+            CreateHostPairingTokenResponse,
+            LinkHostRequest,
+            LinkHostResponse,
+            UpdateHostRequest,
+            UnlinkHostResponse,
+            AgentHarnessAuthStatus,
+            AgentHarnessAuthItem,
+            UpdateAgentHarnessAuthRequest,
+            AgentAuthStatusResponse,
+            AgentModelOption,
+            AgentModelsStatus,
+            AgentModelsResponse,
+            OrgRuntimeModelPolicyItem,
+            ModelPolicyResponse,
+            UpdateModelPolicyRequest
         )
     ),
     modifiers(&SecurityAddon),
@@ -397,6 +447,7 @@ use crate::{HealthResponse, MetaResponse};
         (name = "system", description = "Service health and public capability metadata"),
         (name = "auth", description = "Owner OIDC + PKCE sessions, CSRF protection, and worker token administration"),
         (name = "owner", description = "Authenticated owner workspace dashboard, Kanban board, search, and saved views"),
+        (name = "hosts", description = "Linked remote hosts, authenticated host tunnels, and per-agent single-harness authentication"),
         (name = "worker", description = "Agent worker bearer-token endpoints")
     )
 )]
@@ -441,6 +492,18 @@ impl Modify for SecurityAddon {
                     .bearer_format("opaque")
                     .description(Some(
                         "Revocable agent worker bearer token bound to an organization and agent identity.",
+                    ))
+                    .build(),
+            ),
+        );
+        components.add_security_scheme(
+            "host_bearer",
+            SecurityScheme::Http(
+                HttpBuilder::new()
+                    .scheme(HttpAuthScheme::Bearer)
+                    .bearer_format("opaque")
+                    .description(Some(
+                        "Revocable linked remote host bearer token used to authenticate outbound WebSocket tunnels.",
                     ))
                     .build(),
             ),
@@ -745,6 +808,21 @@ mod tests {
             "WorkerUploadArtifactResponse",
             "WorkerReportPullRequestRequest",
             "WorkerReportPullRequestResponse",
+            "HostKind",
+            "HostConnectionStatus",
+            "InstalledRuntimesSummary",
+            "HostItem",
+            "HostsListResponse",
+            "CreateHostPairingTokenRequest",
+            "CreateHostPairingTokenResponse",
+            "LinkHostRequest",
+            "LinkHostResponse",
+            "UpdateHostRequest",
+            "UnlinkHostResponse",
+            "AgentHarnessAuthStatus",
+            "AgentHarnessAuthItem",
+            "UpdateAgentHarnessAuthRequest",
+            "AgentAuthStatusResponse",
         ] {
             assert!(
                 schemas.contains_key(expected_schema),
@@ -770,6 +848,7 @@ mod tests {
         assert_eq!(security_schemes["csrf_token"]["name"], CSRF_HEADER_NAME);
         assert_eq!(security_schemes["owner_bearer"]["scheme"], "bearer");
         assert_eq!(security_schemes["worker_bearer"]["scheme"], "bearer");
+        assert_eq!(security_schemes["host_bearer"]["scheme"], "bearer");
 
         let lowered = first.to_ascii_lowercase();
         for forbidden in [
@@ -780,6 +859,8 @@ mod tests {
             "dsp_wrk_",
             "dsp_tx_",
             "dsp_flow_",
+            "dpair_",
+            "dhost_",
             "private_key",
             "password",
         ] {

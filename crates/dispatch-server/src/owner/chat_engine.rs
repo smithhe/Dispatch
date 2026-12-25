@@ -10,17 +10,18 @@ use std::time::Duration;
 
 use chrono::Utc;
 use dispatch_core::{
-    ActionType, AgentStatus, ChatAutonomyMode, ChatMessageId, ChatMessageRole, ChatMessageStatus,
-    ChatSessionId, ChatTurnId, ChatTurnMode, ChatTurnStatus, CredentialId, DecisionCard,
-    DecisionCardId, DecisionCardKind, DecisionResolution, EnvironmentTier, OrgId, RepoIdentifier,
-    RuntimeKind, compute_effective_chat_autonomy, validate_chat_message_content,
+    ActionType, AgentId, AgentStatus, ChatAutonomyMode, ChatMessageId, ChatMessageRole,
+    ChatMessageStatus, ChatSessionId, ChatTurnId, ChatTurnMode, ChatTurnStatus, CredentialId,
+    DecisionCard, DecisionCardId, DecisionCardKind, DecisionResolution, EnvironmentTier, OrgId,
+    RepoIdentifier, RuntimeKind, compute_effective_chat_autonomy, validate_chat_message_content,
 };
 use rand::TryRngCore as _;
 use rand::rngs::OsRng;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 
-use crate::auth::AuthService;
+use crate::auth::{AuthService, OwnerPrincipal};
+use crate::hosts::{HostService, HostSlotAcquireOutcome, HostSlotPermit, effective_agent_host_id};
 use crate::runtime::{
     CancelApprovalOutcome, ChatApprovalBridge, ChatApprovalDecision, ChatApprovalRequest,
     ChatProviderError, ChatProviderTurnRequest, ChatTurnEvent, HarnessProvider,
@@ -39,12 +40,14 @@ use super::backend::{
 };
 use super::service::OwnerService;
 use super::types::{
-    AgentChatEventItem, AgentChatMessageItem, AgentChatTurnItem, ChatContextUsage,
-    ChatEventsListResponse, ChatProvidersResponse, ChatTurnDiffResponse, ChatTurnListResponse,
-    CompactChatSessionResponse, CreateChatTurnRequest, CreateChatTurnResponse,
-    InboxResolutionAction, InterruptChatTurnRequest, InterruptChatTurnResponse,
-    MarkChatSessionReadRequest, MarkChatSessionReadResponse, OrgChatStreamEvent,
-    RollbackChatCheckpointResponse, SteerChatTurnRequest, SteerChatTurnResponse,
+    AgentChatEventItem, AgentChatMessageItem, AgentChatSessionSummary, AgentChatTurnItem,
+    ChatContextUsage, ChatEventsListResponse, ChatProvidersResponse, ChatTurnDiffResponse,
+    ChatTurnListResponse, CompactChatSessionResponse, CreateChatTurnRequest,
+    CreateChatTurnResponse, InboxResolutionAction, InterruptChatTurnRequest,
+    InterruptChatTurnResponse, MarkChatSessionReadRequest, MarkChatSessionReadResponse,
+    OrgChatStreamEvent, ResolveChatApprovalRequest, ResolveChatApprovalResponse,
+    ResolveInboxCardRequest, RollbackChatCheckpointResponse, SteerChatTurnRequest,
+    SteerChatTurnResponse,
 };
 use super::worktree::{
     ChatWorktreeConfig, ChatWorktreeManager, GitChatWorktreeManager, NoopChatWorktreeManager,
@@ -212,19 +215,161 @@ impl Drop for McpTokenRevokeGuard {
 type PendingApprovalsMap =
     Arc<StdMutex<HashMap<(OrgId, DecisionCardId), oneshot::Sender<ChatApprovalDecision>>>>;
 
+const MAX_TRACKED_SESSION_APPROVALS: usize = 256;
+
+enum SessionApprovalState {
+    Pending {
+        tx: oneshot::Sender<ChatApprovalDecision>,
+    },
+    Resolving {
+        done: Arc<Notify>,
+    },
+    Resolved,
+    Cancelled,
+}
+
+struct PendingSessionApprovalEntry {
+    turn_id: ChatTurnId,
+    created_at: std::time::Instant,
+    waiter_claimed_by_owner: bool,
+    dropped: bool,
+    state: SessionApprovalState,
+}
+
+type PendingSessionApprovalsMap =
+    Arc<StdMutex<HashMap<(OrgId, ChatSessionId, DecisionCardId), PendingSessionApprovalEntry>>>;
+
+#[cfg(test)]
+type TestResolvePauseGate = Arc<StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>;
+
+struct ResolvingApprovalGuard {
+    map: PendingSessionApprovalsMap,
+    key: (OrgId, ChatSessionId, DecisionCardId),
+    tx: Option<oneshot::Sender<ChatApprovalDecision>>,
+    done: Arc<Notify>,
+}
+
+impl ResolvingApprovalGuard {
+    fn commit(mut self) -> (oneshot::Sender<ChatApprovalDecision>, Arc<Notify>) {
+        let tx = self
+            .tx
+            .take()
+            .expect("ResolvingApprovalGuard committed at most once");
+        {
+            let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&self.key) {
+                entry.state = SessionApprovalState::Resolved;
+                entry.waiter_claimed_by_owner = true;
+            }
+        }
+        (tx, Arc::clone(&self.done))
+    }
+}
+
+impl Drop for ResolvingApprovalGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            {
+                let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = map.get_mut(&self.key)
+                    && matches!(
+                        &entry.state,
+                        SessionApprovalState::Resolving { done }
+                            if Arc::ptr_eq(done, &self.done)
+                    )
+                {
+                    if entry.dropped {
+                        entry.state = SessionApprovalState::Cancelled;
+                    } else {
+                        entry.state = SessionApprovalState::Pending { tx };
+                    }
+                }
+            }
+            self.done.notify_waiters();
+        }
+    }
+}
+
+fn prune_terminal_session_approvals(
+    map: &mut HashMap<(OrgId, ChatSessionId, DecisionCardId), PendingSessionApprovalEntry>,
+) {
+    if map.len() <= MAX_TRACKED_SESSION_APPROVALS {
+        return;
+    }
+    let excess = map.len() - MAX_TRACKED_SESSION_APPROVALS;
+    let mut terminal_keys: Vec<((OrgId, ChatSessionId, DecisionCardId), std::time::Instant)> = map
+        .iter()
+        .filter(|(_, entry)| {
+            entry.dropped
+                && matches!(
+                    entry.state,
+                    SessionApprovalState::Resolved | SessionApprovalState::Cancelled
+                )
+        })
+        .map(|(k, entry)| (k.clone(), entry.created_at))
+        .collect();
+    terminal_keys.sort_by_key(|(_, ts)| *ts);
+    for (k, _) in terminal_keys.into_iter().take(excess) {
+        map.remove(&k);
+    }
+}
+
+#[derive(Clone)]
+struct WaitingSessionEntry {
+    agent_id: AgentId,
+    notify: Arc<Notify>,
+}
+
+type SessionWaitNotifiersMap = Arc<StdMutex<HashMap<(OrgId, ChatSessionId), WaitingSessionEntry>>>;
+
+struct SessionWaitNotifierGuard {
+    notifiers: SessionWaitNotifiersMap,
+    key: (OrgId, ChatSessionId),
+}
+
+impl Drop for SessionWaitNotifierGuard {
+    fn drop(&mut self) {
+        let mut map = self.notifiers.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.key);
+    }
+}
+
+fn host_slot_db_backoff_delay(retry_count: u32) -> Duration {
+    const HOST_SLOT_DB_RETRY_BASE_MS: u64 = 100;
+    const HOST_SLOT_DB_RETRY_MAX_MS: u64 = 5_000;
+    let shift = retry_count.min(6);
+    let delay_ms = HOST_SLOT_DB_RETRY_BASE_MS
+        .saturating_mul(1u64 << shift)
+        .min(HOST_SLOT_DB_RETRY_MAX_MS);
+    Duration::from_millis(delay_ms)
+}
+
 /// Server-owned async coordinator driving durable queued chat turns, live streaming events,
 /// scoped MCP bridge credentials, Decision Inbox approval cards, and opt-in Git checkpoints.
 #[derive(Clone)]
 pub struct ChatRuntimeEngine {
     providers: HarnessProviderRegistry,
+    hosts: Option<HostService>,
     worktrees: Arc<dyn ChatWorktreeManager>,
     session_buses: Arc<StdMutex<SessionBusMap>>,
     org_bus: broadcast::Sender<OrgChatStreamEvent>,
     stream_permits: Arc<Semaphore>,
     session_slots: SessionSlotMap,
     slot_released: Arc<Notify>,
+    session_wait_notifiers: SessionWaitNotifiersMap,
+    shutting_down: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+    #[cfg(test)]
+    test_fail_post_acquire_get_agent_remaining: Arc<StdMutex<usize>>,
+    #[cfg(test)]
+    test_fail_session_approval_resolve_append_remaining: Arc<StdMutex<usize>>,
+    #[cfg(test)]
+    test_fail_session_approval_request_append_remaining: Arc<StdMutex<usize>>,
+    #[cfg(test)]
+    test_pause_session_approval_resolve_append: TestResolvePauseGate,
     active_turns: Arc<StdMutex<ActiveTurnState>>,
     pending_approvals: PendingApprovalsMap,
+    pending_session_approvals: PendingSessionApprovalsMap,
     turn_timeout: Duration,
     approval_timeout: Duration,
 }
@@ -267,17 +412,37 @@ impl ChatRuntimeEngine {
         let (org_bus, _) = broadcast::channel(ORG_BUS_CAPACITY);
         Self {
             providers,
+            hosts: None,
             worktrees,
             session_buses: Arc::new(StdMutex::new(HashMap::new())),
             org_bus,
             stream_permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_STREAMS)),
             session_slots: Arc::new(StdMutex::new(HashMap::new())),
             slot_released: Arc::new(Notify::new()),
+            session_wait_notifiers: Arc::new(StdMutex::new(HashMap::new())),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: Arc::new(Notify::new()),
+            #[cfg(test)]
+            test_fail_post_acquire_get_agent_remaining: Arc::new(StdMutex::new(0)),
+            #[cfg(test)]
+            test_fail_session_approval_resolve_append_remaining: Arc::new(StdMutex::new(0)),
+            #[cfg(test)]
+            test_fail_session_approval_request_append_remaining: Arc::new(StdMutex::new(0)),
+            #[cfg(test)]
+            test_pause_session_approval_resolve_append: Arc::new(StdMutex::new(None)),
             active_turns: Arc::new(StdMutex::new(ActiveTurnState::default())),
             pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
+            pending_session_approvals: Arc::new(StdMutex::new(HashMap::new())),
             turn_timeout: DEFAULT_TURN_TIMEOUT,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
         }
+    }
+
+    /// Attaches a [`HostService`] so turns route through each agent's assigned host and
+    /// isolated per-agent harness auth directory (local or linked remote host).
+    pub fn with_host_service(mut self, hosts: HostService) -> Self {
+        self.hosts = Some(hosts);
+        self
     }
 
     /// Replaces the entire [`HarnessProviderRegistry`].
@@ -337,13 +502,160 @@ impl ChatRuntimeEngine {
         self
     }
 
-    /// Returns the number of currently active live mid-turn approval waiters (primarily for
-    /// diagnostics and testing RAII waiter cleanup).
+    /// Wakes a session worker waiting on a per-host concurrency slot (for example after cancelling
+    /// a queued turn or archiving the session).
+    pub fn notify_waiting_session(&self, org_id: &OrgId, session_id: &ChatSessionId) {
+        let notify = {
+            let map = self
+                .session_wait_notifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(&(org_id.clone(), session_id.clone()))
+                .map(|entry| Arc::clone(&entry.notify))
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
+    }
+
+    /// Wakes all session workers belonging to `agent_id` that are waiting on a per-host
+    /// concurrency slot (for example when the agent changes host or availability).
+    pub fn notify_waiting_sessions_for_agent(&self, org_id: &OrgId, agent_id: &AgentId) {
+        let notifies: Vec<Arc<Notify>> = {
+            let map = self
+                .session_wait_notifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .filter(|((o, _), entry)| o == org_id && &entry.agent_id == agent_id)
+                .map(|(_, entry)| Arc::clone(&entry.notify))
+                .collect()
+        };
+        for notify in notifies {
+            notify.notify_one();
+        }
+    }
+
+    /// Marks the runtime engine as shutting down and wakes all sessions waiting for host slots.
+    pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
+        let notifies: Vec<Arc<Notify>> = {
+            let map = self
+                .session_wait_notifiers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.values()
+                .map(|entry| Arc::clone(&entry.notify))
+                .collect()
+        };
+        for notify in notifies {
+            notify.notify_one();
+        }
+    }
+
+    async fn wait_host_slot_db_backoff(&self, retry_count: &mut u32) -> bool {
+        self.wait_host_slot_db_backoff_with_cancel(retry_count, None, None)
+            .await
+    }
+
+    async fn wait_host_slot_db_backoff_with_cancel(
+        &self,
+        retry_count: &mut u32,
+        interrupt_flag: Option<&AtomicBool>,
+        cancel_notify: Option<&Notify>,
+    ) -> bool {
+        let delay = host_slot_db_backoff_delay(*retry_count);
+        *retry_count = retry_count.saturating_add(1);
+
+        let shutdown_notified = self.shutdown_notify.notified();
+        tokio::pin!(shutdown_notified);
+        shutdown_notified.as_mut().enable();
+        if self.shutting_down.load(Ordering::SeqCst)
+            || interrupt_flag.is_some_and(|f| f.load(Ordering::SeqCst))
+        {
+            return false;
+        }
+        if let Some(cancel) = cancel_notify {
+            let cancel_notified = cancel.notified();
+            tokio::pin!(cancel_notified);
+            cancel_notified.as_mut().enable();
+            if interrupt_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+                return false;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown_notified => false,
+                _ = cancel_notified => !self.shutting_down.load(Ordering::SeqCst)
+                    && !interrupt_flag.is_some_and(|f| f.load(Ordering::SeqCst)),
+                _ = tokio::time::sleep(delay) => !self.shutting_down.load(Ordering::SeqCst)
+                    && !interrupt_flag.is_some_and(|f| f.load(Ordering::SeqCst)),
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = shutdown_notified => false,
+                _ = tokio::time::sleep(delay) => !self.shutting_down.load(Ordering::SeqCst)
+                    && !interrupt_flag.is_some_and(|f| f.load(Ordering::SeqCst)),
+            }
+        }
+    }
+
+    /// Returns the number of currently active live mid-turn approval waiters (both DB-backed
+    /// Decision Inbox cards and live session-scoped workspace approvals).
     pub fn pending_approval_count(&self) -> usize {
-        self.pending_approvals
+        let db_waiters = self
+            .pending_approvals
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .len()
+            .len();
+        let session_waiters = self
+            .pending_session_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|e| {
+                matches!(
+                    e.state,
+                    SessionApprovalState::Pending { .. } | SessionApprovalState::Resolving { .. }
+                )
+            })
+            .count();
+        db_waiters + session_waiters
+    }
+
+    /// Returns the number of live pending session-scoped approval waiters for `(org_id, session_id)`.
+    pub fn pending_session_approval_count(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> u32 {
+        let count = self
+            .pending_session_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|((o, s, _), entry)| {
+                o == org_id
+                    && s == session_id
+                    && matches!(
+                        entry.state,
+                        SessionApprovalState::Pending { .. }
+                            | SessionApprovalState::Resolving { .. }
+                    )
+            })
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    /// Enriches a chat session summary with live session-scoped pending approval counts.
+    pub fn enrich_session_summary(&self, summary: &mut AgentChatSessionSummary) {
+        let live_pending = self.pending_session_approval_count(&summary.org_id, &summary.id);
+        if live_pending > 0 {
+            summary.pending_approval_count =
+                summary.pending_approval_count.saturating_add(live_pending);
+            summary.needs_attention = true;
+        }
     }
 
     /// Returns descriptors for all registered chat harness providers.
@@ -610,7 +922,13 @@ impl ChatRuntimeEngine {
         }
     }
 
-    fn publish_org_event(&self, event: OrgChatStreamEvent) {
+    fn publish_org_event(&self, mut event: OrgChatStreamEvent) {
+        let live_pending = self.pending_session_approval_count(&event.org_id, &event.session_id);
+        if live_pending > 0 {
+            event.pending_approval_count =
+                event.pending_approval_count.saturating_add(live_pending);
+            event.needs_attention = true;
+        }
         let _ = self.org_bus.send(event);
     }
 
@@ -720,7 +1038,8 @@ impl ChatRuntimeEngine {
                 Some(turn_rec.status),
             ));
 
-            let summary = owner.format_chat_session(&org_id, &session_rec).await?;
+            let mut summary = owner.format_chat_session(&org_id, &session_rec).await?;
+            self.enrich_session_summary(&mut summary);
             return Ok(CreateChatTurnResponse {
                 session: summary,
                 turn: format_chat_turn(turn_rec),
@@ -762,7 +1081,8 @@ impl ChatRuntimeEngine {
             session_id.clone(),
         );
 
-        let summary = owner.format_chat_session(&org_id, &session_rec).await?;
+        let mut summary = owner.format_chat_session(&org_id, &session_rec).await?;
+        self.enrich_session_summary(&mut summary);
         Ok(CreateChatTurnResponse {
             session: summary,
             turn: format_chat_turn(turn_rec),
@@ -922,7 +1242,8 @@ impl ChatRuntimeEngine {
             Some(ChatTurnStatus::Running),
         ));
 
-        let summary = owner.format_chat_session(&org_id, &session_rec).await?;
+        let mut summary = owner.format_chat_session(&org_id, &session_rec).await?;
+        self.enrich_session_summary(&mut summary);
         Ok(SteerChatTurnResponse {
             session: summary,
             target_turn_id: turn_id.clone(),
@@ -975,6 +1296,7 @@ impl ChatRuntimeEngine {
                 .cancel_queued_chat_turn(&org_id, session_id, turn_id, &safe_reason)
                 .await?
         {
+            self.notify_waiting_session(&org_id, session_id);
             let ev = ChatTurnEvent::TurnInterrupted {
                 partial_text: None,
                 reason: safe_reason,
@@ -1041,6 +1363,7 @@ impl ChatRuntimeEngine {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(safe_reason.clone());
                 active.interrupt_requested.store(true, Ordering::SeqCst);
+                self.notify_waiting_session(&org_id, session_id);
                 if let Some(runtime_kind) = active.runtime_kind
                     && let Some(provider) = active
                         .provider
@@ -1168,7 +1491,8 @@ impl ChatRuntimeEngine {
         };
 
         self.publish_org_event(org_event_from_session(&updated, "session_read", None, None));
-        let summary = owner.format_chat_session(&org_id, &updated).await?;
+        let mut summary = owner.format_chat_session(&org_id, &updated).await?;
+        self.enrich_session_summary(&mut summary);
         Ok(MarkChatSessionReadResponse { session: summary })
     }
 
@@ -1306,6 +1630,11 @@ impl ChatRuntimeEngine {
         // Reset the persisted runtime handle and evict any live pooled provider process so the
         // next turn begins with a fresh provider thread context seeded by the compaction summary.
         self.evict_session_runtime(&org_id, session_id).await;
+        if let Some(ref hosts) = self.hosts {
+            hosts
+                .evict_remote_session_for_agent(owner, &org_id, &session_rec.agent_id, session_id)
+                .await;
+        }
         if let Err(err) = owner
             .backend()
             .delete_chat_runtime_handle(&org_id, session_id)
@@ -1342,7 +1671,8 @@ impl ChatRuntimeEngine {
             None,
             None,
         ));
-        let summary = owner.format_chat_session(&org_id, &refreshed).await?;
+        let mut summary = owner.format_chat_session(&org_id, &refreshed).await?;
+        self.enrich_session_summary(&mut summary);
         Ok(CompactChatSessionResponse {
             session: summary,
             context_usage: ChatContextUsage {
@@ -1373,6 +1703,16 @@ impl ChatRuntimeEngine {
         else {
             return Err(OwnerError::NotFound("chat session not found"));
         };
+        if let Some(agent) = owner
+            .backend()
+            .get_agent(&org_id, &session.agent_id)
+            .await?
+            && !crate::hosts::effective_agent_host_id(&agent).is_local()
+        {
+            return Err(OwnerError::Conflict(
+                "Repository-bound git diff is not supported for linked remote host sessions.",
+            ));
+        }
         let Some(turn) = owner
             .backend()
             .get_chat_turn(&org_id, session_id, turn_id)
@@ -1448,6 +1788,16 @@ impl ChatRuntimeEngine {
         else {
             return Err(OwnerError::NotFound("chat session not found"));
         };
+        if let Some(agent) = owner
+            .backend()
+            .get_agent(&org_id, &session.agent_id)
+            .await?
+            && !crate::hosts::effective_agent_host_id(&agent).is_local()
+        {
+            return Err(OwnerError::Conflict(
+                "Repository-bound git rollback is not supported for linked remote host sessions.",
+            ));
+        }
         if session.status.is_archived() {
             return Err(OwnerError::Conflict(
                 "cannot roll back checkpoints on an archived chat session",
@@ -1513,6 +1863,11 @@ impl ChatRuntimeEngine {
         // Evict any pooled live runtime process (e.g., persistent ACP child) so the next turn
         // does not resume against pre-rollback worktree state.
         self.evict_session_runtime(&org_id, session_id).await;
+        if let Some(ref hosts) = self.hosts {
+            hosts
+                .evict_remote_session_for_agent(owner, &org_id, &session.agent_id, session_id)
+                .await;
+        }
 
         let sys_msg_id = ChatMessageId::new(generate_random_hex_id("cmsg_")?)
             .map_err(|_| OwnerError::Internal)?;
@@ -1558,7 +1913,8 @@ impl ChatRuntimeEngine {
             None,
         ));
 
-        let summary = owner.format_chat_session(&org_id, &updated_session).await?;
+        let mut summary = owner.format_chat_session(&org_id, &updated_session).await?;
+        self.enrich_session_summary(&mut summary);
         Ok(RollbackChatCheckpointResponse {
             session: summary,
             turn_id: turn_id.clone(),
@@ -1572,6 +1928,327 @@ impl ChatRuntimeEngine {
     /// (called on session archive, autonomy change, or worktree checkpoint rollback).
     pub async fn evict_session_runtime(&self, org_id: &OrgId, session_id: &ChatSessionId) {
         self.providers.evict_session(org_id, session_id).await;
+    }
+
+    /// `POST /api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve`
+    ///
+    /// Resolves either a live session-scoped approval (workspace / non-repo chats) OR a DB-backed
+    /// Decision Inbox card linked to `session_id`, waking any paused local or remote harness turn.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_chat_approval(
+        &self,
+        owner: &OwnerService,
+        ai_service: &WorkspaceAiService,
+        principal: &OwnerPrincipal,
+        requested_org_id: Option<&str>,
+        session_id: &ChatSessionId,
+        decision_card_id: &DecisionCardId,
+        req: ResolveChatApprovalRequest,
+    ) -> Result<ResolveChatApprovalResponse, OwnerError> {
+        let body_org = req
+            .org_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let query_org = requested_org_id.map(str::trim).filter(|s| !s.is_empty());
+        if let (Some(b), Some(q)) = (body_org, query_org)
+            && b != q
+        {
+            return Err(OwnerError::BadRequest(
+                "org_id in query and body must match",
+            ));
+        }
+        let effective_org = body_org.or(query_org);
+        let Some((org_id, _)) = owner.resolve_org(effective_org).await? else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+        let Some(session_rec) = owner
+            .backend()
+            .get_chat_session(&org_id, session_id)
+            .await?
+        else {
+            return Err(OwnerError::NotFound("chat session not found"));
+        };
+
+        enum SessionApprovalClaim {
+            Claimed {
+                turn_id: ChatTurnId,
+                guard: ResolvingApprovalGuard,
+            },
+            Wait(Arc<Notify>),
+            AlreadyTerminal,
+            NotFound,
+        }
+
+        let key = (org_id.clone(), session_id.clone(), decision_card_id.clone());
+        let claim = loop {
+            let step = {
+                let mut map = self
+                    .pending_session_approvals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match map.get_mut(&key) {
+                    Some(entry) => match &entry.state {
+                        SessionApprovalState::Pending { .. } => {
+                            let done = Arc::new(Notify::new());
+                            let prev = std::mem::replace(
+                                &mut entry.state,
+                                SessionApprovalState::Resolving {
+                                    done: Arc::clone(&done),
+                                },
+                            );
+                            let SessionApprovalState::Pending { tx } = prev else {
+                                unreachable!("matched Pending above");
+                            };
+                            SessionApprovalClaim::Claimed {
+                                turn_id: entry.turn_id.clone(),
+                                guard: ResolvingApprovalGuard {
+                                    map: Arc::clone(&self.pending_session_approvals),
+                                    key: key.clone(),
+                                    tx: Some(tx),
+                                    done,
+                                },
+                            }
+                        }
+                        SessionApprovalState::Resolving { done } => {
+                            SessionApprovalClaim::Wait(Arc::clone(done))
+                        }
+                        SessionApprovalState::Resolved | SessionApprovalState::Cancelled => {
+                            SessionApprovalClaim::AlreadyTerminal
+                        }
+                    },
+                    None => SessionApprovalClaim::NotFound,
+                }
+            };
+            match step {
+                SessionApprovalClaim::Wait(done) => {
+                    let notified = done.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let still_resolving = {
+                        let map = self
+                            .pending_session_approvals
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        map.get(&key).is_some_and(|e| {
+                            matches!(
+                                &e.state,
+                                SessionApprovalState::Resolving { done: cur }
+                                    if Arc::ptr_eq(cur, &done)
+                            )
+                        })
+                    };
+                    if still_resolving {
+                        notified.await;
+                    }
+                }
+                other => break other,
+            }
+        };
+
+        match claim {
+            SessionApprovalClaim::Wait(_) => unreachable!("Wait handled in loop"),
+            SessionApprovalClaim::AlreadyTerminal => Err(OwnerError::Conflict(
+                "approval request has already been resolved",
+            )),
+            SessionApprovalClaim::Claimed { turn_id, guard } => {
+                let safe_note = req.note.as_deref().and_then(|raw| {
+                    let (redacted, _) = ai_service.redact_text(raw);
+                    let clean = truncate_utf8_bytes(redacted.replace('\0', "").trim(), 256);
+                    (!clean.is_empty()).then_some(clean)
+                });
+                let resolution = if req.approve {
+                    "approved".to_string()
+                } else {
+                    "rejected".to_string()
+                };
+                let was_caught_up = session_rec.last_read_seq >= session_rec.latest_event_seq;
+                let baseline_seq = session_rec.latest_event_seq;
+
+                // Append durable `ApprovalResolved`, commit `Resolved` + `waiter_claimed_by_owner`,
+                // publish the session event, wake the paused harness, and notify `Resolving`
+                // waiters inside a cancellation-shielded `tokio::spawn` task so dropping the outer
+                // HTTP future after Postgres commits can NEVER roll back a committed resolution.
+                // On a genuine DB error or panic, `guard`'s `Drop` restores `Pending { tx }` (or
+                // `Cancelled` if the harness waiter already dropped) and calls `done.notify_waiters()`.
+                let ev = ChatTurnEvent::ApprovalResolved {
+                    decision_card_id: Some(decision_card_id.clone()),
+                    approved: req.approve,
+                    resolution: resolution.clone(),
+                    reason: safe_note.clone(),
+                };
+                let event_input = AppendChatEventInput {
+                    org_id: org_id.clone(),
+                    session_id: session_id.clone(),
+                    turn_id: Some(turn_id),
+                    event_type: ev.kind().as_str().to_string(),
+                    payload_json: ev.to_payload_json(),
+                    mark_needs_attention: false,
+                };
+                let decision = if req.approve {
+                    ChatApprovalDecision::Approved {
+                        decision_card_id: decision_card_id.clone(),
+                        resolution: resolution.clone(),
+                    }
+                } else {
+                    ChatApprovalDecision::Rejected {
+                        decision_card_id: Some(decision_card_id.clone()),
+                        resolution: resolution.clone(),
+                        reason: safe_note,
+                    }
+                };
+                let commit_backend = Arc::clone(owner.backend());
+                let commit_engine = self.clone();
+                let commit_org_id = org_id.clone();
+                let commit_session_id = session_id.clone();
+                tokio::spawn(async move {
+                    #[cfg(test)]
+                    {
+                        let gate = commit_engine
+                            .test_pause_session_approval_resolve_append
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some((entered_tx, release_rx)) = gate {
+                            let _ = entered_tx.send(());
+                            let _ = release_rx.await;
+                        }
+                    }
+                    #[cfg(test)]
+                    let injected_err = {
+                        let mut rem = commit_engine
+                            .test_fail_session_approval_resolve_append_remaining
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if *rem > 0 {
+                            *rem -= 1;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    #[cfg(not(test))]
+                    let injected_err = false;
+
+                    let persisted = if injected_err {
+                        return Err(OwnerError::Internal);
+                    } else {
+                        commit_backend.append_chat_event(&event_input).await?
+                    };
+
+                    let (tx, done) = guard.commit();
+                    let item = format_chat_event(persisted);
+                    commit_engine.publish_session_event(&item);
+                    let _ = tx.send(decision);
+                    done.notify_waiters();
+
+                    // Clear session attention & publish org SSE inside the same shielded task
+                    // immediately AFTER waking the harness and `Resolving` waiters, so outer HTTP
+                    // cancellation can never strand `needs_attention = true` or drop the org event.
+                    let refreshed = if was_caught_up {
+                        match commit_backend
+                            .clear_chat_session_attention_after_approval(
+                                &commit_org_id,
+                                &commit_session_id,
+                                baseline_seq,
+                                item.seq,
+                            )
+                            .await
+                        {
+                            Ok(Some(cleared)) => Some(cleared),
+                            _ => commit_backend
+                                .get_chat_session(&commit_org_id, &commit_session_id)
+                                .await
+                                .ok()
+                                .flatten(),
+                        }
+                    } else {
+                        commit_backend
+                            .get_chat_session(&commit_org_id, &commit_session_id)
+                            .await
+                            .ok()
+                            .flatten()
+                    };
+                    if let Some(updated_sess) = refreshed {
+                        commit_engine.publish_org_event(org_event_from_session(
+                            &updated_sess,
+                            "approval_resolved",
+                            None,
+                            None,
+                        ));
+                    }
+                    Ok::<(), OwnerError>(())
+                })
+                .await
+                .map_err(|_| OwnerError::Internal)??;
+
+                Ok(ResolveChatApprovalResponse {
+                    session_id: session_id.clone(),
+                    decision_card_id: decision_card_id.clone(),
+                    approved: req.approve,
+                    resolution,
+                })
+            }
+            SessionApprovalClaim::NotFound => {
+                let Some(card_rec) = owner
+                    .backend()
+                    .get_decision_card_record(&org_id, decision_card_id)
+                    .await?
+                else {
+                    return Err(OwnerError::NotFound("approval request not found"));
+                };
+                let linked_session = card_rec
+                    .inbox_metadata
+                    .get("chat_approval")
+                    .and_then(|v| v.get("session_id"))
+                    .and_then(Value::as_str);
+                if linked_session != Some(session_id.as_str()) {
+                    return Err(OwnerError::NotFound("approval request not found"));
+                }
+                let inbox_req = ResolveInboxCardRequest {
+                    action: if req.approve {
+                        InboxResolutionAction::Accept
+                    } else {
+                        InboxResolutionAction::RequestChanges
+                    },
+                    selected_option: None,
+                    note: if req.approve {
+                        req.note
+                    } else {
+                        let trimmed = req.note.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                        Some(trimmed.unwrap_or("Rejected from chat").to_string())
+                    },
+                    terminal_outcome: None,
+                };
+                owner
+                    .resolve_inbox_card(
+                        principal,
+                        Some(org_id.as_str()),
+                        decision_card_id,
+                        inbox_req,
+                    )
+                    .await?;
+                if let Ok(Some(resolved_record)) = owner
+                    .backend()
+                    .get_decision_card_record(&org_id, decision_card_id)
+                    .await
+                {
+                    self.on_decision_card_resolved(owner, &resolved_record)
+                        .await;
+                }
+                let resolution = if req.approve {
+                    "approved".to_string()
+                } else {
+                    "rejected".to_string()
+                };
+                Ok(ResolveChatApprovalResponse {
+                    session_id: session_id.clone(),
+                    decision_card_id: decision_card_id.clone(),
+                    approved: req.approve,
+                    resolution,
+                })
+            }
+        }
     }
 
     /// Hook invoked after an owner resolves a Decision Inbox card so any chat-linked approval
@@ -1657,21 +2334,6 @@ impl ChatRuntimeEngine {
                 None => return,
             };
 
-        // Atomically claim the live approval waiter BEFORE appending `ApprovalResolved`.
-        // For live mid-turn pause cards, if no waiter remains (turn already timed out, was
-        // interrupted, or completed), skip appending a contradictory `approved: true` event onto
-        // the dead turn's stream.
-        let waiter = {
-            let mut map = self
-                .pending_approvals
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            map.remove(&(org_id.clone(), record.card.id().clone()))
-        };
-        if is_live_pause && waiter.is_none() {
-            return;
-        }
-
         let safe_rejection_reason = rejection_reason.as_deref().and_then(|r| {
             let redacted =
                 String::from_utf8_lossy(&Redactor::new().redact_str(r).redacted_bytes).into_owned();
@@ -1679,8 +2341,9 @@ impl ChatRuntimeEngine {
             (!clean.is_empty()).then_some(clean)
         });
 
-        // Capture caught-up read state AND baseline event sequence BEFORE waking the live provider
-        // turn so fast post-resume events cannot race ahead of the atomic attention-clear check.
+        // Capture caught-up read state AND baseline event sequence BEFORE claiming and waking
+        // the live provider waiter so there is no `.await` between removing the waiter and
+        // calling `tx.send(decision)`.
         let (was_caught_up, baseline_seq) = owner
             .backend()
             .get_chat_session(&org_id, &session_id)
@@ -1690,26 +2353,35 @@ impl ChatRuntimeEngine {
             .map(|s| (s.last_read_seq >= s.latest_event_seq, s.latest_event_seq))
             .unwrap_or((false, 0));
 
-        // Wake the live provider turn BEFORE awaiting DB persistence so the provider receives
-        // the owner's decision with zero DB-latency race. If the provider already dropped its
-        // receiver (turn aborted/completed), bail out before appending a contradictory
+        // Atomically claim the live approval waiter and wake the provider turn while holding the
+        // `pending_approvals` lock so there is zero interleaving window between removing the waiter
+        // and calling `tx.send(decision)`. For live mid-turn pause cards, if no waiter remains (or
+        // the receiver was already dropped), bail out before appending a contradictory
         // `ApprovalResolved` event onto a dead turn's stream.
-        if let Some(tx) = waiter {
-            let decision = if approved {
-                ChatApprovalDecision::Approved {
-                    decision_card_id: record.card.id().clone(),
-                    resolution: resolution_label.clone(),
-                }
-            } else {
-                ChatApprovalDecision::Rejected {
-                    decision_card_id: Some(record.card.id().clone()),
-                    resolution: resolution_label.clone(),
-                    reason: safe_rejection_reason.clone(),
-                }
-            };
-            if tx.send(decision).is_err() {
-                return;
+        let decision = if approved {
+            ChatApprovalDecision::Approved {
+                decision_card_id: record.card.id().clone(),
+                resolution: resolution_label.clone(),
             }
+        } else {
+            ChatApprovalDecision::Rejected {
+                decision_card_id: Some(record.card.id().clone()),
+                resolution: resolution_label.clone(),
+                reason: safe_rejection_reason.clone(),
+            }
+        };
+        let send_outcome = {
+            let mut map = self
+                .pending_approvals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&(org_id.clone(), record.card.id().clone()))
+                .map(|tx| tx.send(decision))
+        };
+        match send_outcome {
+            None if is_live_pause => return,
+            Some(Err(_)) => return,
+            _ => {}
         }
 
         let event = ChatTurnEvent::ApprovalResolved {
@@ -1840,7 +2512,333 @@ impl ChatRuntimeEngine {
             key: key.clone(),
             released: false,
         };
+        let mut host_slot_db_retries: u32 = 0;
+
         loop {
+            if self.shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
+            // Acquire a per-host FIFO execution slot BEFORE claiming the next queued turn in DB so
+            // waiting turns honestly remain `queued` (and cancellable) while other agents occupy
+            // the host's concurrency capacity. Fail closed on transient DB errors (retrying with
+            // capped exponential backoff instead of stranding queued turns or claiming without a
+            // permit) and never allow eligible (Active or Paused) agents to bypass host limits.
+            let mut host_slot_permit: Option<HostSlotPermit> = None;
+            if let Some(ref hosts) = self.hosts {
+                let turns = match owner
+                    .backend()
+                    .list_chat_turns_for_session(&org_id, &session_id)
+                    .await
+                {
+                    Ok(turns) => turns,
+                    Err(err) => {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            session_id = %session_id,
+                            error = ?err,
+                            "transient DB error listing turns before host-slot acquisition"
+                        );
+                        if !self
+                            .wait_host_slot_db_backoff(&mut host_slot_db_retries)
+                            .await
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+
+                if !turns.iter().any(|t| t.status == ChatTurnStatus::Queued) {
+                    // Never fall through to `claim_next_queued_chat_turn` without a host slot.
+                    // Drain any orphaned `pending_interrupts`, release the worker slot, and
+                    // re-check once so concurrently enqueued turns loop back and acquire a slot.
+                    let leftover_pending_interrupts = {
+                        let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut matching = Vec::new();
+                        st.pending_interrupts.retain(|(o, s, tid), reason| {
+                            if o == &key.0 && s == &key.1 {
+                                matching.push((tid.clone(), reason.clone()));
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        matching
+                    };
+                    for (orphaned_turn_id, reason) in leftover_pending_interrupts {
+                        if let Ok(Some(turn_rec)) = owner
+                            .backend()
+                            .get_chat_turn(&org_id, &session_id, &orphaned_turn_id)
+                            .await
+                            && turn_rec.status == ChatTurnStatus::Running
+                        {
+                            let _ = self
+                                .finalize_orphaned_running_turn(
+                                    &owner,
+                                    &org_id,
+                                    &session_id,
+                                    &orphaned_turn_id,
+                                    &reason,
+                                )
+                                .await;
+                        }
+                    }
+                    worker_guard.release();
+                    let recheck_res = owner
+                        .backend()
+                        .list_chat_turns_for_session(&org_id, &session_id)
+                        .await;
+                    let recheck_failed = recheck_res.is_err();
+                    // Fail-closed: if the post-release recheck hits a transient DB error, assume
+                    // a turn may have raced in so we never drop the worker and strand it.
+                    let has_more = recheck_res
+                        .map(|t| t.iter().any(|x| x.status == ChatTurnStatus::Queued))
+                        .unwrap_or(true);
+                    if has_more {
+                        enum IdleRecheckAction {
+                            Continue,
+                            Break,
+                            ScheduleWaiter,
+                        }
+                        let action = {
+                            let mut slots =
+                                self.session_slots.lock().unwrap_or_else(|e| e.into_inner());
+                            match slots.get(&key) {
+                                None => {
+                                    slots.insert(key.clone(), SessionSlotKind::Draining);
+                                    worker_guard.released = false;
+                                    IdleRecheckAction::Continue
+                                }
+                                Some(SessionSlotKind::Draining) => IdleRecheckAction::Break,
+                                Some(SessionSlotKind::ExclusiveNonDraining) => {
+                                    IdleRecheckAction::ScheduleWaiter
+                                }
+                            }
+                        };
+                        match action {
+                            IdleRecheckAction::Continue => {
+                                if recheck_failed {
+                                    if !self
+                                        .wait_host_slot_db_backoff(&mut host_slot_db_retries)
+                                        .await
+                                    {
+                                        break;
+                                    }
+                                } else {
+                                    host_slot_db_retries = 0;
+                                }
+                                continue;
+                            }
+                            IdleRecheckAction::Break => break,
+                            IdleRecheckAction::ScheduleWaiter => {
+                                self.ensure_session_worker_running(
+                                    owner, auth, ai_service, org_id, org_name, session_id,
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+
+                let session_opt = match owner.backend().get_chat_session(&org_id, &session_id).await
+                {
+                    Ok(session) => session,
+                    Err(err) => {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            session_id = %session_id,
+                            error = ?err,
+                            "transient DB error reading session before host-slot acquisition"
+                        );
+                        if !self
+                            .wait_host_slot_db_backoff(&mut host_slot_db_retries)
+                            .await
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+
+                // Only fall through to `claim_next_queued_chat_turn` without a permit when the
+                // session or agent is authoritatively confirmed ineligible (missing, archived, or
+                // Disabled) so `claim_next_queued_chat_turn` can interrupt the queued turns.
+                if let Some(ref session_rec) = session_opt
+                    && !session_rec.status.is_archived()
+                {
+                    let agent_opt = match owner
+                        .backend()
+                        .get_agent(&org_id, &session_rec.agent_id)
+                        .await
+                    {
+                        Ok(agent) => agent,
+                        Err(err) => {
+                            tracing::warn!(
+                                org_id = %org_id,
+                                session_id = %session_id,
+                                error = ?err,
+                                "transient DB error reading agent before host-slot acquisition"
+                            );
+                            if !self
+                                .wait_host_slot_db_backoff(&mut host_slot_db_retries)
+                                .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+
+                    if let Some(ref agent) = agent_opt
+                        && agent.status() != AgentStatus::Disabled
+                    {
+                        let host_id = effective_agent_host_id(agent);
+                        let wait_notify = Arc::new(Notify::new());
+                        {
+                            let mut map = self
+                                .session_wait_notifiers
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            map.insert(
+                                key.clone(),
+                                WaitingSessionEntry {
+                                    agent_id: agent.id().clone(),
+                                    notify: Arc::clone(&wait_notify),
+                                },
+                            );
+                        }
+                        let _wait_guard = SessionWaitNotifierGuard {
+                            notifiers: Arc::clone(&self.session_wait_notifiers),
+                            key: key.clone(),
+                        };
+
+                        if self.shutting_down.load(Ordering::SeqCst) {
+                            break;
+                        }
+
+                        // Re-check queued turns, session status, and agent host/status AFTER
+                        // registering `wait_notify` so a concurrent cancel/archive/host-reassignment
+                        // cannot slip between the initial check and `scheduler.acquire`.
+                        let still_queued = match owner
+                            .backend()
+                            .list_chat_turns_for_session(&org_id, &session_id)
+                            .await
+                        {
+                            Ok(t) => t.iter().any(|x| x.status == ChatTurnStatus::Queued),
+                            Err(err) => {
+                                tracing::warn!(
+                                    org_id = %org_id,
+                                    session_id = %session_id,
+                                    error = ?err,
+                                    "transient DB error re-checking queued turns before host-slot acquisition"
+                                );
+                                if !self
+                                    .wait_host_slot_db_backoff(&mut host_slot_db_retries)
+                                    .await
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        let session_active = match owner
+                            .backend()
+                            .get_chat_session(&org_id, &session_id)
+                            .await
+                        {
+                            Ok(s) => s.is_some_and(|s| !s.status.is_archived()),
+                            Err(err) => {
+                                tracing::warn!(
+                                    org_id = %org_id,
+                                    session_id = %session_id,
+                                    error = ?err,
+                                    "transient DB error re-checking session before host-slot acquisition"
+                                );
+                                if !self
+                                    .wait_host_slot_db_backoff(&mut host_slot_db_retries)
+                                    .await
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        let agent_same = match owner
+                            .backend()
+                            .get_agent(&org_id, &session_rec.agent_id)
+                            .await
+                        {
+                            Ok(a) => a.is_some_and(|a| {
+                                a.status() != AgentStatus::Disabled
+                                    && effective_agent_host_id(&a) == host_id
+                            }),
+                            Err(err) => {
+                                tracing::warn!(
+                                    org_id = %org_id,
+                                    session_id = %session_id,
+                                    error = ?err,
+                                    "transient DB error re-checking agent before host-slot acquisition"
+                                );
+                                if !self
+                                    .wait_host_slot_db_backoff(&mut host_slot_db_retries)
+                                    .await
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+
+                        if !(still_queued && session_active && agent_same) {
+                            host_slot_db_retries = 0;
+                            continue;
+                        }
+
+                        // Authoritatively read persisted host limit — NEVER collapse a DB error
+                        // into `None` (unlimited).
+                        let db_limit =
+                            match owner.backend().get_linked_host(&org_id, &host_id).await {
+                                Ok(rec) => rec.and_then(|h| h.max_concurrent_runs),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        org_id = %org_id,
+                                        host_id = %host_id,
+                                        error = ?err,
+                                        "transient DB error reading host concurrency limit"
+                                    );
+                                    if !self
+                                        .wait_host_slot_db_backoff(&mut host_slot_db_retries)
+                                        .await
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            };
+
+                        // All pre-acquire DB checks succeeded cleanly; reset backoff counter.
+                        host_slot_db_retries = 0;
+                        match hosts
+                            .scheduler()
+                            .acquire(org_id.clone(), host_id, db_limit, wait_notify)
+                            .await
+                        {
+                            HostSlotAcquireOutcome::Acquired(permit) => {
+                                host_slot_permit = Some(permit);
+                            }
+                            HostSlotAcquireOutcome::Interrupted => {
+                                if self.shutting_down.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+                host_slot_db_retries = 0;
+            }
+
             {
                 let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
                 st.claiming_sessions.insert(key.clone());
@@ -1991,6 +2989,8 @@ impl ChatRuntimeEngine {
             let Some((turn, interrupt_flag, interrupt_reason, _active_turn_guard)) =
                 claimed_with_interrupt
             else {
+                // Release any acquired host slot immediately before re-checking or exiting.
+                drop(host_slot_permit.take());
                 // Release worker slot and re-check once to prevent missed-wakeup races.
                 worker_guard.release();
                 let has_more = owner
@@ -2044,8 +3044,11 @@ impl ChatRuntimeEngine {
                 turn,
                 interrupt_flag,
                 interrupt_reason,
+                host_slot_permit,
             )
             .await;
+            // `host_slot_permit` was owned by `execute_single_turn` and dropped when it returned,
+            // ensuring other agents queued on the same host get fair FIFO access before we loop.
         }
     }
 
@@ -2109,6 +3112,116 @@ impl ChatRuntimeEngine {
         }
     }
 
+    async fn load_agent_after_host_slot_wait(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+    ) -> Result<Option<dispatch_core::Agent>, OwnerError> {
+        #[cfg(test)]
+        {
+            let mut rem = self
+                .test_fail_post_acquire_get_agent_remaining
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *rem > 0 {
+                *rem -= 1;
+                return Err(OwnerError::Internal);
+            }
+        }
+        backend.get_agent(org_id, agent_id).await
+    }
+
+    async fn emit_and_finalize_interrupted_turn(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+        reason: String,
+    ) {
+        let ev = ChatTurnEvent::TurnInterrupted {
+            partial_text: None,
+            reason: reason.clone(),
+        };
+        if let Ok(persisted) = backend
+            .append_chat_event(&AppendChatEventInput {
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                turn_id: Some(turn_id.clone()),
+                event_type: ev.kind().as_str().to_string(),
+                payload_json: ev.to_payload_json(),
+                mark_needs_attention: false,
+            })
+            .await
+        {
+            self.publish_session_event(&format_chat_event(persisted));
+        }
+        self.finalize_turn_safely(
+            backend,
+            org_id,
+            session_id,
+            turn_id,
+            CompleteChatTurnInput {
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                status: ChatTurnStatus::Interrupted,
+                agent_message: None,
+                checkpoint_ref: None,
+                error_summary: Some(reason),
+                mark_needs_attention: false,
+            },
+            "turn_interrupted",
+        )
+        .await;
+    }
+
+    async fn emit_and_finalize_failed_turn(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+        error: String,
+    ) {
+        let ev = ChatTurnEvent::TurnFailed {
+            error: error.clone(),
+            retryable: true,
+        };
+        if let Ok(persisted) = backend
+            .append_chat_event(&AppendChatEventInput {
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                turn_id: Some(turn_id.clone()),
+                event_type: ev.kind().as_str().to_string(),
+                payload_json: ev.to_payload_json(),
+                mark_needs_attention: true,
+            })
+            .await
+        {
+            self.publish_session_event(&format_chat_event(persisted));
+        }
+        self.finalize_turn_safely(
+            backend,
+            org_id,
+            session_id,
+            turn_id,
+            CompleteChatTurnInput {
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                status: ChatTurnStatus::Failed,
+                agent_message: None,
+                checkpoint_ref: None,
+                error_summary: Some(error),
+                mark_needs_attention: true,
+            },
+            "turn_failed",
+        )
+        .await;
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_single_turn(
         &self,
@@ -2121,6 +3234,7 @@ impl ChatRuntimeEngine {
         turn: AgentChatTurnRecord,
         interrupt_flag: Arc<AtomicBool>,
         interrupt_reason: Arc<StdMutex<Option<String>>>,
+        mut host_slot_permit: Option<HostSlotPermit>,
     ) {
         let backend = owner.backend();
         let Some(mut session) = backend
@@ -2149,7 +3263,7 @@ impl ChatRuntimeEngine {
             .await;
             return;
         };
-        let Some(agent) = backend
+        let Some(mut agent) = backend
             .get_agent(org_id, &session.agent_id)
             .await
             .ok()
@@ -2175,6 +3289,397 @@ impl ChatRuntimeEngine {
             .await;
             return;
         };
+
+        let key = (org_id.clone(), session_id.clone());
+
+        // Close host-reassignment TOCTOU between initial slot acquisition and turn execution:
+        // verify our held `HostSlotPermit` matches the agent's current effective host; if the
+        // agent moved to a different host (or no permit was held), release the old permit first
+        // and acquire a verified permit on the current host before running the turn.
+        if let Some(ref hosts) = self.hosts {
+            const REACQUIRE_DB_RETRY_LIMIT: u32 = 5;
+            let mut reacquire_db_retries: u32 = 0;
+            loop {
+                // Check interrupt / shutdown BEFORE the permit-match `break` so an interrupt or
+                // shutdown racing with an uncontended `Acquired` permit never starts a turn.
+                if interrupt_flag.load(Ordering::SeqCst)
+                    || self.shutting_down.load(Ordering::SeqCst)
+                {
+                    drop(host_slot_permit.take());
+                    let reason = if interrupt_flag.load(Ordering::SeqCst) {
+                        interrupt_reason
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                            .unwrap_or_else(|| "Interrupted by owner".to_string())
+                    } else {
+                        "Interrupted by server shutdown".to_string()
+                    };
+                    self.emit_and_finalize_interrupted_turn(
+                        backend.as_ref(),
+                        org_id,
+                        session_id,
+                        &turn.id,
+                        reason,
+                    )
+                    .await;
+                    return;
+                }
+
+                let effective_host = effective_agent_host_id(&agent);
+                if host_slot_permit.as_ref().map(HostSlotPermit::host_id) == Some(&effective_host) {
+                    break;
+                }
+                drop(host_slot_permit.take());
+
+                let wait_notify = Arc::new(Notify::new());
+                {
+                    let mut map = self
+                        .session_wait_notifiers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    map.insert(
+                        key.clone(),
+                        WaitingSessionEntry {
+                            agent_id: agent.id().clone(),
+                            notify: Arc::clone(&wait_notify),
+                        },
+                    );
+                }
+                let _wait_guard = SessionWaitNotifierGuard {
+                    notifiers: Arc::clone(&self.session_wait_notifiers),
+                    key: key.clone(),
+                };
+
+                if interrupt_flag.load(Ordering::SeqCst)
+                    || self.shutting_down.load(Ordering::SeqCst)
+                {
+                    continue;
+                }
+
+                // Re-read session & agent AFTER registering `wait_notify` so a concurrent archive,
+                // disable, or host reassignment cannot slip in before `scheduler.acquire`.
+                let refreshed_session = match backend.get_chat_session(org_id, session_id).await {
+                    Ok(Some(s)) => s,
+                    Ok(None) => {
+                        self.emit_and_finalize_failed_turn(
+                            backend.as_ref(),
+                            org_id,
+                            session_id,
+                            &turn.id,
+                            "Chat session unavailable while waiting for host slot".to_string(),
+                        )
+                        .await;
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            session_id = %session_id,
+                            error = ?err,
+                            "transient DB error reading chat session before host-slot re-acquisition"
+                        );
+                        if interrupt_flag.load(Ordering::SeqCst)
+                            || self.shutting_down.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
+                        if reacquire_db_retries >= REACQUIRE_DB_RETRY_LIMIT {
+                            self.emit_and_finalize_failed_turn(
+                                backend.as_ref(),
+                                org_id,
+                                session_id,
+                                &turn.id,
+                                "Unable to verify chat session while waiting for host slot"
+                                    .to_string(),
+                            )
+                            .await;
+                            return;
+                        }
+                        let _ = self
+                            .wait_host_slot_db_backoff_with_cancel(
+                                &mut reacquire_db_retries,
+                                Some(&interrupt_flag),
+                                Some(&wait_notify),
+                            )
+                            .await;
+                        continue;
+                    }
+                };
+                let refreshed_agent = match backend
+                    .get_agent(org_id, &refreshed_session.agent_id)
+                    .await
+                {
+                    Ok(Some(a)) => a,
+                    Ok(None) => {
+                        self.emit_and_finalize_failed_turn(
+                            backend.as_ref(),
+                            org_id,
+                            session_id,
+                            &turn.id,
+                            "Assigned agent unavailable while waiting for host slot".to_string(),
+                        )
+                        .await;
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            session_id = %session_id,
+                            error = ?err,
+                            "transient DB error reading assigned agent before host-slot re-acquisition"
+                        );
+                        if interrupt_flag.load(Ordering::SeqCst)
+                            || self.shutting_down.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
+                        if reacquire_db_retries >= REACQUIRE_DB_RETRY_LIMIT {
+                            self.emit_and_finalize_failed_turn(
+                                backend.as_ref(),
+                                org_id,
+                                session_id,
+                                &turn.id,
+                                "Unable to verify assigned agent while waiting for host slot"
+                                    .to_string(),
+                            )
+                            .await;
+                            return;
+                        }
+                        let _ = self
+                            .wait_host_slot_db_backoff_with_cancel(
+                                &mut reacquire_db_retries,
+                                Some(&interrupt_flag),
+                                Some(&wait_notify),
+                            )
+                            .await;
+                        continue;
+                    }
+                };
+                session = refreshed_session;
+                agent = refreshed_agent;
+                if session.status.is_archived() {
+                    self.emit_and_finalize_interrupted_turn(
+                        backend.as_ref(),
+                        org_id,
+                        session_id,
+                        &turn.id,
+                        "Chat session was archived while waiting for host slot".to_string(),
+                    )
+                    .await;
+                    return;
+                }
+                if agent.status() == AgentStatus::Disabled {
+                    self.emit_and_finalize_interrupted_turn(
+                        backend.as_ref(),
+                        org_id,
+                        session_id,
+                        &turn.id,
+                        "Assigned agent was disabled while waiting for host slot".to_string(),
+                    )
+                    .await;
+                    return;
+                }
+                if effective_agent_host_id(&agent) != effective_host {
+                    reacquire_db_retries = 0;
+                    continue;
+                }
+
+                let db_limit = match backend.get_linked_host(org_id, &effective_host).await {
+                    Ok(rec) => rec.and_then(|h| h.max_concurrent_runs),
+                    Err(err) => {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            host_id = %effective_host,
+                            error = ?err,
+                            "transient DB error reading host concurrency limit during host-reassignment permit re-acquisition"
+                        );
+                        if interrupt_flag.load(Ordering::SeqCst)
+                            || self.shutting_down.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
+                        if reacquire_db_retries >= REACQUIRE_DB_RETRY_LIMIT {
+                            self.emit_and_finalize_failed_turn(
+                                backend.as_ref(),
+                                org_id,
+                                session_id,
+                                &turn.id,
+                                "Unable to verify host concurrency limit for assigned host"
+                                    .to_string(),
+                            )
+                            .await;
+                            return;
+                        }
+                        let _ = self
+                            .wait_host_slot_db_backoff_with_cancel(
+                                &mut reacquire_db_retries,
+                                Some(&interrupt_flag),
+                                Some(&wait_notify),
+                            )
+                            .await;
+                        continue;
+                    }
+                };
+
+                match hosts
+                    .scheduler()
+                    .acquire(
+                        org_id.clone(),
+                        effective_host,
+                        db_limit,
+                        Arc::clone(&wait_notify),
+                    )
+                    .await
+                {
+                    HostSlotAcquireOutcome::Acquired(new_permit) => {
+                        host_slot_permit = Some(new_permit);
+                    }
+                    HostSlotAcquireOutcome::Interrupted => {
+                        if interrupt_flag.load(Ordering::SeqCst)
+                            || self.shutting_down.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
+                    }
+                }
+
+                // Fail-closed refresh of both session & agent after `acquire` returns (on BOTH
+                // `Acquired` and `Interrupted`), distinguishing `Ok(None)` from transient `Err`.
+                let refreshed_session = match backend.get_chat_session(org_id, session_id).await {
+                    Ok(Some(s)) => s,
+                    Ok(None) => {
+                        drop(host_slot_permit.take());
+                        self.emit_and_finalize_failed_turn(
+                            backend.as_ref(),
+                            org_id,
+                            session_id,
+                            &turn.id,
+                            "Chat session unavailable after host slot wait".to_string(),
+                        )
+                        .await;
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            session_id = %session_id,
+                            error = ?err,
+                            "transient DB error reading chat session after host-slot wait"
+                        );
+                        drop(host_slot_permit.take());
+                        if interrupt_flag.load(Ordering::SeqCst)
+                            || self.shutting_down.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
+                        if reacquire_db_retries >= REACQUIRE_DB_RETRY_LIMIT {
+                            self.emit_and_finalize_failed_turn(
+                                backend.as_ref(),
+                                org_id,
+                                session_id,
+                                &turn.id,
+                                "Unable to verify chat session after host slot wait".to_string(),
+                            )
+                            .await;
+                            return;
+                        }
+                        let _ = self
+                            .wait_host_slot_db_backoff_with_cancel(
+                                &mut reacquire_db_retries,
+                                Some(&interrupt_flag),
+                                Some(&wait_notify),
+                            )
+                            .await;
+                        continue;
+                    }
+                };
+                let refreshed_agent = match self
+                    .load_agent_after_host_slot_wait(
+                        backend.as_ref(),
+                        org_id,
+                        &refreshed_session.agent_id,
+                    )
+                    .await
+                {
+                    Ok(Some(a)) => a,
+                    Ok(None) => {
+                        drop(host_slot_permit.take());
+                        self.emit_and_finalize_failed_turn(
+                            backend.as_ref(),
+                            org_id,
+                            session_id,
+                            &turn.id,
+                            "Assigned agent unavailable after host slot wait".to_string(),
+                        )
+                        .await;
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            session_id = %session_id,
+                            error = ?err,
+                            "transient DB error reading assigned agent after host-slot wait"
+                        );
+                        drop(host_slot_permit.take());
+                        if interrupt_flag.load(Ordering::SeqCst)
+                            || self.shutting_down.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
+                        if reacquire_db_retries >= REACQUIRE_DB_RETRY_LIMIT {
+                            self.emit_and_finalize_failed_turn(
+                                backend.as_ref(),
+                                org_id,
+                                session_id,
+                                &turn.id,
+                                "Unable to verify assigned agent after host slot wait".to_string(),
+                            )
+                            .await;
+                            return;
+                        }
+                        let _ = self
+                            .wait_host_slot_db_backoff_with_cancel(
+                                &mut reacquire_db_retries,
+                                Some(&interrupt_flag),
+                                Some(&wait_notify),
+                            )
+                            .await;
+                        continue;
+                    }
+                };
+                reacquire_db_retries = 0;
+                session = refreshed_session;
+                agent = refreshed_agent;
+                if session.status.is_archived() {
+                    drop(host_slot_permit.take());
+                    self.emit_and_finalize_interrupted_turn(
+                        backend.as_ref(),
+                        org_id,
+                        session_id,
+                        &turn.id,
+                        "Chat session was archived while waiting for host slot".to_string(),
+                    )
+                    .await;
+                    return;
+                }
+                if agent.status() == AgentStatus::Disabled {
+                    drop(host_slot_permit.take());
+                    self.emit_and_finalize_interrupted_turn(
+                        backend.as_ref(),
+                        org_id,
+                        session_id,
+                        &turn.id,
+                        "Assigned agent was disabled while waiting for host slot".to_string(),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+        let _held_host_slot_permit = host_slot_permit;
+
         let agent_meta = backend
             .list_agent_metadata_for_org(org_id)
             .await
@@ -2182,7 +3687,6 @@ impl ChatRuntimeEngine {
             .and_then(|mut map| map.remove(agent.id()));
 
         let runtime_kind = agent.runtime();
-        let key = (org_id.clone(), session_id.clone());
         {
             let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ctrl) = st.turns.get_mut(&key)
@@ -2239,17 +3743,37 @@ impl ChatRuntimeEngine {
             }
             _ => false,
         };
-        let effective = compute_effective_chat_autonomy(
+        let mut effective = compute_effective_chat_autonomy(
             agent.chat_autonomy_mode(),
-            session.autonomy_override,
+            session
+                .autonomy_override
+                .map(|ov| dispatch_core::clamp_autonomy_for_runtime(agent.runtime(), ov)),
             policy.as_ref(),
             &auto_merge_repos,
             parsed_repo.as_ref(),
         );
-        let allow_worktree =
-            repo_still_allowed && effective.effective_mode != ChatAutonomyMode::PlanReadOnly;
+        effective.effective_mode =
+            dispatch_core::clamp_autonomy_for_runtime(agent.runtime(), effective.effective_mode);
+        let is_remote_host = !crate::hosts::effective_agent_host_id(&agent).is_local();
+        let allow_worktree = !is_remote_host
+            && repo_still_allowed
+            && effective.effective_mode != ChatAutonomyMode::PlanReadOnly;
 
-        // Lazily provision isolated worktree ONLY for policy-allowed repo-bound non-read-only sessions.
+        // Remote linked hosts must NEVER receive or mutate control-plane filesystem paths.
+        // Fail closed cleanly if a repo-bound session targets a linked remote host.
+        let remote_worktree_unsupported_error: Option<String> = if is_remote_host
+            && (parsed_repo.is_some() || session.worktree_path.is_some())
+        {
+            Some(
+                    "Repository-bound git worktree sessions on linked remote hosts are not yet supported; use a workspace chat session or a Local Host agent."
+                        .to_string(),
+                )
+        } else {
+            None
+        };
+
+        // Lazily provision isolated worktree ONLY for policy-allowed repo-bound non-read-only
+        // Local Host sessions.
         if allow_worktree
             && !interrupt_flag.load(Ordering::SeqCst)
             && let Some(ref repo) = parsed_repo
@@ -2404,10 +3928,55 @@ impl ChatRuntimeEngine {
             }
         };
 
+        // Enforce organization runtime model allowlist before dispatching a turn so a policy
+        // tightened after an agent was configured cannot be bypassed by an existing model pin or
+        // an unpinned harness default.
+        let configured_model = agent_meta
+            .as_ref()
+            .and_then(|m| m.model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let model_policy_error = match backend
+            .get_org_runtime_model_policy(org_id, runtime_kind)
+            .await
+        {
+            Ok(Some(policy)) if !policy.allowed_models.is_empty() => match configured_model {
+                None => Some(format!(
+                    "Organization model policy requires an explicitly allowlisted model for {}; select a model in Agent Settings.",
+                    crate::db::runtime_kind_to_str(runtime_kind)
+                )),
+                Some(m) if !policy.allowed_models.iter().any(|allowed| allowed == m) => {
+                    Some(format!(
+                        "Model `{m}` is not permitted by the organization model policy for this runtime. Update the agent's model in Agent Settings."
+                    ))
+                }
+                Some(_) => None,
+            },
+            Ok(_) => None,
+            Err(_) => Some(
+                "Unable to verify organization model policy before running this turn.".to_string(),
+            ),
+        };
+
         // Provision scoped short-lived MCP worker token ONLY when the live provider supports MCP
         // AND effective autonomy is not `plan_read_only` (never mint write-capable worker tokens
         // for read-only planning sessions).
-        let live_provider = self.configured_provider_for_org(org_id, runtime_kind);
+        let (live_provider, auth_required_error) = if model_policy_error.is_some() {
+            (None, None)
+        } else if let Some(ref hosts) = self.hosts {
+            match hosts
+                .resolve_harness_provider_for_agent(owner, org_id, &agent)
+                .await
+            {
+                crate::hosts::ResolvedAgentHarness::Resolved(p) => (Some(p), None),
+                crate::hosts::ResolvedAgentHarness::AuthRequired(msg) => (None, Some(msg)),
+                crate::hosts::ResolvedAgentHarness::LegacyFallback => {
+                    (self.configured_provider_for_org(org_id, runtime_kind), None)
+                }
+            }
+        } else {
+            (self.configured_provider_for_org(org_id, runtime_kind), None)
+        };
         {
             let mut st = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ctrl) = st.turns.get_mut(&key)
@@ -2538,6 +4107,33 @@ impl ChatRuntimeEngine {
                 None,
                 Some(current_interrupt_reason()),
                 false,
+            )
+        } else if let Some(remote_wt_err) = remote_worktree_unsupported_error {
+            (
+                ChatTurnStatus::Failed,
+                ChatMessageStatus::Unavailable,
+                Some(remote_wt_err.clone()),
+                None,
+                Some(remote_wt_err),
+                true,
+            )
+        } else if let Some(policy_err) = model_policy_error {
+            (
+                ChatTurnStatus::Failed,
+                ChatMessageStatus::Unavailable,
+                Some(policy_err.clone()),
+                None,
+                Some(policy_err),
+                true,
+            )
+        } else if let Some(auth_err) = auth_required_error {
+            (
+                ChatTurnStatus::Failed,
+                ChatMessageStatus::Unavailable,
+                Some(auth_err.clone()),
+                None,
+                Some(auth_err),
+                true,
             )
         } else if let Some(provider) = live_provider {
             let mut current_handle = existing_handle;
@@ -2922,7 +4518,8 @@ impl ChatRuntimeEngine {
         // session's active checkpoint HEAD (`refs/dispatch/checkpoints/<session_id>/HEAD`),
         // preserving true Git parent lineage across rollbacks.
         let mut created_checkpoint_ref: Option<String> = None;
-        if let Some(ref worktree_path) = effective_working_dir
+        if !is_remote_host
+            && let Some(ref worktree_path) = effective_working_dir
             && self.worktrees.is_configured()
             && matches!(
                 final_turn_status,
@@ -3085,11 +4682,142 @@ impl ChatApprovalBridge for EngineChatApprovalBridge {
         .await;
 
         let Some((card_id, card, inbox_metadata)) = prepared else {
-            self.emit_blocked_approval(
-                "approval request blocked: missing required product or policy target context",
-            )
-            .await;
-            return None;
+            // Product-scoped chats that failed `prepare_chat_approval_card` (e.g., git-write
+            // actions without a bound repository, missing environment policy, or card validation
+            // failure) MUST fail closed rather than bypassing ProductPolicy / Decision Inbox.
+            // Unattached Workspace chats (`product_id.is_none()`) ALSO fail closed for privileged,
+            // infrastructure, and deployment actions.
+            if self.session.product_id.is_some()
+                || req.action.is_privileged()
+                || req.action.requires_exact_plan_approval()
+                || req.action.requires_environment()
+            {
+                self.emit_blocked_approval(
+                    "approval request blocked: missing required product or policy target context",
+                )
+                .await;
+                return None;
+            }
+
+            // Non-privileged workspace / non-repo chat approval: create a first-class live
+            // session-scoped approval resolvable directly from `/chat`.
+            let Ok(raw_card_id) = generate_random_hex_id("card_") else {
+                self.emit_blocked_approval(
+                    "approval request blocked: failed to generate approval identifier",
+                )
+                .await;
+                return None;
+            };
+            let Ok(card_id) = DecisionCardId::new(raw_card_id) else {
+                self.emit_blocked_approval(
+                    "approval request blocked: failed to generate approval identifier",
+                )
+                .await;
+                return None;
+            };
+
+            let (tx, rx) = oneshot::channel::<ChatApprovalDecision>();
+            let key = (
+                self.org_id.clone(),
+                self.session.id.clone(),
+                card_id.clone(),
+            );
+            {
+                let mut map = self
+                    .engine
+                    .pending_session_approvals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.insert(
+                    key.clone(),
+                    PendingSessionApprovalEntry {
+                        turn_id: self.turn_id.clone(),
+                        created_at: std::time::Instant::now(),
+                        waiter_claimed_by_owner: false,
+                        dropped: false,
+                        state: SessionApprovalState::Pending { tx },
+                    },
+                );
+                prune_terminal_session_approvals(&mut map);
+            }
+            let map_ref = Arc::clone(&self.engine.pending_session_approvals);
+            let pending = PendingChatApproval::new(card_id.clone(), rx, move || {
+                let mut map = map_ref.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(entry) = map.get_mut(&key) else {
+                    return false;
+                };
+                if entry.dropped {
+                    return false;
+                }
+                entry.dropped = true;
+                if matches!(entry.state, SessionApprovalState::Pending { .. }) {
+                    entry.state = SessionApprovalState::Cancelled;
+                }
+                !entry.waiter_claimed_by_owner
+                    && !matches!(entry.state, SessionApprovalState::Resolving { .. })
+            });
+
+            let ev = ChatTurnEvent::ApprovalRequested {
+                decision_card_id: Some(card_id),
+                action: req.action,
+                summary: safe_summary,
+                repository: safe_repo,
+            };
+            #[cfg(test)]
+            let injected_req_err = {
+                let mut rem = self
+                    .engine
+                    .test_fail_session_approval_request_append_remaining
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if *rem > 0 {
+                    *rem -= 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            #[cfg(not(test))]
+            let injected_req_err = false;
+
+            let persisted_res = if injected_req_err {
+                Err(OwnerError::Internal)
+            } else {
+                self.backend
+                    .append_chat_event(&AppendChatEventInput {
+                        org_id: self.org_id.clone(),
+                        session_id: self.session.id.clone(),
+                        turn_id: Some(self.turn_id.clone()),
+                        event_type: ev.kind().as_str().to_string(),
+                        payload_json: ev.to_payload_json(),
+                        mark_needs_attention: true,
+                    })
+                    .await
+            };
+            let Ok(persisted) = persisted_res else {
+                drop(pending);
+                self.emit_blocked_approval(
+                    "approval request blocked: failed to persist approval request",
+                )
+                .await;
+                return None;
+            };
+            let item = format_chat_event(persisted);
+            self.engine.publish_session_event(&item);
+            if let Ok(Some(s)) = self
+                .backend
+                .get_chat_session(&self.org_id, &self.session.id)
+                .await
+            {
+                self.engine.publish_org_event(org_event_from_session(
+                    &s,
+                    ev.kind().as_str(),
+                    Some(self.turn_id.clone()),
+                    Some(ChatTurnStatus::Running),
+                ));
+            }
+
+            return Some(pending);
         };
 
         // Register the pending approval waiter and construct the RAII `PendingChatApproval`
@@ -3167,6 +4895,74 @@ impl ChatApprovalBridge for EngineChatApprovalBridge {
         _resolution: &str,
         reason: &str,
     ) -> CancelApprovalOutcome {
+        // First handle live session-scoped workspace approvals atomically, awaiting any in-flight
+        // owner resolution (`Resolving`) before deciding `Cancelled` vs `AlreadyResolved`.
+        let session_key = (
+            self.org_id.clone(),
+            self.session.id.clone(),
+            decision_card_id.clone(),
+        );
+        loop {
+            enum SessionCancelStep {
+                Return(CancelApprovalOutcome),
+                Wait(Arc<Notify>),
+                FallthroughDb,
+            }
+            let step = {
+                let mut map = self
+                    .engine
+                    .pending_session_approvals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match map.get_mut(&session_key) {
+                    Some(entry) => match &entry.state {
+                        SessionApprovalState::Pending { .. } => {
+                            entry.state = SessionApprovalState::Cancelled;
+                            SessionCancelStep::Return(CancelApprovalOutcome::Cancelled)
+                        }
+                        SessionApprovalState::Resolving { done } => {
+                            SessionCancelStep::Wait(Arc::clone(done))
+                        }
+                        SessionApprovalState::Resolved => {
+                            SessionCancelStep::Return(CancelApprovalOutcome::AlreadyResolved)
+                        }
+                        SessionApprovalState::Cancelled => {
+                            SessionCancelStep::Return(CancelApprovalOutcome::Cancelled)
+                        }
+                    },
+                    None => SessionCancelStep::FallthroughDb,
+                }
+            };
+            match step {
+                SessionCancelStep::Return(outcome) => return outcome,
+                SessionCancelStep::Wait(done) => {
+                    let notified = done.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    // Re-check under the lock after enabling the waiter so a notify_waiters()
+                    // between releasing the lock above and enable() can never be missed.
+                    let still_resolving = {
+                        let map = self
+                            .engine
+                            .pending_session_approvals
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        map.get(&session_key).is_some_and(|e| {
+                            matches!(
+                                &e.state,
+                                SessionApprovalState::Resolving { done: cur }
+                                    if Arc::ptr_eq(cur, &done)
+                            )
+                        })
+                    };
+                    if still_resolving {
+                        notified.await;
+                    }
+                }
+                SessionCancelStep::FallthroughDb => break,
+            }
+        }
+
         let (redacted_reason, _) = self.ai_service.redact_text(reason);
         let clean_reason = truncate_utf8_bytes(redacted_reason.replace('\0', "").trim(), 256);
         let note = if clean_reason.is_empty() {
@@ -3984,5 +5780,2836 @@ mod tests {
             summary.contains("(#11): Compacted exchange message number 11"),
             "recent compacted messages right before retained window must be kept: {summary}"
         );
+    }
+
+    #[tokio::test]
+    async fn per_host_concurrency_limit_serializes_agents_fifo_and_surfaces_live_counts() {
+        use crate::auth::SecretCipher;
+        use crate::hosts::{HostService, UpdateHostRequest};
+        use crate::owner::backend::NewChatSessionInput;
+        use crate::runtime::{
+            HarnessCapabilities, HarnessProviderDescriptor, ManagedCodexConfig,
+            ManagedCodexTransport, ProviderAuthManager, ProviderCliTransport,
+        };
+        use dispatch_core::{
+            Agent, AgentId, ChatScopeKind, HostId, Organization, ServerConfig, Team, TeamId,
+        };
+
+        struct GatedMockProvider {
+            entered_tx: tokio::sync::mpsc::UnboundedSender<AgentId>,
+            release_notify: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl HarnessProvider for GatedMockProvider {
+            fn runtime_kind(&self) -> RuntimeKind {
+                RuntimeKind::Codex
+            }
+
+            fn descriptor(&self) -> HarnessProviderDescriptor {
+                HarnessProviderDescriptor {
+                    runtime_kind: RuntimeKind::Codex,
+                    provider_id: "codex-gated-mock".to_string(),
+                    display_name: "Codex Gated Mock".to_string(),
+                    configured: true,
+                    models: vec!["gpt-5.3-codex".to_string()],
+                    capabilities: HarnessCapabilities {
+                        supports_streaming: true,
+                        supports_session_resume: false,
+                        supports_steer: false,
+                        supports_interrupt: true,
+                        supports_mcp: false,
+                        supports_worktree_edits: false,
+                    },
+                }
+            }
+
+            async fn run_turn(
+                &self,
+                req: ChatProviderTurnRequest,
+                event_tx: mpsc::Sender<ChatTurnEvent>,
+            ) -> Result<crate::runtime::ChatProviderTurnOutput, ChatProviderError> {
+                let _ = event_tx
+                    .send(ChatTurnEvent::TurnStarted {
+                        runtime_kind: RuntimeKind::Codex,
+                        model: Some("gpt-5.3-codex".to_string()),
+                        resumed_session: false,
+                    })
+                    .await;
+                let _ = self.entered_tx.send(req.agent_id.clone());
+                self.release_notify.notified().await;
+                let reply = format!("completed for {}", req.agent_id);
+                let _ = event_tx
+                    .send(ChatTurnEvent::DeltaText {
+                        delta: reply.clone(),
+                    })
+                    .await;
+                Ok(crate::runtime::ChatProviderTurnOutput {
+                    new_handle: None,
+                    final_text: Some(reply),
+                    model: Some("gpt-5.3-codex".to_string()),
+                    interrupted: false,
+                })
+            }
+
+            async fn steer_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _guidance: &str,
+            ) -> Result<(), ChatProviderError> {
+                Err(ChatProviderError::UnsupportedCapability("steer"))
+            }
+
+            async fn interrupt_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _reason: &str,
+            ) -> Result<(), ChatProviderError> {
+                Ok(())
+            }
+        }
+
+        struct NoopCliTransport;
+        #[async_trait::async_trait]
+        impl ProviderCliTransport for NoopCliTransport {
+            fn binary_exists(&self, _binary: &str) -> bool {
+                false
+            }
+            async fn run_command(
+                &self,
+                _spec: crate::runtime::CliCommandSpec,
+            ) -> Result<crate::runtime::CliCommandOutput, crate::runtime::ProviderAuthError>
+            {
+                Err(crate::runtime::ProviderAuthError::BinaryNotFound(
+                    "noop".into(),
+                ))
+            }
+            async fn spawn_login(
+                &self,
+                _spec: crate::runtime::CliLoginSpec,
+            ) -> Result<
+                Box<dyn crate::runtime::ProviderAuthProcess>,
+                crate::runtime::ProviderAuthError,
+            > {
+                Err(crate::runtime::ProviderAuthError::BinaryNotFound(
+                    "noop".into(),
+                ))
+            }
+        }
+
+        struct NoopCodexTransport;
+        #[async_trait::async_trait]
+        impl ManagedCodexTransport for NoopCodexTransport {
+            async fn spawn(
+                &self,
+                _config: &ManagedCodexConfig,
+            ) -> Result<Box<dyn crate::runtime::ManagedCodexProcess>, ChatProviderError>
+            {
+                Err(ChatProviderError::Unconfigured)
+            }
+        }
+
+        let org_id = OrgId::new("org_host_conc").unwrap();
+        let team_id = TeamId::new("team_host_conc").unwrap();
+        let agent_1_id = AgentId::new("agent_conc_1").unwrap();
+        let agent_2_id = AgentId::new("agent_conc_2").unwrap();
+
+        let backend = Arc::new(crate::owner::InMemoryOwnerBackend::new());
+        backend
+            .seed_organization(Organization::new(org_id.clone(), "Conc Org", "conc-org").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_1_id.clone(),
+                    org_id.clone(),
+                    team_id.clone(),
+                    "Agent One",
+                    "Engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_2_id.clone(),
+                    org_id.clone(),
+                    team_id.clone(),
+                    "Agent Two",
+                    "Reviewer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend.clone(), Arc::clone(&cfg));
+        let auth = AuthService::in_memory(cfg);
+        let ai_service = WorkspaceAiService::unconfigured();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hosts = HostService::new(
+            SecretCipher::generate_ephemeral().unwrap(),
+            Arc::new(ProviderAuthManager::with_transport(
+                Arc::new(NoopCliTransport),
+                Duration::from_secs(60),
+            )),
+            Arc::new(NoopCodexTransport),
+            tmp.path().to_path_buf(),
+            "dispatch-mcp".to_string(),
+        );
+
+        // Configure Local Host concurrency limit = 1.
+        let updated_local = hosts
+            .update_host(
+                &owner,
+                Some(org_id.as_str()),
+                &HostId::local(),
+                UpdateHostRequest {
+                    name: None,
+                    max_concurrent_runs: Some(1),
+                    clear_max_concurrent_runs: None,
+                },
+            )
+            .await
+            .expect("setting max_concurrent_runs=1 on host_local must succeed");
+        assert_eq!(updated_local.max_concurrent_runs, Some(1));
+
+        let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+        let release_notify = Arc::new(Notify::new());
+        let provider: Arc<dyn HarnessProvider> = Arc::new(GatedMockProvider {
+            entered_tx,
+            release_notify: Arc::clone(&release_notify),
+        });
+        let engine = ChatRuntimeEngine::new(
+            HarnessProviderRegistry::default_unconfigured(),
+            Arc::new(NoopChatWorktreeManager),
+        )
+        .with_provider(provider)
+        .with_host_service(hosts.clone());
+
+        let sess1 = ChatSessionId::new("chat_conc_1").unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sess1.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_1_id.clone(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: "Agent 1 Session".into(),
+                pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: Some(ChatAutonomyMode::PlanReadOnly),
+            })
+            .await
+            .unwrap();
+        let sess2 = ChatSessionId::new("chat_conc_2").unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sess2.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_2_id.clone(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: "Agent 2 Session".into(),
+                pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: Some(ChatAutonomyMode::PlanReadOnly),
+            })
+            .await
+            .unwrap();
+
+        // Enqueue Agent 1's turn and wait until it is actively running inside the provider.
+        let turn1 = engine
+            .submit_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                Some(org_id.as_str()),
+                &sess1,
+                CreateChatTurnRequest {
+                    content: "Run agent 1".into(),
+                    mode: ChatTurnMode::Send,
+                },
+            )
+            .await
+            .unwrap()
+            .turn
+            .id;
+        let first_entered = tokio::time::timeout(Duration::from_secs(3), entered_rx.recv())
+            .await
+            .expect("agent 1 must start promptly")
+            .unwrap();
+        assert_eq!(first_entered, agent_1_id);
+
+        // Enqueue Agent 2's turn on the same host (limit = 1): it MUST remain queued in DB!
+        let turn2 = engine
+            .submit_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                Some(org_id.as_str()),
+                &sess2,
+                CreateChatTurnRequest {
+                    content: "Run agent 2".into(),
+                    mode: ChatTurnMode::Send,
+                },
+            )
+            .await
+            .unwrap()
+            .turn
+            .id;
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let snap = hosts.scheduler().snapshot(&org_id, &HostId::local());
+                if snap.active_runs == 1 && snap.queued_runs == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("agent 2 must queue behind agent 1 on host_local");
+
+        assert!(
+            entered_rx.try_recv().is_err(),
+            "agent 2 must not start while agent 1 holds the only host slot"
+        );
+        let turn2_rec = backend
+            .get_chat_turn(&org_id, &sess2, &turn2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            turn2_rec.status,
+            ChatTurnStatus::Queued,
+            "waiting turn must remain honestly queued in DB"
+        );
+
+        let listed = hosts
+            .list_hosts(&owner, Some(org_id.as_str()))
+            .await
+            .unwrap();
+        let local_item = listed
+            .hosts
+            .iter()
+            .find(|h| h.id.is_local())
+            .expect("host_local listed");
+        assert_eq!(local_item.max_concurrent_runs, Some(1));
+        assert_eq!(local_item.active_runs, 1);
+        assert_eq!(local_item.queued_runs, 1);
+
+        // Release Agent 1 -> Agent 2 automatically flows through FIFO!
+        release_notify.notify_one();
+        let second_entered = tokio::time::timeout(Duration::from_secs(3), entered_rx.recv())
+            .await
+            .expect("agent 2 must start as soon as agent 1 finishes")
+            .unwrap();
+        assert_eq!(second_entered, agent_2_id);
+
+        // Release Agent 2 and verify both turns complete cleanly and counts return to 0.
+        release_notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let t1 = backend
+                    .get_chat_turn(&org_id, &sess1, &turn1)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let t2 = backend
+                    .get_chat_turn(&org_id, &sess2, &turn2)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let snap = hosts.scheduler().snapshot(&org_id, &HostId::local());
+                if t1.status == ChatTurnStatus::Completed
+                    && t2.status == ChatTurnStatus::Completed
+                    && snap.active_runs == 0
+                    && snap.queued_runs == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both turns must complete and release host slots");
+
+        // Verify a `Paused` agent ALSO obeys `max_concurrent_runs = 1` and cannot bypass the slot!
+        backend
+            .mutate_agent_config(
+                &org_id,
+                &agent_2_id,
+                &crate::owner::backend::AgentConfigMutation {
+                    status: Some(AgentStatus::Paused),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let _turn1_b = engine
+            .submit_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                Some(org_id.as_str()),
+                &sess1,
+                CreateChatTurnRequest {
+                    content: "Hold slot while paused agent queues".into(),
+                    mode: ChatTurnMode::Send,
+                },
+            )
+            .await
+            .unwrap()
+            .turn
+            .id;
+        let entered_a1 = tokio::time::timeout(Duration::from_secs(3), entered_rx.recv())
+            .await
+            .expect("agent 1 must hold slot")
+            .unwrap();
+        assert_eq!(entered_a1, agent_1_id);
+
+        let paused_turn = engine
+            .submit_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                Some(org_id.as_str()),
+                &sess2,
+                CreateChatTurnRequest {
+                    content: "Paused agent must still wait for slot".into(),
+                    mode: ChatTurnMode::Send,
+                },
+            )
+            .await
+            .unwrap()
+            .turn
+            .id;
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let snap = hosts.scheduler().snapshot(&org_id, &HostId::local());
+                if snap.active_runs == 1 && snap.queued_runs == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("paused agent must queue behind agent 1 on host_local");
+        assert!(
+            entered_rx.try_recv().is_err(),
+            "paused agent must NEVER bypass max_concurrent_runs = 1"
+        );
+        assert_eq!(
+            backend
+                .get_chat_turn(&org_id, &sess2, &paused_turn)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            ChatTurnStatus::Queued
+        );
+
+        // Release Agent 1 -> Paused Agent 2 now flows through and completes cleanly.
+        release_notify.notify_one();
+        let entered_paused = tokio::time::timeout(Duration::from_secs(3), entered_rx.recv())
+            .await
+            .expect("paused agent must run once slot frees")
+            .unwrap();
+        assert_eq!(entered_paused, agent_2_id);
+        release_notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let t = backend
+                    .get_chat_turn(&org_id, &sess2, &paused_turn)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let snap = hosts.scheduler().snapshot(&org_id, &HostId::local());
+                if t.status == ChatTurnStatus::Completed
+                    && snap.active_runs == 0
+                    && snap.queued_runs == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("paused agent turn must complete and release slot");
+    }
+
+    #[tokio::test]
+    async fn host_reassignment_between_slot_acquire_and_execute_releases_old_and_enforces_new_host()
+    {
+        use crate::auth::SecretCipher;
+        use crate::hosts::{HostService, HostSlotAcquireOutcome, UpdateHostRequest};
+        use crate::owner::backend::{LinkedHostRecord, NewChatSessionInput};
+        use crate::runtime::{
+            HarnessCapabilities, HarnessProviderDescriptor, ManagedCodexConfig,
+            ManagedCodexTransport, ProviderAuthManager, ProviderCliTransport,
+        };
+        use dispatch_core::{
+            Agent, AgentId, ChatScopeKind, HostId, Organization, ServerConfig, Team, TeamId,
+        };
+
+        struct SignalMockProvider {
+            entered_tx: tokio::sync::mpsc::UnboundedSender<()>,
+        }
+
+        #[async_trait::async_trait]
+        impl HarnessProvider for SignalMockProvider {
+            fn runtime_kind(&self) -> RuntimeKind {
+                RuntimeKind::Codex
+            }
+            fn descriptor(&self) -> HarnessProviderDescriptor {
+                HarnessProviderDescriptor {
+                    runtime_kind: RuntimeKind::Codex,
+                    provider_id: "codex-rebind-mock".to_string(),
+                    display_name: "Codex Rebind Mock".to_string(),
+                    configured: true,
+                    models: vec!["gpt-5.3-codex".to_string()],
+                    capabilities: HarnessCapabilities {
+                        supports_streaming: true,
+                        supports_session_resume: false,
+                        supports_steer: false,
+                        supports_interrupt: true,
+                        supports_mcp: false,
+                        supports_worktree_edits: false,
+                    },
+                }
+            }
+            async fn run_turn(
+                &self,
+                _req: ChatProviderTurnRequest,
+                event_tx: mpsc::Sender<ChatTurnEvent>,
+            ) -> Result<crate::runtime::ChatProviderTurnOutput, ChatProviderError> {
+                let _ = self.entered_tx.send(());
+                let _ = event_tx
+                    .send(ChatTurnEvent::TurnStarted {
+                        runtime_kind: RuntimeKind::Codex,
+                        model: Some("gpt-5.3-codex".to_string()),
+                        resumed_session: false,
+                    })
+                    .await;
+                Ok(crate::runtime::ChatProviderTurnOutput {
+                    new_handle: None,
+                    final_text: Some("ok".to_string()),
+                    model: Some("gpt-5.3-codex".to_string()),
+                    interrupted: false,
+                })
+            }
+            async fn steer_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _guidance: &str,
+            ) -> Result<(), ChatProviderError> {
+                Err(ChatProviderError::UnsupportedCapability("steer"))
+            }
+            async fn interrupt_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _reason: &str,
+            ) -> Result<(), ChatProviderError> {
+                Ok(())
+            }
+        }
+
+        struct NoopCli;
+        #[async_trait::async_trait]
+        impl ProviderCliTransport for NoopCli {
+            fn binary_exists(&self, _binary: &str) -> bool {
+                false
+            }
+            async fn run_command(
+                &self,
+                _spec: crate::runtime::CliCommandSpec,
+            ) -> Result<crate::runtime::CliCommandOutput, crate::runtime::ProviderAuthError>
+            {
+                Err(crate::runtime::ProviderAuthError::BinaryNotFound(
+                    "x".into(),
+                ))
+            }
+            async fn spawn_login(
+                &self,
+                _spec: crate::runtime::CliLoginSpec,
+            ) -> Result<
+                Box<dyn crate::runtime::ProviderAuthProcess>,
+                crate::runtime::ProviderAuthError,
+            > {
+                Err(crate::runtime::ProviderAuthError::BinaryNotFound(
+                    "x".into(),
+                ))
+            }
+        }
+
+        struct NoopCodex;
+        #[async_trait::async_trait]
+        impl ManagedCodexTransport for NoopCodex {
+            async fn spawn(
+                &self,
+                _config: &ManagedCodexConfig,
+            ) -> Result<Box<dyn crate::runtime::ManagedCodexProcess>, ChatProviderError>
+            {
+                Err(ChatProviderError::Unconfigured)
+            }
+        }
+
+        let org_id = OrgId::new("org_rebind_slot").unwrap();
+        let team_id = TeamId::new("team_rebind_slot").unwrap();
+        let agent_id = AgentId::new("agent_rebind_slot").unwrap();
+        let old_host = HostId::new("host_old_slot").unwrap();
+        let new_host = HostId::local();
+
+        let backend = Arc::new(crate::owner::InMemoryOwnerBackend::new());
+        backend
+            .seed_organization(
+                Organization::new(org_id.clone(), "Rebind Org", "rebind-org").unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_linked_host(LinkedHostRecord {
+                id: old_host.clone(),
+                org_id: org_id.clone(),
+                name: "Old Remote".into(),
+                kind: "remote".into(),
+                token_hash: Some("hash_old_slot".into()),
+                status: "active".into(),
+                hostname: None,
+                os: None,
+                arch: None,
+                daemon_version: None,
+                installed_runtimes_json: json!({}),
+                max_concurrent_runs: Some(1),
+                last_seen_at: Some(Utc::now()),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+            .await;
+        // Agent is currently assigned to `new_host` (`host_local`), simulating a reassignment
+        // that occurred right after initial slot acquisition on `old_host`.
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_id.clone(),
+                    org_id.clone(),
+                    team_id.clone(),
+                    "Rebound Agent",
+                    "Engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend.clone(), Arc::clone(&cfg));
+        let auth = AuthService::in_memory(cfg);
+        let ai_service = WorkspaceAiService::unconfigured();
+        let tmp = tempfile::tempdir().unwrap();
+        let hosts = HostService::new(
+            SecretCipher::generate_ephemeral().unwrap(),
+            Arc::new(ProviderAuthManager::with_transport(
+                Arc::new(NoopCli),
+                Duration::from_secs(60),
+            )),
+            Arc::new(NoopCodex),
+            tmp.path().to_path_buf(),
+            "dispatch-mcp".to_string(),
+        );
+        hosts
+            .update_host(
+                &owner,
+                Some(org_id.as_str()),
+                &new_host,
+                UpdateHostRequest {
+                    max_concurrent_runs: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let session_id = ChatSessionId::new("chat_rebind_1").unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: session_id.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_id.clone(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: "Rebind Session".into(),
+                pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: Some(ChatAutonomyMode::PlanReadOnly),
+            })
+            .await
+            .unwrap();
+        let turn_id = ChatTurnId::new("turn_rebind_1").unwrap();
+        let (_, _, turn_rec) = backend
+            .enqueue_chat_turn(&EnqueueChatTurnInput {
+                turn_id: turn_id.clone(),
+                owner_message_id: ChatMessageId::new("cmsg_rebind_1").unwrap(),
+                org_id: org_id.clone(),
+                session_id: session_id.clone(),
+                mode: ChatTurnMode::Send,
+                initial_status: ChatTurnStatus::Running,
+                content: "Execute after host reassignment".into(),
+            })
+            .await
+            .unwrap();
+
+        // Hold a stale permit on `old_host` AND occupy `new_host`'s only slot with a blocker.
+        let HostSlotAcquireOutcome::Acquired(stale_old_permit) = hosts
+            .scheduler()
+            .acquire(
+                org_id.clone(),
+                old_host.clone(),
+                Some(1),
+                Arc::new(Notify::new()),
+            )
+            .await
+        else {
+            panic!("acquire old_host permit");
+        };
+        let HostSlotAcquireOutcome::Acquired(new_host_blocker) = hosts
+            .scheduler()
+            .acquire(
+                org_id.clone(),
+                new_host.clone(),
+                Some(1),
+                Arc::new(Notify::new()),
+            )
+            .await
+        else {
+            panic!("acquire new_host blocker");
+        };
+        assert_eq!(
+            hosts.scheduler().snapshot(&org_id, &old_host).active_runs,
+            1
+        );
+        assert_eq!(
+            hosts.scheduler().snapshot(&org_id, &new_host).active_runs,
+            1
+        );
+
+        let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+        let engine = ChatRuntimeEngine::new(
+            HarnessProviderRegistry::default_unconfigured(),
+            Arc::new(NoopChatWorktreeManager),
+        )
+        .with_provider(Arc::new(SignalMockProvider { entered_tx }))
+        .with_host_service(hosts.clone());
+
+        let engine_run = engine.clone();
+        let owner_run = owner.clone();
+        let auth_run = auth.clone();
+        let ai_run = ai_service.clone();
+        let org_run = org_id.clone();
+        let sess_run = session_id.clone();
+        let exec_task = tokio::spawn(async move {
+            engine_run
+                .execute_single_turn(
+                    &owner_run,
+                    &auth_run,
+                    &ai_run,
+                    &org_run,
+                    "Rebind Org",
+                    &sess_run,
+                    turn_rec,
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(StdMutex::new(None)),
+                    Some(stale_old_permit),
+                )
+                .await;
+        });
+
+        // `execute_single_turn` MUST release `old_host` immediately and queue behind `new_host_blocker`!
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let old_snap = hosts.scheduler().snapshot(&org_id, &old_host);
+                let new_snap = hosts.scheduler().snapshot(&org_id, &new_host);
+                if old_snap.active_runs == 0
+                    && new_snap.active_runs == 1
+                    && new_snap.queued_runs == 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("old_host permit must be released and new_host limit enforced");
+        assert!(
+            entered_rx.try_recv().is_err(),
+            "turn must not run while new_host is at capacity"
+        );
+
+        // Dropping `new_host_blocker` lets the turn proceed and complete cleanly!
+        drop(new_host_blocker);
+        tokio::time::timeout(Duration::from_secs(3), entered_rx.recv())
+            .await
+            .expect("turn must run once new_host frees")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), exec_task)
+            .await
+            .expect("exec_task finishes")
+            .unwrap();
+
+        assert_eq!(
+            hosts.scheduler().snapshot(&org_id, &old_host).active_runs,
+            0
+        );
+        assert_eq!(
+            hosts.scheduler().snapshot(&org_id, &new_host).active_runs,
+            0
+        );
+        assert_eq!(
+            hosts.scheduler().snapshot(&org_id, &new_host).queued_runs,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_single_turn_interrupts_when_agent_disabled_or_session_archived_during_reacquire()
+     {
+        use crate::auth::SecretCipher;
+        use crate::hosts::{HostService, HostSlotAcquireOutcome, UpdateHostRequest};
+        use crate::owner::backend::{
+            AgentConfigMutation, ChatSessionMutation, NewChatSessionInput,
+        };
+        use crate::runtime::{
+            HarnessCapabilities, HarnessProviderDescriptor, ManagedCodexConfig,
+            ManagedCodexTransport, ProviderAuthManager, ProviderCliTransport,
+        };
+        use dispatch_core::{
+            Agent, AgentId, ChatScopeKind, ChatSessionStatus, HostId, Organization, ServerConfig,
+            Team, TeamId,
+        };
+
+        struct FailIfRunProvider {
+            ran: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl HarnessProvider for FailIfRunProvider {
+            fn runtime_kind(&self) -> RuntimeKind {
+                RuntimeKind::Codex
+            }
+            fn descriptor(&self) -> HarnessProviderDescriptor {
+                HarnessProviderDescriptor {
+                    runtime_kind: RuntimeKind::Codex,
+                    provider_id: "codex-never-run".to_string(),
+                    display_name: "Codex Never Run".to_string(),
+                    configured: true,
+                    models: vec!["gpt-5.3-codex".to_string()],
+                    capabilities: HarnessCapabilities {
+                        supports_streaming: true,
+                        supports_session_resume: false,
+                        supports_steer: false,
+                        supports_interrupt: true,
+                        supports_mcp: false,
+                        supports_worktree_edits: false,
+                    },
+                }
+            }
+            async fn run_turn(
+                &self,
+                _req: ChatProviderTurnRequest,
+                _event_tx: mpsc::Sender<ChatTurnEvent>,
+            ) -> Result<crate::runtime::ChatProviderTurnOutput, ChatProviderError> {
+                self.ran.store(true, Ordering::SeqCst);
+                Ok(crate::runtime::ChatProviderTurnOutput {
+                    new_handle: None,
+                    final_text: Some("should not run".to_string()),
+                    model: None,
+                    interrupted: false,
+                })
+            }
+            async fn steer_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _guidance: &str,
+            ) -> Result<(), ChatProviderError> {
+                Err(ChatProviderError::UnsupportedCapability("steer"))
+            }
+            async fn interrupt_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _reason: &str,
+            ) -> Result<(), ChatProviderError> {
+                Ok(())
+            }
+        }
+
+        struct NoopCli;
+        #[async_trait::async_trait]
+        impl ProviderCliTransport for NoopCli {
+            fn binary_exists(&self, _binary: &str) -> bool {
+                false
+            }
+            async fn run_command(
+                &self,
+                _spec: crate::runtime::CliCommandSpec,
+            ) -> Result<crate::runtime::CliCommandOutput, crate::runtime::ProviderAuthError>
+            {
+                Err(crate::runtime::ProviderAuthError::BinaryNotFound(
+                    "x".into(),
+                ))
+            }
+            async fn spawn_login(
+                &self,
+                _spec: crate::runtime::CliLoginSpec,
+            ) -> Result<
+                Box<dyn crate::runtime::ProviderAuthProcess>,
+                crate::runtime::ProviderAuthError,
+            > {
+                Err(crate::runtime::ProviderAuthError::BinaryNotFound(
+                    "x".into(),
+                ))
+            }
+        }
+
+        struct NoopCodex;
+        #[async_trait::async_trait]
+        impl ManagedCodexTransport for NoopCodex {
+            async fn spawn(
+                &self,
+                _config: &ManagedCodexConfig,
+            ) -> Result<Box<dyn crate::runtime::ManagedCodexProcess>, ChatProviderError>
+            {
+                Err(ChatProviderError::Unconfigured)
+            }
+        }
+
+        let org_id = OrgId::new("org_reacq_int").unwrap();
+        let team_id = TeamId::new("team_reacq_int").unwrap();
+        let agent_a = AgentId::new("agent_reacq_disable").unwrap();
+        let agent_b = AgentId::new("agent_reacq_archive").unwrap();
+        let host = HostId::local();
+
+        let backend = Arc::new(crate::owner::InMemoryOwnerBackend::new());
+        backend
+            .seed_organization(Organization::new(org_id.clone(), "Reacq Org", "reacq-org").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_a.clone(),
+                    org_id.clone(),
+                    team_id.clone(),
+                    "Disable Me",
+                    "Engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_b.clone(),
+                    org_id.clone(),
+                    team_id.clone(),
+                    "Archive Me",
+                    "Engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend.clone(), Arc::clone(&cfg));
+        let auth = AuthService::in_memory(cfg);
+        let ai_service = WorkspaceAiService::unconfigured();
+        let tmp = tempfile::tempdir().unwrap();
+        let hosts = HostService::new(
+            SecretCipher::generate_ephemeral().unwrap(),
+            Arc::new(ProviderAuthManager::with_transport(
+                Arc::new(NoopCli),
+                Duration::from_secs(60),
+            )),
+            Arc::new(NoopCodex),
+            tmp.path().to_path_buf(),
+            "dispatch-mcp".to_string(),
+        );
+        hosts
+            .update_host(
+                &owner,
+                Some(org_id.as_str()),
+                &host,
+                UpdateHostRequest {
+                    max_concurrent_runs: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let engine = ChatRuntimeEngine::new(
+            HarnessProviderRegistry::default_unconfigured(),
+            Arc::new(NoopChatWorktreeManager),
+        )
+        .with_provider(Arc::new(FailIfRunProvider {
+            ran: Arc::clone(&ran),
+        }))
+        .with_host_service(hosts.clone());
+
+        // Hold the sole host slot so both re-acquisitions wait inside `execute_single_turn`.
+        let HostSlotAcquireOutcome::Acquired(blocker) = hosts
+            .scheduler()
+            .acquire(
+                org_id.clone(),
+                host.clone(),
+                Some(1),
+                Arc::new(Notify::new()),
+            )
+            .await
+        else {
+            panic!("blocker permit");
+        };
+
+        // Case 1: Agent disabled while waiting in permit re-acquisition loop -> turn interrupted cleanly.
+        let sess_a = ChatSessionId::new("chat_reacq_a").unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sess_a.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_a.clone(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: "Disable Test".into(),
+                pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: Some(ChatAutonomyMode::PlanReadOnly),
+            })
+            .await
+            .unwrap();
+        let turn_a = ChatTurnId::new("turn_reacq_a").unwrap();
+        let (_, _, turn_a_rec) = backend
+            .enqueue_chat_turn(&EnqueueChatTurnInput {
+                turn_id: turn_a.clone(),
+                owner_message_id: ChatMessageId::new("cmsg_reacq_a").unwrap(),
+                org_id: org_id.clone(),
+                session_id: sess_a.clone(),
+                mode: ChatTurnMode::Send,
+                initial_status: ChatTurnStatus::Running,
+                content: "Wait for slot".into(),
+            })
+            .await
+            .unwrap();
+
+        let task_a = tokio::spawn({
+            let engine = engine.clone();
+            let owner = owner.clone();
+            let auth = auth.clone();
+            let ai_service = ai_service.clone();
+            let org_id = org_id.clone();
+            let sess_a = sess_a.clone();
+            async move {
+                engine
+                    .execute_single_turn(
+                        &owner,
+                        &auth,
+                        &ai_service,
+                        &org_id,
+                        "Reacq Org",
+                        &sess_a,
+                        turn_a_rec,
+                        Arc::new(AtomicBool::new(false)),
+                        Arc::new(StdMutex::new(None)),
+                        None,
+                    )
+                    .await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while hosts.scheduler().snapshot(&org_id, &host).queued_runs < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("task_a waiting on host slot");
+
+        backend
+            .mutate_agent_config(
+                &org_id,
+                &agent_a,
+                &AgentConfigMutation {
+                    status: Some(AgentStatus::Disabled),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        engine.notify_waiting_sessions_for_agent(&org_id, &agent_a);
+
+        tokio::time::timeout(Duration::from_secs(3), task_a)
+            .await
+            .expect("task_a must exit cleanly after agent disabled")
+            .unwrap();
+        let finalized_a = backend
+            .get_chat_turn(&org_id, &sess_a, &turn_a)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(finalized_a.status, ChatTurnStatus::Interrupted);
+        assert!(
+            finalized_a
+                .error_summary
+                .as_deref()
+                .unwrap_or("")
+                .contains("disabled")
+        );
+
+        // Case 2: Session archived while waiting in permit re-acquisition loop -> turn interrupted cleanly.
+        let sess_b = ChatSessionId::new("chat_reacq_b").unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sess_b.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_b.clone(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: "Archive Test".into(),
+                pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: Some(ChatAutonomyMode::PlanReadOnly),
+            })
+            .await
+            .unwrap();
+        let turn_b = ChatTurnId::new("turn_reacq_b").unwrap();
+        let (_, _, turn_b_rec) = backend
+            .enqueue_chat_turn(&EnqueueChatTurnInput {
+                turn_id: turn_b.clone(),
+                owner_message_id: ChatMessageId::new("cmsg_reacq_b").unwrap(),
+                org_id: org_id.clone(),
+                session_id: sess_b.clone(),
+                mode: ChatTurnMode::Send,
+                initial_status: ChatTurnStatus::Running,
+                content: "Wait for slot".into(),
+            })
+            .await
+            .unwrap();
+
+        let task_b = tokio::spawn({
+            let engine = engine.clone();
+            let owner = owner.clone();
+            let auth = auth.clone();
+            let ai_service = ai_service.clone();
+            let org_id = org_id.clone();
+            let sess_b = sess_b.clone();
+            async move {
+                engine
+                    .execute_single_turn(
+                        &owner,
+                        &auth,
+                        &ai_service,
+                        &org_id,
+                        "Reacq Org",
+                        &sess_b,
+                        turn_b_rec,
+                        Arc::new(AtomicBool::new(false)),
+                        Arc::new(StdMutex::new(None)),
+                        None,
+                    )
+                    .await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while hosts.scheduler().snapshot(&org_id, &host).queued_runs < 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("task_b waiting on host slot");
+
+        backend
+            .mutate_chat_session(
+                &org_id,
+                &sess_b,
+                &ChatSessionMutation {
+                    status: Some(ChatSessionStatus::Archived),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        engine.notify_waiting_session(&org_id, &sess_b);
+
+        tokio::time::timeout(Duration::from_secs(3), task_b)
+            .await
+            .expect("task_b must exit cleanly after session archived")
+            .unwrap();
+        let finalized_b = backend
+            .get_chat_turn(&org_id, &sess_b, &turn_b)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(finalized_b.status, ChatTurnStatus::Interrupted);
+        assert!(
+            finalized_b
+                .error_summary
+                .as_deref()
+                .unwrap_or("")
+                .contains("archived")
+        );
+
+        assert!(!ran.load(Ordering::SeqCst), "provider must never run");
+        drop(blocker);
+        assert_eq!(hosts.scheduler().snapshot(&org_id, &host).active_runs, 0);
+        assert_eq!(hosts.scheduler().snapshot(&org_id, &host).queued_runs, 0);
+
+        // Case 3: Shutdown racing with an already-matching permit must interrupt BEFORE
+        // starting the turn with "Interrupted by server shutdown" and drop the permit cleanly.
+        let sess_c = ChatSessionId::new("chat_reacq_c").unwrap();
+        let agent_c = AgentId::new("agent_reacq_shutdown").unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_c.clone(),
+                    org_id.clone(),
+                    team_id.clone(),
+                    "Shutdown Race",
+                    "Engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sess_c.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_c.clone(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: "Shutdown Race Test".into(),
+                pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: Some(ChatAutonomyMode::PlanReadOnly),
+            })
+            .await
+            .unwrap();
+        let turn_c = ChatTurnId::new("turn_reacq_c").unwrap();
+        let (_, _, turn_c_rec) = backend
+            .enqueue_chat_turn(&EnqueueChatTurnInput {
+                turn_id: turn_c.clone(),
+                owner_message_id: ChatMessageId::new("cmsg_reacq_c").unwrap(),
+                org_id: org_id.clone(),
+                session_id: sess_c.clone(),
+                mode: ChatTurnMode::Send,
+                initial_status: ChatTurnStatus::Running,
+                content: "Should interrupt on shutdown".into(),
+            })
+            .await
+            .unwrap();
+        let HostSlotAcquireOutcome::Acquired(matching_permit) = hosts
+            .scheduler()
+            .acquire(
+                org_id.clone(),
+                host.clone(),
+                Some(1),
+                Arc::new(Notify::new()),
+            )
+            .await
+        else {
+            panic!("matching permit");
+        };
+        engine.shutdown();
+        engine
+            .execute_single_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                &org_id,
+                "Reacq Org",
+                &sess_c,
+                turn_c_rec,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(StdMutex::new(None)),
+                Some(matching_permit),
+            )
+            .await;
+        let finalized_c = backend
+            .get_chat_turn(&org_id, &sess_c, &turn_c)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(finalized_c.status, ChatTurnStatus::Interrupted);
+        assert_eq!(
+            finalized_c.error_summary.as_deref(),
+            Some("Interrupted by server shutdown")
+        );
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "provider must never run on shutdown"
+        );
+        assert_eq!(hosts.scheduler().snapshot(&org_id, &host).active_runs, 0);
+    }
+
+    #[tokio::test]
+    async fn host_slot_db_backoff_scales_exponentially_and_wakes_promptly_on_shutdown() {
+        assert_eq!(host_slot_db_backoff_delay(0), Duration::from_millis(100));
+        assert_eq!(host_slot_db_backoff_delay(1), Duration::from_millis(200));
+        assert_eq!(host_slot_db_backoff_delay(2), Duration::from_millis(400));
+        assert_eq!(host_slot_db_backoff_delay(3), Duration::from_millis(800));
+        assert_eq!(host_slot_db_backoff_delay(4), Duration::from_millis(1_600));
+        assert_eq!(host_slot_db_backoff_delay(5), Duration::from_millis(3_200));
+        assert_eq!(host_slot_db_backoff_delay(6), Duration::from_millis(5_000));
+        assert_eq!(host_slot_db_backoff_delay(20), Duration::from_millis(5_000));
+
+        let engine = ChatRuntimeEngine::new(
+            HarnessProviderRegistry::default_unconfigured(),
+            Arc::new(NoopChatWorktreeManager),
+        );
+
+        // Verify consecutive calls advance retry_count exponentially (100ms + 200ms = 300ms)
+        // and resetting retry_count on recovery returns delay to 100ms.
+        let mut retries = 0u32;
+        let start = std::time::Instant::now();
+        assert!(engine.wait_host_slot_db_backoff(&mut retries).await);
+        assert_eq!(retries, 1);
+        assert!(engine.wait_host_slot_db_backoff(&mut retries).await);
+        assert_eq!(retries, 2);
+        assert!(
+            start.elapsed() >= Duration::from_millis(250),
+            "exponential backoff must sleep 100ms + 200ms across consecutive failures, elapsed={:?}",
+            start.elapsed()
+        );
+        // Simulate recovery clearing retry counter.
+        retries = 0;
+        assert_eq!(
+            host_slot_db_backoff_delay(retries),
+            Duration::from_millis(100)
+        );
+
+        // Verify `shutdown()` wakes an active 5-second capped backoff sleep promptly.
+        let engine_wait = engine.clone();
+        let sleep_task = tokio::spawn(async move {
+            let mut capped_retries = 6u32; // 5_000ms cap
+            engine_wait
+                .wait_host_slot_db_backoff(&mut capped_retries)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let wake_start = std::time::Instant::now();
+        engine.shutdown();
+        let continued = tokio::time::timeout(Duration::from_millis(500), sleep_task)
+            .await
+            .expect("shutdown must wake active 5s backoff sleep promptly")
+            .expect("sleep task join");
+        assert!(!continued, "backoff wait must return false on shutdown");
+        assert!(
+            wake_start.elapsed() < Duration::from_millis(500),
+            "shutdown wakeup should be immediate, took {:?}",
+            wake_start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_single_turn_post_acquire_get_agent_errors_escalate_and_hit_retry_limit() {
+        use crate::auth::SecretCipher;
+        use crate::hosts::HostService;
+        use crate::owner::backend::NewChatSessionInput;
+        use crate::runtime::{
+            ManagedCodexConfig, ManagedCodexTransport, ProviderAuthManager, ProviderCliTransport,
+        };
+        use dispatch_core::{
+            Agent, AgentId, ChatScopeKind, HostId, Organization, ServerConfig, Team, TeamId,
+        };
+
+        struct NoopCli;
+        #[async_trait::async_trait]
+        impl ProviderCliTransport for NoopCli {
+            fn binary_exists(&self, _binary: &str) -> bool {
+                false
+            }
+            async fn run_command(
+                &self,
+                _spec: crate::runtime::CliCommandSpec,
+            ) -> Result<crate::runtime::CliCommandOutput, crate::runtime::ProviderAuthError>
+            {
+                Err(crate::runtime::ProviderAuthError::BinaryNotFound(
+                    "x".into(),
+                ))
+            }
+            async fn spawn_login(
+                &self,
+                _spec: crate::runtime::CliLoginSpec,
+            ) -> Result<
+                Box<dyn crate::runtime::ProviderAuthProcess>,
+                crate::runtime::ProviderAuthError,
+            > {
+                Err(crate::runtime::ProviderAuthError::BinaryNotFound(
+                    "x".into(),
+                ))
+            }
+        }
+
+        struct NoopCodex;
+        #[async_trait::async_trait]
+        impl ManagedCodexTransport for NoopCodex {
+            async fn spawn(
+                &self,
+                _config: &ManagedCodexConfig,
+            ) -> Result<Box<dyn crate::runtime::ManagedCodexProcess>, ChatProviderError>
+            {
+                Err(ChatProviderError::Unconfigured)
+            }
+        }
+
+        let org_id = OrgId::new("org_post_acq_err").unwrap();
+        let team_id = TeamId::new("team_post_acq_err").unwrap();
+        let agent_id = AgentId::new("agent_post_acq_err").unwrap();
+        let host = HostId::local();
+
+        let backend = Arc::new(crate::owner::InMemoryOwnerBackend::new());
+        backend
+            .seed_organization(
+                Organization::new(org_id.clone(), "PostAcq Org", "post-acq-org").unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_id.clone(),
+                    org_id.clone(),
+                    team_id,
+                    "PostAcq Agent",
+                    "Engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend.clone(), Arc::clone(&cfg));
+        let auth = AuthService::in_memory(cfg);
+        let ai_service = WorkspaceAiService::unconfigured();
+        let tmp = tempfile::tempdir().unwrap();
+        let hosts = HostService::new(
+            SecretCipher::generate_ephemeral().unwrap(),
+            Arc::new(ProviderAuthManager::with_transport(
+                Arc::new(NoopCli),
+                Duration::from_secs(60),
+            )),
+            Arc::new(NoopCodex),
+            tmp.path().to_path_buf(),
+            "dispatch-mcp".to_string(),
+        );
+
+        let engine = ChatRuntimeEngine::new(
+            HarnessProviderRegistry::default_unconfigured(),
+            Arc::new(NoopChatWorktreeManager),
+        )
+        .with_host_service(hosts.clone());
+
+        let sess_id = ChatSessionId::new("chat_post_acq_err").unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sess_id.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_id.clone(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: "Post-Acquire DB Error Test".into(),
+                pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: Some(ChatAutonomyMode::PlanReadOnly),
+            })
+            .await
+            .unwrap();
+        let turn_id = ChatTurnId::new("turn_post_acq_err").unwrap();
+        let (_, _, turn_rec) = backend
+            .enqueue_chat_turn(&EnqueueChatTurnInput {
+                turn_id: turn_id.clone(),
+                owner_message_id: ChatMessageId::new("cmsg_post_acq_err").unwrap(),
+                org_id: org_id.clone(),
+                session_id: sess_id.clone(),
+                mode: ChatTurnMode::Send,
+                initial_status: ChatTurnStatus::Running,
+                content: "Trigger post-acquire errors".into(),
+            })
+            .await
+            .unwrap();
+
+        // Repeatedly fail ONLY the post-acquire `get_agent` refresh while pre-acquire reads and
+        // `scheduler.acquire` succeed: backoff must escalate (100+200+400+800+1600 = 3100ms) and
+        // hit `REACQUIRE_DB_RETRY_LIMIT` cleanly on attempt 6 instead of resetting and looping forever.
+        *engine
+            .test_fail_post_acquire_get_agent_remaining
+            .lock()
+            .unwrap() = 100;
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            engine.execute_single_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                &org_id,
+                "PostAcq Org",
+                &sess_id,
+                turn_rec,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(StdMutex::new(None)),
+                None,
+            ),
+        )
+        .await
+        .expect("post-acquire DB errors must terminate at REACQUIRE_DB_RETRY_LIMIT");
+
+        assert!(
+            started.elapsed() >= Duration::from_millis(2_800),
+            "exponential backoff across 5 retries should sleep ~3.1s, elapsed={:?}",
+            started.elapsed()
+        );
+        // 5 retried failures + 1 final failure reaching REACQUIRE_DB_RETRY_LIMIT = 6 calls.
+        assert_eq!(
+            *engine
+                .test_fail_post_acquire_get_agent_remaining
+                .lock()
+                .unwrap(),
+            94
+        );
+        let finalized = backend
+            .get_chat_turn(&org_id, &sess_id, &turn_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(finalized.status, ChatTurnStatus::Failed);
+        assert_eq!(
+            finalized.error_summary.as_deref(),
+            Some("Unable to verify assigned agent after host slot wait")
+        );
+        assert_eq!(hosts.scheduler().snapshot(&org_id, &host).active_runs, 0);
+    }
+
+    #[tokio::test]
+    async fn workspace_chat_session_scoped_approvals_approve_reject_cancel_and_block_privileged() {
+        use crate::auth::{OwnerPrincipal, SessionKind};
+        use crate::owner::backend::NewChatSessionInput;
+        use crate::owner::types::{CreateChatTurnRequest, ResolveChatApprovalRequest};
+        use crate::runtime::{
+            ChatProviderTurnOutput, HarnessCapabilities, HarnessProviderDescriptor,
+        };
+        use dispatch_core::{
+            ActionType, Agent, AgentId, ChatScopeKind, Organization, PolicyScope, Product,
+            ProductId, ProductPolicy, ProductStatus, ServerConfig, Team, TeamId,
+            clamp_autonomy_for_runtime,
+        };
+
+        struct ApprovalFlowProvider {
+            runtime_kind: RuntimeKind,
+            observed_decisions: Arc<StdMutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl HarnessProvider for ApprovalFlowProvider {
+            fn runtime_kind(&self) -> RuntimeKind {
+                self.runtime_kind
+            }
+            fn descriptor(&self) -> HarnessProviderDescriptor {
+                HarnessProviderDescriptor {
+                    runtime_kind: self.runtime_kind,
+                    provider_id: "approval-flow-mock".to_string(),
+                    display_name: "Approval Flow Mock".to_string(),
+                    configured: true,
+                    models: vec!["mock-v1".to_string()],
+                    capabilities: HarnessCapabilities {
+                        supports_streaming: true,
+                        supports_session_resume: false,
+                        supports_mcp: false,
+                        supports_steer: false,
+                        supports_interrupt: false,
+                        supports_worktree_edits: false,
+                    },
+                }
+            }
+            async fn run_turn(
+                &self,
+                req: ChatProviderTurnRequest,
+                event_tx: mpsc::Sender<ChatTurnEvent>,
+            ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+                let _ = event_tx
+                    .send(ChatTurnEvent::TurnStarted {
+                        runtime_kind: self.runtime_kind,
+                        model: Some("mock-v1".to_string()),
+                        resumed_session: false,
+                    })
+                    .await;
+                let bridge = req.approval_bridge.as_ref().expect("approval bridge wired");
+                let (action, summary) = if req.prompt.contains("DEPLOY_PROD") {
+                    (
+                        ActionType::DeployProduction,
+                        "Deploy release to production".to_string(),
+                    )
+                } else if req.prompt.contains("MODIFY_INFRA") {
+                    (
+                        ActionType::ModifyInfrastructure,
+                        "Run terraform apply".to_string(),
+                    )
+                } else if req.prompt.contains("MERGE_PR") {
+                    (
+                        ActionType::MergePullRequest,
+                        "Merge pull request #42".to_string(),
+                    )
+                } else if req.prompt.contains("RUN_TESTS") {
+                    (
+                        ActionType::RunTests,
+                        "Run touch approval-test.txt".to_string(),
+                    )
+                } else {
+                    (
+                        ActionType::PushCode,
+                        "Write workspace file approval-test.txt".to_string(),
+                    )
+                };
+                match bridge
+                    .request_approval(ChatApprovalRequest {
+                        action,
+                        summary,
+                        repository: req.repository.clone(),
+                    })
+                    .await
+                {
+                    None => {
+                        self.observed_decisions
+                            .lock()
+                            .unwrap()
+                            .push("blocked".to_string());
+                        Ok(ChatProviderTurnOutput {
+                            new_handle: None,
+                            final_text: Some("Blocked as expected".to_string()),
+                            model: Some("mock-v1".to_string()),
+                            interrupted: false,
+                        })
+                    }
+                    Some(mut pending) => {
+                        let decision = pending
+                            .receiver_mut()
+                            .await
+                            .expect("owner resolution must arrive");
+                        let label = if decision.is_approved() {
+                            "approved"
+                        } else {
+                            "rejected"
+                        };
+                        self.observed_decisions
+                            .lock()
+                            .unwrap()
+                            .push(label.to_string());
+                        Ok(ChatProviderTurnOutput {
+                            new_handle: None,
+                            final_text: Some(format!("Outcome: {label}")),
+                            model: Some("mock-v1".to_string()),
+                            interrupted: false,
+                        })
+                    }
+                }
+            }
+
+            async fn steer_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _guidance: &str,
+            ) -> Result<(), ChatProviderError> {
+                Err(ChatProviderError::UnsupportedCapability("steer"))
+            }
+
+            async fn interrupt_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _reason: &str,
+            ) -> Result<(), ChatProviderError> {
+                Ok(())
+            }
+        }
+
+        let org_id = OrgId::new("org_ws_appr").unwrap();
+        let team_id = TeamId::new("team_ws_appr").unwrap();
+        let agent_id = AgentId::new("agent_ws_appr").unwrap();
+        let prod_id = ProductId::new("prod_ws_appr").unwrap();
+
+        let backend = Arc::new(crate::owner::InMemoryOwnerBackend::new());
+        backend
+            .seed_organization(
+                Organization::new(org_id.clone(), "Workspace Approval Org", "ws-appr-org").unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+            .await
+            .unwrap();
+        let agent = Agent::new(
+            agent_id.clone(),
+            org_id.clone(),
+            team_id,
+            "Workspace Agent",
+            "Engineer",
+            RuntimeKind::Antigravity,
+        )
+        .unwrap();
+        assert_eq!(
+            agent.chat_autonomy_mode(),
+            ChatAutonomyMode::ApprovalRequired
+        );
+        backend.seed_agent(agent).await.unwrap();
+        backend
+            .seed_product(
+                Product::new(
+                    prod_id.clone(),
+                    org_id.clone(),
+                    "Core Product",
+                    "core-product",
+                    "Core product for approval delegation",
+                    ProductStatus::Active,
+                )
+                .unwrap(),
+            )
+            .await;
+        backend
+            .seed_product_policy(ProductPolicy::new(
+                org_id.clone(),
+                prod_id.clone(),
+                PolicyScope::default(),
+            ))
+            .await;
+
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend.clone(), Arc::clone(&cfg));
+        let auth = AuthService::in_memory(cfg);
+        let ai_service = WorkspaceAiService::unconfigured();
+        let principal = OwnerPrincipal {
+            session_id: "sess_owner_test".to_string(),
+            subject: "owner_test".to_string(),
+            email: Some("owner@example.test".to_string()),
+            name: Some("Test Owner".to_string()),
+            kind: SessionKind::WebCookie,
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        };
+
+        // Verify non-Codex AutoApprove rejection on config mutation and runtime clamp to AutoEdit.
+        let bad_auto_approve = owner
+            .update_agent_config(
+                &auth,
+                Some(org_id.as_str()),
+                &agent_id,
+                crate::owner::types::UpdateAgentConfigRequest {
+                    name: None,
+                    role: None,
+                    team_id: None,
+                    runtime_kind: None,
+                    availability: None,
+                    chat_autonomy_mode: Some(ChatAutonomyMode::AutoApprove),
+                    host_id: None,
+                    clear_host_id: false,
+                    model: None,
+                    clear_model: false,
+                    profile: None,
+                    clear_profile: false,
+                },
+            )
+            .await;
+        assert!(
+            matches!(bad_auto_approve, Err(OwnerError::BadRequest(_))),
+            "Antigravity must reject AutoApprove on config update"
+        );
+        assert_eq!(
+            clamp_autonomy_for_runtime(RuntimeKind::Antigravity, ChatAutonomyMode::AutoApprove),
+            ChatAutonomyMode::AutoEdit
+        );
+        assert_eq!(
+            clamp_autonomy_for_runtime(RuntimeKind::CursorCloud, ChatAutonomyMode::AutoApprove),
+            ChatAutonomyMode::AutoEdit
+        );
+        assert_eq!(
+            clamp_autonomy_for_runtime(RuntimeKind::Codex, ChatAutonomyMode::AutoApprove),
+            ChatAutonomyMode::AutoApprove
+        );
+
+        let observed = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let provider: Arc<dyn HarnessProvider> = Arc::new(ApprovalFlowProvider {
+            runtime_kind: RuntimeKind::Antigravity,
+            observed_decisions: Arc::clone(&observed),
+        });
+        let mut registry = HarnessProviderRegistry::default_unconfigured();
+        registry.register(provider);
+        let engine = ChatRuntimeEngine::new(registry, Arc::new(NoopChatWorktreeManager));
+
+        // 1. Workspace session (`product_id: None`, `repository: None`) in ApprovalRequired mode.
+        let ws_sess_id = ChatSessionId::new("chat_ws_appr_1").unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: ws_sess_id.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_id.clone(),
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: "Workspace Approval Test".into(),
+                pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: Some(ChatAutonomyMode::ApprovalRequired),
+            })
+            .await
+            .unwrap();
+
+        // 1a. Non-privileged action approved via `resolve_chat_approval`.
+        let t1 = engine
+            .submit_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                CreateChatTurnRequest {
+                    content: "Please edit workspace file".to_string(),
+                    mode: ChatTurnMode::Send,
+                },
+            )
+            .await
+            .expect("submit turn 1");
+
+        let mut card_id_1: Option<DecisionCardId> = None;
+        for _ in 0..50 {
+            let evs = engine
+                .list_events(&owner, Some(org_id.as_str()), &ws_sess_id, 0, false)
+                .await
+                .unwrap();
+            if let Some(id_str) = evs.events.iter().find_map(|e| {
+                (e.event_type == "approval_requested")
+                    .then(|| e.payload["decision_card_id"].as_str())
+                    .flatten()
+            }) {
+                card_id_1 = Some(DecisionCardId::new(id_str).unwrap());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let card_1 = card_id_1.expect("workspace approval_requested must emit decision_card_id");
+        assert_eq!(
+            engine.pending_session_approval_count(&org_id, &ws_sess_id),
+            1
+        );
+        let mut summary = owner
+            .get_chat_session(Some(org_id.as_str()), &ws_sess_id, Some(20), None)
+            .await
+            .unwrap()
+            .session;
+        engine.enrich_session_summary(&mut summary);
+        assert_eq!(summary.pending_approval_count, 1);
+
+        let res_1 = engine
+            .resolve_chat_approval(
+                &owner,
+                &ai_service,
+                &principal,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                &card_1,
+                ResolveChatApprovalRequest {
+                    approve: true,
+                    note: None,
+                    org_id: None,
+                },
+            )
+            .await
+            .expect("resolve workspace approval");
+        assert!(res_1.approved);
+        assert_eq!(res_1.resolution, "approved");
+        assert_eq!(
+            engine.pending_session_approval_count(&org_id, &ws_sess_id),
+            0
+        );
+
+        // Duplicate resolution must return 409 Conflict.
+        let dup = engine
+            .resolve_chat_approval(
+                &owner,
+                &ai_service,
+                &principal,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                &card_1,
+                ResolveChatApprovalRequest {
+                    approve: true,
+                    note: None,
+                    org_id: None,
+                },
+            )
+            .await;
+        assert!(matches!(dup, Err(OwnerError::Conflict(_))));
+
+        let mut t1_done = false;
+        for _ in 0..50 {
+            if let Some(rec) = backend
+                .get_chat_turn(&org_id, &ws_sess_id, &t1.turn.id)
+                .await
+                .unwrap()
+                && rec.status == ChatTurnStatus::Completed
+            {
+                t1_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(t1_done, "turn 1 must complete after workspace approval");
+
+        // 1b. Non-privileged action rejected via `resolve_chat_approval`.
+        let t2 = engine
+            .submit_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                CreateChatTurnRequest {
+                    content: "Please RUN_TESTS now".to_string(),
+                    mode: ChatTurnMode::Send,
+                },
+            )
+            .await
+            .expect("submit turn 2");
+        let mut card_id_2: Option<DecisionCardId> = None;
+        for _ in 0..50 {
+            let evs = engine
+                .list_events(&owner, Some(org_id.as_str()), &ws_sess_id, 0, false)
+                .await
+                .unwrap();
+            if let Some(id_str) = evs.events.iter().rev().find_map(|e| {
+                (e.event_type == "approval_requested" && e.turn_id.as_ref() == Some(&t2.turn.id))
+                    .then(|| e.payload["decision_card_id"].as_str())
+                    .flatten()
+            }) {
+                card_id_2 = Some(DecisionCardId::new(id_str).unwrap());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let card_2 = card_id_2.expect("turn 2 approval_requested must emit decision_card_id");
+        let res_2 = engine
+            .resolve_chat_approval(
+                &owner,
+                &ai_service,
+                &principal,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                &card_2,
+                ResolveChatApprovalRequest {
+                    approve: false,
+                    note: Some("Declined in workspace".to_string()),
+                    org_id: None,
+                },
+            )
+            .await
+            .expect("reject workspace approval");
+        assert!(!res_2.approved);
+        assert_eq!(res_2.resolution, "rejected");
+
+        let mut t2_done = false;
+        for _ in 0..50 {
+            if let Some(rec) = backend
+                .get_chat_turn(&org_id, &ws_sess_id, &t2.turn.id)
+                .await
+                .unwrap()
+                && rec.status == ChatTurnStatus::Completed
+            {
+                t2_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(t2_done, "turn 2 must complete after workspace rejection");
+
+        // 1c. Privileged actions (DeployProduction, ModifyInfrastructure, MergePullRequest) on
+        //     Workspace session MUST still fail closed!
+        for prompt in [
+            "Please DEPLOY_PROD",
+            "Please MODIFY_INFRA",
+            "Please MERGE_PR",
+        ] {
+            let t_priv = engine
+                .submit_turn(
+                    &owner,
+                    &auth,
+                    &ai_service,
+                    Some(org_id.as_str()),
+                    &ws_sess_id,
+                    CreateChatTurnRequest {
+                        content: prompt.to_string(),
+                        mode: ChatTurnMode::Send,
+                    },
+                )
+                .await
+                .expect("submit privileged turn");
+            let mut done = false;
+            for _ in 0..50 {
+                if let Some(rec) = backend
+                    .get_chat_turn(&org_id, &ws_sess_id, &t_priv.turn.id)
+                    .await
+                    .unwrap()
+                    && rec.status == ChatTurnStatus::Completed
+                {
+                    done = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(done, "privileged workspace turn must settle cleanly");
+        }
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec!["approved", "rejected", "blocked", "blocked", "blocked"]
+        );
+
+        // 1d. Cancel-vs-resolve race, timeout `take_waiter()` ownership, recoverable
+        //     `append_chat_event` rollback on resolve, and fail-closed `ApprovalRequested`
+        //     persistence failure!
+        let ws_sess_rec = backend
+            .get_chat_session(&org_id, &ws_sess_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let bridge = EngineChatApprovalBridge {
+            engine: engine.clone(),
+            backend: backend.clone(),
+            ai_service: ai_service.clone(),
+            org_id: org_id.clone(),
+            session: ws_sess_rec.clone(),
+            turn_id: t1.turn.id.clone(),
+        };
+        let mut p_cancel = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Race cancel first".to_string(),
+                repository: None,
+            })
+            .await
+            .expect("session approval created");
+        let cancel_id = p_cancel.decision_card_id().clone();
+        assert_eq!(
+            bridge
+                .cancel_approval(&cancel_id, "timed_out", "timeout")
+                .await,
+            CancelApprovalOutcome::Cancelled
+        );
+        // Critical: after timeout `cancel_approval` cancels a session-scoped approval,
+        // `take_waiter()` MUST return `true` so AcpChatProvider/CodexChatProvider emit the
+        // durable `ApprovalResolved { resolution: "timed_out" }` event!
+        assert!(
+            p_cancel.take_waiter(),
+            "timed-out session approval must still report unclaimed waiter so timed_out event is emitted"
+        );
+        let late_resolve = engine
+            .resolve_chat_approval(
+                &owner,
+                &ai_service,
+                &principal,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                &cancel_id,
+                ResolveChatApprovalRequest {
+                    approve: true,
+                    note: None,
+                    org_id: None,
+                },
+            )
+            .await;
+        assert!(matches!(late_resolve, Err(OwnerError::Conflict(_))));
+        drop(p_cancel);
+
+        // Recoverable `append_chat_event` failure in `resolve_chat_approval`:
+        // first call returns Err(Internal), restores `Pending` without waking `rx`, and retry succeeds!
+        let mut p_retry = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Recoverable append failure".to_string(),
+                repository: None,
+            })
+            .await
+            .expect("retry approval created");
+        let retry_id = p_retry.decision_card_id().clone();
+        *engine
+            .test_fail_session_approval_resolve_append_remaining
+            .lock()
+            .unwrap() = 1;
+        let first_err = engine
+            .resolve_chat_approval(
+                &owner,
+                &ai_service,
+                &principal,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                &retry_id,
+                ResolveChatApprovalRequest {
+                    approve: true,
+                    note: None,
+                    org_id: None,
+                },
+            )
+            .await;
+        assert!(matches!(first_err, Err(OwnerError::Internal)));
+        assert_eq!(
+            engine.pending_session_approval_count(&org_id, &ws_sess_id),
+            1,
+            "failed append_chat_event must restore Pending state"
+        );
+        assert!(
+            matches!(
+                p_retry.receiver_mut().try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "failed append_chat_event must NOT wake the harness waiter"
+        );
+        let retry_ok = engine
+            .resolve_chat_approval(
+                &owner,
+                &ai_service,
+                &principal,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                &retry_id,
+                ResolveChatApprovalRequest {
+                    approve: true,
+                    note: None,
+                    org_id: None,
+                },
+            )
+            .await
+            .expect("retry after transient append_chat_event failure must succeed");
+        assert!(retry_ok.approved);
+        let retry_decision = p_retry
+            .receiver_mut()
+            .await
+            .expect("retry must deliver decision to waiter");
+        assert!(retry_decision.is_approved());
+        assert!(
+            !p_retry.take_waiter(),
+            "owner-claimed waiter must return false from take_waiter() to prevent duplicate event"
+        );
+        assert_eq!(
+            bridge
+                .cancel_approval(&retry_id, "timed_out", "timeout")
+                .await,
+            CancelApprovalOutcome::AlreadyResolved
+        );
+        drop(p_retry);
+
+        // Fail closed when persisting `ApprovalRequested` fails for a session-scoped approval!
+        *engine
+            .test_fail_session_approval_request_append_remaining
+            .lock()
+            .unwrap() = 1;
+        let blocked_req = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Fail persisting approval_requested".to_string(),
+                repository: None,
+            })
+            .await;
+        assert!(
+            blocked_req.is_none(),
+            "failed ApprovalRequested persistence must fail closed and return None"
+        );
+        assert_eq!(
+            engine.pending_session_approval_count(&org_id, &ws_sess_id),
+            0,
+            "failed ApprovalRequested persistence must not leave a dangling pending waiter"
+        );
+
+        // 2. Product-scoped session approval resolved via `resolve_chat_approval` delegates cleanly
+        //    to the durable `DecisionCard` and resumes the paused turn!
+        let prod_sess_id = ChatSessionId::new("chat_prod_appr_1").unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: prod_sess_id.clone(),
+                org_id: org_id.clone(),
+                agent_id: agent_id.clone(),
+                scope_kind: ChatScopeKind::Product,
+                product_id: Some(prod_id.clone()),
+                project_id: None,
+                ticket_id: None,
+                title: "Product Approval Delegation Test".into(),
+                pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: Some(ChatAutonomyMode::ApprovalRequired),
+            })
+            .await
+            .unwrap();
+        let t_prod = engine
+            .submit_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                Some(org_id.as_str()),
+                &prod_sess_id,
+                CreateChatTurnRequest {
+                    content: "Please RUN_TESTS in product scope".to_string(),
+                    mode: ChatTurnMode::Send,
+                },
+            )
+            .await
+            .expect("submit product turn");
+        let mut prod_card_id: Option<DecisionCardId> = None;
+        for _ in 0..50 {
+            let evs = engine
+                .list_events(&owner, Some(org_id.as_str()), &prod_sess_id, 0, false)
+                .await
+                .unwrap();
+            if let Some(id_str) = evs.events.iter().find_map(|e| {
+                (e.event_type == "approval_requested")
+                    .then(|| e.payload["decision_card_id"].as_str())
+                    .flatten()
+            }) {
+                prod_card_id = Some(DecisionCardId::new(id_str).unwrap());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let prod_card = prod_card_id.expect("product approval_requested emits decision_card_id");
+        // Verify cross-session isolation: resolving `prod_card` against `ws_sess_id` returns 404!
+        let wrong_session = engine
+            .resolve_chat_approval(
+                &owner,
+                &ai_service,
+                &principal,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                &prod_card,
+                ResolveChatApprovalRequest {
+                    approve: true,
+                    note: None,
+                    org_id: None,
+                },
+            )
+            .await;
+        assert!(matches!(wrong_session, Err(OwnerError::NotFound(_))));
+
+        let prod_res = engine
+            .resolve_chat_approval(
+                &owner,
+                &ai_service,
+                &principal,
+                Some(org_id.as_str()),
+                &prod_sess_id,
+                &prod_card,
+                ResolveChatApprovalRequest {
+                    approve: true,
+                    note: None,
+                    org_id: None,
+                },
+            )
+            .await
+            .expect("resolve product decision card via chat approval endpoint");
+        assert!(prod_res.approved);
+        let mut prod_done = false;
+        for _ in 0..50 {
+            if let Some(rec) = backend
+                .get_chat_turn(&org_id, &prod_sess_id, &t_prod.turn.id)
+                .await
+                .unwrap()
+                && rec.status == ChatTurnStatus::Completed
+            {
+                prod_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(prod_done, "product turn must complete after delegation");
+
+        // 2b. Rejecting a DB-backed DecisionCard via `resolve_chat_approval` with `note: None`
+        //     must default the note to `"Rejected from chat"` and succeed with 200 OK!
+        let t_prod_rej = engine
+            .submit_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                Some(org_id.as_str()),
+                &prod_sess_id,
+                CreateChatTurnRequest {
+                    content: "Please RUN_TESTS for blank-note rejection".to_string(),
+                    mode: ChatTurnMode::Send,
+                },
+            )
+            .await
+            .expect("submit product rejection turn");
+        let mut prod_rej_card_id: Option<DecisionCardId> = None;
+        for _ in 0..50 {
+            let evs = engine
+                .list_events(&owner, Some(org_id.as_str()), &prod_sess_id, 0, false)
+                .await
+                .unwrap();
+            if let Some(id_str) = evs.events.iter().rev().find_map(|e| {
+                (e.event_type == "approval_requested"
+                    && e.turn_id.as_ref() == Some(&t_prod_rej.turn.id))
+                .then(|| e.payload["decision_card_id"].as_str())
+                .flatten()
+            }) {
+                prod_rej_card_id = Some(DecisionCardId::new(id_str).unwrap());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let prod_rej_card =
+            prod_rej_card_id.expect("second product approval_requested emits decision_card_id");
+        let prod_rej_res = engine
+            .resolve_chat_approval(
+                &owner,
+                &ai_service,
+                &principal,
+                Some(org_id.as_str()),
+                &prod_sess_id,
+                &prod_rej_card,
+                ResolveChatApprovalRequest {
+                    approve: false,
+                    note: None,
+                    org_id: None,
+                },
+            )
+            .await
+            .expect("rejecting DB-backed card with note: None must default note and succeed");
+        assert!(!prod_rej_res.approved);
+        assert_eq!(prod_rej_res.resolution, "rejected");
+        let mut prod_rej_done = false;
+        for _ in 0..50 {
+            if let Some(rec) = backend
+                .get_chat_turn(&org_id, &prod_sess_id, &t_prod_rej.turn.id)
+                .await
+                .unwrap()
+                && rec.status == ChatTurnStatus::Completed
+            {
+                prod_rej_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            prod_rej_done,
+            "product turn must complete after blank-note rejection"
+        );
+
+        // 3. End-to-end session-scoped approval timeout emits durable `ApprovalResolved` with
+        //    `resolution == "timed_out"`!
+        struct TimeoutApprovalProvider;
+        #[async_trait::async_trait]
+        impl HarnessProvider for TimeoutApprovalProvider {
+            fn runtime_kind(&self) -> RuntimeKind {
+                RuntimeKind::Antigravity
+            }
+            fn descriptor(&self) -> HarnessProviderDescriptor {
+                HarnessProviderDescriptor {
+                    runtime_kind: RuntimeKind::Antigravity,
+                    provider_id: "timeout-mock".to_string(),
+                    display_name: "Timeout Mock".to_string(),
+                    configured: true,
+                    models: vec!["mock-v1".to_string()],
+                    capabilities: HarnessCapabilities {
+                        supports_streaming: true,
+                        supports_session_resume: false,
+                        supports_mcp: false,
+                        supports_steer: false,
+                        supports_interrupt: false,
+                        supports_worktree_edits: false,
+                    },
+                }
+            }
+            async fn run_turn(
+                &self,
+                req: ChatProviderTurnRequest,
+                event_tx: mpsc::Sender<ChatTurnEvent>,
+            ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+                let bridge = req.approval_bridge.as_ref().expect("approval bridge wired");
+                let mut pending = bridge
+                    .request_approval(ChatApprovalRequest {
+                        action: ActionType::RunTests,
+                        summary: "Wait until approval times out".to_string(),
+                        repository: None,
+                    })
+                    .await
+                    .expect("session approval created");
+                let card_id = pending.decision_card_id().clone();
+                let wait = req.approval_timeout.unwrap_or(Duration::from_millis(50));
+                assert!(
+                    tokio::time::timeout(wait, pending.receiver_mut())
+                        .await
+                        .is_err()
+                );
+                let outcome = bridge
+                    .cancel_approval(&card_id, "timed_out", "approval request timed out")
+                    .await;
+                assert_eq!(outcome, CancelApprovalOutcome::Cancelled);
+                let removed = pending.take_waiter();
+                drop(pending);
+                assert!(removed, "take_waiter must return true after timeout cancel");
+                let _ = event_tx
+                    .send(ChatTurnEvent::ApprovalResolved {
+                        decision_card_id: Some(card_id),
+                        approved: false,
+                        resolution: "timed_out".to_string(),
+                        reason: Some("approval request timed out".to_string()),
+                    })
+                    .await;
+                Ok(ChatProviderTurnOutput {
+                    new_handle: None,
+                    final_text: Some("Timed out cleanly".to_string()),
+                    model: Some("mock-v1".to_string()),
+                    interrupted: false,
+                })
+            }
+            async fn steer_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _guidance: &str,
+            ) -> Result<(), ChatProviderError> {
+                Err(ChatProviderError::UnsupportedCapability("steer"))
+            }
+            async fn interrupt_turn(
+                &self,
+                _session_id: &ChatSessionId,
+                _turn_id: &ChatTurnId,
+                _reason: &str,
+            ) -> Result<(), ChatProviderError> {
+                Ok(())
+            }
+        }
+
+        let mut timeout_reg = HarnessProviderRegistry::default_unconfigured();
+        timeout_reg.register(Arc::new(TimeoutApprovalProvider));
+        let timeout_engine = ChatRuntimeEngine::new(timeout_reg, Arc::new(NoopChatWorktreeManager))
+            .with_approval_timeout(Duration::from_millis(50));
+        let t_timeout = timeout_engine
+            .submit_turn(
+                &owner,
+                &auth,
+                &ai_service,
+                Some(org_id.as_str()),
+                &ws_sess_id,
+                CreateChatTurnRequest {
+                    content: "Trigger approval timeout".to_string(),
+                    mode: ChatTurnMode::Send,
+                },
+            )
+            .await
+            .expect("submit timeout turn");
+        let mut timeout_done = false;
+        for _ in 0..50 {
+            if let Some(rec) = backend
+                .get_chat_turn(&org_id, &ws_sess_id, &t_timeout.turn.id)
+                .await
+                .unwrap()
+                && rec.status == ChatTurnStatus::Completed
+            {
+                timeout_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(timeout_done, "timeout turn must complete cleanly");
+        let timeout_evs = timeout_engine
+            .list_events(&owner, Some(org_id.as_str()), &ws_sess_id, 0, false)
+            .await
+            .unwrap();
+        assert!(
+            timeout_evs.events.iter().any(|e| {
+                e.turn_id.as_ref() == Some(&t_timeout.turn.id)
+                    && e.event_type == "approval_resolved"
+                    && e.payload["approved"] == false
+                    && e.payload["resolution"] == "timed_out"
+                    && e.payload["decision_card_id"].is_string()
+            }),
+            "timed-out session approval must persist durable approval_resolved(resolution=timed_out)"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_approval_resolving_guard_rolls_back_on_drop_and_concurrent_resolve_waits() {
+        use crate::auth::{OwnerPrincipal, SessionKind};
+        use crate::owner::backend::NewChatSessionInput;
+        use crate::owner::types::ResolveChatApprovalRequest;
+        use dispatch_core::{
+            ActionType, Agent, AgentId, ChatScopeKind, Organization, ServerConfig, Team, TeamId,
+        };
+
+        let org_id = OrgId::new("org_res_guard").unwrap();
+        let team_id = TeamId::new("team_res_guard").unwrap();
+        let agent_id = AgentId::new("agent_res_guard").unwrap();
+        let sess_id = ChatSessionId::new("chat_res_guard").unwrap();
+        let turn_id = ChatTurnId::new("turn_res_guard").unwrap();
+
+        let backend = Arc::new(crate::owner::InMemoryOwnerBackend::new());
+        backend
+            .seed_organization(Organization::new(org_id.clone(), "Guard Org", "guard-org").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_id.clone(),
+                    org_id.clone(),
+                    team_id,
+                    "Guard Agent",
+                    "Engineer",
+                    RuntimeKind::Antigravity,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .create_chat_session(&NewChatSessionInput {
+                id: sess_id.clone(),
+                org_id: org_id.clone(),
+                agent_id,
+                scope_kind: ChatScopeKind::Workspace,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                title: "Resolving Guard Test".into(),
+                pinned: false,
+                repository: None,
+                base_ref: None,
+                autonomy_override: Some(ChatAutonomyMode::ApprovalRequired),
+            })
+            .await
+            .unwrap();
+        backend
+            .enqueue_chat_turn(&EnqueueChatTurnInput {
+                turn_id: turn_id.clone(),
+                owner_message_id: ChatMessageId::new("cmsg_res_guard").unwrap(),
+                org_id: org_id.clone(),
+                session_id: sess_id.clone(),
+                mode: ChatTurnMode::Send,
+                initial_status: ChatTurnStatus::Running,
+                content: "Guard turn".into(),
+            })
+            .await
+            .unwrap();
+
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend.clone(), cfg);
+        let ai_service = WorkspaceAiService::unconfigured();
+        let principal = OwnerPrincipal {
+            session_id: "sess_guard_owner".to_string(),
+            subject: "guard_owner".to_string(),
+            email: Some("owner@example.test".to_string()),
+            name: Some("Guard Owner".to_string()),
+            kind: SessionKind::WebCookie,
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        };
+        let engine = ChatRuntimeEngine::new(
+            HarnessProviderRegistry::default_unconfigured(),
+            Arc::new(NoopChatWorktreeManager),
+        );
+        let sess_rec = backend
+            .get_chat_session(&org_id, &sess_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let bridge = Arc::new(EngineChatApprovalBridge {
+            engine: engine.clone(),
+            backend: backend.clone(),
+            ai_service: ai_service.clone(),
+            org_id: org_id.clone(),
+            session: sess_rec,
+            turn_id,
+        });
+
+        // 1. Cancelling the outer HTTP `resolve_chat_approval` future mid-`append_chat_event`
+        //    must keep the spawned commit task running to completion: delivering the decision to
+        //    the paused harness and waking a concurrent `cancel_approval` as `AlreadyResolved`
+        //    (never rolling back a committed write or deadlocking!).
+        let mut p1 = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Outer HTTP cancel mid-commit completes cleanly".to_string(),
+                repository: None,
+            })
+            .await
+            .expect("approval 1 created");
+        let card1 = p1.decision_card_id().clone();
+
+        // Catch up read cursor while approval 1 is pending so `needs_attention` is set and
+        // `was_caught_up == true` when `resolve_chat_approval` runs.
+        let read_while_pending = engine
+            .mark_session_read(
+                &owner,
+                Some(org_id.as_str()),
+                &sess_id,
+                MarkChatSessionReadRequest { read_seq: None },
+            )
+            .await
+            .expect("mark session read while pending");
+        assert!(read_while_pending.session.needs_attention);
+
+        let (entered_tx1, entered_rx1) = oneshot::channel();
+        let (release_tx1, release_rx1) = oneshot::channel();
+        *engine
+            .test_pause_session_approval_resolve_append
+            .lock()
+            .unwrap() = Some((entered_tx1, release_rx1));
+
+        let resolve_task1 = tokio::spawn({
+            let engine = engine.clone();
+            let owner = owner.clone();
+            let ai_service = ai_service.clone();
+            let principal = principal.clone();
+            let org_str = org_id.as_str().to_string();
+            let sess_id = sess_id.clone();
+            let card1 = card1.clone();
+            async move {
+                engine
+                    .resolve_chat_approval(
+                        &owner,
+                        &ai_service,
+                        &principal,
+                        Some(&org_str),
+                        &sess_id,
+                        &card1,
+                        ResolveChatApprovalRequest {
+                            approve: true,
+                            note: None,
+                            org_id: None,
+                        },
+                    )
+                    .await
+            }
+        });
+        entered_rx1
+            .await
+            .expect("resolve_task1 entered shielded commit task");
+
+        let cancel_task = tokio::spawn({
+            let bridge = Arc::clone(&bridge);
+            let card1 = card1.clone();
+            async move {
+                bridge
+                    .cancel_approval(&card1, "timed_out", "approval timed out")
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+
+        // Abort/drop the outer HTTP resolve future while the DB commit is in flight.
+        resolve_task1.abort();
+        let _ = resolve_task1.await;
+
+        // Release the in-flight DB commit -> shielded task commits, delivers decision, and wakes
+        // concurrent `cancel_approval` with `AlreadyResolved`!
+        let _ = release_tx1.send(());
+        let cancel_outcome = tokio::time::timeout(Duration::from_secs(1), cancel_task)
+            .await
+            .expect("shielded commit must wake concurrent cancel_approval without deadlock")
+            .expect("cancel task join");
+        assert_eq!(cancel_outcome, CancelApprovalOutcome::AlreadyResolved);
+        let delivered1 = tokio::time::timeout(Duration::from_secs(1), p1.receiver_mut())
+            .await
+            .expect("shielded commit must deliver decision to paused harness")
+            .expect("decision received");
+        assert!(delivered1.is_approved());
+        assert!(
+            !p1.take_waiter(),
+            "committed owner resolution must make take_waiter return false"
+        );
+        drop(p1);
+
+        // Shielded task must also clear `needs_attention` after the outer HTTP future aborted!
+        let mut attention_cleared = false;
+        for _ in 0..50 {
+            if let Some(s) = backend.get_chat_session(&org_id, &sess_id).await.unwrap()
+                && !s.needs_attention
+            {
+                attention_cleared = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            attention_cleared,
+            "shielded resolve task must clear needs_attention even when outer HTTP future is aborted"
+        );
+
+        // 2. Concurrent `resolve_chat_approval` arriving while first is `Resolving` waits on
+        //    `done` and succeeds cleanly when the first `append_chat_event` fails!
+        let mut p2 = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Concurrent resolve waits and wins after first fails".to_string(),
+                repository: None,
+            })
+            .await
+            .expect("approval 2 created");
+        let card2 = p2.decision_card_id().clone();
+
+        let (entered_tx2, entered_rx2) = oneshot::channel();
+        let (release_tx2, release_rx2) = oneshot::channel();
+        *engine
+            .test_pause_session_approval_resolve_append
+            .lock()
+            .unwrap() = Some((entered_tx2, release_rx2));
+        *engine
+            .test_fail_session_approval_resolve_append_remaining
+            .lock()
+            .unwrap() = 1;
+
+        let first_resolve = tokio::spawn({
+            let engine = engine.clone();
+            let owner = owner.clone();
+            let ai_service = ai_service.clone();
+            let principal = principal.clone();
+            let org_str = org_id.as_str().to_string();
+            let sess_id = sess_id.clone();
+            let card2 = card2.clone();
+            async move {
+                engine
+                    .resolve_chat_approval(
+                        &owner,
+                        &ai_service,
+                        &principal,
+                        Some(&org_str),
+                        &sess_id,
+                        &card2,
+                        ResolveChatApprovalRequest {
+                            approve: false,
+                            note: Some("first attempt fails".to_string()),
+                            org_id: None,
+                        },
+                    )
+                    .await
+            }
+        });
+        entered_rx2
+            .await
+            .expect("first_resolve entered Resolving state");
+
+        let second_resolve = tokio::spawn({
+            let engine = engine.clone();
+            let owner = owner.clone();
+            let ai_service = ai_service.clone();
+            let principal = principal.clone();
+            let org_str = org_id.as_str().to_string();
+            let sess_id = sess_id.clone();
+            let card2 = card2.clone();
+            async move {
+                engine
+                    .resolve_chat_approval(
+                        &owner,
+                        &ai_service,
+                        &principal,
+                        Some(&org_str),
+                        &sess_id,
+                        &card2,
+                        ResolveChatApprovalRequest {
+                            approve: true,
+                            note: None,
+                            org_id: None,
+                        },
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !second_resolve.is_finished(),
+            "concurrent resolve_chat_approval must await Resolving instead of immediately returning 409"
+        );
+
+        // Release first resolve -> fails with Internal, rolls back to Pending, wakes second!
+        let _ = release_tx2.send(());
+        let first_res = first_resolve.await.expect("first task join");
+        assert!(matches!(first_res, Err(OwnerError::Internal)));
+
+        let second_res = tokio::time::timeout(Duration::from_secs(1), second_resolve)
+            .await
+            .expect("second resolve must wake and finish promptly")
+            .expect("second task join")
+            .expect("second resolve must succeed after first rolled back");
+        assert!(second_res.approved);
+        assert_eq!(second_res.resolution, "approved");
+
+        let delivered = p2
+            .receiver_mut()
+            .await
+            .expect("waiter must receive second resolve decision");
+        assert!(delivered.is_approved());
+        assert!(!p2.take_waiter());
+        drop(p2);
     }
 }

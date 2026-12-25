@@ -753,6 +753,12 @@ function createChatHubMockClient() {
       restored_commit_sha: "abcdef1234567890abcdef1234567890abcdef12",
       audit_event_seq: 9,
     })),
+    resolveChatApproval: vi.fn(async (sessionId, cardId, body) => ({
+      session_id: sessionId,
+      decision_card_id: cardId,
+      approved: body.approve,
+      resolution: body.approve ? "approved" : "rejected",
+    })),
     resolveInboxCard: vi.fn(async (cardId, body) => ({
       card: {
         id: cardId,
@@ -1655,9 +1661,10 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     });
     await user.click(within(approveCard).getByRole("button", { name: "Approve" }));
     await waitFor(() => {
-      expect(mock.client.resolveInboxCard).toHaveBeenCalledWith(
+      expect(mock.client.resolveChatApproval).toHaveBeenCalledWith(
+        "chat_attn_1",
         "card_live_99",
-        { action: "accept" },
+        { approve: true, note: undefined, org_id: undefined },
         { orgId: undefined },
       );
     });
@@ -1671,11 +1678,13 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     );
     await user.click(within(rejectCard).getByRole("button", { name: "Reject" }));
     await waitFor(() => {
-      expect(mock.client.resolveInboxCard).toHaveBeenCalledWith(
+      expect(mock.client.resolveChatApproval).toHaveBeenCalledWith(
+        "chat_attn_1",
         "card_live_100",
         {
-          action: "request_changes",
+          approve: false,
           note: "Hold until staging check passes",
+          org_id: undefined,
         },
         { orgId: undefined },
       );
@@ -1822,7 +1831,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       expect(firstStreamClose).toHaveBeenCalled();
     });
     expect(
-      await within(mainPane).findByText(/Configure in Settings → Providers/i),
+      await within(mainPane).findByText(/Open Agent Settings/i),
     ).toBeInTheDocument();
     expect(
       within(mainPane).queryByRole("button", { name: "Steer" }),
@@ -2148,9 +2157,10 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     pendingCount = 0;
     await user.click(within(pendingCard).getByRole("button", { name: "Approve" }));
     await waitFor(() => {
-      expect(mock.client.resolveInboxCard).toHaveBeenCalledWith(
+      expect(mock.client.resolveChatApproval).toHaveBeenCalledWith(
+        "chat_attn_1",
         "card_persist_1",
-        { action: "accept" },
+        { approve: true, note: undefined, org_id: undefined },
         { orgId: undefined },
       );
     });

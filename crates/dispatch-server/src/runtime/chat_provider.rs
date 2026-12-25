@@ -2902,8 +2902,356 @@ struct LiveAcpSession {
     has_mcp: bool,
     autonomy: ChatAutonomyMode,
     mcp_fingerprint: Option<[u8; 32]>,
+    active_model: Option<String>,
+    supports_model_config_option: bool,
+    active_mode: Option<String>,
+    available_modes: Vec<String>,
+    supports_mode_config_option: bool,
+    context_window_tokens: Option<u64>,
     next_rpc_id: u64,
     last_used: Instant,
+}
+
+#[derive(Default)]
+struct AcpHandshakeObservations {
+    observed_model: Option<String>,
+    observed_mode: Option<String>,
+    observed_usage: Option<(u64, u64)>,
+}
+
+fn acp_init_advertises_auth_method(init_result: &Value, method_id: &str) -> bool {
+    init_result
+        .get("authMethods")
+        .or_else(|| init_result.get("auth_methods"))
+        .and_then(Value::as_array)
+        .is_some_and(|methods| {
+            methods.iter().any(|entry| {
+                entry
+                    .get("id")
+                    .or_else(|| entry.get("methodId"))
+                    .and_then(Value::as_str)
+                    == Some(method_id)
+            })
+        })
+}
+
+fn extract_acp_model_from_config_options(val: &Value) -> (Option<String>, bool) {
+    let options = val
+        .get("configOptions")
+        .or_else(|| val.get("config_options"))
+        .and_then(Value::as_array)
+        .or_else(|| val.as_array());
+    let Some(options) = options else {
+        return (None, false);
+    };
+    for opt in options {
+        let is_model = opt
+            .get("id")
+            .or_else(|| opt.get("configId"))
+            .and_then(Value::as_str)
+            == Some("model");
+        if is_model {
+            let current = opt
+                .get("currentValue")
+                .or_else(|| opt.get("current_value"))
+                .or_else(|| opt.get("value"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            return (current, true);
+        }
+    }
+    (None, false)
+}
+
+fn extract_acp_session_model_info(session_res: &Value) -> (Option<String>, bool) {
+    let models_current = session_res
+        .pointer("/models/currentModelId")
+        .or_else(|| session_res.pointer("/models/current_model_id"))
+        .or_else(|| session_res.get("currentModelId"))
+        .or_else(|| session_res.get("current_model_id"))
+        .or_else(|| session_res.get("modelId"))
+        .or_else(|| session_res.get("model_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let (cfg_model, supports_cfg) = extract_acp_model_from_config_options(session_res);
+    (models_current.or(cfg_model), supports_cfg)
+}
+
+fn extract_acp_update_model(update: &Value) -> Option<String> {
+    let kind = update.get("sessionUpdate").and_then(Value::as_str)?;
+    match kind {
+        "current_model_update" | "model_update" => update
+            .get("modelId")
+            .or_else(|| update.get("model_id"))
+            .or_else(|| update.get("currentModelId"))
+            .or_else(|| update.get("current_model_id"))
+            .or_else(|| update.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        "config_option_update" => {
+            let is_direct_model = update
+                .get("id")
+                .or_else(|| update.get("configId"))
+                .and_then(Value::as_str)
+                == Some("model");
+            if is_direct_model {
+                update
+                    .get("currentValue")
+                    .or_else(|| update.get("current_value"))
+                    .or_else(|| update.get("value"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                extract_acp_model_from_config_options(update).0
+            }
+        }
+        _ => None,
+    }
+}
+
+fn collect_acp_config_option_values(opt: &Value, out: &mut Vec<String>) {
+    let Some(entries) = opt.get("options").and_then(Value::as_array) else {
+        return;
+    };
+    for entry in entries {
+        if let Some(val) = entry
+            .get("value")
+            .or_else(|| entry.get("id"))
+            .or_else(|| entry.get("modeId"))
+            .or_else(|| entry.get("mode_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !out.iter().any(|existing| existing == val)
+        {
+            out.push(val.to_string());
+        }
+        if entry.get("options").and_then(Value::as_array).is_some() {
+            collect_acp_config_option_values(entry, out);
+        }
+    }
+}
+
+fn extract_acp_mode_from_config_options(val: &Value) -> (Option<String>, Vec<String>, bool) {
+    let options = val
+        .get("configOptions")
+        .or_else(|| val.get("config_options"))
+        .and_then(Value::as_array)
+        .or_else(|| val.as_array());
+    let Some(options) = options else {
+        return (None, Vec::new(), false);
+    };
+    for opt in options {
+        let is_mode = opt
+            .get("id")
+            .or_else(|| opt.get("configId"))
+            .and_then(Value::as_str)
+            == Some("mode");
+        if is_mode {
+            let current = opt
+                .get("currentValue")
+                .or_else(|| opt.get("current_value"))
+                .or_else(|| opt.get("value"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mut available = Vec::new();
+            collect_acp_config_option_values(opt, &mut available);
+            return (current, available, true);
+        }
+    }
+    (None, Vec::new(), false)
+}
+
+fn extract_acp_session_mode_info(session_res: &Value) -> (Option<String>, Vec<String>, bool) {
+    let modes_current = session_res
+        .pointer("/modes/currentModeId")
+        .or_else(|| session_res.pointer("/modes/current_mode_id"))
+        .or_else(|| session_res.get("currentModeId"))
+        .or_else(|| session_res.get("current_mode_id"))
+        .or_else(|| session_res.get("modeId"))
+        .or_else(|| session_res.get("mode_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut available_modes = Vec::new();
+    let advertised = session_res
+        .pointer("/modes/availableModes")
+        .or_else(|| session_res.pointer("/modes/available_modes"))
+        .or_else(|| session_res.get("availableModes"))
+        .or_else(|| session_res.get("available_modes"))
+        .and_then(Value::as_array);
+    if let Some(entries) = advertised {
+        for entry in entries {
+            let mode_id = entry
+                .as_str()
+                .or_else(|| {
+                    entry
+                        .get("id")
+                        .or_else(|| entry.get("modeId"))
+                        .or_else(|| entry.get("mode_id"))
+                        .or_else(|| entry.get("value"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(mode_id) = mode_id
+                && !available_modes.iter().any(|existing| existing == mode_id)
+            {
+                available_modes.push(mode_id.to_string());
+            }
+        }
+    }
+
+    let (cfg_mode, cfg_available, supports_cfg) = extract_acp_mode_from_config_options(session_res);
+    for mode_id in cfg_available {
+        if !available_modes.iter().any(|existing| existing == &mode_id) {
+            available_modes.push(mode_id);
+        }
+    }
+    (modes_current.or(cfg_mode), available_modes, supports_cfg)
+}
+
+fn extract_acp_update_mode(update: &Value) -> Option<String> {
+    let kind = update.get("sessionUpdate").and_then(Value::as_str)?;
+    match kind {
+        "current_mode_update" | "mode_update" => update
+            .get("currentModeId")
+            .or_else(|| update.get("current_mode_id"))
+            .or_else(|| update.get("modeId"))
+            .or_else(|| update.get("mode_id"))
+            .or_else(|| update.get("mode"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        "config_option_update" => {
+            let is_direct_mode = update
+                .get("id")
+                .or_else(|| update.get("configId"))
+                .and_then(Value::as_str)
+                == Some("mode");
+            if is_direct_mode {
+                update
+                    .get("currentValue")
+                    .or_else(|| update.get("current_value"))
+                    .or_else(|| update.get("value"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                extract_acp_mode_from_config_options(update).0
+            }
+        }
+        _ => None,
+    }
+}
+
+fn desired_acp_mode_for_autonomy(
+    autonomy: ChatAutonomyMode,
+    active_mode: Option<&str>,
+    available_modes: &[String],
+) -> Option<&'static str> {
+    if autonomy == ChatAutonomyMode::PlanReadOnly {
+        if available_modes.iter().any(|m| m == "plan") && active_mode != Some("plan") {
+            return Some("plan");
+        }
+        return None;
+    }
+    // Keep Antigravity/Cursor in their standard interactive mode ("default" / "agent") — NEVER
+    // allow harness-level "plan", "accept-edits", or "ask" to override Dispatch's authoritative
+    // `session/request_permission` handling for ApprovalRequired, AutoEdit, and FullAccess.
+    if matches!(active_mode, Some("plan" | "accept-edits" | "ask")) {
+        if available_modes.iter().any(|m| m == "default") {
+            return Some("default");
+        }
+        if available_modes.iter().any(|m| m == "agent") {
+            return Some("agent");
+        }
+    }
+    None
+}
+
+fn extract_acp_usage_update(update: &Value) -> Option<(u64, u64)> {
+    let max_tokens = update
+        .get("size")
+        .or_else(|| update.get("maxTokens"))
+        .or_else(|| update.get("max_tokens"))
+        .or_else(|| update.get("contextWindow"))
+        .or_else(|| update.get("context_window"))
+        .or_else(|| update.get("modelContextWindow"))
+        .or_else(|| update.get("model_context_window"))
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)?;
+
+    let used_tokens = update
+        .get("used")
+        .or_else(|| update.get("usedTokens"))
+        .or_else(|| update.get("used_tokens"))
+        .or_else(|| update.get("totalTokens"))
+        .or_else(|| update.get("total_tokens"))
+        .or_else(|| update.pointer("/_meta/antigravity/turnUsage/totalTokens"))
+        .or_else(|| update.pointer("/_meta/antigravity/turnUsage/total_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            let turn_usage = update
+                .pointer("/_meta/antigravity/turnUsage")
+                .unwrap_or(update);
+            let input = turn_usage
+                .get("inputTokens")
+                .or_else(|| turn_usage.get("input_tokens"))
+                .and_then(Value::as_u64);
+            let output = turn_usage
+                .get("outputTokens")
+                .or_else(|| turn_usage.get("output_tokens"))
+                .and_then(Value::as_u64);
+            match (input, output) {
+                (Some(i), Some(o)) => Some(i.saturating_add(o)),
+                (Some(i), None) => Some(i),
+                (None, Some(o)) => Some(o),
+                (None, None) => None,
+            }
+        })?;
+
+    Some((used_tokens, max_tokens))
+}
+
+fn extract_acp_prompt_result_used_tokens(result: &Value) -> Option<u64> {
+    let usage = result.get("usage")?;
+    usage
+        .get("totalTokens")
+        .or_else(|| usage.get("total_tokens"))
+        .or_else(|| usage.get("usedTokens"))
+        .or_else(|| usage.get("used_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            let input = usage
+                .get("inputTokens")
+                .or_else(|| usage.get("input_tokens"))
+                .and_then(Value::as_u64);
+            let output = usage
+                .get("outputTokens")
+                .or_else(|| usage.get("output_tokens"))
+                .and_then(Value::as_u64);
+            match (input, output) {
+                (Some(i), Some(o)) => Some(i.saturating_add(o)),
+                (Some(i), None) => Some(i),
+                (None, Some(o)) => Some(o),
+                (None, None) => None,
+            }
+        })
 }
 
 type LiveAcpSessionPool = Arc<StdMutex<HashMap<(OrgId, ChatSessionId), LiveAcpSession>>>;
@@ -3179,6 +3527,13 @@ pub fn normalize_acp_notification_with_subagents(
                 summary,
             })
         }
+        "usage_update" => {
+            let (used_tokens, max_tokens) = extract_acp_usage_update(update)?;
+            Some(ChatTurnEvent::ContextUsageUpdated {
+                used_tokens,
+                max_tokens,
+            })
+        }
         _ => None,
     }
 }
@@ -3311,8 +3666,90 @@ fn is_acp_session_expired_error(code: Option<i64>, message: &str) -> bool {
         || lower.contains("unsupported")
 }
 
+fn is_acp_set_model_session_expired_error(code: Option<i64>, message: &str) -> bool {
+    if matches!(code, Some(-32601 | -32602)) {
+        return false;
+    }
+    let lower = message.trim().to_ascii_lowercase();
+    if lower.contains("unknown session")
+        || lower.contains("session not found")
+        || lower.contains("session expired")
+        || lower.contains("no such session")
+        || lower.contains("invalid session")
+        || lower.contains("session does not exist")
+        || lower.contains("expired session")
+    {
+        return true;
+    }
+    if matches!(code, Some(-32001 | -32002)) {
+        return lower.is_empty() || (lower.contains("session") && !lower.contains("auth"));
+    }
+    false
+}
+
+fn is_acp_model_rejection_error(code: Option<i64>, message: &str) -> bool {
+    if code == Some(-32603) || is_acp_set_model_session_expired_error(code, message) {
+        return false;
+    }
+    if code == Some(-32602) {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("invalid model")
+        || lower.contains("unknown model")
+        || lower.contains("unsupported model")
+        || lower.contains("model not found")
+        || lower.contains("model not allowed")
+        || lower.contains("unrecognized model")
+        || lower.contains("invalid config")
+        || lower.contains("invalid option")
+        || lower.contains("invalid value")
+        || lower.contains("unsupported option")
+        || lower.contains("unknown option")
+    {
+        return true;
+    }
+    lower.contains("model")
+        && (lower.contains("invalid")
+            || lower.contains("unsupported")
+            || lower.contains("unknown")
+            || lower.contains("not found")
+            || lower.contains("not allowed")
+            || lower.contains("unrecognized")
+            || lower.contains("rejected")
+            || lower.contains("disallowed")
+            || lower.contains("no such"))
+}
+
+fn classify_acp_set_model_error(
+    diagnostic_label: &str,
+    requested: &str,
+    resumed_session: bool,
+    code: Option<i64>,
+    message: &str,
+    secrets: &[&str],
+) -> ChatProviderError {
+    let safe_msg = sanitize_provider_text(message, secrets);
+    if resumed_session && is_acp_set_model_session_expired_error(code, &safe_msg) {
+        return ChatProviderError::HandleExpired { reason: safe_msg };
+    }
+    if is_acp_model_rejection_error(code, &safe_msg) {
+        return ChatProviderError::Unavailable {
+            reason: format!(
+                "{diagnostic_label} ACP rejected requested model `{}`: {safe_msg}. Choose an available model in Agent Settings.",
+                sanitize_provider_text(requested, secrets),
+            ),
+            retryable: false,
+        };
+    }
+    ChatProviderError::Unavailable {
+        reason: format!("{diagnostic_label} ACP `session/set_model` error: {safe_msg}"),
+        retryable: true,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn read_acp_handshake_response(
+async fn read_acp_handshake_response_raw(
     conn: &mut dyn AcpChatConnection,
     diagnostic_label: &'static str,
     expected_id: u64,
@@ -3320,8 +3757,8 @@ async fn read_acp_handshake_response(
     deadline: tokio::time::Instant,
     cancel_rx: &mut watch::Receiver<Option<String>>,
     secrets: &[&str],
-    allow_handle_expired: bool,
-) -> Result<Value, ChatProviderError> {
+    mut handshake_obs: Option<&mut AcpHandshakeObservations>,
+) -> Result<Result<Value, (Option<i64>, String)>, ChatProviderError> {
     loop {
         let pending_cancel = cancel_rx.borrow().clone();
         if let Some(reason) = pending_cancel {
@@ -3394,8 +3831,25 @@ async fn read_acp_handshake_response(
             continue;
         }
 
-        // Ignore notifications (e.g. replayed history `session/update` during `session/load`).
-        if val.get("method").is_some() {
+        // Observe model & usage notifications emitted during handshake while skipping replayed
+        // history deltas.
+        if let Some(method) = val.get("method").and_then(Value::as_str) {
+            if method == "session/update"
+                && let Some(obs) = handshake_obs.as_deref_mut()
+                && let Some(update) = val.pointer("/params/update")
+            {
+                if let Some(model) = extract_acp_update_model(update) {
+                    obs.observed_model = Some(sanitize_provider_text(&model, secrets));
+                }
+                if let Some(mode) = extract_acp_update_mode(update) {
+                    obs.observed_mode = Some(sanitize_provider_text(&mode, secrets));
+                }
+                if update.get("sessionUpdate").and_then(Value::as_str) == Some("usage_update")
+                    && let Some(usage) = extract_acp_usage_update(update)
+                {
+                    obs.observed_usage = Some(usage);
+                }
+            }
             continue;
         }
 
@@ -3411,16 +3865,47 @@ async fn read_acp_handshake_response(
                 .map(str::to_string)
                 .unwrap_or_else(|| err_val.to_string());
             let clean_msg = sanitize_provider_text(&raw_msg, secrets);
+            return Ok(Err((code, clean_msg)));
+        }
+
+        return Ok(Ok(val.get("result").cloned().unwrap_or_else(|| json!({}))));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_acp_handshake_response(
+    conn: &mut dyn AcpChatConnection,
+    diagnostic_label: &'static str,
+    expected_id: u64,
+    operation: &'static str,
+    deadline: tokio::time::Instant,
+    cancel_rx: &mut watch::Receiver<Option<String>>,
+    secrets: &[&str],
+    allow_handle_expired: bool,
+    handshake_obs: Option<&mut AcpHandshakeObservations>,
+) -> Result<Value, ChatProviderError> {
+    match read_acp_handshake_response_raw(
+        conn,
+        diagnostic_label,
+        expected_id,
+        operation,
+        deadline,
+        cancel_rx,
+        secrets,
+        handshake_obs,
+    )
+    .await?
+    {
+        Ok(res) => Ok(res),
+        Err((code, clean_msg)) => {
             if allow_handle_expired && is_acp_session_expired_error(code, &clean_msg) {
                 return Err(ChatProviderError::HandleExpired { reason: clean_msg });
             }
-            return Err(ChatProviderError::Unavailable {
+            Err(ChatProviderError::Unavailable {
                 reason: format!("{diagnostic_label} ACP `{operation}` error: {clean_msg}"),
                 retryable: true,
-            });
+            })
         }
-
-        return Ok(val.get("result").cloned().unwrap_or_else(|| json!({})));
     }
 }
 
@@ -3971,10 +4456,12 @@ impl HarnessProvider for AcpChatProvider {
         let handshake_deadline =
             (tokio::time::Instant::now() + config.handshake_timeout).min(deadline);
 
+        let mut handshake_obs = AcpHandshakeObservations::default();
+
         // Reuse an active healthy live non-MCP child process when `(session_id, cwd, has_mcp,
         // autonomy)` and MCP credential fingerprint all match; otherwise terminate any stale
-        // pooled child and establish a fresh ACP stdio connection (`initialize` -> `session/load`
-        // or `session/new`).
+        // pooled child and establish a fresh ACP stdio connection (`initialize` -> optional
+        // `authenticate` -> `session/load` or `session/new`).
         let (mut live, resumed_session) = match pooled {
             Some(mut existing)
                 if !desired_has_mcp
@@ -4004,6 +4491,8 @@ impl HarnessProvider for AcpChatProvider {
                     });
                 };
 
+                let mut next_rpc_id: u64 = 2;
+
                 // 1. ACP `initialize` (id = 1) advertising honest `clientCapabilities`.
                 let init_msg = json!({
                     "jsonrpc": "2.0",
@@ -4031,6 +4520,7 @@ impl HarnessProvider for AcpChatProvider {
                     &mut cancel_rx,
                     &secret_refs,
                     false,
+                    Some(&mut handshake_obs),
                 )
                 .await
                 {
@@ -4045,14 +4535,53 @@ impl HarnessProvider for AcpChatProvider {
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
 
+                // 1b. Cursor ACP (`cursor-agent acp`) advertises `cursor_login` in `authMethods`
+                //     and requires an explicit `authenticate` call before `session/load` / `session/new`.
+                if self.runtime_kind == RuntimeKind::CursorCloud
+                    && acp_init_advertises_auth_method(&init_res, "cursor_login")
+                {
+                    let auth_id = next_rpc_id;
+                    next_rpc_id += 1;
+                    let auth_msg = json!({
+                        "jsonrpc": "2.0",
+                        "id": auth_id,
+                        "method": "authenticate",
+                        "params": {
+                            "methodId": "cursor_login",
+                        }
+                    });
+                    if let Err(err) = conn.send_frame(auth_msg).await {
+                        conn.terminate().await;
+                        return Err(err);
+                    }
+                    if let Err(err) = read_acp_handshake_response(
+                        conn.as_mut(),
+                        self.diagnostic_label,
+                        auth_id,
+                        "authenticate",
+                        handshake_deadline,
+                        &mut cancel_rx,
+                        &secret_refs,
+                        false,
+                        Some(&mut handshake_obs),
+                    )
+                    .await
+                    {
+                        conn.terminate().await;
+                        return Err(err);
+                    }
+                }
+
                 // 2. `session/load` (when resuming compatible handle and agent did not declare
-                //    `loadSession: false`) or `session/new` (id = 2).
+                //    `loadSession: false`) or `session/new`.
+                let session_rpc_id = next_rpc_id;
+                next_rpc_id += 1;
                 let mcp_servers = build_acp_chat_mcp_servers(&self.mcp_bin, effective_mcp_bridge);
-                let (acp_session_id, resumed) =
+                let (acp_session_id, session_res, resumed) =
                     if agent_supports_load_session && let Some(prev_sid) = candidate_session_id {
                         let load_msg = json!({
                             "jsonrpc": "2.0",
-                            "id": 2,
+                            "id": session_rpc_id,
                             "method": "session/load",
                             "params": {
                                 "sessionId": prev_sid,
@@ -4067,12 +4596,13 @@ impl HarnessProvider for AcpChatProvider {
                         let load_res = match read_acp_handshake_response(
                             conn.as_mut(),
                             self.diagnostic_label,
-                            2,
+                            session_rpc_id,
                             "session/load",
                             handshake_deadline,
                             &mut cancel_rx,
                             &secret_refs,
                             true,
+                            Some(&mut handshake_obs),
                         )
                         .await
                         {
@@ -4089,11 +4619,11 @@ impl HarnessProvider for AcpChatProvider {
                             .filter(|s| !s.is_empty())
                             .unwrap_or(&prev_sid)
                             .to_string();
-                        (resolved_sid, true)
+                        (resolved_sid, load_res, true)
                     } else {
                         let new_msg = json!({
                             "jsonrpc": "2.0",
-                            "id": 2,
+                            "id": session_rpc_id,
                             "method": "session/new",
                             "params": {
                                 "cwd": resolved_cwd,
@@ -4107,12 +4637,13 @@ impl HarnessProvider for AcpChatProvider {
                         let new_res = match read_acp_handshake_response(
                             conn.as_mut(),
                             self.diagnostic_label,
-                            2,
+                            session_rpc_id,
                             "session/new",
                             handshake_deadline,
                             &mut cancel_rx,
                             &secret_refs,
                             false,
+                            Some(&mut handshake_obs),
                         )
                         .await
                         {
@@ -4138,8 +4669,20 @@ impl HarnessProvider for AcpChatProvider {
                                 retryable: true,
                             });
                         };
-                        (sid, false)
+                        (sid, new_res, false)
                     };
+
+                let (session_model, supports_model_config_option) =
+                    extract_acp_session_model_info(&session_res);
+                let active_model = session_model
+                    .map(|m| sanitize_provider_text(&m, &secret_refs))
+                    .or_else(|| handshake_obs.observed_model.clone());
+                let (session_mode, available_modes, supports_mode_config_option) =
+                    extract_acp_session_mode_info(&session_res);
+                let active_mode = session_mode
+                    .map(|m| sanitize_provider_text(&m, &secret_refs))
+                    .or_else(|| handshake_obs.observed_mode.clone());
+                let context_window_tokens = handshake_obs.observed_usage.map(|(_, max)| max);
 
                 (
                     LiveAcpSession {
@@ -4149,7 +4692,13 @@ impl HarnessProvider for AcpChatProvider {
                         has_mcp: desired_has_mcp,
                         autonomy: req.effective_autonomy,
                         mcp_fingerprint: current_mcp_fp,
-                        next_rpc_id: 3,
+                        active_model,
+                        supports_model_config_option,
+                        active_mode,
+                        available_modes,
+                        supports_mode_config_option,
+                        context_window_tokens,
+                        next_rpc_id,
                         last_used: Instant::now(),
                     },
                     resumed,
@@ -4157,13 +4706,320 @@ impl HarnessProvider for AcpChatProvider {
             }
         };
 
+        // 2b. Apply requested model via `session/set_model` (falling back to
+        //     `session/set_config_option` if supported or `-32601`). Fail closed if rejected so
+        //     Dispatch NEVER silently runs `auto` while reporting the requested model.
+        let requested_model = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(requested) = requested_model
+            && live.active_model.as_deref() != Some(requested)
+        {
+            let set_model_id = live.next_rpc_id;
+            live.next_rpc_id += 1;
+            let set_model_msg = json!({
+                "jsonrpc": "2.0",
+                "id": set_model_id,
+                "method": "session/set_model",
+                "params": {
+                    "sessionId": live.acp_session_id,
+                    "modelId": requested,
+                }
+            });
+            if let Err(err) = live.conn.send_frame(set_model_msg).await {
+                live.conn.terminate().await;
+                return Err(err);
+            }
+            let set_model_deadline =
+                (tokio::time::Instant::now() + config.handshake_timeout).min(deadline);
+            // Clear any pre-switch model observed during `session/new` / `session/load` while
+            // preserving `observed_usage`, so a stale pre-switch update cannot shadow a `{}` switch.
+            handshake_obs.observed_model = None;
+            let set_model_res = match read_acp_handshake_response_raw(
+                live.conn.as_mut(),
+                self.diagnostic_label,
+                set_model_id,
+                "session/set_model",
+                set_model_deadline,
+                &mut cancel_rx,
+                &secret_refs,
+                Some(&mut handshake_obs),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    live.conn.terminate().await;
+                    return Err(err);
+                }
+            };
+            match set_model_res {
+                Ok(ok_val) => {
+                    let (reported, _) = extract_acp_session_model_info(&ok_val);
+                    live.active_model = reported
+                        .map(|m| sanitize_provider_text(&m, &secret_refs))
+                        .or_else(|| handshake_obs.observed_model.clone())
+                        .or_else(|| Some(sanitize_provider_text(requested, &secret_refs)));
+                }
+                Err((err_code, err_msg)) => {
+                    if resumed_session && is_acp_set_model_session_expired_error(err_code, &err_msg)
+                    {
+                        live.conn.terminate().await;
+                        return Err(ChatProviderError::HandleExpired {
+                            reason: sanitize_provider_text(&err_msg, &secret_refs),
+                        });
+                    }
+                    if live.supports_model_config_option || err_code == Some(-32601) {
+                        let set_cfg_id = live.next_rpc_id;
+                        live.next_rpc_id += 1;
+                        let set_cfg_msg = json!({
+                            "jsonrpc": "2.0",
+                            "id": set_cfg_id,
+                            "method": "session/set_config_option",
+                            "params": {
+                                "sessionId": live.acp_session_id,
+                                "configId": "model",
+                                "value": requested,
+                            }
+                        });
+                        if let Err(err) = live.conn.send_frame(set_cfg_msg).await {
+                            live.conn.terminate().await;
+                            return Err(err);
+                        }
+                        handshake_obs.observed_model = None;
+                        let set_cfg_res = match read_acp_handshake_response_raw(
+                            live.conn.as_mut(),
+                            self.diagnostic_label,
+                            set_cfg_id,
+                            "session/set_config_option",
+                            set_model_deadline,
+                            &mut cancel_rx,
+                            &secret_refs,
+                            Some(&mut handshake_obs),
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(err) => {
+                                live.conn.terminate().await;
+                                return Err(err);
+                            }
+                        };
+                        match set_cfg_res {
+                            Ok(cfg_val) => {
+                                let (cfg_model, _) =
+                                    extract_acp_model_from_config_options(&cfg_val);
+                                live.active_model = cfg_model
+                                    .map(|m| sanitize_provider_text(&m, &secret_refs))
+                                    .or_else(|| handshake_obs.observed_model.clone())
+                                    .or_else(|| {
+                                        Some(sanitize_provider_text(requested, &secret_refs))
+                                    });
+                            }
+                            Err((cfg_code, cfg_err_msg)) => {
+                                let (final_code, final_msg) =
+                                    if cfg_code == Some(-32601) && err_code != Some(-32601) {
+                                        (err_code, err_msg)
+                                    } else {
+                                        (cfg_code, cfg_err_msg)
+                                    };
+                                live.conn.terminate().await;
+                                return Err(classify_acp_set_model_error(
+                                    self.diagnostic_label,
+                                    requested,
+                                    resumed_session,
+                                    final_code,
+                                    &final_msg,
+                                    &secret_refs,
+                                ));
+                            }
+                        }
+                    } else {
+                        live.conn.terminate().await;
+                        return Err(classify_acp_set_model_error(
+                            self.diagnostic_label,
+                            requested,
+                            resumed_session,
+                            err_code,
+                            &err_msg,
+                            &secret_refs,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 2c. Synchronize native ACP session mode with effective autonomy:
+        //     - `PlanReadOnly` switches to `"plan"` when advertised so the harness enters native
+        //       read-only planning mode (while Dispatch still enforces `declined_read_only` +
+        //       detaches `cwd` & `mcp` as defense-in-depth).
+        //     - Non-`PlanReadOnly` modes step back out of `"plan"` into `"default"` or `"agent"`,
+        //       never into harness-level `"accept-edits"`, so Dispatch's `session/request_permission`
+        //       policy stays authoritative.
+        //     RPC rejections are non-fatal (logged) because Dispatch enforces the mode guardrails
+        //     regardless of whether the harness honors `session/set_mode`.
+        if let Some(target_mode) = desired_acp_mode_for_autonomy(
+            req.effective_autonomy,
+            live.active_mode.as_deref(),
+            &live.available_modes,
+        ) {
+            let set_mode_id = live.next_rpc_id;
+            live.next_rpc_id += 1;
+            let set_mode_msg = json!({
+                "jsonrpc": "2.0",
+                "id": set_mode_id,
+                "method": "session/set_mode",
+                "params": {
+                    "sessionId": live.acp_session_id,
+                    "modeId": target_mode,
+                }
+            });
+            if let Err(err) = live.conn.send_frame(set_mode_msg).await {
+                live.conn.terminate().await;
+                return Err(err);
+            }
+            let set_mode_deadline =
+                (tokio::time::Instant::now() + config.handshake_timeout).min(deadline);
+            handshake_obs.observed_mode = None;
+            let set_mode_res = match read_acp_handshake_response_raw(
+                live.conn.as_mut(),
+                self.diagnostic_label,
+                set_mode_id,
+                "session/set_mode",
+                set_mode_deadline,
+                &mut cancel_rx,
+                &secret_refs,
+                Some(&mut handshake_obs),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    live.conn.terminate().await;
+                    return Err(err);
+                }
+            };
+            match set_mode_res {
+                Ok(ok_val) => {
+                    let (reported, _, _) = extract_acp_session_mode_info(&ok_val);
+                    live.active_mode = reported
+                        .map(|m| sanitize_provider_text(&m, &secret_refs))
+                        .or_else(|| handshake_obs.observed_mode.clone())
+                        .or_else(|| Some(target_mode.to_string()));
+                }
+                Err((err_code, err_msg)) => {
+                    if resumed_session && is_acp_set_model_session_expired_error(err_code, &err_msg)
+                    {
+                        live.conn.terminate().await;
+                        return Err(ChatProviderError::HandleExpired {
+                            reason: sanitize_provider_text(&err_msg, &secret_refs),
+                        });
+                    }
+                    if live.supports_mode_config_option || err_code == Some(-32601) {
+                        let set_cfg_id = live.next_rpc_id;
+                        live.next_rpc_id += 1;
+                        let set_cfg_msg = json!({
+                            "jsonrpc": "2.0",
+                            "id": set_cfg_id,
+                            "method": "session/set_config_option",
+                            "params": {
+                                "sessionId": live.acp_session_id,
+                                "configId": "mode",
+                                "value": target_mode,
+                            }
+                        });
+                        if let Err(err) = live.conn.send_frame(set_cfg_msg).await {
+                            live.conn.terminate().await;
+                            return Err(err);
+                        }
+                        handshake_obs.observed_mode = None;
+                        let set_cfg_res = match read_acp_handshake_response_raw(
+                            live.conn.as_mut(),
+                            self.diagnostic_label,
+                            set_cfg_id,
+                            "session/set_config_option",
+                            set_mode_deadline,
+                            &mut cancel_rx,
+                            &secret_refs,
+                            Some(&mut handshake_obs),
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(err) => {
+                                live.conn.terminate().await;
+                                return Err(err);
+                            }
+                        };
+                        match set_cfg_res {
+                            Ok(cfg_val) => {
+                                let (cfg_mode, _, _) =
+                                    extract_acp_mode_from_config_options(&cfg_val);
+                                live.active_mode = cfg_mode
+                                    .map(|m| sanitize_provider_text(&m, &secret_refs))
+                                    .or_else(|| handshake_obs.observed_mode.clone())
+                                    .or_else(|| Some(target_mode.to_string()));
+                            }
+                            Err((cfg_code, cfg_err_msg)) => {
+                                if resumed_session
+                                    && is_acp_set_model_session_expired_error(
+                                        cfg_code,
+                                        &cfg_err_msg,
+                                    )
+                                {
+                                    live.conn.terminate().await;
+                                    return Err(ChatProviderError::HandleExpired {
+                                        reason: sanitize_provider_text(&cfg_err_msg, &secret_refs),
+                                    });
+                                }
+                                tracing::warn!(
+                                    provider = self.diagnostic_label,
+                                    target_mode,
+                                    code = ?cfg_code,
+                                    error = %sanitize_provider_text(&cfg_err_msg, &secret_refs),
+                                    "ACP session/set_config_option(mode) rejected; continuing with Dispatch autonomy guardrails"
+                                );
+                            }
+                        }
+                    } else {
+                        tracing::warn!(
+                            provider = self.diagnostic_label,
+                            target_mode,
+                            code = ?err_code,
+                            error = %sanitize_provider_text(&err_msg, &secret_refs),
+                            "ACP session/set_mode rejected; continuing with Dispatch autonomy guardrails"
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut actual_model: Option<String> = live.active_model.clone();
+
         let _ = event_tx
             .send(ChatTurnEvent::TurnStarted {
                 runtime_kind: self.runtime_kind,
-                model: req.model.clone(),
+                model: actual_model.clone().or_else(|| req.model.clone()),
                 resumed_session,
             })
             .await;
+
+        let mut last_emitted_used_tokens: Option<u64> = None;
+        let mut emitted_turn_usage = false;
+        if let Some((used_tokens, max_tokens)) = handshake_obs.observed_usage
+            && max_tokens > 0
+        {
+            live.context_window_tokens = Some(max_tokens);
+            last_emitted_used_tokens = Some(used_tokens);
+            let _ = event_tx
+                .send(ChatTurnEvent::ContextUsageUpdated {
+                    used_tokens,
+                    max_tokens,
+                })
+                .await;
+        }
 
         let prompt_rpc_id = live.next_rpc_id;
         live.next_rpc_id += 1;
@@ -4376,6 +5232,19 @@ impl HarnessProvider for AcpChatProvider {
                                 .await;
                             false
                         }
+                        ChatAutonomyMode::FullAccess if !is_privileged_or_deploy_action(action) => {
+                            let _ = event_tx
+                                .send(ChatTurnEvent::ApprovalResolved {
+                                    decision_card_id: None,
+                                    approved: true,
+                                    resolution: "auto_approved_full_access".to_string(),
+                                    reason: Some(
+                                        "permitted under full_access autonomy".to_string(),
+                                    ),
+                                })
+                                .await;
+                            true
+                        }
                         ChatAutonomyMode::AutoEdit
                             if should_auto_approve_in_auto_edit(
                                 &tool_kind,
@@ -4491,8 +5360,6 @@ impl HarnessProvider for AcpChatProvider {
                                                 approved
                                             }
                                             AcpApprovalWaitOutcome::Interrupted(reason) => {
-                                                let removed_waiter = pending.take_waiter();
-                                                drop(pending);
                                                 let _ = bridge
                                                     .cancel_approval(
                                                         &card_id,
@@ -4500,6 +5367,8 @@ impl HarnessProvider for AcpChatProvider {
                                                         "approval cancelled because turn was interrupted",
                                                     )
                                                     .await;
+                                                let removed_waiter = pending.take_waiter();
+                                                drop(pending);
                                                 if removed_waiter {
                                                     let _ = event_tx
                                                         .send(ChatTurnEvent::ApprovalResolved {
@@ -4530,8 +5399,6 @@ impl HarnessProvider for AcpChatProvider {
                                                 .await);
                                             }
                                             AcpApprovalWaitOutcome::TransportClosed(err) => {
-                                                let removed_waiter = pending.take_waiter();
-                                                drop(pending);
                                                 let _ = bridge
                                                     .cancel_approval(
                                                         &card_id,
@@ -4539,6 +5406,8 @@ impl HarnessProvider for AcpChatProvider {
                                                         "approval cancelled because ACP process closed",
                                                     )
                                                     .await;
+                                                let removed_waiter = pending.take_waiter();
+                                                drop(pending);
                                                 if removed_waiter {
                                                     let _ = event_tx
                                                         .send(ChatTurnEvent::ApprovalResolved {
@@ -4775,10 +5644,25 @@ impl HarnessProvider for AcpChatProvider {
                             }
                             direct
                         };
+                        if let Some(used_tokens) = extract_acp_prompt_result_used_tokens(&result)
+                            && let Some(max_tokens) = live.context_window_tokens.filter(|&m| m > 0)
+                            && (!emitted_turn_usage
+                                || last_emitted_used_tokens.is_none_or(|prev| used_tokens > prev))
+                        {
+                            let _ = event_tx
+                                .send(ChatTurnEvent::ContextUsageUpdated {
+                                    used_tokens,
+                                    max_tokens,
+                                })
+                                .await;
+                        }
                         let final_model = result
                             .get("model")
                             .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                             .map(|m| sanitize_provider_text(m, &secret_refs))
+                            .or_else(|| actual_model.clone())
                             .or(req.model);
                         let new_handle = json!({
                             "provider": self.handle_provider_tag,
@@ -4786,6 +5670,7 @@ impl HarnessProvider for AcpChatProvider {
                             "cwd": effective_handle_cwd,
                             "has_mcp": desired_has_mcp,
                             "autonomy": req.effective_autonomy.as_str(),
+                            "model": final_model,
                         });
                         // Never pool MCP-attached processes: `ChatRuntimeEngine` revokes the
                         // ephemeral per-turn worker token when the turn completes, so reusing a
@@ -4838,6 +5723,19 @@ impl HarnessProvider for AcpChatProvider {
             // 3. Notifications (`method` present, no non-null `id`).
             if let Some(method) = frame.get("method").and_then(Value::as_str) {
                 let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
+                if method == "session/update"
+                    && let Some(update) = params.get("update")
+                {
+                    if let Some(updated_model) = extract_acp_update_model(update) {
+                        let clean = sanitize_provider_text(&updated_model, &secret_refs);
+                        actual_model = Some(clean.clone());
+                        live.active_model = Some(clean);
+                    }
+                    if let Some(updated_mode) = extract_acp_update_mode(update) {
+                        live.active_mode =
+                            Some(sanitize_provider_text(&updated_mode, &secret_refs));
+                    }
+                }
                 if let Some(raw_ev) = normalize_acp_notification_with_subagents(
                     method,
                     &params,
@@ -4852,6 +5750,22 @@ impl HarnessProvider for AcpChatProvider {
                                     DEFAULT_MAX_RESPONSE_BYTES,
                                 );
                                 let _ = event_tx.send(ChatTurnEvent::DeltaText { delta }).await;
+                            }
+                        }
+                        ChatTurnEvent::ContextUsageUpdated {
+                            used_tokens,
+                            max_tokens,
+                        } => {
+                            if max_tokens > 0 {
+                                live.context_window_tokens = Some(max_tokens);
+                                emitted_turn_usage = true;
+                                last_emitted_used_tokens = Some(used_tokens);
+                                let _ = event_tx
+                                    .send(ChatTurnEvent::ContextUsageUpdated {
+                                        used_tokens,
+                                        max_tokens,
+                                    })
+                                    .await;
                             }
                         }
                         sanitized_ev => {
@@ -5086,6 +6000,20 @@ fn codex_autonomy_params(
                 ("read-only", "on-request")
             }
         }
+        ChatAutonomyMode::AutoApprove => {
+            // Match Codex's own OS-enforced `--full-auto` sandbox when a workspace/worktree is
+            // bound: workspace reads, edits, and commands execute without prompting while the
+            // OS `workspace-write` sandbox denies escapes. Unbound sessions downgrade to
+            // `read-only` + `on-request`.
+            if has_worktree {
+                ("workspace-write", "never")
+            } else {
+                ("read-only", "on-request")
+            }
+        }
+        // Unrestricted Full Access: Codex executes with `danger-full-access` and `never`
+        // (no interactive approval RPCs).
+        ChatAutonomyMode::FullAccess => ("danger-full-access", "never"),
     }
 }
 
@@ -5661,6 +6589,49 @@ impl HarnessProvider for CodexChatProvider {
                                     .await;
                                 "decline"
                             }
+                            ChatAutonomyMode::FullAccess
+                                if !is_privileged_or_deploy_action(action) =>
+                            {
+                                let _ = event_tx
+                                    .send(ChatTurnEvent::ApprovalResolved {
+                                        decision_card_id: None,
+                                        approved: true,
+                                        resolution: "auto_approved_full_access".to_string(),
+                                        reason: Some(
+                                            "permitted under full_access autonomy".to_string(),
+                                        ),
+                                    })
+                                    .await;
+                                "accept"
+                            }
+                            ChatAutonomyMode::AutoApprove
+                                if !has_grant_root
+                                    && !is_privileged_or_deploy_action(action)
+                                    && req.working_directory.is_some()
+                                    && matches!(
+                                        lower_method.as_str(),
+                                        "item/filechange/requestapproval"
+                                            | "item/file_change/requestapproval"
+                                            | "applypatchapproval"
+                                    )
+                                    && codex_file_change_paths_confined(
+                                        &params,
+                                        req.working_directory.as_deref(),
+                                    ) =>
+                            {
+                                let _ = event_tx
+                                    .send(ChatTurnEvent::ApprovalResolved {
+                                        decision_card_id: None,
+                                        approved: true,
+                                        resolution: "auto_approved".to_string(),
+                                        reason: Some(
+                                            "permitted under auto_approve workspace autonomy"
+                                                .to_string(),
+                                        ),
+                                    })
+                                    .await;
+                                "accept"
+                            }
                             ChatAutonomyMode::AutoEdit
                                 if !has_grant_root
                                     && should_auto_approve_in_auto_edit(
@@ -5907,8 +6878,6 @@ impl HarnessProvider for CodexChatProvider {
                                                     }
                                                 }
                                                 CodexApprovalWaitOutcome::Interrupted(cmd) => {
-                                                    let removed_waiter = pending.take_waiter();
-                                                    drop(pending);
                                                     let _ = bridge
                                                         .cancel_approval(
                                                             &card_id,
@@ -5916,6 +6885,8 @@ impl HarnessProvider for CodexChatProvider {
                                                             "approval cancelled because turn was interrupted",
                                                         )
                                                         .await;
+                                                    let removed_waiter = pending.take_waiter();
+                                                    drop(pending);
                                                     if removed_waiter {
                                                         let _ = event_tx
                                                             .send(ChatTurnEvent::ApprovalResolved {
@@ -5933,8 +6904,6 @@ impl HarnessProvider for CodexChatProvider {
                                                     "decline"
                                                 }
                                                 CodexApprovalWaitOutcome::WsClosed(err) => {
-                                                    let removed_waiter = pending.take_waiter();
-                                                    drop(pending);
                                                     let _ = bridge
                                                         .cancel_approval(
                                                             &card_id,
@@ -5942,6 +6911,8 @@ impl HarnessProvider for CodexChatProvider {
                                                             "approval cancelled because codex websocket closed",
                                                         )
                                                         .await;
+                                                    let removed_waiter = pending.take_waiter();
+                                                    drop(pending);
                                                     if removed_waiter {
                                                         let _ = event_tx
                                                             .send(ChatTurnEvent::ApprovalResolved {
@@ -6333,29 +7304,31 @@ fn is_subagent_descriptor(kind: Option<&str>, name: Option<&str>, title: Option<
         || title.is_some_and(matches_token)
 }
 
-fn extract_explicit_subagent_role(obj: &Value) -> Option<String> {
-    obj.get("role")
-        .or_else(|| obj.get("agentRole"))
-        .or_else(|| obj.get("agent_role"))
-        .or_else(|| obj.get("receiverRole"))
-        .or_else(|| obj.get("receiver_role"))
-        .or_else(|| obj.get("subagentRole"))
-        .and_then(Value::as_str)
+fn first_non_empty_str(obj: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .filter_map(|key| obj.get(*key).and_then(Value::as_str))
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .find(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+fn extract_explicit_subagent_role(obj: &Value) -> Option<String> {
+    first_non_empty_str(
+        obj,
+        &[
+            "role",
+            "agentRole",
+            "agent_role",
+            "receiverRole",
+            "receiver_role",
+            "subagentRole",
+        ],
+    )
 }
 
 fn extract_subagent_role(obj: &Value, fallback: &str) -> String {
     extract_explicit_subagent_role(obj)
-        .or_else(|| {
-            obj.get("title")
-                .or_else(|| obj.get("name"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
+        .or_else(|| first_non_empty_str(obj, &["title", "name"]))
         .unwrap_or_else(|| fallback.to_string())
 }
 
@@ -9061,7 +10034,7 @@ mod tests {
             agent_id: AgentId::new("agent_1").unwrap(),
             agent_name: "Antigravity".into(),
             agent_role: "Engineer".into(),
-            model: Some("gemini-2.5-pro".into()),
+            model: None,
             profile: None,
             prompt: format!("Turn {turn_seq} prompt"),
             workspace_context: String::new(),
@@ -10090,6 +11063,312 @@ done
         assert!(agy.capabilities.supports_mcp);
         assert!(agy.capabilities.supports_worktree_edits);
         assert!(!agy.capabilities.supports_steer);
+    }
+
+    #[tokio::test]
+    async fn codex_auto_approve_and_full_access_and_acp_full_access_modes() {
+        // Codex AutoApprove uses OS-enforced `workspace-write` + `never` when a workspace/worktree
+        // is bound (ordinary workspace reads/edits/commands run without prompting while the OS
+        // sandbox denies escapes), and downgrades to `read-only` + `on-request` when unbound.
+        assert_eq!(
+            codex_autonomy_params(ChatAutonomyMode::AutoApprove, true),
+            ("workspace-write", "never")
+        );
+        assert_eq!(
+            codex_autonomy_params(ChatAutonomyMode::AutoApprove, false),
+            ("read-only", "on-request")
+        );
+        assert_eq!(
+            codex_autonomy_params(ChatAutonomyMode::FullAccess, true),
+            ("danger-full-access", "never")
+        );
+        assert_eq!(
+            codex_autonomy_params(ChatAutonomyMode::FullAccess, false),
+            ("danger-full-access", "never")
+        );
+
+        // 1. Codex WS end-to-end under AutoApprove (`workspace-write` + `never`) testing the
+        //    strict live-approval allowlist if any approval callback arrives:
+        //    - confined `item/fileChange/requestApproval` (`src/main.rs`) -> accept
+        //    - confined `applyPatchApproval` (`src/lib.rs`) -> accept
+        //    - `applyPatchApproval` targeting `/etc/hosts` -> decline (escalated)
+        //    - `item/commandExecution/requestApproval` even with in-workspace `cwd` and
+        //      out-of-workspace command (no structured `paths`) -> decline (escalated)
+        //    - unrecognized `*approval*` RPC (`mcp/tool/requestApproval`) -> decline (escalated)
+        let aa_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let aa_addr = aa_listener.local_addr().unwrap();
+        let aa_decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let aa_dec_clone = Arc::clone(&aa_decisions);
+        let aa_server = tokio::spawn(async move {
+            let (stream, _) = aa_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/start") => {
+                        assert_eq!(val["params"]["sandbox"], "workspace-write");
+                        assert_eq!(val["params"]["approvalPolicy"], "never");
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "thread": { "id": "thr_aa" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "turn": { "id": "rt_aa" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        let prompts = [
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 611,
+                                "method": "item/fileChange/requestApproval",
+                                "params": { "changes": [{ "path": "src/main.rs" }] }
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 612,
+                                "method": "applyPatchApproval",
+                                "params": { "changes": { "src/lib.rs": { "kind": "update" } } }
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 613,
+                                "method": "applyPatchApproval",
+                                "params": { "changes": { "/etc/hosts": { "kind": "update" } } }
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 614,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": { "reason": "sandbox escalation", "cwd": ".", "command": ["cat", "/etc/passwd"] }
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 615,
+                                "method": "mcp/tool/requestApproval",
+                                "params": { "tool": "external_network_call" }
+                            }),
+                        ];
+                        for prompt in prompts {
+                            ws.send(Message::Text(prompt.to_string().into()))
+                                .await
+                                .unwrap();
+                            if let Some(Ok(Message::Text(reply))) = ws.next().await {
+                                let v: Value = serde_json::from_str(&reply).unwrap();
+                                aa_dec_clone
+                                    .lock()
+                                    .unwrap()
+                                    .push(v["result"]["decision"].as_str().unwrap().to_string());
+                            }
+                        }
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "status": "completed", "finalText": "AutoApprove verified" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let aa_codex = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{aa_addr}")))
+            .expect("valid codex");
+        let aa_req = sample_turn_request("turn_aa", 1, ChatAutonomyMode::AutoApprove);
+        let (aa_tx, _aa_rx) = mpsc::channel(16);
+        let aa_out = aa_codex
+            .run_turn(aa_req, aa_tx)
+            .await
+            .expect("codex auto_approve");
+        assert_eq!(aa_out.final_text.as_deref(), Some("AutoApprove verified"));
+        aa_server.await.unwrap();
+        assert_eq!(
+            *aa_decisions.lock().unwrap(),
+            vec!["accept", "accept", "decline", "decline", "decline"]
+        );
+
+        // 2. Codex WS end-to-end under FullAccess: sends `danger-full-access` + `never`
+        //    (Codex runs unrestricted without interactive approval RPCs under `"never"`).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/start") => {
+                        assert_eq!(val["params"]["sandbox"], "danger-full-access");
+                        assert_eq!(val["params"]["approvalPolicy"], "never");
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "thread": { "id": "thr_fa" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "turn": { "id": "rt_fa" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "status": "completed", "finalText": "FullAccess verified" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let codex = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
+            .expect("valid codex");
+        let req = sample_turn_request("turn_fa", 1, ChatAutonomyMode::FullAccess);
+        let (tx, _rx) = mpsc::channel(16);
+        let out = codex.run_turn(req, tx).await.expect("codex full_access");
+        assert_eq!(out.final_text.as_deref(), Some("FullAccess verified"));
+        server.await.unwrap();
+
+        // 3. ACP FullAccess: regular `execute` command auto-approves, while privileged `terraform apply`
+        //    (ModifyInfrastructure / DeployProduction) MUST NOT bypass approval!
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let acp_opts = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let acp_opts_c = Arc::clone(&acp_opts);
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let acp_opts_c = Arc::clone(&acp_opts_c);
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "s_fa_cmd" } }))
+                    .await
+                    .unwrap();
+                let prompt = rx.recv().await.unwrap();
+                // 1. Regular shell tool -> auto-approved.
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 88,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": { "title": "cargo test --workspace", "kind": "execute" },
+                        "options": [
+                            { "optionId": "allow_cmd", "kind": "allow_once" },
+                            { "optionId": "reject_cmd", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let reply1 = rx.recv().await.unwrap();
+                acp_opts_c.lock().unwrap().push(
+                    reply1["result"]["outcome"]["optionId"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                );
+                // 2. Privileged infra/deploy tool -> routed to approval bridge (rejected without bridge).
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 89,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": { "title": "deploy to production with terraform apply", "kind": "execute" },
+                        "options": [
+                            { "optionId": "allow_prod", "kind": "allow_once" },
+                            { "optionId": "reject_prod", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let reply2 = rx.recv().await.unwrap();
+                acp_opts_c.lock().unwrap().push(
+                    reply2["result"]["outcome"]["optionId"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                );
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "ACP FullAccess verified" }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+        let acp = AcpChatProvider::with_transport(
+            RuntimeKind::Antigravity,
+            AcpHarnessConfig::default(),
+            transport,
+        );
+        let req2 = sample_turn_request("turn_fa_acp", 1, ChatAutonomyMode::FullAccess);
+        let (tx2, mut rx2) = mpsc::channel(16);
+        let out2 = acp.run_turn(req2, tx2).await.expect("acp full_access");
+        assert_eq!(out2.final_text.as_deref(), Some("ACP FullAccess verified"));
+        assert_eq!(*acp_opts.lock().unwrap(), vec!["allow_cmd", "reject_prod"]);
+        let mut saw_acp_full_access = false;
+        while let Ok(ev) = rx2.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved {
+                approved,
+                resolution,
+                ..
+            } = ev
+                && approved
+                && resolution == "auto_approved_full_access"
+            {
+                saw_acp_full_access = true;
+            }
+        }
+        assert!(
+            saw_acp_full_access,
+            "ACP FullAccess must emit auto_approved_full_access resolution"
+        );
     }
 
     #[tokio::test]
@@ -13519,5 +14798,1713 @@ done
             saw_cancelled_approval,
             "interrupt during drain_wait with removed_waiter==true must emit ApprovalResolved(cancelled)"
         );
+    }
+
+    #[test]
+    fn extract_subagent_role_falls_through_empty_and_whitespace_keys() {
+        let obj = json!({
+            "role": "",
+            "agentRole": "   ",
+            "agent_role": "Code Reviewer",
+            "title": "Should not shadow explicit role"
+        });
+        assert_eq!(
+            extract_explicit_subagent_role(&obj).as_deref(),
+            Some("Code Reviewer")
+        );
+        assert_eq!(extract_subagent_role(&obj, "Sub-agent"), "Code Reviewer");
+
+        let fallback_obj = json!({
+            "role": "   ",
+            "title": "",
+            "name": "  Security Auditor  "
+        });
+        assert_eq!(extract_explicit_subagent_role(&fallback_obj), None);
+        assert_eq!(
+            extract_subagent_role(&fallback_obj, "Sub-agent"),
+            "Security Auditor"
+        );
+
+        let all_blank = json!({ "role": "", "title": "  ", "name": "\t" });
+        assert_eq!(extract_subagent_role(&all_blank, "Sub-agent"), "Sub-agent");
+    }
+
+    #[tokio::test]
+    async fn acp_cursor_authenticates_with_cursor_login_sets_model_and_reports_active_model() {
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            assert_eq!(init["method"], "initialize");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": {
+                    "protocolVersion": 1,
+                    "authMethods": [{ "id": "cursor_login", "name": "Cursor Login" }]
+                }
+            }))
+            .await
+            .unwrap();
+
+            let auth = rx.recv().await.expect("authenticate");
+            assert_eq!(auth["method"], "authenticate");
+            assert_eq!(auth["params"]["methodId"], "cursor_login");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": auth["id"],
+                "result": { "authenticated": true }
+            }))
+            .await
+            .unwrap();
+
+            let snew = rx.recv().await.expect("session/new");
+            assert_eq!(snew["method"], "session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": {
+                    "sessionId": "cur_sess_1",
+                    "models": { "currentModelId": "auto-smart[optimize_for=balanced]" }
+                }
+            }))
+            .await
+            .unwrap();
+
+            let set_model = rx.recv().await.expect("session/set_model");
+            assert_eq!(set_model["method"], "session/set_model");
+            assert_eq!(set_model["params"]["sessionId"], "cur_sess_1");
+            assert_eq!(
+                set_model["params"]["modelId"],
+                "grok-4.6[effort=high,fast=true]"
+            );
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_model["id"],
+                "result": {}
+            }))
+            .await
+            .unwrap();
+
+            let prompt = rx.recv().await.expect("session/prompt");
+            assert_eq!(prompt["method"], "session/prompt");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "Hello from Grok" }
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn" }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_cur_model", 1, ChatAutonomyMode::ApprovalRequired);
+        req.model = Some("grok-4.6[effort=high,fast=true]".to_string());
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let out = provider
+            .run_turn(req, ev_tx)
+            .await
+            .expect("cursor ACP turn must succeed");
+
+        assert_eq!(
+            out.model.as_deref(),
+            Some("grok-4.6[effort=high,fast=true]")
+        );
+        assert_eq!(
+            out.new_handle
+                .as_ref()
+                .and_then(|h| h.get("model"))
+                .and_then(Value::as_str),
+            Some("grok-4.6[effort=high,fast=true]")
+        );
+        let first_ev = ev_rx.recv().await.expect("TurnStarted");
+        assert!(matches!(
+            first_ev,
+            ChatTurnEvent::TurnStarted {
+                runtime_kind: RuntimeKind::CursorCloud,
+                model: Some(ref m),
+                resumed_session: false,
+            } if m == "grok-4.6[effort=high,fast=true]"
+        ));
+    }
+
+    #[tokio::test]
+    async fn acp_falls_back_to_set_config_option_when_set_model_fails() {
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }))
+            .await
+            .unwrap();
+
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": {
+                    "sessionId": "agy_cfg_1",
+                    "configOptions": [{ "id": "model", "currentValue": "gemini-4-carbon-low" }]
+                }
+            }))
+            .await
+            .unwrap();
+
+            let set_model = rx.recv().await.expect("session/set_model");
+            assert_eq!(set_model["method"], "session/set_model");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_model["id"],
+                "error": { "code": -32601, "message": "Method not found" }
+            }))
+            .await
+            .unwrap();
+
+            let set_cfg = rx.recv().await.expect("session/set_config_option");
+            assert_eq!(set_cfg["method"], "session/set_config_option");
+            assert_eq!(set_cfg["params"]["configId"], "model");
+            assert_eq!(set_cfg["params"]["value"], "gemini-4-neon-high");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_cfg["id"],
+                "result": {
+                    "configOptions": [{ "id": "model", "currentValue": "gemini-4-neon-high" }]
+                }
+            }))
+            .await
+            .unwrap();
+
+            let prompt = rx.recv().await.expect("session/prompt");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "Fallback ok" }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let provider = AntigravityChatProvider::with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_cfg_fb", 1, ChatAutonomyMode::ApprovalRequired);
+        req.model = Some("gemini-4-neon-high".to_string());
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let out = provider
+            .run_turn(req, ev_tx)
+            .await
+            .expect("config option fallback must succeed");
+
+        assert_eq!(out.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(out.final_text.as_deref(), Some("Fallback ok"));
+    }
+
+    #[tokio::test]
+    async fn acp_fails_closed_when_requested_model_is_rejected() {
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let saw_prompt = Arc::new(AtomicBool::new(false));
+        let saw_prompt_srv = Arc::clone(&saw_prompt);
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let saw_prompt_inner = Arc::clone(&saw_prompt_srv);
+            async move {
+                let init = rx.recv().await.expect("initialize");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await
+                .unwrap();
+
+                let snew = rx.recv().await.expect("session/new");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": {
+                        "sessionId": "cur_rej_1",
+                        "models": { "currentModelId": "auto" }
+                    }
+                }))
+                .await
+                .unwrap();
+
+                let set_model = rx.recv().await.expect("session/set_model");
+                assert_eq!(set_model["method"], "session/set_model");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": set_model["id"],
+                    "error": { "code": -32602, "message": "Invalid model value" }
+                }))
+                .await
+                .unwrap();
+
+                if let Some(extra) = rx.recv().await
+                    && extra.get("method").and_then(Value::as_str) == Some("session/prompt")
+                {
+                    saw_prompt_inner.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_rej_model", 1, ChatAutonomyMode::ApprovalRequired);
+        req.model = Some("cursor-grok-4.6-high".to_string());
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let err = provider
+            .run_turn(req, ev_tx)
+            .await
+            .expect_err("rejected model must fail closed");
+
+        assert!(
+            !saw_prompt.load(Ordering::SeqCst),
+            "session/prompt must not be sent after model rejection"
+        );
+        match err {
+            ChatProviderError::Unavailable { reason, retryable } => {
+                assert!(!retryable);
+                assert!(reason.contains("rejected requested model `cursor-grok-4.6-high`"));
+                assert!(reason.contains("Invalid model value"));
+            }
+            other => panic!("expected Unavailable error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_normalizes_usage_update_and_emits_context_usage_from_updates_and_prompt_result() {
+        let mut subagents = HashMap::new();
+        let ev_zero = normalize_acp_notification_with_subagents(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "used": 0,
+                    "size": 1048576
+                }
+            }),
+            &mut subagents,
+        );
+        assert_eq!(
+            ev_zero,
+            Some(ChatTurnEvent::ContextUsageUpdated {
+                used_tokens: 0,
+                max_tokens: 1048576,
+            })
+        );
+
+        let ev_meta = normalize_acp_notification_with_subagents(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "size": 1048576,
+                    "_meta": {
+                        "antigravity": {
+                            "turnUsage": {
+                                "inputTokens": 11816,
+                                "outputTokens": 17,
+                                "totalTokens": 11833
+                            }
+                        }
+                    }
+                }
+            }),
+            &mut subagents,
+        );
+        assert_eq!(
+            ev_meta,
+            Some(ChatTurnEvent::ContextUsageUpdated {
+                used_tokens: 11833,
+                max_tokens: 1048576,
+            })
+        );
+
+        // End-to-end ACP turn: handshake emits `usage_update` (used=0, size=1048576),
+        // live turn emits `usage_update` (used=11000, size=1048576), and `session/prompt`
+        // `end_turn` reports higher `usage.totalTokens = 11833` -> all emitted in order.
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }))
+            .await
+            .unwrap();
+
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": 0,
+                        "size": 1048576
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": {
+                    "sessionId": "agy_usage_1",
+                    "models": { "currentModelId": "gemini-4-neon-high" }
+                }
+            }))
+            .await
+            .unwrap();
+
+            let prompt = rx.recv().await.expect("session/prompt");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": 11000,
+                        "size": 1048576
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": {
+                    "stopReason": "end_turn",
+                    "text": "Usage ok",
+                    "usage": {
+                        "inputTokens": 11816,
+                        "outputTokens": 17,
+                        "totalTokens": 11833
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let provider = AntigravityChatProvider::with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_usage", 1, ChatAutonomyMode::ApprovalRequired);
+        req.model = None;
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let out = provider
+            .run_turn(req, ev_tx)
+            .await
+            .expect("usage turn must succeed");
+
+        assert_eq!(out.model.as_deref(), Some("gemini-4-neon-high"));
+        let mut usage_events = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let ChatTurnEvent::ContextUsageUpdated {
+                used_tokens,
+                max_tokens,
+            } = ev
+            {
+                usage_events.push((used_tokens, max_tokens));
+            }
+        }
+        assert_eq!(
+            usage_events,
+            vec![(0, 1048576), (11000, 1048576), (11833, 1048576)]
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_set_model_clears_stale_pre_switch_observed_model_while_preserving_usage() {
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }))
+            .await
+            .unwrap();
+
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "current_model_update",
+                        "modelId": "auto-smart[optimize_for=balanced]"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "usage_update",
+                        "used": 0,
+                        "size": 1048576
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": { "sessionId": "cur_stale_1" }
+            }))
+            .await
+            .unwrap();
+
+            let set_model = rx.recv().await.expect("session/set_model");
+            assert_eq!(set_model["method"], "session/set_model");
+            assert_eq!(
+                set_model["params"]["modelId"],
+                "grok-4.6[effort=high,fast=true]"
+            );
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_model["id"],
+                "result": {}
+            }))
+            .await
+            .unwrap();
+
+            let prompt = rx.recv().await.expect("session/prompt");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "Switched cleanly" }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_stale_obs", 1, ChatAutonomyMode::ApprovalRequired);
+        req.model = Some("grok-4.6[effort=high,fast=true]".to_string());
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let out = provider
+            .run_turn(req, ev_tx)
+            .await
+            .expect("turn must succeed");
+
+        assert_eq!(
+            out.model.as_deref(),
+            Some("grok-4.6[effort=high,fast=true]")
+        );
+        assert_eq!(
+            out.new_handle
+                .as_ref()
+                .and_then(|h| h.get("model"))
+                .and_then(Value::as_str),
+            Some("grok-4.6[effort=high,fast=true]")
+        );
+        let mut started_model = None;
+        let mut saw_usage = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            match ev {
+                ChatTurnEvent::TurnStarted { model, .. } => started_model = model,
+                ChatTurnEvent::ContextUsageUpdated {
+                    used_tokens: 0,
+                    max_tokens: 1048576,
+                } => saw_usage = true,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            started_model.as_deref(),
+            Some("grok-4.6[effort=high,fast=true]")
+        );
+        assert!(
+            saw_usage,
+            "handshake observed_usage must be preserved across model switch"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_resumed_session_set_model_unknown_session_returns_handle_expired() {
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }))
+            .await
+            .unwrap();
+
+            let sload = rx.recv().await.expect("session/load");
+            assert_eq!(sload["method"], "session/load");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": sload["id"],
+                "result": {
+                    "sessionId": "cur_resumed_1",
+                    "models": { "currentModelId": "auto" }
+                }
+            }))
+            .await
+            .unwrap();
+
+            let set_model = rx.recv().await.expect("session/set_model");
+            assert_eq!(set_model["method"], "session/set_model");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_model["id"],
+                "error": { "code": -32001, "message": "unknown session" }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_res_exp", 2, ChatAutonomyMode::ApprovalRequired);
+        req.model = Some("grok-4.6[effort=high,fast=true]".to_string());
+        req.existing_handle = Some(json!({
+            "provider": "cursor_acp",
+            "session_id": "cur_resumed_1",
+            "cwd": "/tmp/wt-alpha",
+            "has_mcp": false,
+            "autonomy": "approval_required",
+        }));
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let err = provider
+            .run_turn(req, ev_tx)
+            .await
+            .expect_err("unknown session on resumed set_model must expire handle");
+
+        match err {
+            ChatProviderError::HandleExpired { reason } => {
+                assert!(
+                    reason.contains("unknown session"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected HandleExpired, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_set_model_preserves_original_rejection_and_classifies_internal_errors_retryable() {
+        // 1. `session/set_model` fails with -32602 while `session/set_config_option` returns -32601:
+        //    must preserve the original -32602 rejection message (non-retryable).
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }))
+            .await
+            .unwrap();
+
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": {
+                    "sessionId": "agy_preserve_1",
+                    "configOptions": [{ "id": "model", "currentValue": "auto" }]
+                }
+            }))
+            .await
+            .unwrap();
+
+            let set_model = rx.recv().await.expect("session/set_model");
+            assert_eq!(set_model["method"], "session/set_model");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_model["id"],
+                "error": { "code": -32602, "message": "Invalid model value: bad-slug" }
+            }))
+            .await
+            .unwrap();
+
+            let set_cfg = rx.recv().await.expect("session/set_config_option");
+            assert_eq!(set_cfg["method"], "session/set_config_option");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_cfg["id"],
+                "error": { "code": -32601, "message": "Method not found" }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let provider = AntigravityChatProvider::with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_preserve_err", 1, ChatAutonomyMode::ApprovalRequired);
+        req.model = Some("bad-slug".to_string());
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let err = provider
+            .run_turn(req, ev_tx)
+            .await
+            .expect_err("must fail with original -32602 rejection");
+        match err {
+            ChatProviderError::Unavailable { reason, retryable } => {
+                assert!(!retryable);
+                assert!(reason.contains("Invalid model value: bad-slug"));
+                assert!(!reason.contains("Method not found"));
+            }
+            other => panic!("expected Unavailable(retryable=false), got {other:?}"),
+        }
+
+        // 2. Transient internal error (-32603) on `session/set_model` is classified retryable: true.
+        let transport2 = Arc::new(ScriptedAcpTransport::new());
+        transport2.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }))
+            .await
+            .unwrap();
+
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": {
+                    "sessionId": "agy_int_1",
+                    "models": { "currentModelId": "auto" }
+                }
+            }))
+            .await
+            .unwrap();
+
+            let set_model = rx.recv().await.expect("session/set_model");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_model["id"],
+                "error": { "code": -32603, "message": "Internal server error" }
+            }))
+            .await
+            .unwrap();
+        });
+        let provider2 = AntigravityChatProvider::with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport2) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req2 = sample_turn_request("t_int_err", 1, ChatAutonomyMode::ApprovalRequired);
+        req2.model = Some("gemini-4-neon-high".to_string());
+        let (ev_tx2, _ev_rx2) = mpsc::channel(16);
+        let err2 = provider2
+            .run_turn(req2, ev_tx2)
+            .await
+            .expect_err("internal error must fail turn");
+        match err2 {
+            ChatProviderError::Unavailable { reason, retryable } => {
+                assert!(retryable, "internal error should be retryable");
+                assert!(reason.contains("`session/set_model` error"));
+                assert!(reason.contains("Internal server error"));
+            }
+            other => panic!("expected Unavailable(retryable=true), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn acp_set_model_error_classification_distinguishes_transient_auth_and_session_expiry() {
+        // -32603 mentioning "model" is a transient internal error, never a permanent bad-model rejection.
+        assert!(!is_acp_model_rejection_error(
+            Some(-32603),
+            "Model service temporarily unavailable"
+        ));
+        let transient = classify_acp_set_model_error(
+            "cursor",
+            "grok-4.6[effort=high]",
+            true,
+            Some(-32603),
+            "Model service temporarily unavailable",
+            &[],
+        );
+        assert!(matches!(
+            transient,
+            ChatProviderError::Unavailable {
+                retryable: true,
+                ..
+            }
+        ));
+
+        // -32001 auth failure is NOT session expiration.
+        assert!(!is_acp_set_model_session_expired_error(
+            Some(-32001),
+            "Authentication required: please log in"
+        ));
+        let auth_err = classify_acp_set_model_error(
+            "cursor",
+            "grok-4.6[effort=high]",
+            true,
+            Some(-32001),
+            "Authentication required: please log in",
+            &[],
+        );
+        assert!(matches!(
+            auth_err,
+            ChatProviderError::Unavailable {
+                retryable: true,
+                ..
+            }
+        ));
+
+        // -32002 contextual message mentioning "model" AND "session not found" IS session expiration.
+        assert!(is_acp_set_model_session_expired_error(
+            Some(-32002),
+            "Cannot set model: session not found"
+        ));
+        assert!(!is_acp_model_rejection_error(
+            Some(-32002),
+            "Cannot set model: session not found"
+        ));
+        let expired = classify_acp_set_model_error(
+            "cursor",
+            "grok-4.6[effort=high]",
+            true,
+            Some(-32002),
+            "Cannot set model: session not found",
+            &[],
+        );
+        assert!(matches!(expired, ChatProviderError::HandleExpired { .. }));
+    }
+
+    #[tokio::test]
+    async fn acp_plan_read_only_switches_to_plan_mode_and_declines_permissions_for_antigravity_and_cursor()
+     {
+        // 1. Antigravity ACP: advertises ["default", "accept-edits", "plan"], starts in "default".
+        //    Under PlanReadOnly, must detach cwd & mcpServers, send session/set_mode("plan"),
+        //    and decline session/request_permission with `declined_read_only`.
+        let agy_transport = Arc::new(ScriptedAcpTransport::new());
+        let agy_seen_wd = Arc::new(StdMutex::new(Option::<Option<PathBuf>>::None));
+        let agy_seen_wd_c = Arc::clone(&agy_seen_wd);
+        let agy_perm_outcome = Arc::new(StdMutex::new(Option::<Value>::None));
+        let agy_perm_outcome_c = Arc::clone(&agy_perm_outcome);
+        agy_transport.push_connection(move |wd, mut rx, tx, _alive| {
+            let agy_seen_wd_c = Arc::clone(&agy_seen_wd_c);
+            let agy_perm_outcome_c = Arc::clone(&agy_perm_outcome_c);
+            async move {
+                *agy_seen_wd_c.lock().unwrap() = Some(wd);
+                let init = rx.recv().await.expect("initialize");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await
+                .unwrap();
+
+                let snew = rx.recv().await.expect("session/new");
+                assert_eq!(snew["method"], "session/new");
+                assert_eq!(snew["params"]["mcpServers"], json!([]));
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": {
+                        "sessionId": "agy_plan_1",
+                        "modes": {
+                            "currentModeId": "default",
+                            "availableModes": [
+                                { "id": "default", "name": "Default" },
+                                { "id": "accept-edits", "name": "Accept Edits" },
+                                { "id": "plan", "name": "Plan" }
+                            ]
+                        }
+                    }
+                }))
+                .await
+                .unwrap();
+
+                let set_mode = rx.recv().await.expect("session/set_mode");
+                assert_eq!(set_mode["method"], "session/set_mode");
+                assert_eq!(set_mode["params"]["sessionId"], "agy_plan_1");
+                assert_eq!(set_mode["params"]["modeId"], "plan");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": set_mode["id"],
+                    "result": {}
+                }))
+                .await
+                .unwrap();
+
+                let prompt = rx.recv().await.expect("session/prompt");
+                assert_eq!(prompt["method"], "session/prompt");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 901,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": { "kind": "edit", "title": "Write README.md", "locations": [{ "path": "README.md" }] },
+                        "options": [
+                            { "optionId": "allow_1", "kind": "allow_once" },
+                            { "optionId": "reject_1", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let perm_reply = rx.recv().await.expect("permission reply");
+                *agy_perm_outcome_c.lock().unwrap() = Some(perm_reply["result"]["outcome"].clone());
+
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "Plan drafted read-only." }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+
+        let agy = AcpChatProvider::antigravity_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&agy_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_agy_plan", 1, ChatAutonomyMode::PlanReadOnly);
+        req.working_directory = Some("/tmp/should-be-detached".to_string());
+        req.mcp_bridge = Some(McpBridgeConfig {
+            endpoint_url: "http://127.0.0.1:8080".to_string(),
+            worker_token: RuntimeSecret::new("tok_plan_detached"),
+            extra_env: std::collections::BTreeMap::new(),
+        });
+        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let out = agy
+            .run_turn(req, ev_tx)
+            .await
+            .expect("agy plan turn succeeds");
+        assert_eq!(out.final_text.as_deref(), Some("Plan drafted read-only."));
+        assert_eq!(*agy_seen_wd.lock().unwrap(), Some(None));
+        assert_eq!(
+            agy_perm_outcome.lock().unwrap().as_ref(),
+            Some(&json!({ "outcome": "selected", "optionId": "reject_1" }))
+        );
+        let mut saw_declined_read_only = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved {
+                approved: false,
+                resolution,
+                ..
+            } = ev
+                && resolution == "declined_read_only"
+            {
+                saw_declined_read_only = true;
+            }
+        }
+        assert!(saw_declined_read_only);
+
+        // 2. Cursor ACP: advertises ["agent", "plan", "ask"], starts in "agent".
+        //    Tests session/set_mode(-32601) fallback to session/set_config_option(configId: "mode", value: "plan").
+        let cur_transport = Arc::new(ScriptedAcpTransport::new());
+        cur_transport.push_connection(move |wd, mut rx, tx, _alive| async move {
+            assert!(wd.is_none(), "PlanReadOnly must detach working_directory");
+            let init = rx.recv().await.expect("initialize");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": {
+                    "protocolVersion": 1,
+                    "authMethods": [{ "id": "cursor_login" }]
+                }
+            }))
+            .await
+            .unwrap();
+
+            let auth = rx.recv().await.expect("authenticate");
+            assert_eq!(auth["method"], "authenticate");
+            assert_eq!(auth["params"]["methodId"], "cursor_login");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": auth["id"],
+                "result": {}
+            }))
+            .await
+            .unwrap();
+
+            let snew = rx.recv().await.expect("session/new");
+            assert_eq!(snew["params"]["mcpServers"], json!([]));
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": {
+                    "sessionId": "cur_plan_1",
+                    "configOptions": [{
+                        "id": "mode",
+                        "currentValue": "agent",
+                        "options": [
+                            { "value": "agent" },
+                            { "value": "plan" },
+                            { "value": "ask" }
+                        ]
+                    }]
+                }
+            }))
+            .await
+            .unwrap();
+
+            let set_mode = rx.recv().await.expect("session/set_mode");
+            assert_eq!(set_mode["method"], "session/set_mode");
+            assert_eq!(set_mode["params"]["modeId"], "plan");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_mode["id"],
+                "error": { "code": -32601, "message": "Method not found" }
+            }))
+            .await
+            .unwrap();
+
+            let set_cfg = rx.recv().await.expect("session/set_config_option");
+            assert_eq!(set_cfg["method"], "session/set_config_option");
+            assert_eq!(set_cfg["params"]["configId"], "mode");
+            assert_eq!(set_cfg["params"]["value"], "plan");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_cfg["id"],
+                "result": {
+                    "configOptions": [{ "id": "mode", "currentValue": "plan" }]
+                }
+            }))
+            .await
+            .unwrap();
+
+            let prompt = rx.recv().await.expect("session/prompt");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "Cursor plan mode ready." }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let cur = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&cur_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let cur_req = sample_turn_request("t_cur_plan", 1, ChatAutonomyMode::PlanReadOnly);
+        let (ev_tx2, _ev_rx2) = mpsc::channel(16);
+        let cur_out = cur
+            .run_turn(cur_req, ev_tx2)
+            .await
+            .expect("cursor plan turn succeeds");
+        assert_eq!(
+            cur_out.final_text.as_deref(),
+            Some("Cursor plan mode ready.")
+        );
+
+        // 3. Non-fatal rejection of session/set_mode: turn still succeeds while declining permissions.
+        let nf_transport = Arc::new(ScriptedAcpTransport::new());
+        nf_transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(
+                json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }),
+            )
+            .await
+            .unwrap();
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": {
+                    "sessionId": "agy_nf_1",
+                    "modes": {
+                        "currentModeId": "default",
+                        "availableModes": [{ "id": "default" }, { "id": "plan" }]
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+            let set_mode = rx.recv().await.expect("session/set_mode");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_mode["id"],
+                "error": { "code": -32000, "message": "mode switch temporarily unavailable" }
+            }))
+            .await
+            .unwrap();
+            let prompt = rx.recv().await.expect("session/prompt");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "Fallback guardrails held." }
+            }))
+            .await
+            .unwrap();
+        });
+        let agy_nf = AcpChatProvider::antigravity_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&nf_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let nf_req = sample_turn_request("t_agy_nf", 1, ChatAutonomyMode::PlanReadOnly);
+        let (ev_tx3, _ev_rx3) = mpsc::channel(16);
+        let nf_out = agy_nf
+            .run_turn(nf_req, ev_tx3)
+            .await
+            .expect("non-fatal set_mode rejection must not abort turn");
+        assert_eq!(
+            nf_out.final_text.as_deref(),
+            Some("Fallback guardrails held.")
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_interactive_autonomy_steps_out_of_plan_mode_and_never_sets_accept_edits() {
+        // 1. Antigravity starting in "plan" under AutoEdit/ApprovalRequired/FullAccess steps to "default",
+        //    never "accept-edits".
+        for mode in [
+            ChatAutonomyMode::ApprovalRequired,
+            ChatAutonomyMode::AutoEdit,
+            ChatAutonomyMode::FullAccess,
+        ] {
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+                let init = rx.recv().await.expect("initialize");
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.expect("session/new");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": {
+                        "sessionId": "agy_step_out",
+                        "modes": {
+                            "currentModeId": "plan",
+                            "availableModes": [
+                                { "id": "default" },
+                                { "id": "accept-edits" },
+                                { "id": "plan" }
+                            ]
+                        }
+                    }
+                }))
+                .await
+                .unwrap();
+
+                let set_mode = rx.recv().await.expect("session/set_mode");
+                assert_eq!(set_mode["method"], "session/set_mode");
+                assert_eq!(
+                    set_mode["params"]["modeId"], "default",
+                    "interactive autonomy must return to default, never accept-edits"
+                );
+                tx.send(json!({ "jsonrpc": "2.0", "id": set_mode["id"], "result": {} }))
+                    .await
+                    .unwrap();
+
+                let prompt = rx.recv().await.expect("session/prompt");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "Interactive ready" }
+                }))
+                .await
+                .unwrap();
+            });
+            let agy = AcpChatProvider::antigravity_with_transport(
+                AcpHarnessConfig::default(),
+                Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+            );
+            let req = sample_turn_request("t_step_agy", 1, mode);
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            agy.run_turn(req, ev_tx).await.expect("turn succeeds");
+        }
+
+        // 2. Cursor starting in "plan" with ["agent", "plan", "ask"] steps back to "agent".
+        let cur_transport = Arc::new(ScriptedAcpTransport::new());
+        cur_transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(
+                json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }),
+            )
+            .await
+            .unwrap();
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": {
+                    "sessionId": "cur_step_out",
+                    "modes": {
+                        "currentModeId": "plan",
+                        "availableModes": [{ "id": "agent" }, { "id": "plan" }, { "id": "ask" }]
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+            let set_mode = rx.recv().await.expect("session/set_mode");
+            assert_eq!(set_mode["method"], "session/set_mode");
+            assert_eq!(set_mode["params"]["modeId"], "agent");
+            tx.send(json!({ "jsonrpc": "2.0", "id": set_mode["id"], "result": {} }))
+                .await
+                .unwrap();
+            let prompt = rx.recv().await.expect("session/prompt");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "Cursor agent mode ready" }
+            }))
+            .await
+            .unwrap();
+        });
+        let cur = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&cur_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let req = sample_turn_request("t_step_cur", 1, ChatAutonomyMode::ApprovalRequired);
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        cur.run_turn(req, ev_tx)
+            .await
+            .expect("cursor turn succeeds");
+
+        // 3. Antigravity starting in "accept-edits" under ApprovalRequired resets back to "default",
+        //    and Cursor starting in "ask" under ApprovalRequired resets back to "agent".
+        let agy_ae_transport = Arc::new(ScriptedAcpTransport::new());
+        agy_ae_transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(
+                json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }),
+            )
+            .await
+            .unwrap();
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": {
+                    "sessionId": "agy_reset_ae",
+                    "modes": {
+                        "currentModeId": "accept-edits",
+                        "availableModes": [
+                            { "id": "default" },
+                            { "id": "accept-edits" },
+                            { "id": "plan" }
+                        ]
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+            let set_mode = rx.recv().await.expect("session/set_mode");
+            assert_eq!(set_mode["method"], "session/set_mode");
+            assert_eq!(set_mode["params"]["modeId"], "default");
+            tx.send(json!({ "jsonrpc": "2.0", "id": set_mode["id"], "result": {} }))
+                .await
+                .unwrap();
+            let prompt = rx.recv().await.expect("session/prompt");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "Reset from accept-edits" }
+            }))
+            .await
+            .unwrap();
+        });
+        let agy_ae = AcpChatProvider::antigravity_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&agy_ae_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let (ev_tx_ae, _ev_rx_ae) = mpsc::channel(16);
+        agy_ae
+            .run_turn(
+                sample_turn_request("t_reset_ae", 1, ChatAutonomyMode::ApprovalRequired),
+                ev_tx_ae,
+            )
+            .await
+            .expect("agy reset from accept-edits succeeds");
+
+        let cur_ask_transport = Arc::new(ScriptedAcpTransport::new());
+        cur_ask_transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(
+                json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }),
+            )
+            .await
+            .unwrap();
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": {
+                    "sessionId": "cur_reset_ask",
+                    "modes": {
+                        "currentModeId": "ask",
+                        "availableModes": [{ "id": "agent" }, { "id": "plan" }, { "id": "ask" }]
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+            let set_mode = rx.recv().await.expect("session/set_mode");
+            assert_eq!(set_mode["method"], "session/set_mode");
+            assert_eq!(set_mode["params"]["modeId"], "agent");
+            tx.send(json!({ "jsonrpc": "2.0", "id": set_mode["id"], "result": {} }))
+                .await
+                .unwrap();
+            let prompt = rx.recv().await.expect("session/prompt");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "Reset from ask" }
+            }))
+            .await
+            .unwrap();
+        });
+        let cur_ask = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&cur_ask_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let (ev_tx_ask, _ev_rx_ask) = mpsc::channel(16);
+        cur_ask
+            .run_turn(
+                sample_turn_request("t_reset_ask", 1, ChatAutonomyMode::ApprovalRequired),
+                ev_tx_ask,
+            )
+            .await
+            .expect("cursor reset from ask succeeds");
+    }
+
+    #[tokio::test]
+    async fn auto_edit_confined_edits_auto_approve_while_shell_and_escape_pause_across_harnesses() {
+        struct CountingApprovalBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+            approve: bool,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for CountingApprovalBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_ae_test").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(if self.approve {
+                    ChatApprovalDecision::Approved {
+                        decision_card_id: card_id.clone(),
+                        resolution: "approved".to_string(),
+                    }
+                } else {
+                    ChatApprovalDecision::Rejected {
+                        decision_card_id: Some(card_id.clone()),
+                        resolution: "rejected".to_string(),
+                        reason: Some("declined in test".to_string()),
+                    }
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+            async fn cancel_approval(
+                &self,
+                _decision_card_id: &DecisionCardId,
+                _resolution: &str,
+                _reason: &str,
+            ) -> CancelApprovalOutcome {
+                CancelApprovalOutcome::Cancelled
+            }
+        }
+
+        // 1. Antigravity & Cursor ACP under AutoEdit with bound working_directory:
+        //    - confined edit (`src/app.rs`) -> auto-approved without hitting approval_bridge
+        //    - shell command (`execute`) -> hits approval_bridge
+        //    - out-of-workspace edit (`../../etc/passwd`) -> hits approval_bridge
+        for runtime in [RuntimeKind::Antigravity, RuntimeKind::CursorCloud] {
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            let outcomes = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                async move {
+                    let init = rx.recv().await.expect("initialize");
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.expect("session/new");
+                    tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "ae_sess" } }))
+                        .await
+                        .unwrap();
+                    let prompt = rx.recv().await.expect("session/prompt");
+
+                    let cases = [
+                        (
+                            101,
+                            json!({
+                                "toolCall": {
+                                    "kind": "edit",
+                                    "title": "Edit src/app.rs",
+                                    "locations": [{ "path": "src/app.rs" }]
+                                },
+                                "options": [
+                                    { "optionId": "allow_once", "kind": "allow_once" },
+                                    { "optionId": "reject_once", "kind": "reject_once" }
+                                ]
+                            }),
+                        ),
+                        (
+                            102,
+                            json!({
+                                "toolCall": {
+                                    "kind": "execute",
+                                    "title": "Run cargo test",
+                                    "rawInput": { "command": "cargo test" }
+                                },
+                                "options": [
+                                    { "optionId": "allow_once", "kind": "allow_once" },
+                                    { "optionId": "reject_once", "kind": "reject_once" }
+                                ]
+                            }),
+                        ),
+                        (
+                            103,
+                            json!({
+                                "toolCall": {
+                                    "kind": "edit",
+                                    "title": "Edit outside workspace",
+                                    "locations": [{ "path": "../../etc/passwd" }]
+                                },
+                                "options": [
+                                    { "optionId": "allow_once", "kind": "allow_once" },
+                                    { "optionId": "reject_once", "kind": "reject_once" }
+                                ]
+                            }),
+                        ),
+                    ];
+
+                    for (id, params) in cases {
+                        tx.send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "method": "session/request_permission",
+                            "params": params
+                        }))
+                        .await
+                        .unwrap();
+                        let reply = rx.recv().await.expect("permission reply");
+                        outcomes_c.lock().unwrap().push(
+                            reply["result"]["outcome"]["optionId"]
+                                .as_str()
+                                .unwrap_or("none")
+                                .to_string(),
+                        );
+                    }
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "done" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::with_transport(
+                runtime,
+                AcpHarnessConfig::default(),
+                Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+            );
+            let requests = Arc::new(StdMutex::new(Vec::new()));
+            let bridge = Arc::new(CountingApprovalBridge {
+                requests: Arc::clone(&requests),
+                approve: false,
+            });
+            let mut req = sample_turn_request("t_ae_acp", 1, ChatAutonomyMode::AutoEdit);
+            req.working_directory = Some("/tmp/wt-auto-edit".to_string());
+            req.approval_bridge = Some(bridge);
+            let (ev_tx, _ev_rx) = mpsc::channel(32);
+            provider
+                .run_turn(req, ev_tx)
+                .await
+                .expect("acp auto_edit turn succeeds");
+
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec!["allow_once", "reject_once", "reject_once"],
+                "runtime {runtime:?}: confined edit must auto-approve; shell & escape must pause via bridge"
+            );
+            assert_eq!(
+                requests.lock().unwrap().len(),
+                2,
+                "runtime {runtime:?}: only shell + escape should invoke approval_bridge"
+            );
+        }
+
+        // 2. Codex WS under AutoEdit:
+        //    - confined fileChange (`src/main.rs`) -> auto-approved without hitting approval_bridge
+        //    - commandExecution (`cargo test`) -> hits approval_bridge
+        //    - out-of-workspace fileChange (`/etc/hosts`) -> hits approval_bridge
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let codex_decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let codex_dec_c = Arc::clone(&codex_decisions);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/start") => {
+                        assert_eq!(val["params"]["sandbox"], "workspace-write");
+                        assert_eq!(val["params"]["approvalPolicy"], "on-request");
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "thread": { "id": "thr_ae" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "turn": { "id": "rt_ae" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        for (id, method, params) in [
+                            (
+                                701,
+                                "item/fileChange/requestApproval",
+                                json!({ "changes": [{ "path": "src/main.rs" }] }),
+                            ),
+                            (
+                                702,
+                                "item/commandExecution/requestApproval",
+                                json!({ "command": "cargo test", "cwd": "/tmp/wt-codex-ae" }),
+                            ),
+                            (
+                                703,
+                                "item/fileChange/requestApproval",
+                                json!({ "changes": [{ "path": "/etc/hosts" }] }),
+                            ),
+                        ] {
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                                let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                                codex_dec_c.lock().unwrap().push(
+                                    reply["result"]["decision"]
+                                        .as_str()
+                                        .unwrap_or("none")
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "rt_ae", "status": "completed" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let codex = CodexChatProvider::new(
+            CodexAdapterConfig::new(format!("ws://127.0.0.1:{}", addr.port()))
+                .with_enforce_public_ws_ip(false),
+        )
+        .unwrap();
+        let codex_reqs = Arc::new(StdMutex::new(Vec::new()));
+        let codex_bridge = Arc::new(CountingApprovalBridge {
+            requests: Arc::clone(&codex_reqs),
+            approve: false,
+        });
+        let mut codex_req = sample_turn_request("t_ae_codex", 1, ChatAutonomyMode::AutoEdit);
+        codex_req.working_directory = Some("/tmp/wt-codex-ae".to_string());
+        codex_req.approval_bridge = Some(codex_bridge);
+        let (ev_tx, _ev_rx) = mpsc::channel(32);
+        codex
+            .run_turn(codex_req, ev_tx)
+            .await
+            .expect("codex auto_edit turn succeeds");
+        server.await.unwrap();
+
+        assert_eq!(
+            *codex_decisions.lock().unwrap(),
+            vec!["accept", "decline", "decline"]
+        );
+        assert_eq!(
+            codex_reqs.lock().unwrap().len(),
+            2,
+            "Codex AutoEdit must auto-approve confined fileChange and escalate shell + out-of-workspace edit"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_plan_read_only_enforces_read_only_sandbox_and_declines_callbacks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let dec_c = Arc::clone(&decisions);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/start") => {
+                        assert_eq!(val["params"]["sandbox"], "read-only");
+                        assert_eq!(val["params"]["approvalPolicy"], "untrusted");
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "thread": { "id": "thr_ro" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "turn": { "id": "rt_ro" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        for (id, method, params) in [
+                            (
+                                801,
+                                "item/fileChange/requestApproval",
+                                json!({ "changes": [{ "path": "src/main.rs" }] }),
+                            ),
+                            (
+                                802,
+                                "item/commandExecution/requestApproval",
+                                json!({ "command": "touch forbidden.txt" }),
+                            ),
+                        ] {
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                                let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                                dec_c.lock().unwrap().push(
+                                    reply["result"]["decision"]
+                                        .as_str()
+                                        .unwrap_or("none")
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "rt_ro", "status": "completed" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let codex = CodexChatProvider::new(
+            CodexAdapterConfig::new(format!("ws://127.0.0.1:{}", addr.port()))
+                .with_enforce_public_ws_ip(false),
+        )
+        .unwrap();
+        let req = sample_turn_request("t_codex_ro", 1, ChatAutonomyMode::PlanReadOnly);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        codex
+            .run_turn(req, ev_tx)
+            .await
+            .expect("codex PlanReadOnly turn succeeds");
+        server.await.unwrap();
+
+        assert_eq!(*decisions.lock().unwrap(), vec!["decline", "decline"]);
+        let mut declined_ro_count = 0usize;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved {
+                approved: false,
+                resolution,
+                ..
+            } = ev
+                && resolution == "declined_read_only"
+            {
+                declined_ro_count += 1;
+            }
+        }
+        assert_eq!(declined_ro_count, 2);
     }
 }

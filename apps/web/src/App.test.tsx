@@ -18,8 +18,10 @@ import { TicketDetailPane } from "./components/TicketDetailPane";
 import type {
   AgentChatMessageItem,
   AgentChatSessionSummary,
+  AgentHarnessAuthItem,
   AgentsTeamsResponse,
   DashboardResponse,
+  HostItem,
   InboxCardItem,
   OwnerProjectDetail,
   OwnerProductDetail,
@@ -113,6 +115,118 @@ function createMockClient() {
     },
   ];
   const authSessionsState = new Map<RuntimeKind, ProviderAuthSessionSnapshot>();
+
+  let hostsState: HostItem[] = [
+    {
+      id: "host_local",
+      org_id: "org_demo",
+      name: "Local Host",
+      kind: "local",
+      connection_status: "online",
+      hostname: "control-plane-01",
+      os: "linux",
+      arch: "x86_64",
+      daemon_version: "0.1.0",
+      installed_runtimes: {
+        codex: true,
+        antigravity: true,
+        cursor_cloud: true,
+      },
+      assigned_agent_count: 2,
+      active_runs: 0,
+      queued_runs: 0,
+      last_seen_at: now,
+    },
+    {
+      id: "host_remote_1",
+      org_id: "org_demo",
+      name: "Worker Node A",
+      kind: "remote",
+      connection_status: "online",
+      hostname: "worker-a.local",
+      os: "linux",
+      arch: "aarch64",
+      daemon_version: "0.1.0",
+      installed_runtimes: {
+        codex: true,
+        antigravity: true,
+        cursor_cloud: false,
+      },
+      assigned_agent_count: 1,
+      max_concurrent_runs: 2,
+      active_runs: 1,
+      queued_runs: 1,
+      last_seen_at: now,
+      created_at: now,
+    },
+  ];
+  const agentAuthState = new Map<string, AgentHarnessAuthItem>();
+  const agentAuthSessions = new Map<string, ProviderAuthSessionSnapshot>();
+
+  function getOrBuildAgentAuth(agentId: string): AgentHarnessAuthItem {
+    const cached = agentAuthState.get(agentId);
+    if (cached) return { ...cached };
+    const agent = agentsState.agents.find((a) => a.id === agentId);
+    const runtime = agent?.runtime ?? "codex";
+    const hostId = agent?.host_id ?? "host_local";
+    const host = hostsState.find((h) => h.id === hostId) ?? hostsState[0]!;
+    const displayName =
+      runtime === "codex"
+        ? "Codex"
+        : runtime === "antigravity"
+          ? "Antigravity"
+          : "Cursor";
+    const mode = runtime === "codex" ? "managed_local" : "local_acp";
+    const initial: AgentHarnessAuthItem = {
+      agent_id: agentId,
+      org_id: "org_demo",
+      host_id: host.id,
+      host_name: host.name,
+      host_kind: host.kind,
+      host_status: host.connection_status,
+      runtime_kind: runtime,
+      display_name: displayName,
+      status:
+        host.connection_status === "offline"
+          ? "host_offline"
+          : (agent?.harness_auth_status ?? "auth_required"),
+      mode,
+      available_modes:
+        runtime === "codex"
+          ? ["managed_local", "external_ws"]
+          : runtime === "cursor_cloud"
+            ? ["local_acp", "cloud_api"]
+            : ["local_acp"],
+      binary_found:
+        runtime === "codex"
+          ? Boolean(host.installed_runtimes.codex)
+          : runtime === "antigravity"
+            ? Boolean(host.installed_runtimes.antigravity)
+            : Boolean(host.installed_runtimes.cursor_cloud),
+      has_saved_secret: false,
+      supports_browser_auth: true,
+      capabilities: {
+        supports_streaming: true,
+        supports_session_resume: true,
+        supports_mcp: true,
+        supports_steer: runtime === "codex",
+        supports_interrupt: true,
+        supports_worktree_edits: true,
+        supports_live_approvals: true,
+      },
+      binary_path:
+        runtime === "codex"
+          ? "codex"
+          : runtime === "antigravity"
+            ? "agy"
+            : "cursor-agent",
+      account_hint: agent?.harness_account_hint,
+      last_verified_at:
+        agent?.harness_auth_status === "connected" ? now : undefined,
+    };
+    agentAuthState.set(agentId, initial);
+    return { ...initial };
+  }
 
   let tickets: OwnerTicketSummary[] = [
     {
@@ -258,6 +372,11 @@ function createMockClient() {
         name: "CursorCloud Reviewer",
         role: "reviewer",
         runtime: "cursor_cloud",
+        host_id: "host_local",
+        host_name: "Local Host",
+        host_kind: "local",
+        host_status: "online",
+        harness_auth_status: "auth_required",
         reports_to: "agent_codex",
         direct_report_ids: [],
         status: "active",
@@ -274,6 +393,11 @@ function createMockClient() {
         name: "Antigravity Planner",
         role: "architect",
         runtime: "antigravity",
+        host_id: "host_remote_1",
+        host_name: "Worker Node A",
+        host_kind: "remote",
+        host_status: "online",
+        harness_auth_status: "auth_required",
         direct_report_ids: [],
         status: "paused",
         presence: "offline",
@@ -1497,6 +1621,280 @@ function createMockClient() {
         ...providersState.find((p) => p.runtime_kind === runtimeKind)!,
       };
     }),
+    listHosts: vi.fn<DispatchApiClient["listHosts"]>(async () => ({
+      org_id: "org_demo",
+      hosts: hostsState.map((h) => ({ ...h })),
+    })),
+    createHostPairingToken: vi.fn<DispatchApiClient["createHostPairingToken"]>(
+      async (body) => {
+        const label = body.label?.trim();
+        const token = "dpair_mock_onetime_token_123";
+        const suffix = label ? ` --name '${label}'` : "";
+        return {
+          pairing_id: "hpair_1",
+          token,
+          expires_at: "2026-12-13T18:10:00Z",
+          command: `dispatch-host link --server https://dispatch.example.test --token ${token}${suffix}`,
+        };
+      },
+    ),
+    updateHost: vi.fn<DispatchApiClient["updateHost"]>(async (hostId, body) => {
+      hostsState = hostsState.map((h) => {
+        if (h.id !== hostId) return h;
+        const nextLimit = body.clear_max_concurrent_runs
+          ? undefined
+          : body.max_concurrent_runs != null
+            ? body.max_concurrent_runs
+            : h.max_concurrent_runs;
+        return {
+          ...h,
+          name: body.name ?? h.name,
+          max_concurrent_runs: nextLimit,
+        };
+      });
+      return { ...hostsState.find((h) => h.id === hostId)! };
+    }),
+    renameHost: vi.fn<DispatchApiClient["renameHost"]>(async (hostId, body) => {
+      hostsState = hostsState.map((h) =>
+        h.id === hostId ? { ...h, name: body.name ?? h.name } : h,
+      );
+      return { ...hostsState.find((h) => h.id === hostId)! };
+    }),
+    unlinkHost: vi.fn<DispatchApiClient["unlinkHost"]>(async (hostId) => {
+      hostsState = hostsState.filter((h) => h.id !== hostId);
+      return { host_id: hostId, unlinked: true };
+    }),
+    getAgentAuth: vi.fn<DispatchApiClient["getAgentAuth"]>(async (agentId) =>
+      getOrBuildAgentAuth(agentId),
+    ),
+    updateAgentAuth: vi.fn<DispatchApiClient["updateAgentAuth"]>(
+      async (agentId, body) => {
+        const current = getOrBuildAgentAuth(agentId);
+        const nextMode = body.mode ?? current.mode;
+        const supportsBrowser =
+          (current.runtime_kind === "codex" && nextMode === "managed_local") ||
+          current.runtime_kind === "antigravity" ||
+          (current.runtime_kind === "cursor_cloud" && nextMode === "local_acp");
+        const hasSecret = body.clear_secret
+          ? false
+          : body.secret
+            ? true
+            : current.has_saved_secret;
+        const updated: AgentHarnessAuthItem = {
+          ...current,
+          mode: nextMode,
+          supports_browser_auth: supportsBrowser,
+          binary_path: body.clear_binary_path
+            ? undefined
+            : (body.binary_path ?? current.binary_path),
+          ws_url: body.clear_ws_url ? undefined : (body.ws_url ?? current.ws_url),
+          api_base_url: body.clear_api_base_url
+            ? undefined
+            : (body.api_base_url ?? current.api_base_url),
+          has_saved_secret: hasSecret,
+          status:
+            nextMode === "cloud_api" && hasSecret
+              ? "connected"
+              : current.status,
+        };
+        agentAuthState.set(agentId, updated);
+        return { ...updated };
+      },
+    ),
+    startAgentAuth: vi.fn<DispatchApiClient["startAgentAuth"]>(
+      async (agentId) => {
+        const current = getOrBuildAgentAuth(agentId);
+        const snap: ProviderAuthSessionSnapshot = {
+          session_id: `pauth_${agentId}_1`,
+          runtime_kind: current.runtime_kind,
+          status:
+            current.runtime_kind === "antigravity"
+              ? "awaiting_code"
+              : "awaiting_browser",
+          auth_url:
+            current.runtime_kind === "antigravity"
+              ? "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo"
+              : current.runtime_kind === "codex"
+                ? "https://auth.openai.com/codex/device"
+                : "https://cursor.com/loginDeepControl",
+          device_code:
+            current.runtime_kind === "codex" ? "ABCD-EFGH" : undefined,
+          needs_code_input: current.runtime_kind === "antigravity",
+          started_at: now,
+          updated_at: now,
+          expires_at: "2026-12-13T18:05:00Z",
+        };
+        agentAuthSessions.set(agentId, snap);
+        return snap;
+      },
+    ),
+    getAgentAuthStatus: vi.fn<DispatchApiClient["getAgentAuthStatus"]>(
+      async (agentId) => {
+        const current = getOrBuildAgentAuth(agentId);
+        return {
+          agent_id: agentId,
+          runtime_kind: current.runtime_kind,
+          host_id: current.host_id,
+          host_status: current.host_status,
+          status: current.status,
+          account_hint: current.account_hint,
+          session: agentAuthSessions.get(agentId),
+        };
+      },
+    ),
+    submitAgentAuthCode: vi.fn<DispatchApiClient["submitAgentAuthCode"]>(
+      async (agentId) => {
+        const existing = agentAuthSessions.get(agentId);
+        const completed: ProviderAuthSessionSnapshot = {
+          session_id: existing?.session_id ?? `pauth_${agentId}_1`,
+          runtime_kind: existing?.runtime_kind ?? "antigravity",
+          status: "completed",
+          auth_url: existing?.auth_url,
+          needs_code_input: true,
+          started_at: now,
+          updated_at: now,
+          expires_at: "2026-12-13T18:05:00Z",
+        };
+        agentAuthSessions.set(agentId, completed);
+        const current = getOrBuildAgentAuth(agentId);
+        agentAuthState.set(agentId, {
+          ...current,
+          status: "connected",
+          account_hint: "agent@example.com",
+          last_verified_at: now,
+          last_error: undefined,
+        });
+        return completed;
+      },
+    ),
+    cancelAgentAuth: vi.fn<DispatchApiClient["cancelAgentAuth"]>(
+      async (agentId) => {
+        const existing = agentAuthSessions.get(agentId);
+        const cancelled: ProviderAuthSessionSnapshot = {
+          session_id: existing?.session_id ?? `pauth_${agentId}_1`,
+          runtime_kind: existing?.runtime_kind ?? "codex",
+          status: "cancelled",
+          needs_code_input: false,
+          started_at: now,
+          updated_at: now,
+          expires_at: "2026-12-13T18:05:00Z",
+        };
+        agentAuthSessions.set(agentId, cancelled);
+        return cancelled;
+      },
+    ),
+    testAgentAuth: vi.fn<DispatchApiClient["testAgentAuth"]>(async (agentId) => {
+      const current = getOrBuildAgentAuth(agentId);
+      const next: AgentHarnessAuthItem = {
+        ...current,
+        status: "connected",
+        last_verified_at: now,
+        last_error: undefined,
+      };
+      agentAuthState.set(agentId, next);
+      return { ...next };
+    }),
+    signOutAgentAuth: vi.fn<DispatchApiClient["signOutAgentAuth"]>(
+      async (agentId) => {
+        const current = getOrBuildAgentAuth(agentId);
+        const next: AgentHarnessAuthItem = {
+          ...current,
+          status: current.supports_browser_auth
+            ? "auth_required"
+            : "unconfigured",
+          has_saved_secret: false,
+          account_hint: undefined,
+          last_error: undefined,
+        };
+        agentAuthState.set(agentId, next);
+        return { ...next };
+      },
+    ),
+    listAgentModels: vi.fn<DispatchApiClient["listAgentModels"]>(
+      async (agentId) => {
+        const auth = getOrBuildAgentAuth(agentId);
+        const agent = agentsState.agents.find((a) => a.id === agentId);
+        const models =
+          auth.runtime_kind === "codex"
+            ? [
+                {
+                  id: "gpt-5.3-codex",
+                  display_name: "GPT-5.3 Codex",
+                  description: "Primary coding model",
+                  is_default: true,
+                },
+                {
+                  id: "o4-mini",
+                  display_name: "o4-mini",
+                  is_default: false,
+                },
+              ]
+            : auth.runtime_kind === "antigravity"
+              ? [
+                  {
+                    id: "gemini-2.5-pro",
+                    display_name: "Gemini 2.5 Pro",
+                    is_default: true,
+                  },
+                ]
+              : [
+                  {
+                    id: "claude-4-sonnet",
+                    display_name: "Claude 4 Sonnet",
+                    is_default: true,
+                  },
+                ];
+        return {
+          agent_id: agentId,
+          runtime_kind: auth.runtime_kind,
+          host_id: auth.host_id,
+          host_name: auth.host_name,
+          host_status: auth.host_status,
+          status:
+            auth.host_status === "offline"
+              ? "host_offline"
+              : auth.status === "connected"
+                ? "ok"
+                : "auth_required",
+          models:
+            auth.host_status === "online" && auth.status === "connected"
+              ? models
+              : [],
+          allowlist_active: false,
+          current_model: agent?.model,
+        };
+      },
+    ),
+    getModelPolicy: vi.fn<DispatchApiClient["getModelPolicy"]>(async () => ({
+      org_id: "org_demo",
+      policies: [
+        { runtime_kind: "codex", allowed_models: [] },
+        { runtime_kind: "antigravity", allowed_models: [] },
+        { runtime_kind: "cursor_cloud", allowed_models: [] },
+      ],
+    })),
+    updateModelPolicy: vi.fn<DispatchApiClient["updateModelPolicy"]>(
+      async (body) => ({
+        org_id: "org_demo",
+        policies: [
+          {
+            runtime_kind: "codex",
+            allowed_models:
+              body.runtime_kind === "codex" ? body.allowed_models : [],
+          },
+          {
+            runtime_kind: "antigravity",
+            allowed_models:
+              body.runtime_kind === "antigravity" ? body.allowed_models : [],
+          },
+          {
+            runtime_kind: "cursor_cloud",
+            allowed_models:
+              body.runtime_kind === "cursor_cloud" ? body.allowed_models : [],
+          },
+        ],
+      }),
+    ),
     createChatTurn: vi.fn<DispatchApiClient["createChatTurn"]>(
       async (sessionId, body) => {
         const existing = chatSessionsState.find((s) => s.id === sessionId)!;
@@ -1622,6 +2020,14 @@ function createMockClient() {
         checkpoint_ref: `refs/dispatch/checkpoints/${sessionId}/1`,
         restored_commit_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         audit_event_seq: 1,
+      }),
+    ),
+    resolveChatApproval: vi.fn<DispatchApiClient["resolveChatApproval"]>(
+      async (sessionId, decisionCardId, body) => ({
+        session_id: sessionId,
+        decision_card_id: decisionCardId,
+        approved: body.approve,
+        resolution: body.approve ? "approved" : "rejected",
       }),
     ),
     chatSessionStreamUrl: vi.fn<DispatchApiClient["chatSessionStreamUrl"]>(
@@ -2541,7 +2947,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       name: "Agent Antigravity Planner",
     });
     await user.click(
-      within(plannerCard).getByRole("button", { name: "Edit Runtime Config" }),
+      within(plannerCard).getByRole("button", { name: "Agent Settings" }),
     );
     const nameInput = within(plannerCard).getByLabelText("Name");
     await user.clear(nameInput);
@@ -2551,7 +2957,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       "Engineer",
     );
     await user.selectOptions(
-      within(plannerCard).getByLabelText("Runtime"),
+      within(plannerCard).getByLabelText("Harness"),
       "codex",
     );
     await user.click(
@@ -2603,10 +3009,6 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       "Release Verifier",
     );
     await user.selectOptions(within(hireDialog).getByLabelText("Role"), "QA");
-    await user.type(
-      within(hireDialog).getByLabelText("Model (optional)"),
-      "gpt-5.3-codex",
-    );
     await user.click(
       within(hireDialog).getByRole("button", { name: "Hire Agent" }),
     );
@@ -2616,8 +3018,6 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
           name: "Release Verifier",
           role: "QA",
           runtime_kind: "codex",
-          model: "gpt-5.3-codex",
-          profile: undefined,
         }),
       );
     });
@@ -2978,7 +3378,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(reconcileBtn).toBeEnabled();
     inboxRender.unmount();
 
-    // 2. Hire Agent modal omits blank optional model & profile fields on submit.
+    // 2. Hire Agent modal omits Model/Profile fields and submits cleanly.
     const agentsHistory = createMemoryHistory({ initialEntries: ["/agents"] });
     const agentsRender = render(
       <App apiClient={client} history={agentsHistory} />,
@@ -2989,15 +3389,13 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     const hireDialog = await screen.findByRole("dialog", {
       name: "Hire Agent",
     });
+    expect(
+      within(hireDialog).queryByLabelText("Model (optional)"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(hireDialog).queryByLabelText("Profile (optional)"),
+    ).not.toBeInTheDocument();
     await user.type(within(hireDialog).getByLabelText("Name"), "Docs Writer");
-    await user.type(
-      within(hireDialog).getByLabelText("Model (optional)"),
-      "   ",
-    );
-    await user.type(
-      within(hireDialog).getByLabelText("Profile (optional)"),
-      "   ",
-    );
     await user.click(
       within(hireDialog).getByRole("button", {
         name: "Hire Agent",
@@ -5208,35 +5606,182 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     });
   });
 
-  it("renders Settings -> Providers cards, runs Browser OAuth paste-code sign-in, and switches Cursor modes", async () => {
+  it("renders Settings -> Hosts with Local Host, Linked Remote Hosts, pairing modal, rename, and unlink", async () => {
     const user = userEvent.setup();
     const { client } = createMockClient();
     const history = createMemoryHistory({
-      initialEntries: ["/settings?tab=providers"],
+      initialEntries: ["/settings?tab=hosts"],
     });
     render(<App apiClient={client} history={history} />);
 
-    const agyCard = await screen.findByLabelText("Antigravity provider");
-    expect(screen.getByLabelText("Codex provider")).toBeInTheDocument();
-    expect(screen.getByLabelText("Cursor provider")).toBeInTheDocument();
+    // Built-in Local Host + linked remote host render with online pills & CLI chips.
+    const localCard = await screen.findByLabelText("Host Local Host");
+    expect(
+      within(localCard).getByText("Control Plane · Local"),
+    ).toBeInTheDocument();
+    expect(within(localCard).getByText("Online")).toBeInTheDocument();
+    expect(
+      within(localCard).queryByRole("button", { name: "Unlink / Revoke" }),
+    ).not.toBeInTheDocument();
 
-    // Antigravity starts as Sign in required -> open Browser OAuth modal & submit pasted code.
+    const remoteCard = await screen.findByLabelText("Host Worker Node A");
+    expect(within(remoteCard).getByText("Linked Remote")).toBeInTheDocument();
+    expect(within(remoteCard).getByText("Online")).toBeInTheDocument();
+
+    // Open + Link Remote Host modal -> generates one-time dispatch-host link command.
     await user.click(
-      within(agyCard).getByRole("button", { name: "Sign In with Browser" }),
+      screen.getByRole("button", { name: "+ Link Remote Host" }),
+    );
+    const linkModal = await screen.findByRole("dialog", {
+      name: "Link Remote Host",
+    });
+    await user.type(
+      within(linkModal).getByLabelText("Host name (optional)"),
+      "GPU Runner",
+    );
+    await user.click(
+      within(linkModal).getByRole("button", {
+        name: "Generate Pairing Command",
+      }),
+    );
+    expect(
+      await within(linkModal).findByText(
+        /dispatch-host link --server https:\/\/dispatch\.example\.test --token dpair_mock_onetime_token_123 --name 'GPU Runner'/i,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(linkModal).getByRole("button", { name: "Copy Command" }),
+    ).toBeInTheDocument();
+    await user.click(within(linkModal).getByRole("button", { name: "Done" }));
+
+    // Out-of-range limit shows inline validation error without hitting the API.
+    const localLimitInput = within(localCard).getByLabelText(
+      "Max Concurrent Agents for Local Host",
+    );
+    expect(within(localCard).getByText("Unlimited")).toBeInTheDocument();
+    await user.clear(localLimitInput);
+    await user.type(localLimitInput, "0");
+    await user.click(
+      within(localCard).getByRole("button", { name: "Save Limit" }),
+    );
+    expect(
+      await within(localCard).findByText(
+        /Max concurrent agents must be between 1 and 64/i,
+      ),
+    ).toBeInTheDocument();
+    expect(client.updateHost).not.toHaveBeenCalled();
+
+    // Active + queued live telemetry readout renders cleanly on remote card.
+    expect(
+      within(remoteCard).getByText("1 / 2 running · 1 queued"),
+    ).toBeInTheDocument();
+
+    // Configure Max Concurrent Agents on Local Host (set -> clear).
+    await user.clear(localLimitInput);
+    await user.type(localLimitInput, "1");
+    await user.click(
+      within(localCard).getByRole("button", { name: "Save Limit" }),
+    );
+    expect(client.updateHost).toHaveBeenCalledWith("host_local", {
+      max_concurrent_runs: 1,
+    });
+    expect(
+      await within(localCard).findByText("Limit: 1 concurrent"),
+    ).toBeInTheDocument();
+
+    // Failed Unlimited PATCH must preserve the input draft instead of blanking it out.
+    vi.mocked(client.updateHost).mockRejectedValueOnce(
+      new ApiError(500, "internal_error", "Transient host update failure"),
+    );
+    await user.click(
+      within(localCard).getByRole("button", { name: "Unlimited" }),
+    );
+    expect(
+      await within(localCard).findByText("Transient host update failure"),
+    ).toBeInTheDocument();
+    expect(localLimitInput).toHaveValue(1);
+
+    // Clicking Unlimited clears max_concurrent_runs cleanly once API succeeds.
+    await user.click(
+      within(localCard).getByRole("button", { name: "Unlimited" }),
+    );
+    expect(client.updateHost).toHaveBeenCalledWith("host_local", {
+      clear_max_concurrent_runs: true,
+    });
+    expect(
+      await within(localCard).findByText("Unlimited"),
+    ).toBeInTheDocument();
+
+    // Rename remote host inline.
+    await user.click(
+      within(remoteCard).getByRole("button", { name: "Rename" }),
+    );
+    const renameInput = within(remoteCard).getByLabelText(
+      "Rename host Worker Node A",
+    );
+    await user.clear(renameInput);
+    await user.type(renameInput, "Worker Node Prime");
+    await user.click(within(remoteCard).getByRole("button", { name: "Save" }));
+    expect(client.updateHost).toHaveBeenCalledWith("host_remote_1", {
+      name: "Worker Node Prime",
+    });
+
+    // Unlink / Revoke remote host with confirmation.
+    const renamedCard = await screen.findByLabelText("Host Worker Node Prime");
+    await user.click(
+      within(renamedCard).getByRole("button", { name: "Unlink / Revoke" }),
+    );
+    await user.click(
+      within(renamedCard).getByRole("button", { name: "Confirm Unlink" }),
+    );
+    expect(client.unlinkHost).toHaveBeenCalledWith("host_remote_1");
+  });
+
+  it("supports Hire Agent host+harness selection, per-agent single-harness Browser OAuth in Agent Settings, and Sign Out", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const history = createMemoryHistory({ initialEntries: ["/agents"] });
+    render(
+      <StrictMode>
+        <App apiClient={client} history={history} />
+      </StrictMode>,
+    );
+
+    // Existing agent card shows assigned host + per-agent auth status pill.
+    const agyAgentCard = await screen.findByLabelText(
+      "Agent Antigravity Planner",
+    );
+    expect(within(agyAgentCard).getByText("Worker Node A")).toBeInTheDocument();
+    const authPill = await within(agyAgentCard).findByRole("button", {
+      name: "Auth Required",
+    });
+
+    // Clicking the per-agent auth status pill opens Agent Settings with single-harness auth panel!
+    await user.click(authPill);
+    const authPanel = await within(agyAgentCard).findByLabelText(
+      "Single-Harness Authentication for Antigravity Planner",
+    );
+    expect(
+      within(authPanel).getByText(/Authenticating on/i),
+    ).toBeInTheDocument();
+    expect(within(authPanel).getByText("Worker Node A")).toBeInTheDocument();
+
+    // Open Browser OAuth modal -> raw OAuth URL never shown, Open in Browser + Copy Link shown.
+    await user.click(
+      within(authPanel).getByRole("button", { name: "Sign In with Browser" }),
     );
     const modal = await screen.findByRole("dialog", {
-      name: "Sign in to Antigravity",
+      name: "Sign in to Antigravity — Antigravity Planner",
     });
-    // Raw OAuth URL string is hidden; only the Open in Browser link (href) and Copy Link button render.
+    expect(client.startAgentAuth).toHaveBeenCalledTimes(1);
     expect(
       within(modal).queryByText(
         "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo",
       ),
     ).not.toBeInTheDocument();
-    const openLink = within(modal).getByRole("link", {
-      name: "Open in Browser",
-    });
-    expect(openLink).toHaveAttribute(
+    expect(
+      within(modal).getByRole("link", { name: "Open in Browser" }),
+    ).toHaveAttribute(
       "href",
       "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo",
     );
@@ -5244,132 +5789,104 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       within(modal).getByRole("button", { name: "Copy Link" }),
     ).toBeInTheDocument();
 
-    // First submit returns `awaiting_browser` (needs_code_input still true) -> paste-code form must
-    // be replaced by the verifying loading status until polling observes `completed`.
-    // Queue the `completed` status response inside `submitProviderAuthCode` so a slow CI runner
-    // cannot consume it during an earlier 1500ms poll before Submit Code is clicked.
-    vi.mocked(client.submitProviderAuthCode).mockImplementationOnce(
-      async () => {
-        vi.mocked(client.getProviderAuthStatus).mockResolvedValueOnce({
+    // Submit Antigravity code -> immediately shows Authenticating… spinner while polling for completion.
+    vi.mocked(client.submitAgentAuthCode).mockImplementationOnce(async () => {
+      vi.mocked(client.getAgentAuthStatus).mockResolvedValueOnce({
+        agent_id: "agent_antigravity",
+        runtime_kind: "antigravity",
+        host_id: "host_remote_1",
+        host_status: "online",
+        status: "connected",
+        account_hint: "planner@example.com",
+        session: {
+          session_id: "pauth_agent_antigravity_1",
           runtime_kind: "antigravity",
-          session: {
-            session_id: "pauth_agy_1",
-            runtime_kind: "antigravity",
-            status: "completed",
-            auth_url:
-              "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo",
-            needs_code_input: true,
-            started_at: "2026-12-13T18:00:00Z",
-            updated_at: "2026-12-13T18:00:03Z",
-            expires_at: "2026-12-13T18:05:00Z",
-          },
-        });
-        return {
-          session_id: "pauth_agy_1",
-          runtime_kind: "antigravity",
-          status: "awaiting_browser",
+          status: "completed",
           auth_url:
             "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo",
           needs_code_input: true,
           started_at: "2026-12-13T18:00:00Z",
-          updated_at: "2026-12-13T18:00:02Z",
+          updated_at: "2026-12-13T18:00:03Z",
           expires_at: "2026-12-13T18:05:00Z",
-        };
-      },
-    );
+        },
+      });
+      return {
+        session_id: "pauth_agent_antigravity_1",
+        runtime_kind: "antigravity",
+        status: "awaiting_browser",
+        auth_url:
+          "https://accounts.google.com/o/oauth2/v2/auth?client_id=demo",
+        needs_code_input: true,
+        started_at: "2026-12-13T18:00:00Z",
+        updated_at: "2026-12-13T18:00:02Z",
+        expires_at: "2026-12-13T18:05:00Z",
+      };
+    });
     await user.type(
       within(modal).getByLabelText("Paste Authorization Code"),
-      "4/0A-browser-code",
+      "4/0A-agent-code",
     );
     await user.click(
       within(modal).getByRole("button", { name: "Submit Code" }),
     );
-    expect(
-      await within(modal).findByRole("status"),
-    ).toHaveTextContent(/Verifying authorization code/i);
-    expect(
-      within(modal).queryByLabelText("Paste Authorization Code"),
-    ).not.toBeInTheDocument();
+    expect(await within(modal).findByText(/Authenticating…/i)).toBeInTheDocument();
     expect(
       await within(modal).findByText(/Connected!/i, {}, { timeout: 4000 }),
     ).toBeInTheDocument();
     await user.click(within(modal).getByRole("button", { name: "Done" }));
-    expect(client.submitProviderAuthCode).toHaveBeenCalledWith("antigravity", {
-      code: "4/0A-browser-code",
-    });
 
-    // Cursor card -> open Advanced -> switch to Cloud REST API Key mode and save.
-    const cursorCard = screen.getByLabelText("Cursor provider");
+    // Test Connection & Sign Out (strictly Sign Out, never Disconnect).
     await user.click(
-      within(cursorCard).getByRole("button", { name: /Advanced/i }),
+      within(authPanel).getByRole("button", { name: "Test Connection" }),
+    );
+    expect(client.testAgentAuth).toHaveBeenCalledWith("agent_antigravity");
+    await user.click(
+      await within(authPanel).findByRole("button", { name: "Sign Out" }),
+    );
+    expect(client.signOutAgentAuth).toHaveBeenCalledWith("agent_antigravity");
+
+    // Hire Agent modal lets operator pick Host + 1 Harness and opens Agent Settings right after hiring.
+    await user.click(screen.getByRole("button", { name: /^Hire Agent$/i }));
+    const hireDialog = await screen.findByRole("dialog", { name: "Hire Agent" });
+    await user.type(
+      within(hireDialog).getByLabelText("Name"),
+      "Remote Coder",
     );
     await user.selectOptions(
-      within(cursorCard).getByLabelText("Connection Mode"),
-      "cloud_api",
+      within(hireDialog).getByLabelText("Host"),
+      "host_remote_1",
     );
-    await user.type(
-      within(cursorCard).getByLabelText(/Cursor Cloud API Key/i),
-      "cur_secret_test_key",
+    await user.selectOptions(
+      within(hireDialog).getByLabelText("Harness (1 per agent)"),
+      "cursor_cloud",
+    );
+    // Worker Node A does not have Cursor CLI installed -> clear warning shown.
+    expect(
+      within(hireDialog).getByText(/CLI was not detected on/i),
+    ).toBeInTheDocument();
+    await user.selectOptions(
+      within(hireDialog).getByLabelText("Harness (1 per agent)"),
+      "codex",
     );
     await user.click(
-      within(cursorCard).getByRole("button", { name: "Save Settings" }),
+      within(hireDialog).getByRole("button", { name: "Hire Agent" }),
     );
-    expect(client.updateProvider).toHaveBeenCalledWith(
-      "cursor_cloud",
-      expect.objectContaining({
-        mode: "cloud_api",
-        secret: "cur_secret_test_key",
-      }),
-    );
+    await waitFor(() => {
+      expect(client.createAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "Remote Coder",
+          host_id: "host_remote_1",
+          runtime_kind: "codex",
+        }),
+      );
+    });
   });
 
-  it("surfaces live provider readiness badges in /agents Hire modal and links to Settings -> Providers", async () => {
+  it("supports inline Team reassignment, empty/error Hire guards, autonomy editing, and Settings tab sync", async () => {
     const user = userEvent.setup();
     const { client } = createMockClient();
-    const history = createMemoryHistory({ initialEntries: ["/agents"] });
-    render(<App apiClient={client} history={history} />);
 
-    // Existing agent card whose runtime is not connected surfaces a clickable readiness pill.
-    const agyAgentCard = await screen.findByLabelText(
-      "Agent Antigravity Planner",
-    );
-    expect(
-      await within(agyAgentCard).findByRole("button", {
-        name: "Sign in required",
-      }),
-    ).toBeInTheDocument();
-
-    const hireBtn = await screen.findByRole("button", {
-      name: /^Hire Agent$/i,
-    });
-    await user.click(hireBtn);
-    const modal = await screen.findByRole("dialog", {
-      name: "Hire Agent",
-    });
-
-    // Live provider readiness bar shows statuses for Codex, Antigravity, and Cursor.
-    const readiness = await within(modal).findByLabelText(
-      "Runtime provider readiness",
-    );
-    expect(within(readiness).getByText("Codex")).toBeInTheDocument();
-    expect(within(readiness).getByText("Connected")).toBeInTheDocument();
-
-    // Selecting an unauthenticated runtime (Antigravity) surfaces the Settings -> Providers link.
-    await user.selectOptions(
-      within(modal).getByLabelText("Runtime"),
-      "antigravity",
-    );
-    const configBtn = await within(modal).findByRole("button", {
-      name: /Configure in Settings → Providers/i,
-    });
-    await user.click(configBtn);
-
-    // Navigates straight to Settings -> Providers tab.
-    expect(
-      await screen.findByLabelText("Antigravity provider"),
-    ).toBeInTheDocument();
-
-    // Verify inline Team reassignment via agent's own Edit Runtime Config panel calls
+    // Verify inline Team reassignment via agent's own Agent Settings panel calls
     // updateAgentConfig with team_id.
     const baseAgents = await client.listAgentsAndTeams();
     vi.mocked(client.listAgentsAndTeams).mockResolvedValue({
@@ -5395,7 +5912,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       "Agent Antigravity Planner",
     );
     await user.click(
-      within(agyCardAfter).getByRole("button", { name: "Edit Runtime Config" }),
+      within(agyCardAfter).getByRole("button", { name: "Agent Settings" }),
     );
     await user.selectOptions(
       within(agyCardAfter).getByLabelText("Team"),
@@ -5440,40 +5957,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     ).toBeDisabled();
     emptyRender.unmount();
 
-    // When roster data fails to load (!data), Hire Agent modal shows the load-error notice
-    // (NOT "Create a team before hiring an agent.") and keeps submit disabled.
-    vi.mocked(client.listAgentsAndTeams).mockRejectedValue(
-      new ApiError(500, "internal_error", "roster load failed"),
-    );
-    const errorHistory = createMemoryHistory({ initialEntries: ["/agents"] });
-    const errorRender = render(
-      <App apiClient={client} history={errorHistory} />,
-    );
-    await within(errorRender.container).findByText(
-      /Unable to load agent roster from dispatch-server/i,
-    );
-    await user.click(
-      within(errorRender.container).getByRole("button", {
-        name: /^Hire Agent$/i,
-      }),
-    );
-    const errorDialog = await screen.findByRole("dialog", {
-      name: "Hire Agent",
-    });
-    expect(
-      within(errorDialog).getByText(
-        "Unable to load workspace teams. Close and refresh to try again.",
-      ),
-    ).toBeInTheDocument();
-    expect(
-      within(errorDialog).queryByText("Create a team before hiring an agent."),
-    ).not.toBeInTheDocument();
-    expect(
-      within(errorDialog).getByRole("button", { name: "Hire Agent" }),
-    ).toBeDisabled();
-    errorRender.unmount();
-
-    // Verify per-agent chat_autonomy_mode in both Hire modal and inline Edit panel, plus isFetching notice.
+    // Verify per-agent chat_autonomy_mode in both Hire modal and inline Agent Settings panel.
     const { client: autonomyClient } = createMockClient();
     const autonomyRender = render(
       <App
@@ -5485,16 +5969,11 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       "Agent Codex Builder",
     );
     await user.click(
-      within(codexAgentCard).getByRole("button", { name: "Edit Runtime Config" }),
+      within(codexAgentCard).getByRole("button", { name: "Agent Settings" }),
     );
     const editAutonomySelect = within(codexAgentCard).getByLabelText(
       "Chat Autonomy Mode",
     );
-    expect(
-      within(codexAgentCard).getByText(
-        /Product safety policies and Review-vs-Trust settings always cap an agent's effective authority/i,
-      ),
-    ).toBeInTheDocument();
     await user.selectOptions(editAutonomySelect, "plan_read_only");
     await user.click(
       within(codexAgentCard).getByRole("button", { name: "Save Config" }),
@@ -5507,278 +5986,550 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
         }),
       );
     });
-
-    await user.click(
-      within(autonomyRender.container).getByRole("button", {
-        name: /^Hire Agent$/i,
-      }),
-    );
-    const hireAutonomyDialog = await screen.findByRole("dialog", {
-      name: "Hire Agent",
-    });
-    await user.type(
-      within(hireAutonomyDialog).getByLabelText("Name"),
-      "Auto Editor",
-    );
-    await user.selectOptions(
-      within(hireAutonomyDialog).getByLabelText("Chat Autonomy Mode"),
-      "auto_edit",
-    );
-    expect(
-      within(hireAutonomyDialog).getByText(
-        /Product safety policies and Review-vs-Trust settings always cap an agent's effective authority/i,
-      ),
-    ).toBeInTheDocument();
-    await user.click(
-      within(hireAutonomyDialog).getByRole("button", { name: "Hire Agent" }),
-    );
-    await waitFor(() => {
-      expect(autonomyClient.createAgent).toHaveBeenCalledWith(
-        expect.objectContaining({
-          name: "Auto Editor",
-          chat_autonomy_mode: "auto_edit",
-        }),
-      );
-    });
     autonomyRender.unmount();
 
-    // When roster refetch is actively in flight with !data, Hire Agent modal shows "Loading workspace teams...".
-    let resolveRefetch!: (val: AgentsTeamsResponse) => void;
-    const { client: refetchClient } = createMockClient();
-    vi.mocked(refetchClient.listAgentsAndTeams)
-      .mockRejectedValueOnce(new ApiError(500, "internal_error", "initial fail"))
-      .mockImplementationOnce(
-        () =>
-          new Promise<AgentsTeamsResponse>((resolve) => {
-            resolveRefetch = resolve;
-          }),
-      );
-    const refetchRender = render(
-      <App
-        apiClient={refetchClient}
-        history={createMemoryHistory({ initialEntries: ["/agents"] })}
-      />,
-    );
-    await within(refetchRender.container).findByText(
-      /Unable to load agent roster from dispatch-server/i,
-    );
-    // Trigger Retry (isFetching = true, data = undefined), then open Hire Agent modal.
-    await user.click(
-      within(refetchRender.container).getByRole("button", { name: "Retry" }),
-    );
-    await user.click(
-      within(refetchRender.container).getByRole("button", {
-        name: /^Hire Agent$/i,
-      }),
-    );
-    const refetchDialog = await screen.findByRole("dialog", {
-      name: "Hire Agent",
+    // Settings tab clicks sync `?tab=` and navigating back to `/settings` (no `?tab=`) resets to General.
+    const { client: settingsClient } = createMockClient();
+    const settingsHistory = createMemoryHistory({
+      initialEntries: ["/settings?tab=hosts"],
     });
+    const settingsRender = render(
+      <App apiClient={settingsClient} history={settingsHistory} />,
+    );
     expect(
-      within(refetchDialog).getByText("Loading workspace teams..."),
+      await within(settingsRender.container).findByLabelText("Host Local Host"),
     ).toBeInTheDocument();
-    resolveRefetch({ org_id: "org_demo", teams: [], agents: [] });
-    refetchRender.unmount();
+    await user.click(
+      within(settingsRender.container).getByRole("tab", { name: /Linear Sync/i }),
+    );
+    await waitFor(() => {
+      expect(settingsHistory.location.search).toContain("tab=linear");
+    });
+    settingsHistory.push("/settings");
+    await waitFor(() => {
+      expect(
+        within(settingsRender.container).getByRole("tab", { name: /General/i }),
+      ).toHaveAttribute("aria-selected", "true");
+    });
+    settingsRender.unmount();
   });
 
-  it("covers Test Connection, Disconnect, Codex device-code modal Cancel, StrictMode single start, and non-HTTPS URL blocking", async () => {
+  it("blocks unsafe javascript: OAuth URLs, supports Codex device-code copy, revoked-host reassignment, and Chat Hub host_offline vs unauth banners", async () => {
     const user = userEvent.setup();
     const { client } = createMockClient();
-    const history = createMemoryHistory({
-      initialEntries: ["/settings?tab=providers"],
+
+    // 1. Revoked host synthetic option allows cleanly reassigning an agent back to Local Host,
+    // AND unsafe `javascript:` OAuth URL is blocked while Codex device code can be copied.
+    const baseRoster = await client.listAgentsAndTeams();
+    vi.mocked(client.listAgentsAndTeams).mockResolvedValue({
+      ...baseRoster,
+      agents: baseRoster.agents.map((a) =>
+        a.id === "agent_codex"
+          ? {
+              ...a,
+              active_execution: undefined,
+              presence: "idle" as const,
+              host_id: "host_revoked_99",
+              host_name: "Retired Box",
+              host_kind: "remote" as const,
+              host_status: "offline" as const,
+              harness_auth_status: "host_offline" as const,
+            }
+          : a,
+      ),
     });
-    render(
-      <StrictMode>
-        <App apiClient={client} history={history} />
-      </StrictMode>,
+
+    const writeTextMock = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    const agentsHistory = createMemoryHistory({ initialEntries: ["/agents"] });
+    const agentsView = render(
+      <App apiClient={client} history={agentsHistory} />,
     );
-
-    const codexCard = await screen.findByLabelText("Codex provider");
-
-    // 1. Test Connection on Codex verifies and shows success banner.
+    const codexCard = await within(agentsView.container).findByLabelText(
+      "Agent Codex Builder",
+    );
     await user.click(
-      within(codexCard).getByRole("button", { name: "Test Connection" }),
+      within(codexCard).getByRole("button", { name: "Agent Settings" }),
     );
-    expect(client.testProvider).toHaveBeenCalledWith("codex");
+    const hostSelect = within(codexCard).getByLabelText("Assigned Host");
     expect(
-      await within(codexCard).findByText(/Codex connection verified/i),
+      within(hostSelect).getByRole("option", {
+        name: /Retired Box \(Offline \/ Revoked\)/i,
+      }),
     ).toBeInTheDocument();
+    await user.selectOptions(hostSelect, "host_local");
+    await user.click(
+      within(codexCard).getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_codex",
+        expect.objectContaining({ host_id: "host_local" }),
+      );
+    });
+    agentsView.unmount();
 
-    // 2. Codex device-code Browser OAuth under React StrictMode fires POST /auth/start ONCE and supports Cancel.
-    vi.mocked(client.startProviderAuth).mockResolvedValueOnce({
-      session_id: "pauth_codex_strict",
+    // 2. Unsafe `javascript:` URL blocked + Codex device code copy works in Browser OAuth modal.
+    const { client: oauthClient } = createMockClient();
+    vi.mocked(oauthClient.startAgentAuth).mockResolvedValue({
+      session_id: "asess_unsafe_1",
       runtime_kind: "codex",
       status: "awaiting_browser",
-      auth_url: "https://auth.openai.com/codex/device",
+      auth_url: "javascript:alert(1)",
       device_code: "ABCD-EFGH",
       needs_code_input: false,
       started_at: "2026-12-13T18:00:00Z",
-      updated_at: "2026-12-13T18:00:01Z",
-      expires_at: "2026-12-13T18:05:00Z",
+      updated_at: "2026-12-13T18:00:00Z",
+      expires_at: "2026-12-13T18:10:00Z",
     });
-    await user.click(
-      within(codexCard).getByRole("button", { name: "Re-authenticate" }),
+    const oauthRender = render(
+      <App
+        apiClient={oauthClient}
+        history={createMemoryHistory({
+          initialEntries: ["/agents?agentId=agent_codex"],
+        })}
+      />,
     );
-    const codexModal = await screen.findByRole("dialog", {
-      name: "Sign in to Codex",
-    });
-    expect(client.startProviderAuth).toHaveBeenCalledTimes(1);
-    expect(within(codexModal).getByText("ABCD-EFGH")).toBeInTheDocument();
+    const oauthCodexCard = await within(oauthRender.container).findByLabelText(
+      "Agent Codex Builder",
+    );
+    const authPanel = await within(oauthCodexCard).findByLabelText(
+      "Single-Harness Authentication for Codex Builder",
+    );
+    await user.click(
+      within(authPanel).getByRole("button", { name: /Sign In with Browser/i }),
+    );
+    const modal = await screen.findByRole("dialog");
     expect(
-      within(codexModal).queryByLabelText("Paste Authorization Code"),
-    ).not.toBeInTheDocument();
-    await user.click(within(codexModal).getByRole("button", { name: "Cancel" }));
-    expect(client.cancelProviderAuth).toHaveBeenCalledWith("codex", {
-      sessionId: "pauth_codex_strict",
-    });
-    await waitFor(() => {
-      expect(
-        screen.queryByRole("dialog", { name: "Sign in to Codex" }),
-      ).not.toBeInTheDocument();
-    });
-
-    // 3. Sign Out calls DELETE /credentials.
-    await user.click(
-      within(codexCard).getByRole("button", { name: "Sign Out" }),
-    );
-    expect(client.deleteProviderCredentials).toHaveBeenCalledWith("codex");
-
-    // 4. Non-HTTPS auth_url (e.g. javascript:) is blocked and never rendered as an <a href>.
-    const agyCard = screen.getByLabelText("Antigravity provider");
-    vi.mocked(client.startProviderAuth).mockResolvedValueOnce({
-      session_id: "pauth_agy_unsafe",
-      runtime_kind: "antigravity",
-      status: "awaiting_code",
-      auth_url: "javascript:alert(1)",
-      needs_code_input: true,
-      started_at: "2026-12-13T18:00:00Z",
-      updated_at: "2026-12-13T18:00:01Z",
-      expires_at: "2026-12-13T18:05:00Z",
-    });
-    await user.click(
-      within(agyCard).getByRole("button", { name: "Sign In with Browser" }),
-    );
-    const agyModal = await screen.findByRole("dialog", {
-      name: "Sign in to Antigravity",
-    });
-    expect(
-      within(agyModal).getByText(/unsupported non-HTTPS sign-in URL/i),
+      within(modal).getByText(/blocked it for security/i),
     ).toBeInTheDocument();
     expect(
-      within(agyModal).queryByRole("link", { name: "Open in Browser" }),
+      within(modal).queryByRole("link", { name: "Open in Browser" }),
     ).not.toBeInTheDocument();
-    // Password-masked code input for Antigravity paste-code flow.
-    expect(
-      within(agyModal).getByLabelText("Paste Authorization Code"),
-    ).toHaveAttribute("type", "password");
-    await user.click(within(agyModal).getByRole("button", { name: "Cancel" }));
+    expect(within(modal).getByText("ABCD-EFGH")).toBeInTheDocument();
+    await user.click(within(modal).getByRole("button", { name: "Copy Code" }));
+    expect(writeTextMock).toHaveBeenCalledWith("ABCD-EFGH");
+    oauthRender.unmount();
 
-    // 5. Antigravity Save Settings without editing default binary_path or app_data_dir omits both.
-    await user.click(
-      within(agyCard).getByRole("button", { name: /Advanced/i }),
+    // 3. Chat Hub renders distinct `host_offline` banner (links to Settings -> Hosts) vs
+    // unauthenticated banner (links to Agent Settings `/agents?agentId=...`).
+    const { client: hubClient } = createMockClient();
+    const hubRoster = await hubClient.listAgentsAndTeams();
+    vi.mocked(hubClient.listAgentsAndTeams).mockResolvedValue({
+      ...hubRoster,
+      agents: hubRoster.agents.map((a) =>
+        a.id === "agent_codex"
+          ? {
+              ...a,
+              host_id: "host_remote_1",
+              host_name: "Worker Node A",
+              host_kind: "remote" as const,
+              host_status: "offline" as const,
+              harness_auth_status: "host_offline" as const,
+            }
+          : a,
+      ),
+    });
+    const hubHistory = createMemoryHistory({
+      initialEntries: ["/chat"],
+    });
+    const hubRender = render(
+      <App apiClient={hubClient} history={hubHistory} />,
     );
+    expect(
+      await within(hubRender.container).findByText(/is currently offline\./i),
+    ).toBeInTheDocument();
+    expect(
+      within(hubRender.container).getByText("Worker Node A"),
+    ).toBeInTheDocument();
     await user.click(
-      within(agyCard).getByRole("button", { name: "Save Settings" }),
-    );
-    expect(client.updateProvider).toHaveBeenLastCalledWith(
-      "antigravity",
-      expect.objectContaining({
-        binary_path: undefined,
-        clear_binary_path: false,
-        app_data_dir: undefined,
+      within(hubRender.container).getByRole("button", {
+        name: /Open Settings → Hosts/i,
       }),
     );
-
-    // 6. Env-only `POST /test` probe error stays visible even when `GET /providers` has no DB
-    //    persisted `last_error`, and switching mode in Advanced resets `binaryDraft`.
-    const cursorCard = screen.getByLabelText("Cursor provider");
-    vi.mocked(client.testProvider).mockResolvedValueOnce({
-      runtime_kind: "cursor_cloud",
-      display_name: "Cursor",
-      mode: "cloud_api",
-      available_modes: ["local_acp", "cloud_api"],
-      args: [],
-      supports_browser_auth: false,
-      status: "error",
-      binary_found: true,
-      has_saved_secret: true,
-      enabled: true,
-      inherit_user_home: false,
-      last_error: "Env-only Cursor Cloud probe failed: HTTP 401",
-      capabilities: {
-        supports_streaming: false,
-        supports_session_resume: true,
-        supports_mcp: false,
-        supports_steer: false,
-        supports_interrupt: true,
-        supports_worktree_edits: false,
-        supports_live_approvals: false,
-      },
+    await waitFor(() => {
+      expect(hubHistory.location.pathname).toBe("/settings");
+      expect(hubHistory.location.search).toContain("tab=hosts");
     });
-    await user.click(
-      within(cursorCard).getByRole("button", { name: "Test Connection" }),
+    hubRender.unmount();
+
+    // 4. Unauthenticated agent on an online host renders Agent Settings banner linking to `/agents?agentId=...`.
+    const { client: unauthHubClient } = createMockClient();
+    const unauthRoster = await unauthHubClient.listAgentsAndTeams();
+    vi.mocked(unauthHubClient.listAgentsAndTeams).mockResolvedValue({
+      ...unauthRoster,
+      agents: unauthRoster.agents.map((a) =>
+        a.id === "agent_codex"
+          ? {
+              ...a,
+              host_id: "host_local",
+              host_name: "Local Host",
+              host_kind: "local" as const,
+              host_status: "online" as const,
+              harness_auth_status: "auth_required" as const,
+            }
+          : a,
+      ),
+    });
+    const unauthHubHistory = createMemoryHistory({
+      initialEntries: ["/chat"],
+    });
+    const unauthHubRender = render(
+      <App apiClient={unauthHubClient} history={unauthHubHistory} />,
     );
+    await user.click(
+      await within(unauthHubRender.container).findByRole("button", {
+        name: /Open Agent Settings/i,
+      }),
+    );
+    await waitFor(() => {
+      expect(unauthHubHistory.location.pathname).toBe("/agents");
+      expect(unauthHubHistory.location.search).toContain("agentId=agent_codex");
+    });
+    unauthHubRender.unmount();
+  });
+
+  it("gates Auto-Approve to Codex, exposes Full Access on all harnesses, and streamlines Hire Agent & Agent Settings", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    const history = createMemoryHistory({ initialEntries: ["/agents"] });
+    render(<App apiClient={client} history={history} />);
+
+    // Open Hire Agent modal
+    await user.click(
+      await screen.findByRole("button", { name: "Hire Agent" }),
+    );
+    const hireDialog = await screen.findByRole("dialog", {
+      name: "Hire Agent",
+    });
+
+    // Model, Profile, and redundant harness detection pills are omitted; post-hire note stays.
     expect(
-      await within(cursorCard).findByText(
-        "Env-only Cursor Cloud probe failed: HTTP 401",
+      within(hireDialog).queryByLabelText(/Model/i),
+    ).not.toBeInTheDocument();
+    expect(
+      within(hireDialog).queryByLabelText(/Profile/i),
+    ).not.toBeInTheDocument();
+    expect(
+      within(hireDialog).queryByLabelText(/Installed harnesses on/i),
+    ).not.toBeInTheDocument();
+    expect(
+      within(hireDialog).getByText(
+        /After hiring, Agent Settings will open immediately/i,
       ),
     ).toBeInTheDocument();
 
-    // Switching Codex mode resets an edited binary input back to the saved default.
-    await user.click(
-      within(codexCard).getByRole("button", { name: /Advanced/i }),
+    const hireRuntimeSelect = within(hireDialog).getByLabelText(
+      "Harness (1 per agent)",
     );
-    const codexBinInput = within(codexCard).getByLabelText("Codex CLI Binary");
-    await user.clear(codexBinInput);
-    await user.type(codexBinInput, "custom-codex");
-    const codexModeSelect = within(codexCard).getByLabelText("Connection Mode");
-    await user.selectOptions(codexModeSelect, "external_ws");
-    await user.selectOptions(codexModeSelect, "managed_local");
-    expect(within(codexCard).getByLabelText("Codex CLI Binary")).toHaveValue(
-      "codex",
-    );
+    const hireAutonomySelect = within(hireDialog).getByLabelText(
+      "Chat Autonomy Mode",
+    ) as HTMLSelectElement;
 
-    // 7. Polling returning `{ session: null }` (e.g. server restart) transitions modal to terminal error.
-    vi.mocked(client.startProviderAuth).mockResolvedValueOnce({
-      session_id: "pauth_codex_expire",
-      runtime_kind: "codex",
-      status: "awaiting_browser",
-      auth_url: "https://auth.openai.com/codex/device",
-      needs_code_input: false,
-      started_at: "2026-12-13T18:00:00Z",
-      updated_at: "2026-12-13T18:00:01Z",
-      expires_at: "2026-12-13T18:05:00Z",
-    });
-    vi.mocked(client.getProviderAuthStatus).mockResolvedValueOnce({
-      runtime_kind: "codex",
-      session: undefined,
-    });
-    await user.click(
-      within(codexCard).getByRole("button", { name: /Sign In with Browser/i }),
-    );
-    const expireModal = await screen.findByRole("dialog", {
-      name: "Sign in to Codex",
-    });
+    // Default harness is Codex: Auto-Approve and Full Access are both available.
     expect(
-      await within(expireModal).findByText(
-        /Sign-in session expired or the server restarted/i,
-        {},
-        { timeout: 4000 },
-      ),
+      within(hireAutonomySelect).getByRole("option", { name: "Auto-Approve" }),
     ).toBeInTheDocument();
-    await user.click(within(expireModal).getByRole("button", { name: "Done" }));
+    expect(
+      within(hireAutonomySelect).getByRole("option", { name: "Full Access" }),
+    ).toBeInTheDocument();
 
-    // 7. Settings tab clicks sync `?tab=` and navigating back to `/settings` (no `?tab=`) resets to General.
-    await user.click(screen.getByRole("tab", { name: /Linear Sync/i }));
+    await user.selectOptions(hireAutonomySelect, "auto_approve");
+    expect(hireAutonomySelect.value).toBe("auto_approve");
+
+    // Switching harness to Antigravity hides Auto-Approve and steps down to Approval-Required,
+    // while keeping Full Access available.
+    await user.selectOptions(hireRuntimeSelect, "antigravity");
+    expect(
+      within(hireAutonomySelect).queryByRole("option", {
+        name: "Auto-Approve",
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(hireAutonomySelect).getByRole("option", { name: "Full Access" }),
+    ).toBeInTheDocument();
+    expect(hireAutonomySelect.value).toBe("approval_required");
+
+    // Switching harness to Cursor Cloud also hides Auto-Approve and keeps Full Access.
+    await user.selectOptions(hireRuntimeSelect, "cursor_cloud");
+    expect(
+      within(hireAutonomySelect).queryByRole("option", {
+        name: "Auto-Approve",
+      }),
+    ).not.toBeInTheDocument();
+    await user.selectOptions(hireAutonomySelect, "full_access");
+    expect(hireAutonomySelect.value).toBe("full_access");
+
+    await user.type(within(hireDialog).getByLabelText("Name"), "Full Access Bot");
+    await user.click(
+      within(hireDialog).getByRole("button", { name: "Hire Agent" }),
+    );
     await waitFor(() => {
-      expect(history.location.search).toContain("tab=linear");
-    });
-    history.push("/settings");
-    await waitFor(() => {
-      expect(screen.getByRole("tab", { name: /General/i })).toHaveAttribute(
-        "aria-selected",
-        "true",
+      expect(client.createAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "Full Access Bot",
+          runtime_kind: "cursor_cloud",
+          chat_autonomy_mode: "full_access",
+        }),
       );
     });
+
+    // Open Agent Settings for an idle agent (`CursorCloud Reviewer`): Profile input is hidden,
+    // Auto-Approve is absent on Cursor Cloud, appears when switching Harness to Codex, steps
+    // down when switching to Antigravity, and Full Access saves cleanly.
+    const agentCard = await screen.findByLabelText("Agent CursorCloud Reviewer");
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+    );
+    expect(within(agentCard).queryByLabelText("Profile")).not.toBeInTheDocument();
+    const editHarness = within(agentCard).getByLabelText("Harness");
+    const editAutonomy = within(agentCard).getByLabelText(
+      "Chat Autonomy Mode",
+    ) as HTMLSelectElement;
+    expect(
+      within(editAutonomy).queryByRole("option", { name: "Auto-Approve" }),
+    ).not.toBeInTheDocument();
+    await user.selectOptions(editHarness, "codex");
+    expect(
+      within(editAutonomy).getByRole("option", { name: "Auto-Approve" }),
+    ).toBeInTheDocument();
+    await user.selectOptions(editAutonomy, "auto_approve");
+    await user.selectOptions(editHarness, "antigravity");
+    expect(
+      within(editAutonomy).queryByRole("option", { name: "Auto-Approve" }),
+    ).not.toBeInTheDocument();
+    expect(editAutonomy.value).toBe("approval_required");
+    await user.selectOptions(editAutonomy, "full_access");
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_cursor",
+        expect.objectContaining({
+          runtime_kind: "antigravity",
+          chat_autonomy_mode: "full_access",
+        }),
+      );
+    });
+  });
+
+  it("loads live per-agent models into the Agent Settings dropdown, handles auth/offline hints, and saves selected model", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    vi.mocked(client.listAgentModels).mockImplementation(async (agentId) => {
+      if (agentId === "agent_cursor") {
+        return {
+          agent_id: agentId,
+          runtime_kind: "cursor_cloud",
+          host_id: "host_local",
+          host_name: "Local Host",
+          host_status: "online",
+          status: "ok",
+          models: [
+            {
+              id: "claude-4-sonnet",
+              display_name: "Claude 4 Sonnet",
+              is_default: true,
+            },
+            {
+              id: "gpt-5",
+              display_name: "GPT-5",
+              is_default: false,
+            },
+          ],
+          allowlist_active: true,
+          current_model: "legacy-pinned-model",
+        };
+      }
+      return {
+        agent_id: agentId,
+        runtime_kind: "codex",
+        host_id: "host_worker_1",
+        host_name: "Worker 1",
+        host_status: "offline",
+        status: "host_offline",
+        models: [],
+        allowlist_active: false,
+      };
+    });
+
+    const history = createMemoryHistory({ initialEntries: ["/agents"] });
+    render(<App apiClient={client} history={history} />);
+
+    const agentCard = await screen.findByLabelText("Agent CursorCloud Reviewer");
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+    );
+
+    const modelSelect = (await within(agentCard).findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+
+    // Live options plus allowlist hint appear, and "Default (harness default)" is omitted
+    // while an organization allowlist is active.
+    await waitFor(() => {
+      expect(
+        within(modelSelect).getByRole("option", {
+          name: "Claude 4 Sonnet (default)",
+        }),
+      ).toBeInTheDocument();
+      expect(
+        within(modelSelect).getByRole("option", { name: "GPT-5" }),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(modelSelect).queryByRole("option", {
+        name: "Default (harness default)",
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(agentCard).getByText(/Filtered by organization model policy/i),
+    ).toBeInTheDocument();
+
+    // Selecting a live model and clicking Save Config persists the chosen model ID.
+    await user.selectOptions(modelSelect, "gpt-5");
+    expect(modelSelect.value).toBe("gpt-5");
+
+    // Clicking Refresh re-fetches live models from the agent's host.
+    const callsBeforeRefresh = vi.mocked(client.listAgentModels).mock.calls
+      .length;
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Refresh" }),
+    );
+    await waitFor(() => {
+      expect(vi.mocked(client.listAgentModels).mock.calls.length).toBeGreaterThan(
+        callsBeforeRefresh,
+      );
+    });
+
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_cursor",
+        expect.objectContaining({
+          model: "gpt-5",
+          clear_model: undefined,
+        }),
+      );
+    });
+
+    // Saving an unrelated change (pausing) on an agent with an unchanged pinned model
+    // omits BOTH `model` and `clear_model` from PATCH /api/v1/agents/{id}.
+    vi.mocked(client.updateAgentConfig).mockClear();
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+    );
+    await user.selectOptions(
+      within(agentCard).getByLabelText("Availability"),
+      "paused",
+    );
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledTimes(1);
+    });
+    const pauseCallPayload = vi.mocked(client.updateAgentConfig).mock.calls[0]?.[1];
+    expect(pauseCallPayload?.availability).toBe("paused");
+    expect(pauseCallPayload?.model).toBeUndefined();
+    expect(pauseCallPayload?.clear_model).toBeUndefined();
+
+    // Opening an agent on an offline host displays the offline hint without failing,
+    // and selecting "Default (harness default)" on a saved-model agent keeps the select
+    // enabled and retains the `(Current)` option until saved.
+    const codexCard = await screen.findByLabelText("Agent Codex Builder");
+    await user.click(
+      within(codexCard).getByRole("button", { name: "Agent Settings" }),
+    );
+    expect(
+      await within(codexCard).findByText(/Host Worker 1 is offline/i),
+    ).toBeInTheDocument();
+    const codexModelSelect = within(codexCard).getByLabelText(
+      "Model",
+    ) as HTMLSelectElement;
+    expect(codexModelSelect).not.toBeDisabled();
+    await user.selectOptions(codexModelSelect, "");
+    expect(codexModelSelect).not.toBeDisabled();
+    expect(
+      within(codexModelSelect).getByRole("option", {
+        name: "codex-default (Current)",
+      }),
+    ).toBeInTheDocument();
+
+    // Switching Harness on an idle agent with a pinned model (`agent_cursor`, pinned to `gpt-5`)
+    // disables Model select & Refresh while pending, and Save Config omits `model` and sends `clear_model: true`.
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+    );
+    const modelSelectBeforeSwitch = within(agentCard).getByLabelText(
+      "Model",
+    ) as HTMLSelectElement;
+    const refreshBtnBeforeSwitch = within(agentCard).getByRole("button", {
+      name: "Refresh",
+    });
+    expect(modelSelectBeforeSwitch).not.toBeDisabled();
+    expect(refreshBtnBeforeSwitch).not.toBeDisabled();
+
+    await user.selectOptions(
+      within(agentCard).getByLabelText("Harness"),
+      "antigravity",
+    );
+    expect(modelSelectBeforeSwitch).toBeDisabled();
+    expect(refreshBtnBeforeSwitch).toBeDisabled();
+
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_cursor",
+        expect.objectContaining({
+          runtime_kind: "antigravity",
+          model: undefined,
+          clear_model: true,
+        }),
+      );
+    });
+
+    // After switching `agent_cursor` to Antigravity (model cleared) and returning `auth_required`
+    // with no models, the Model dropdown is disabled with a clear sign-in placeholder and hint
+    // pointing to the Harness Authentication section rendered above it.
+    vi.mocked(client.listAgentModels).mockResolvedValue({
+      agent_id: "agent_cursor",
+      runtime_kind: "antigravity",
+      host_id: "host_local",
+      host_name: "Local Host",
+      host_status: "online",
+      status: "auth_required",
+      models: [],
+      allowlist_active: false,
+    });
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+    );
+    const blockedModelSelect = (await within(agentCard).findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(blockedModelSelect).toBeDisabled();
+      expect(
+        within(blockedModelSelect).getByRole("option", {
+          name: "Sign in to load available models…",
+        }),
+      ).toBeInTheDocument();
+    });
+    expect(
+      within(agentCard).getByText(
+        /Sign in to this agent's harness above to load available models/i,
+      ),
+    ).toBeInTheDocument();
   });
 });

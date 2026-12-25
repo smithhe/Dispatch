@@ -1,0 +1,1894 @@
+//! Local harness & per-agent authentication executor running inside `dispatch-host`.
+//!
+//! Strictly reuses `dispatch-server`'s `ProviderAuthManager`, `ManagedCodexChatProvider`,
+//! `CodexChatProvider`, `AntigravityChatProvider`, `AcpChatProvider`, `CursorCloudChatProvider`,
+//! and skill discovery with zero duplicated harness code.
+//!
+//! Security:
+//! - Every agent gets its own isolated `0700` home directory under `<data_dir>/agents/<agent_id>/home`.
+//! - ZERO CLI OAuth tokens ever leave this machine.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use dispatch_core::{AgentId, ChatSessionId, ChatTurnId, DecisionCardId, OrgId, RuntimeKind};
+use tokio::sync::{Notify, mpsc, oneshot};
+
+use dispatch_server::auth::SecretToken;
+use dispatch_server::auth::crypto::generate_public_id;
+use dispatch_server::hosts::{
+    HostRpcErrorCode, HostRpcRequest, HostRpcResponse, HostRpcResult, InstalledRuntimesSummary,
+    ModelDiscoveryContext, RemoteTurnOutput, RemoteTurnStartPayload, TunnelFrame,
+    agent_auth_scope_key, agent_isolated_home_dir, clear_isolated_home_contents,
+    discover_agent_models, run_isolated_cli_logout,
+};
+use dispatch_server::owner::providers::{
+    MODE_CLOUD_API, MODE_EXTERNAL_WS, MODE_LOCAL_ACP, MODE_MANAGED_LOCAL, default_binary_for,
+    validate_official_binary_path,
+};
+use dispatch_server::owner::skills::discover_chat_skills_catalog_from_scoped;
+use dispatch_server::runtime::cursor_cloud::DEFAULT_CURSOR_CLOUD_API_URL;
+use dispatch_server::runtime::{
+    AcpChatProvider, AntigravityChatProvider, CancelApprovalOutcome, ChatApprovalBridge,
+    ChatApprovalDecision, ChatApprovalRequest, ChatProviderError, ChatProviderTurnRequest,
+    ChatTurnEvent, CodexAdapterConfig, CodexChatProvider, CursorCloudAdapterConfig,
+    CursorCloudChatProvider, DEFAULT_CURSOR_ACP_ARGS, HarnessProvider, ManagedCodexChatProvider,
+    ManagedCodexConfig, ManagedCodexSupervisor, ManagedCodexTransport, McpBridgeConfig,
+    PendingChatApproval, ProviderAuthError, ProviderAuthManager, ProviderCliTransport,
+    RuntimeSecret, StdManagedCodexTransport, build_official_login_spec, build_official_status_spec,
+    ensure_persistent_restricted_dir_under, extract_account_hint, is_cli_authenticated,
+};
+use dispatch_server::writing::config::{AcpHarnessConfig, DEFAULT_ACP_ARGS};
+
+/// Optional factory allowing deterministic test harnesses to inject mock [`HarnessProvider`]
+/// instances into `dispatch-host` while exercising the real WebSocket tunnel & RPC protocol.
+pub type CustomHarnessFactory =
+    Arc<dyn Fn(&RemoteTurnStartPayload) -> Option<Arc<dyn HarnessProvider>> + Send + Sync>;
+
+type PendingApprovalMap = Arc<StdMutex<HashMap<String, oneshot::Sender<ChatApprovalDecision>>>>;
+type PendingRegistrationMap =
+    Arc<StdMutex<HashMap<String, oneshot::Sender<Option<DecisionCardId>>>>>;
+type PendingCancelAckMap = Arc<StdMutex<HashMap<String, oneshot::Sender<CancelApprovalOutcome>>>>;
+type CardToApprovalMap = Arc<StdMutex<HashMap<DecisionCardId, String>>>;
+type CardServerClaimedMap = Arc<StdMutex<HashMap<DecisionCardId, Arc<AtomicBool>>>>;
+type CachedProviderMap =
+    Arc<StdMutex<HashMap<(AgentId, RuntimeKind, String), Arc<dyn HarnessProvider>>>>;
+
+const APPROVAL_REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
+const APPROVAL_CANCEL_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+const SHUTDOWN_TURN_GRACE_WINDOW: Duration = Duration::from_secs(5);
+
+struct ActiveRemoteTurn {
+    session_id: ChatSessionId,
+    provider: Arc<dyn HarnessProvider>,
+}
+
+struct ResolveProviderError {
+    code: HostRpcErrorCode,
+    message: String,
+}
+
+impl ResolveProviderError {
+    fn new(code: HostRpcErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn into_rpc_result(self) -> HostRpcResult {
+        HostRpcResult::Err {
+            code: self.code,
+            message: self.message,
+            partial_text: None,
+            retryable: false,
+        }
+    }
+}
+
+/// Executes inbound `dispatch-server` RPC requests on the remote host machine.
+#[derive(Clone)]
+pub struct HostRuntimeExecutor {
+    data_dir: PathBuf,
+    mcp_bin: String,
+    allow_custom_binaries: bool,
+    allow_insecure_local_urls: bool,
+    auth_manager: Arc<ProviderAuthManager>,
+    codex_transport: Arc<dyn ManagedCodexTransport>,
+    managed_codex_agents: Arc<StdMutex<HashMap<AgentId, Arc<ManagedCodexSupervisor>>>>,
+    active_managed_ports: Arc<StdMutex<HashMap<u16, usize>>>,
+    cached_providers: CachedProviderMap,
+    active_turns: Arc<StdMutex<HashMap<ChatTurnId, ActiveRemoteTurn>>>,
+    active_turn_count: Arc<AtomicUsize>,
+    turns_drained_notify: Arc<Notify>,
+    pending_registrations: PendingRegistrationMap,
+    pending_approvals: PendingApprovalMap,
+    pending_cancel_acks: PendingCancelAckMap,
+    card_to_approval: CardToApprovalMap,
+    card_server_claimed: CardServerClaimedMap,
+    custom_harness_factory: Option<CustomHarnessFactory>,
+}
+
+impl fmt::Debug for HostRuntimeExecutor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostRuntimeExecutor")
+            .field("data_dir", &self.data_dir)
+            .field("mcp_bin", &self.mcp_bin)
+            .field("allow_custom_binaries", &self.allow_custom_binaries)
+            .field("allow_insecure_local_urls", &self.allow_insecure_local_urls)
+            .finish()
+    }
+}
+
+impl HostRuntimeExecutor {
+    pub fn new(data_dir: PathBuf) -> Self {
+        let mcp_bin =
+            std::env::var("DISPATCH_MCP_BIN").unwrap_or_else(|_| "dispatch-mcp".to_string());
+        Self {
+            data_dir,
+            mcp_bin,
+            allow_custom_binaries: false,
+            allow_insecure_local_urls: false,
+            auth_manager: Arc::new(ProviderAuthManager::new()),
+            codex_transport: Arc::new(StdManagedCodexTransport),
+            managed_codex_agents: Arc::new(StdMutex::new(HashMap::new())),
+            active_managed_ports: Arc::new(StdMutex::new(HashMap::new())),
+            cached_providers: Arc::new(StdMutex::new(HashMap::new())),
+            active_turns: Arc::new(StdMutex::new(HashMap::new())),
+            active_turn_count: Arc::new(AtomicUsize::new(0)),
+            turns_drained_notify: Arc::new(Notify::new()),
+            pending_registrations: Arc::new(StdMutex::new(HashMap::new())),
+            pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
+            pending_cancel_acks: Arc::new(StdMutex::new(HashMap::new())),
+            card_to_approval: Arc::new(StdMutex::new(HashMap::new())),
+            card_server_claimed: Arc::new(StdMutex::new(HashMap::new())),
+            custom_harness_factory: None,
+        }
+    }
+
+    pub fn with_allow_custom_binaries(mut self, allow: bool) -> Self {
+        self.allow_custom_binaries = allow;
+        self
+    }
+
+    pub fn with_allow_insecure_local_urls(mut self, allow: bool) -> Self {
+        self.allow_insecure_local_urls = allow;
+        self
+    }
+
+    pub fn with_auth_manager(mut self, auth_manager: Arc<ProviderAuthManager>) -> Self {
+        self.auth_manager = auth_manager;
+        self
+    }
+
+    pub fn with_codex_transport(mut self, transport: Arc<dyn ManagedCodexTransport>) -> Self {
+        self.codex_transport = transport;
+        self
+    }
+
+    pub fn with_custom_harness_factory(mut self, factory: CustomHarnessFactory) -> Self {
+        self.custom_harness_factory = Some(factory);
+        self
+    }
+
+    pub fn cli_transport(&self) -> &Arc<dyn ProviderCliTransport> {
+        self.auth_manager.transport()
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Probes which harness CLIs (`codex`, `agy`, `cursor-agent`) are installed locally.
+    pub fn detect_installed_runtimes(&self) -> InstalledRuntimesSummary {
+        InstalledRuntimesSummary::detect(self.cli_transport().as_ref())
+    }
+
+    /// Delivers a `TurnApprovalResponse` frame received from `dispatch-server` to the waiting turn.
+    pub fn deliver_approval_response(
+        &self,
+        approval_id: &str,
+        approved: bool,
+        decision_card_id: Option<DecisionCardId>,
+        resolution: String,
+        reason: Option<String>,
+    ) {
+        let tx = {
+            let mut map = self
+                .pending_approvals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(approval_id)
+        };
+        if let Some(tx) = tx {
+            let decision = if approved {
+                if let Some(card_id) = decision_card_id {
+                    ChatApprovalDecision::Approved {
+                        decision_card_id: card_id,
+                        resolution,
+                    }
+                } else {
+                    ChatApprovalDecision::Rejected {
+                        decision_card_id: None,
+                        resolution: "declined".to_string(),
+                        reason: Some("missing decision card id on approval response".to_string()),
+                    }
+                }
+            } else {
+                ChatApprovalDecision::Rejected {
+                    decision_card_id,
+                    resolution,
+                    reason,
+                }
+            };
+            let _ = tx.send(decision);
+        }
+    }
+
+    /// Delivers the real server [`DecisionCardId`] registration acknowledgement to a waiting
+    /// [`TunnelChatApprovalBridge::request_approval`] call.
+    pub fn deliver_approval_registered(
+        &self,
+        approval_id: &str,
+        decision_card_id: Option<DecisionCardId>,
+    ) {
+        let tx = {
+            let mut map = self
+                .pending_registrations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(approval_id)
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(decision_card_id);
+        }
+    }
+
+    /// Delivers the authoritative server [`CancelApprovalOutcome`] acknowledgement to a waiting
+    /// [`TunnelChatApprovalBridge::cancel_approval`] call.
+    pub fn deliver_approval_cancel_ack(&self, approval_id: &str, outcome: CancelApprovalOutcome) {
+        let tx = {
+            let mut map = self
+                .pending_cancel_acks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(approval_id)
+        };
+        if let Some(tx) = tx {
+            let _ = tx.send(outcome);
+        }
+    }
+
+    /// Rejects all pending approval waiters when the WebSocket tunnel drops so turns fail fast.
+    pub fn fail_pending_approvals_on_disconnect(&self) {
+        let regs: Vec<oneshot::Sender<Option<DecisionCardId>>> = {
+            let mut map = self
+                .pending_registrations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in regs {
+            let _ = tx.send(None);
+        }
+        let waiters: Vec<oneshot::Sender<ChatApprovalDecision>> = {
+            let mut map = self
+                .pending_approvals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in waiters {
+            let _ = tx.send(ChatApprovalDecision::Rejected {
+                decision_card_id: None,
+                resolution: "disconnected".to_string(),
+                reason: Some("Tunnel connection to dispatch-server was lost".to_string()),
+            });
+        }
+        let cancels: Vec<oneshot::Sender<CancelApprovalOutcome>> = {
+            let mut map = self
+                .pending_cancel_acks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in cancels {
+            let _ = tx.send(CancelApprovalOutcome::Failed);
+        }
+        self.card_to_approval
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.card_server_claimed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Fails pending approvals AND interrupts all running turns when the WebSocket tunnel drops
+    /// so zombie turns never continue executing unattended on the remote host.
+    pub async fn handle_tunnel_disconnect(&self) {
+        self.fail_pending_approvals_on_disconnect();
+        let active: Vec<(ChatTurnId, ChatSessionId, Arc<dyn HarnessProvider>)> = {
+            let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .map(|(tid, entry)| {
+                    (
+                        tid.clone(),
+                        entry.session_id.clone(),
+                        Arc::clone(&entry.provider),
+                    )
+                })
+                .collect()
+        };
+        for (turn_id, session_id, provider) in active {
+            let _ = provider
+                .interrupt_turn(
+                    &session_id,
+                    &turn_id,
+                    "Tunnel connection to dispatch-server was lost",
+                )
+                .await;
+        }
+    }
+
+    /// Cleanly cancels active auth sessions, interrupts active turns (awaiting a bounded grace
+    /// window), drains pooled ACP providers, and shuts down managed Codex supervisors during
+    /// graceful daemon shutdown.
+    pub async fn shutdown(&self) {
+        self.fail_pending_approvals_on_disconnect();
+        let active: Vec<(ChatTurnId, ChatSessionId, Arc<dyn HarnessProvider>)> = {
+            let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .map(|(tid, entry)| {
+                    (
+                        tid.clone(),
+                        entry.session_id.clone(),
+                        Arc::clone(&entry.provider),
+                    )
+                })
+                .collect()
+        };
+        for (turn_id, session_id, provider) in active {
+            let _ = provider
+                .interrupt_turn(&session_id, &turn_id, "dispatch-host shutting down")
+                .await;
+        }
+        if self.active_turn_count.load(Ordering::SeqCst) > 0 {
+            let _ = tokio::time::timeout(SHUTDOWN_TURN_GRACE_WINDOW, async {
+                loop {
+                    let notified = self.turns_drained_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.active_turn_count.load(Ordering::SeqCst) == 0 {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await;
+        }
+        self.active_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        // Drain cached providers so pooled ACP subprocesses terminate synchronously on drop.
+        let providers: Vec<Arc<dyn HarnessProvider>> = {
+            let mut cache = self
+                .cached_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.drain().map(|(_, p)| p).collect()
+        };
+        drop(providers);
+        let supervisors: Vec<Arc<ManagedCodexSupervisor>> = {
+            let mut map = self
+                .managed_codex_agents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, s)| s).collect()
+        };
+        for sup in supervisors {
+            sup.shutdown().await;
+        }
+        self.auth_manager.shutdown_all().await;
+    }
+
+    /// Dispatches one typed [`HostRpcRequest`] and produces a [`HostRpcResult`].
+    pub async fn handle_rpc(
+        &self,
+        request: HostRpcRequest,
+        outbound_tx: mpsc::Sender<TunnelFrame>,
+    ) -> HostRpcResult {
+        match request {
+            HostRpcRequest::AuthProbe {
+                agent_id,
+                runtime_kind,
+                binary_path,
+            } => {
+                self.handle_auth_probe(&agent_id, runtime_kind, binary_path)
+                    .await
+            }
+            HostRpcRequest::AuthStart {
+                agent_id,
+                runtime_kind,
+                binary_path,
+            } => {
+                self.handle_auth_start(&agent_id, runtime_kind, binary_path)
+                    .await
+            }
+            HostRpcRequest::AuthStatus {
+                agent_id,
+                runtime_kind,
+                binary_path,
+            } => {
+                self.handle_auth_status(&agent_id, runtime_kind, binary_path)
+                    .await
+            }
+            HostRpcRequest::AuthSubmitCode {
+                agent_id,
+                runtime_kind,
+                code,
+            } => self.handle_auth_submit_code(&agent_id, runtime_kind, SecretToken::new(code)),
+            HostRpcRequest::AuthCancel {
+                agent_id,
+                runtime_kind,
+                session_id,
+            } => {
+                self.handle_auth_cancel(&agent_id, runtime_kind, session_id.as_deref())
+                    .await
+            }
+            HostRpcRequest::AuthLogout {
+                agent_id,
+                runtime_kind,
+                binary_path,
+            } => {
+                self.handle_auth_logout(&agent_id, runtime_kind, binary_path)
+                    .await
+            }
+            HostRpcRequest::TurnStart { req } => self.handle_turn_start(*req, outbound_tx).await,
+            HostRpcRequest::TurnInterrupt {
+                session_id,
+                turn_id,
+                reason,
+            } => {
+                self.handle_turn_interrupt(&session_id, &turn_id, &reason)
+                    .await
+            }
+            HostRpcRequest::TurnSteer {
+                session_id,
+                turn_id,
+                guidance,
+            } => {
+                self.handle_turn_steer(&session_id, &turn_id, &guidance)
+                    .await
+            }
+            HostRpcRequest::SessionCompact { org_id, session_id } => {
+                self.handle_session_compact(&org_id, &session_id).await
+            }
+            HostRpcRequest::SkillsList { agent_id } => self.handle_skills_list(&agent_id).await,
+            HostRpcRequest::ModelsList {
+                agent_id,
+                runtime_kind,
+                mode,
+                binary_path,
+                ws_url,
+                api_base_url,
+                api_secret,
+            } => {
+                self.handle_models_list(
+                    &agent_id,
+                    runtime_kind,
+                    mode,
+                    binary_path,
+                    ws_url,
+                    api_base_url,
+                    api_secret,
+                )
+                .await
+            }
+        }
+    }
+
+    fn resolve_binary(
+        &self,
+        runtime_kind: RuntimeKind,
+        custom: Option<&str>,
+    ) -> Result<String, &'static str> {
+        let Some(raw) = custom.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(default_binary_for(runtime_kind).to_string());
+        };
+        validate_official_binary_path(runtime_kind, raw, self.allow_custom_binaries)?;
+        Ok(raw.to_string())
+    }
+
+    async fn handle_auth_probe(
+        &self,
+        agent_id: &AgentId,
+        runtime_kind: RuntimeKind,
+        binary_path: Option<String>,
+    ) -> HostRpcResult {
+        let binary = match self.resolve_binary(runtime_kind, binary_path.as_deref()) {
+            Ok(b) => b,
+            Err(msg) => {
+                return HostRpcResult::Err {
+                    code: HostRpcErrorCode::BadRequest,
+                    message: msg.to_string(),
+                    partial_text: None,
+                    retryable: false,
+                };
+            }
+        };
+        if !self.cli_transport().binary_exists(&binary) {
+            return HostRpcResult::Ok {
+                payload: HostRpcResponse::AuthProbe {
+                    binary_found: false,
+                    authenticated: false,
+                    account_hint: None,
+                    error: Some(format!("CLI binary `{binary}` was not found on this host.")),
+                },
+            };
+        }
+        let isolated_home = match agent_isolated_home_dir(&self.data_dir, agent_id) {
+            Ok(p) => p,
+            Err(err) => {
+                return HostRpcResult::Err {
+                    code: HostRpcErrorCode::BadRequest,
+                    message: err.to_string(),
+                    partial_text: None,
+                    retryable: false,
+                };
+            }
+        };
+        if let Err(err) = ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_home) {
+            return HostRpcResult::Err {
+                code: HostRpcErrorCode::Internal,
+                message: format!("failed securing isolated agent home: {err}"),
+                partial_text: None,
+                retryable: false,
+            };
+        }
+        let spec = build_official_status_spec(runtime_kind, binary, Some(isolated_home));
+        match self.cli_transport().run_command(spec).await {
+            Ok(out) => {
+                let authenticated = is_cli_authenticated(runtime_kind, &out);
+                let account_hint = if authenticated {
+                    extract_account_hint(runtime_kind, &out)
+                } else {
+                    None
+                };
+                HostRpcResult::Ok {
+                    payload: HostRpcResponse::AuthProbe {
+                        binary_found: true,
+                        authenticated,
+                        account_hint,
+                        error: None,
+                    },
+                }
+            }
+            Err(ProviderAuthError::BinaryNotFound(bin)) => HostRpcResult::Ok {
+                payload: HostRpcResponse::AuthProbe {
+                    binary_found: false,
+                    authenticated: false,
+                    account_hint: None,
+                    error: Some(format!("CLI binary `{bin}` was not found.")),
+                },
+            },
+            Err(err) => HostRpcResult::Ok {
+                payload: HostRpcResponse::AuthProbe {
+                    binary_found: true,
+                    authenticated: false,
+                    account_hint: None,
+                    error: Some(err.to_string()),
+                },
+            },
+        }
+    }
+
+    async fn handle_auth_start(
+        &self,
+        agent_id: &AgentId,
+        runtime_kind: RuntimeKind,
+        binary_path: Option<String>,
+    ) -> HostRpcResult {
+        let binary = match self.resolve_binary(runtime_kind, binary_path.as_deref()) {
+            Ok(b) => b,
+            Err(msg) => {
+                return HostRpcResult::Err {
+                    code: HostRpcErrorCode::BadRequest,
+                    message: msg.to_string(),
+                    partial_text: None,
+                    retryable: false,
+                };
+            }
+        };
+        if !self.cli_transport().binary_exists(&binary) {
+            return HostRpcResult::Err {
+                code: HostRpcErrorCode::BinaryMissing,
+                message: format!("CLI binary `{binary}` is not installed on this host"),
+                partial_text: None,
+                retryable: false,
+            };
+        }
+        let isolated_home = match agent_isolated_home_dir(&self.data_dir, agent_id) {
+            Ok(p) => p,
+            Err(err) => {
+                return HostRpcResult::Err {
+                    code: HostRpcErrorCode::BadRequest,
+                    message: err.to_string(),
+                    partial_text: None,
+                    retryable: false,
+                };
+            }
+        };
+        if let Err(err) = ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_home) {
+            return HostRpcResult::Err {
+                code: HostRpcErrorCode::Internal,
+                message: format!("failed securing isolated agent home: {err}"),
+                partial_text: None,
+                retryable: false,
+            };
+        }
+        let spec = build_official_login_spec(runtime_kind, binary, Some(isolated_home));
+        match self
+            .auth_manager
+            .start_login_scoped(agent_auth_scope_key(agent_id), spec, None)
+            .await
+        {
+            Ok(snapshot) => HostRpcResult::Ok {
+                payload: HostRpcResponse::AuthStart { snapshot },
+            },
+            Err(err) => map_auth_err_to_rpc(err),
+        }
+    }
+
+    async fn handle_auth_status(
+        &self,
+        agent_id: &AgentId,
+        runtime_kind: RuntimeKind,
+        binary_path: Option<String>,
+    ) -> HostRpcResult {
+        let snapshot = self
+            .auth_manager
+            .get_status_scoped(&agent_auth_scope_key(agent_id), runtime_kind);
+        let probe = self
+            .handle_auth_probe(agent_id, runtime_kind, binary_path)
+            .await;
+        let (binary_found, authenticated, account_hint) = match probe {
+            HostRpcResult::Ok {
+                payload:
+                    HostRpcResponse::AuthProbe {
+                        binary_found,
+                        authenticated,
+                        account_hint,
+                        ..
+                    },
+            } => (binary_found, authenticated, account_hint),
+            _ => (false, false, None),
+        };
+        HostRpcResult::Ok {
+            payload: HostRpcResponse::AuthStatus {
+                snapshot,
+                binary_found,
+                authenticated,
+                account_hint,
+            },
+        }
+    }
+
+    fn handle_auth_submit_code(
+        &self,
+        agent_id: &AgentId,
+        runtime_kind: RuntimeKind,
+        code: SecretToken,
+    ) -> HostRpcResult {
+        match self.auth_manager.submit_code_scoped(
+            &agent_auth_scope_key(agent_id),
+            runtime_kind,
+            code,
+        ) {
+            Ok(snapshot) => HostRpcResult::Ok {
+                payload: HostRpcResponse::AuthSubmitCode { snapshot },
+            },
+            Err(err) => map_auth_err_to_rpc(err),
+        }
+    }
+
+    async fn handle_auth_cancel(
+        &self,
+        agent_id: &AgentId,
+        runtime_kind: RuntimeKind,
+        session_id: Option<&str>,
+    ) -> HostRpcResult {
+        match self
+            .auth_manager
+            .cancel_scoped(&agent_auth_scope_key(agent_id), runtime_kind, session_id)
+            .await
+        {
+            Ok(snapshot) => HostRpcResult::Ok {
+                payload: HostRpcResponse::AuthCancel { snapshot },
+            },
+            Err(err) => map_auth_err_to_rpc(err),
+        }
+    }
+
+    async fn handle_auth_logout(
+        &self,
+        agent_id: &AgentId,
+        runtime_kind: RuntimeKind,
+        binary_path: Option<String>,
+    ) -> HostRpcResult {
+        let _ = self
+            .auth_manager
+            .cancel_scoped(&agent_auth_scope_key(agent_id), runtime_kind, None)
+            .await;
+        if runtime_kind == RuntimeKind::Codex {
+            let sup = {
+                let mut map = self
+                    .managed_codex_agents
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.remove(agent_id)
+            };
+            if let Some(sup) = sup {
+                sup.shutdown().await;
+            }
+        }
+        {
+            let mut cache = self
+                .cached_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.retain(|(aid, _, _), _| aid != agent_id);
+        }
+
+        let binary = match self.resolve_binary(runtime_kind, binary_path.as_deref()) {
+            Ok(b) => b,
+            Err(msg) => {
+                return HostRpcResult::Err {
+                    code: HostRpcErrorCode::BadRequest,
+                    message: msg.to_string(),
+                    partial_text: None,
+                    retryable: false,
+                };
+            }
+        };
+        let isolated_home = match agent_isolated_home_dir(&self.data_dir, agent_id) {
+            Ok(p) => p,
+            Err(err) => {
+                return HostRpcResult::Err {
+                    code: HostRpcErrorCode::BadRequest,
+                    message: err.to_string(),
+                    partial_text: None,
+                    retryable: false,
+                };
+            }
+        };
+        let binary_found = self.cli_transport().binary_exists(&binary);
+        if !binary_found {
+            // Still wipe `<data_dir>/agents/<agent_id>/home` strictly under `data_dir` so
+            // residual isolated CLI credentials are removed even when the CLI was uninstalled.
+            let error = clear_isolated_home_contents(&self.data_dir, &isolated_home)
+                .err()
+                .map(|e| format!("failed clearing isolated agent home: {e}"));
+            return HostRpcResult::Ok {
+                payload: HostRpcResponse::AuthLogout {
+                    signed_out: error.is_none(),
+                    binary_found: false,
+                    error,
+                },
+            };
+        }
+        let (signed_out, error) = run_isolated_cli_logout(
+            self.cli_transport().as_ref(),
+            &self.data_dir,
+            &isolated_home,
+            runtime_kind,
+            &binary,
+        )
+        .await;
+        HostRpcResult::Ok {
+            payload: HostRpcResponse::AuthLogout {
+                signed_out,
+                binary_found: true,
+                error,
+            },
+        }
+    }
+
+    async fn resolve_provider_for_turn(
+        &self,
+        req: &RemoteTurnStartPayload,
+    ) -> Result<Arc<dyn HarnessProvider>, ResolveProviderError> {
+        if let Some(ref factory) = self.custom_harness_factory
+            && let Some(custom) = factory(req)
+        {
+            let cache_key = (
+                req.agent_id.clone(),
+                req.runtime_kind,
+                format!("custom:{}", req.mode),
+            );
+            self.cached_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, Arc::clone(&custom));
+            return Ok(custom);
+        }
+
+        let isolated_home = agent_isolated_home_dir(&self.data_dir, &req.agent_id)
+            .map_err(|e| ResolveProviderError::new(HostRpcErrorCode::BadRequest, e.to_string()))?;
+        let binary = self
+            .resolve_binary(req.runtime_kind, req.binary_path.as_deref())
+            .map_err(|msg| ResolveProviderError::new(HostRpcErrorCode::BadRequest, msg))?;
+
+        let cache_key = (
+            req.agent_id.clone(),
+            req.runtime_kind,
+            format!("{}:{binary}", req.mode),
+        );
+
+        match (req.runtime_kind, req.mode.as_str()) {
+            (RuntimeKind::Codex, MODE_MANAGED_LOCAL) => {
+                ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_home).map_err(
+                    |err| {
+                        ResolveProviderError::new(
+                            HostRpcErrorCode::Internal,
+                            format!("failed securing isolated agent home: {err}"),
+                        )
+                    },
+                )?;
+                let sup_cfg = ManagedCodexConfig {
+                    binary,
+                    isolated_home_dir: Some(isolated_home),
+                    mcp_bin: self.mcp_bin.clone(),
+                    ..ManagedCodexConfig::default()
+                };
+                let (supervisor, prev) = {
+                    let mut map = self
+                        .managed_codex_agents
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(existing) = map.get(&req.agent_id)
+                        && existing.config() == &sup_cfg
+                    {
+                        (Arc::clone(existing), None)
+                    } else {
+                        let fresh = Arc::new(
+                            ManagedCodexSupervisor::with_transport(
+                                sup_cfg,
+                                Arc::clone(&self.codex_transport),
+                            )
+                            .with_tracked_ports(Arc::clone(&self.active_managed_ports)),
+                        );
+                        let old = map.insert(req.agent_id.clone(), Arc::clone(&fresh));
+                        (fresh, old)
+                    }
+                };
+                if let Some(old) = prev {
+                    old.shutdown().await;
+                }
+                let provider: Arc<dyn HarnessProvider> =
+                    Arc::new(ManagedCodexChatProvider::new(supervisor));
+                self.cached_providers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, Arc::clone(&provider));
+                Ok(provider)
+            }
+            (RuntimeKind::Codex, MODE_EXTERNAL_WS) => {
+                let Some(ref ws_url) = req.ws_url else {
+                    return Err(ResolveProviderError::new(
+                        HostRpcErrorCode::Unconfigured,
+                        "Codex external_ws URL is not configured",
+                    ));
+                };
+                let mut cfg = CodexAdapterConfig::new(ws_url.clone())
+                    .with_mcp_bin(&self.mcp_bin)
+                    .with_enforce_public_ws_ip(!self.allow_insecure_local_urls)
+                    .with_forbidden_loopback_ports(Arc::clone(&self.active_managed_ports));
+                if let Some(ref secret) = req.api_secret {
+                    cfg = cfg.with_auth_token(RuntimeSecret::new(secret.clone()));
+                }
+                CodexChatProvider::new(cfg)
+                    .map(|p| Arc::new(p) as Arc<dyn HarnessProvider>)
+                    .map_err(|err| {
+                        ResolveProviderError::new(HostRpcErrorCode::Unavailable, err.to_string())
+                    })
+            }
+            (RuntimeKind::Antigravity, MODE_LOCAL_ACP) => {
+                if let Some(cached) = self
+                    .cached_providers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&cache_key)
+                    .cloned()
+                {
+                    return Ok(cached);
+                }
+                ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_home).map_err(
+                    |err| {
+                        ResolveProviderError::new(
+                            HostRpcErrorCode::Internal,
+                            format!("failed securing isolated agent home: {err}"),
+                        )
+                    },
+                )?;
+                let acp_cfg = AcpHarnessConfig {
+                    binary,
+                    args: DEFAULT_ACP_ARGS.iter().map(|s| (*s).to_string()).collect(),
+                    inherit_user_home: false,
+                    isolated_home_dir: Some(isolated_home),
+                    ..AcpHarnessConfig::default()
+                };
+                let provider: Arc<dyn HarnessProvider> = AntigravityChatProvider::new(acp_cfg)
+                    .map(|p| Arc::new(p.with_mcp_bin(&self.mcp_bin)) as Arc<dyn HarnessProvider>)
+                    .map_err(|err| {
+                        ResolveProviderError::new(HostRpcErrorCode::Unavailable, err.to_string())
+                    })?;
+                self.cached_providers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, Arc::clone(&provider));
+                Ok(provider)
+            }
+            (RuntimeKind::CursorCloud, MODE_LOCAL_ACP) => {
+                if let Some(cached) = self
+                    .cached_providers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&cache_key)
+                    .cloned()
+                {
+                    return Ok(cached);
+                }
+                ensure_persistent_restricted_dir_under(&self.data_dir, &isolated_home).map_err(
+                    |err| {
+                        ResolveProviderError::new(
+                            HostRpcErrorCode::Internal,
+                            format!("failed securing isolated agent home: {err}"),
+                        )
+                    },
+                )?;
+                let acp_cfg = AcpHarnessConfig {
+                    binary,
+                    args: DEFAULT_CURSOR_ACP_ARGS
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                    inherit_user_home: false,
+                    isolated_home_dir: Some(isolated_home),
+                    ..AcpHarnessConfig::default()
+                };
+                let provider: Arc<dyn HarnessProvider> = AcpChatProvider::cursor_local(acp_cfg)
+                    .map(|p| Arc::new(p.with_mcp_bin(&self.mcp_bin)) as Arc<dyn HarnessProvider>)
+                    .map_err(|err| {
+                        ResolveProviderError::new(HostRpcErrorCode::Unavailable, err.to_string())
+                    })?;
+                self.cached_providers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cache_key, Arc::clone(&provider));
+                Ok(provider)
+            }
+            (RuntimeKind::CursorCloud, MODE_CLOUD_API) => {
+                let Some(ref api_key) = req.api_secret else {
+                    return Err(ResolveProviderError::new(
+                        HostRpcErrorCode::Unconfigured,
+                        "Cursor Cloud API key is not configured",
+                    ));
+                };
+                let base = req
+                    .api_base_url
+                    .as_deref()
+                    .unwrap_or(DEFAULT_CURSOR_CLOUD_API_URL);
+                let cfg = CursorCloudAdapterConfig::new(base, RuntimeSecret::new(api_key.clone()))
+                    .with_enforce_public_api_ip(!self.allow_insecure_local_urls);
+                CursorCloudChatProvider::new(cfg)
+                    .map(|p| Arc::new(p) as Arc<dyn HarnessProvider>)
+                    .map_err(|err| {
+                        ResolveProviderError::new(HostRpcErrorCode::Unavailable, err.to_string())
+                    })
+            }
+            _ => Err(ResolveProviderError::new(
+                HostRpcErrorCode::Unconfigured,
+                format!("unsupported runtime mode `{}`", req.mode),
+            )),
+        }
+    }
+
+    async fn handle_turn_start(
+        &self,
+        req: RemoteTurnStartPayload,
+        outbound_tx: mpsc::Sender<TunnelFrame>,
+    ) -> HostRpcResult {
+        let provider = match self.resolve_provider_for_turn(&req).await {
+            Ok(p) => p,
+            Err(err) => return err.into_rpc_result(),
+        };
+
+        let turn_id = req.turn_id.clone();
+        let session_id = req.session_id.clone();
+
+        // Always provision a host-local isolated workspace directory under `<data_dir>` and
+        // ignore any incoming control-plane `working_directory` path.
+        let workspace_dir =
+            match agent_session_workspace_dir(&self.data_dir, &req.agent_id, &session_id) {
+                Ok(dir) => {
+                    if let Err(err) = ensure_persistent_restricted_dir_under(&self.data_dir, &dir) {
+                        return HostRpcResult::Err {
+                            code: HostRpcErrorCode::Internal,
+                            message: format!("failed securing isolated session workspace: {err}"),
+                            partial_text: None,
+                            retryable: false,
+                        };
+                    }
+                    dir.to_string_lossy().to_string()
+                }
+                Err(msg) => {
+                    return HostRpcResult::Err {
+                        code: HostRpcErrorCode::BadRequest,
+                        message: msg.to_string(),
+                        partial_text: None,
+                        retryable: false,
+                    };
+                }
+            };
+
+        // RAII guard ensures `active_turns` & `active_turn_count` are always cleaned up even if
+        // this RPC task is cancelled mid-flight.
+        self.active_turn_count.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(
+                turn_id.clone(),
+                ActiveRemoteTurn {
+                    session_id: session_id.clone(),
+                    provider: Arc::clone(&provider),
+                },
+            );
+        }
+        let turn_cards: Arc<StdMutex<Vec<DecisionCardId>>> = Arc::new(StdMutex::new(Vec::new()));
+        let _active_turn_guard = ActiveTurnGuard {
+            active_turns: Arc::clone(&self.active_turns),
+            active_turn_count: Arc::clone(&self.active_turn_count),
+            turns_drained_notify: Arc::clone(&self.turns_drained_notify),
+            card_to_approval: Arc::clone(&self.card_to_approval),
+            card_server_claimed: Arc::clone(&self.card_server_claimed),
+            turn_cards: Arc::clone(&turn_cards),
+            turn_id: turn_id.clone(),
+        };
+
+        let (event_tx, mut event_rx) = mpsc::channel::<ChatTurnEvent>(64);
+        let fwd_tx = outbound_tx.clone();
+        let fwd_turn_id = turn_id.clone();
+        let fwd_task = tokio::spawn(async move {
+            while let Some(event) = event_rx.recv().await {
+                if fwd_tx
+                    .send(TunnelFrame::TurnEvent {
+                        turn_id: fwd_turn_id.clone(),
+                        event,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let approval_bridge: Arc<dyn ChatApprovalBridge> = Arc::new(TunnelChatApprovalBridge {
+            turn_id: turn_id.clone(),
+            outbound_tx,
+            pending_registrations: Arc::clone(&self.pending_registrations),
+            pending_approvals: Arc::clone(&self.pending_approvals),
+            pending_cancel_acks: Arc::clone(&self.pending_cancel_acks),
+            card_to_approval: Arc::clone(&self.card_to_approval),
+            card_server_claimed: Arc::clone(&self.card_server_claimed),
+            turn_cards,
+        });
+
+        let mcp_bridge = req.mcp_bridge.map(|m| {
+            let mut cfg = McpBridgeConfig::new(m.server_url, RuntimeSecret::new(m.worker_token));
+            cfg.extra_env = m.extra_env;
+            cfg
+        });
+
+        let provider_req = ChatProviderTurnRequest {
+            org_id: req.org_id,
+            session_id,
+            turn_id: turn_id.clone(),
+            turn_seq: req.turn_seq,
+            agent_id: req.agent_id,
+            agent_name: req.agent_name,
+            agent_role: req.agent_role,
+            model: req.model,
+            profile: req.profile,
+            prompt: req.prompt,
+            workspace_context: req.workspace_context,
+            history: req.history,
+            effective_autonomy: req.effective_autonomy,
+            working_directory: Some(workspace_dir),
+            repository: None,
+            base_ref: None,
+            existing_handle: req.existing_handle,
+            mcp_bridge,
+            timeout: Duration::from_millis(req.timeout_ms.max(100)),
+            approval_bridge: Some(approval_bridge),
+            approval_timeout: req
+                .approval_timeout_ms
+                .map(|ms| Duration::from_millis(ms.max(50))),
+        };
+
+        let result = provider.run_turn(provider_req, event_tx).await;
+        let _ = fwd_task.await;
+
+        match result {
+            Ok(output) => HostRpcResult::Ok {
+                payload: HostRpcResponse::TurnCompleted {
+                    output: RemoteTurnOutput::from(output),
+                },
+            },
+            Err(err) => map_chat_err_to_rpc(err),
+        }
+    }
+
+    async fn handle_turn_interrupt(
+        &self,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+        reason: &str,
+    ) -> HostRpcResult {
+        let provider = {
+            let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(turn_id).map(|e| Arc::clone(&e.provider))
+        };
+        let Some(provider) = provider else {
+            return HostRpcResult::Err {
+                code: HostRpcErrorCode::TurnNotRunning,
+                message: "turn is not running on this host".to_string(),
+                partial_text: None,
+                retryable: false,
+            };
+        };
+        match provider.interrupt_turn(session_id, turn_id, reason).await {
+            Ok(()) => HostRpcResult::Ok {
+                payload: HostRpcResponse::Ack,
+            },
+            Err(err) => map_chat_err_to_rpc(err),
+        }
+    }
+
+    async fn handle_turn_steer(
+        &self,
+        session_id: &ChatSessionId,
+        turn_id: &ChatTurnId,
+        guidance: &str,
+    ) -> HostRpcResult {
+        let provider = {
+            let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(turn_id).map(|e| Arc::clone(&e.provider))
+        };
+        let Some(provider) = provider else {
+            return HostRpcResult::Err {
+                code: HostRpcErrorCode::TurnNotRunning,
+                message: "turn is not running on this host".to_string(),
+                partial_text: None,
+                retryable: false,
+            };
+        };
+        match provider.steer_turn(session_id, turn_id, guidance).await {
+            Ok(()) => HostRpcResult::Ok {
+                payload: HostRpcResponse::Ack,
+            },
+            Err(err) => map_chat_err_to_rpc(err),
+        }
+    }
+
+    async fn handle_session_compact(
+        &self,
+        org_id: &OrgId,
+        session_id: &ChatSessionId,
+    ) -> HostRpcResult {
+        let providers: Vec<Arc<dyn HarnessProvider>> = {
+            let cache = self
+                .cached_providers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.values().cloned().collect()
+        };
+        for provider in providers {
+            provider.evict_session(org_id, session_id).await;
+        }
+        HostRpcResult::Ok {
+            payload: HostRpcResponse::Ack,
+        }
+    }
+
+    async fn handle_skills_list(&self, agent_id: &AgentId) -> HostRpcResult {
+        let isolated_home = match agent_isolated_home_dir(&self.data_dir, agent_id) {
+            Ok(p) => p,
+            Err(err) => {
+                return HostRpcResult::Err {
+                    code: HostRpcErrorCode::BadRequest,
+                    message: err.to_string(),
+                    partial_text: None,
+                    retryable: false,
+                };
+            }
+        };
+        let catalog = tokio::task::spawn_blocking(move || {
+            // Strictly confine remote skill discovery to `<data_dir>/agents/<agent_id>/home`
+            // (never scanning the daemon OS user's `$HOME` or process working directory).
+            discover_chat_skills_catalog_from_scoped(None, None, None, Some(&isolated_home))
+        })
+        .await;
+        match catalog {
+            Ok(catalog) => HostRpcResult::Ok {
+                payload: HostRpcResponse::SkillsList { catalog },
+            },
+            Err(_) => HostRpcResult::Err {
+                code: HostRpcErrorCode::Internal,
+                message: "skills discovery failed".to_string(),
+                partial_text: None,
+                retryable: true,
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_models_list(
+        &self,
+        agent_id: &AgentId,
+        runtime_kind: RuntimeKind,
+        mode: String,
+        binary_path: Option<String>,
+        ws_url: Option<String>,
+        api_base_url: Option<String>,
+        api_secret: Option<String>,
+    ) -> HostRpcResult {
+        let result = discover_agent_models(ModelDiscoveryContext {
+            agent_id: agent_id.clone(),
+            runtime_kind,
+            mode,
+            binary_path,
+            ws_url,
+            api_base_url,
+            api_secret: api_secret.map(SecretToken::new),
+            data_dir: self.data_dir.clone(),
+            mcp_bin: self.mcp_bin.clone(),
+            allow_custom_binaries: self.allow_custom_binaries,
+            allow_local_external_ws: self.allow_insecure_local_urls,
+            allow_insecure_local_urls: self.allow_insecure_local_urls,
+            allowed_codex_ws_hosts: Vec::new(),
+            allowed_cursor_api_hosts: Vec::new(),
+            cli_transport: Arc::clone(self.cli_transport()),
+            codex_transport: Arc::clone(&self.codex_transport),
+            managed_codex_agents: Arc::clone(&self.managed_codex_agents),
+            active_managed_ports: Arc::clone(&self.active_managed_ports),
+        })
+        .await;
+        HostRpcResult::Ok {
+            payload: HostRpcResponse::ModelsList { result },
+        }
+    }
+}
+
+struct ActiveTurnGuard {
+    active_turns: Arc<StdMutex<HashMap<ChatTurnId, ActiveRemoteTurn>>>,
+    active_turn_count: Arc<AtomicUsize>,
+    turns_drained_notify: Arc<Notify>,
+    card_to_approval: CardToApprovalMap,
+    card_server_claimed: CardServerClaimedMap,
+    turn_cards: Arc<StdMutex<Vec<DecisionCardId>>>,
+    turn_id: ChatTurnId,
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        self.active_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.turn_id);
+        let cards: Vec<DecisionCardId> = self
+            .turn_cards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        if !cards.is_empty() {
+            let mut map = self
+                .card_to_approval
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut claimed = self
+                .card_server_claimed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for cid in cards {
+                map.remove(&cid);
+                claimed.remove(&cid);
+            }
+        }
+        if self.active_turn_count.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.turns_drained_notify.notify_waiters();
+        }
+    }
+}
+
+fn agent_session_workspace_dir(
+    data_dir: &Path,
+    agent_id: &AgentId,
+    session_id: &ChatSessionId,
+) -> Result<PathBuf, &'static str> {
+    let raw_sid = session_id.as_str();
+    if raw_sid.is_empty()
+        || raw_sid.contains('/')
+        || raw_sid.contains('\\')
+        || raw_sid.contains("..")
+        || raw_sid.starts_with('-')
+        || raw_sid.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err("invalid session_id for isolated workspace");
+    }
+    let home = agent_isolated_home_dir(data_dir, agent_id)
+        .map_err(|_| "invalid agent_id for isolated workspace")?;
+    let agent_root = home
+        .parent()
+        .ok_or("invalid isolated agent directory layout")?;
+    Ok(agent_root.join("workspaces").join(raw_sid))
+}
+
+struct TunnelChatApprovalBridge {
+    turn_id: ChatTurnId,
+    outbound_tx: mpsc::Sender<TunnelFrame>,
+    pending_registrations: PendingRegistrationMap,
+    pending_approvals: PendingApprovalMap,
+    pending_cancel_acks: PendingCancelAckMap,
+    card_to_approval: CardToApprovalMap,
+    card_server_claimed: CardServerClaimedMap,
+    turn_cards: Arc<StdMutex<Vec<DecisionCardId>>>,
+}
+
+#[async_trait]
+impl ChatApprovalBridge for TunnelChatApprovalBridge {
+    async fn request_approval(&self, req: ChatApprovalRequest) -> Option<PendingChatApproval> {
+        let approval_id = generate_public_id("happr_", 12).ok()?;
+        let (reg_tx, reg_rx) = oneshot::channel::<Option<DecisionCardId>>();
+        let (dec_tx, dec_rx) = oneshot::channel::<ChatApprovalDecision>();
+
+        {
+            self.pending_registrations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(approval_id.clone(), reg_tx);
+            self.pending_approvals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(approval_id.clone(), dec_tx);
+        }
+
+        if self
+            .outbound_tx
+            .send(TunnelFrame::TurnApprovalRequest {
+                approval_id: approval_id.clone(),
+                turn_id: self.turn_id.clone(),
+                action: req.action,
+                summary: req.summary,
+                repository: req.repository,
+            })
+            .await
+            .is_err()
+        {
+            self.pending_registrations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&approval_id);
+            self.pending_approvals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&approval_id);
+            return None;
+        }
+
+        // Wait for `dispatch-server` to return the real persisted `DecisionCardId` so synthetic
+        // IDs never leak into persisted chat events.
+        let real_card_id = match tokio::time::timeout(APPROVAL_REGISTER_TIMEOUT, reg_rx).await {
+            Ok(Ok(Some(card_id))) => card_id,
+            _ => {
+                self.pending_registrations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&approval_id);
+                self.pending_approvals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&approval_id);
+                return None;
+            }
+        };
+
+        let server_claimed_waiter = Arc::new(AtomicBool::new(false));
+        self.card_to_approval
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(real_card_id.clone(), approval_id.clone());
+        self.card_server_claimed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(real_card_id.clone(), Arc::clone(&server_claimed_waiter));
+        self.turn_cards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(real_card_id.clone());
+
+        // Do NOT remove `card_to_approval` inside `on_drop`: providers like `AcpChatProvider`
+        // and `CodexChatProvider` may drop `PendingChatApproval` around `cancel_approval`.
+        // `cancel_approval` removes the entry on cancel, and `ActiveTurnGuard::drop` prunes any
+        // remaining per-turn mappings once the turn completes.
+        // Return `false` when `dispatch-server` already claimed/resolved the waiter
+        // (`AlreadyResolved`), preventing duplicate contradictory `ApprovalResolved(cancelled)`.
+        let waiters_for_drop = Arc::clone(&self.pending_approvals);
+        let key_for_drop = approval_id;
+        let server_claimed_for_drop = server_claimed_waiter;
+        let pending = PendingChatApproval::new(real_card_id, dec_rx, move || {
+            let removed = waiters_for_drop
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key_for_drop)
+                .is_some();
+            removed && !server_claimed_for_drop.load(Ordering::SeqCst)
+        });
+
+        Some(pending)
+    }
+
+    async fn cancel_approval(
+        &self,
+        decision_card_id: &DecisionCardId,
+        resolution: &str,
+        reason: &str,
+    ) -> CancelApprovalOutcome {
+        let approval_id = self
+            .card_to_approval
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(decision_card_id)
+            .unwrap_or_else(|| decision_card_id.as_str().to_string());
+        let server_claimed_flag = self
+            .card_server_claimed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(decision_card_id);
+
+        let (ack_tx, ack_rx) = oneshot::channel::<CancelApprovalOutcome>();
+        self.pending_cancel_acks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(approval_id.clone(), ack_tx);
+
+        if self
+            .outbound_tx
+            .send(TunnelFrame::TurnApprovalCancel {
+                approval_id: approval_id.clone(),
+                decision_card_id: Some(decision_card_id.clone()),
+                resolution: resolution.to_string(),
+                reason: reason.to_string(),
+            })
+            .await
+            .is_err()
+        {
+            self.pending_cancel_acks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&approval_id);
+            return CancelApprovalOutcome::Failed;
+        }
+
+        match tokio::time::timeout(APPROVAL_CANCEL_ACK_TIMEOUT, ack_rx).await {
+            Ok(Ok(outcome)) => {
+                if outcome == CancelApprovalOutcome::AlreadyResolved
+                    && let Some(flag) = server_claimed_flag
+                {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                outcome
+            }
+            _ => {
+                self.pending_cancel_acks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&approval_id);
+                CancelApprovalOutcome::Failed
+            }
+        }
+    }
+}
+
+fn map_auth_err_to_rpc(err: ProviderAuthError) -> HostRpcResult {
+    let code = match err {
+        ProviderAuthError::BinaryNotFound(_) => HostRpcErrorCode::BinaryMissing,
+        ProviderAuthError::SessionAlreadyActive => HostRpcErrorCode::SessionAlreadyActive,
+        ProviderAuthError::NoActiveSession => HostRpcErrorCode::NoActiveSession,
+        ProviderAuthError::CodeInputNotSupported => HostRpcErrorCode::CodeInputNotSupported,
+        ProviderAuthError::InvalidCode(_) => HostRpcErrorCode::BadRequest,
+        ProviderAuthError::CommandFailed(_) => HostRpcErrorCode::Unavailable,
+    };
+    HostRpcResult::Err {
+        code,
+        message: err.to_string(),
+        partial_text: None,
+        retryable: false,
+    }
+}
+
+fn map_chat_err_to_rpc(err: ChatProviderError) -> HostRpcResult {
+    match err {
+        ChatProviderError::Unconfigured => HostRpcResult::Err {
+            code: HostRpcErrorCode::Unconfigured,
+            message: "chat harness provider is not configured".to_string(),
+            partial_text: None,
+            retryable: false,
+        },
+        ChatProviderError::UnsupportedCapability(msg) => HostRpcResult::Err {
+            code: HostRpcErrorCode::UnsupportedCapability,
+            message: msg.to_string(),
+            partial_text: None,
+            retryable: false,
+        },
+        ChatProviderError::HandleExpired { reason } => HostRpcResult::Err {
+            code: HostRpcErrorCode::HandleExpired,
+            message: reason,
+            partial_text: None,
+            retryable: true,
+        },
+        ChatProviderError::TurnNotRunning => HostRpcResult::Err {
+            code: HostRpcErrorCode::TurnNotRunning,
+            message: "turn is not currently running".to_string(),
+            partial_text: None,
+            retryable: false,
+        },
+        ChatProviderError::Interrupted {
+            partial_text,
+            reason,
+        } => HostRpcResult::Err {
+            code: HostRpcErrorCode::Interrupted,
+            message: reason,
+            partial_text,
+            retryable: false,
+        },
+        ChatProviderError::Unavailable { reason, retryable } => HostRpcResult::Err {
+            code: HostRpcErrorCode::Unavailable,
+            message: reason,
+            partial_text: None,
+            retryable,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dispatch_core::ActionType;
+
+    #[tokio::test]
+    async fn tunnel_approval_bridge_interrupt_with_already_resolved_suppresses_duplicate_cancelled_event()
+     {
+        let (out_tx, mut out_rx) = mpsc::channel::<TunnelFrame>(16);
+        let pending_registrations: PendingRegistrationMap = Arc::new(StdMutex::new(HashMap::new()));
+        let pending_approvals: PendingApprovalMap = Arc::new(StdMutex::new(HashMap::new()));
+        let pending_cancel_acks: PendingCancelAckMap = Arc::new(StdMutex::new(HashMap::new()));
+        let card_to_approval: CardToApprovalMap = Arc::new(StdMutex::new(HashMap::new()));
+        let card_server_claimed: CardServerClaimedMap = Arc::new(StdMutex::new(HashMap::new()));
+        let turn_cards: Arc<StdMutex<Vec<DecisionCardId>>> = Arc::new(StdMutex::new(Vec::new()));
+
+        let bridge = TunnelChatApprovalBridge {
+            turn_id: ChatTurnId::new("cturn_remote_cancel").unwrap(),
+            outbound_tx: out_tx,
+            pending_registrations: Arc::clone(&pending_registrations),
+            pending_approvals: Arc::clone(&pending_approvals),
+            pending_cancel_acks: Arc::clone(&pending_cancel_acks),
+            card_to_approval: Arc::clone(&card_to_approval),
+            card_server_claimed: Arc::clone(&card_server_claimed),
+            turn_cards: Arc::clone(&turn_cards),
+        };
+
+        // 1. Server responds `AlreadyResolved` to `TurnApprovalCancel` (owner already resolved
+        //    concurrently with remote Interrupt): `take_waiter()` MUST return `false` so the
+        //    harness emits ZERO duplicate `ApprovalResolved(cancelled)` events!
+        let card1 = DecisionCardId::new("card_remote_already").unwrap();
+        let card1_srv = card1.clone();
+        let regs1 = Arc::clone(&pending_registrations);
+        let acks1 = Arc::clone(&pending_cancel_acks);
+        let appr1 = Arc::clone(&pending_approvals);
+        let srv1 = tokio::spawn(async move {
+            let approval_id = match out_rx.recv().await.expect("TurnApprovalRequest") {
+                TunnelFrame::TurnApprovalRequest { approval_id, .. } => approval_id,
+                other => panic!("expected TurnApprovalRequest, got {other:?}"),
+            };
+            regs1
+                .lock()
+                .unwrap()
+                .remove(&approval_id)
+                .unwrap()
+                .send(Some(card1_srv))
+                .unwrap();
+
+            match out_rx.recv().await.expect("TurnApprovalCancel") {
+                TunnelFrame::TurnApprovalCancel {
+                    approval_id: cancel_id,
+                    ..
+                } => {
+                    assert_eq!(cancel_id, approval_id);
+                    acks1
+                        .lock()
+                        .unwrap()
+                        .remove(&cancel_id)
+                        .unwrap()
+                        .send(CancelApprovalOutcome::AlreadyResolved)
+                        .unwrap();
+                }
+                other => panic!("expected TurnApprovalCancel, got {other:?}"),
+            }
+
+            // Second approval: server responds `Cancelled`.
+            let approval_id2 = match out_rx.recv().await.expect("TurnApprovalRequest 2") {
+                TunnelFrame::TurnApprovalRequest { approval_id, .. } => approval_id,
+                other => panic!("expected TurnApprovalRequest, got {other:?}"),
+            };
+            regs1
+                .lock()
+                .unwrap()
+                .remove(&approval_id2)
+                .unwrap()
+                .send(Some(DecisionCardId::new("card_remote_cancelled").unwrap()))
+                .unwrap();
+
+            match out_rx.recv().await.expect("TurnApprovalCancel 2") {
+                TunnelFrame::TurnApprovalCancel {
+                    approval_id: cancel_id,
+                    ..
+                } => {
+                    assert_eq!(cancel_id, approval_id2);
+                    acks1
+                        .lock()
+                        .unwrap()
+                        .remove(&cancel_id)
+                        .unwrap()
+                        .send(CancelApprovalOutcome::Cancelled)
+                        .unwrap();
+                }
+                other => panic!("expected TurnApprovalCancel, got {other:?}"),
+            }
+
+            // Third approval: `timed_out` + authoritative `AlreadyResolved` ACK (even if host
+            // drain exits before reading `TurnApprovalResponse`, `take_waiter()` must return false).
+            let approval_id3 = match out_rx.recv().await.expect("TurnApprovalRequest 3") {
+                TunnelFrame::TurnApprovalRequest { approval_id, .. } => approval_id,
+                other => panic!("expected TurnApprovalRequest, got {other:?}"),
+            };
+            regs1
+                .lock()
+                .unwrap()
+                .remove(&approval_id3)
+                .unwrap()
+                .send(Some(DecisionCardId::new("card_remote_to_already").unwrap()))
+                .unwrap();
+
+            match out_rx.recv().await.expect("TurnApprovalCancel 3") {
+                TunnelFrame::TurnApprovalCancel {
+                    approval_id: cancel_id,
+                    resolution,
+                    ..
+                } => {
+                    assert_eq!(cancel_id, approval_id3);
+                    assert_eq!(resolution, "timed_out");
+                    acks1
+                        .lock()
+                        .unwrap()
+                        .remove(&cancel_id)
+                        .unwrap()
+                        .send(CancelApprovalOutcome::AlreadyResolved)
+                        .unwrap();
+                }
+                other => panic!("expected TurnApprovalCancel, got {other:?}"),
+            }
+
+            // Fourth approval: `timed_out` + authoritative `Cancelled` ACK (server drain expired
+            // and stole waiter -> host must emit `ApprovalResolved(timed_out)`).
+            let approval_id4 = match out_rx.recv().await.expect("TurnApprovalRequest 4") {
+                TunnelFrame::TurnApprovalRequest { approval_id, .. } => approval_id,
+                other => panic!("expected TurnApprovalRequest, got {other:?}"),
+            };
+            regs1
+                .lock()
+                .unwrap()
+                .remove(&approval_id4)
+                .unwrap()
+                .send(Some(
+                    DecisionCardId::new("card_remote_to_cancelled").unwrap(),
+                ))
+                .unwrap();
+
+            match out_rx.recv().await.expect("TurnApprovalCancel 4") {
+                TunnelFrame::TurnApprovalCancel {
+                    approval_id: cancel_id,
+                    resolution,
+                    ..
+                } => {
+                    assert_eq!(cancel_id, approval_id4);
+                    assert_eq!(resolution, "timed_out");
+                    acks1
+                        .lock()
+                        .unwrap()
+                        .remove(&cancel_id)
+                        .unwrap()
+                        .send(CancelApprovalOutcome::Cancelled)
+                        .unwrap();
+                }
+                other => panic!("expected TurnApprovalCancel, got {other:?}"),
+            }
+
+            // Fifth approval: `timed_out` + delivered `TurnApprovalResponse` before `AlreadyResolved` ACK.
+            let approval_id5 = match out_rx.recv().await.expect("TurnApprovalRequest 5") {
+                TunnelFrame::TurnApprovalRequest { approval_id, .. } => approval_id,
+                other => panic!("expected TurnApprovalRequest, got {other:?}"),
+            };
+            let card5 = DecisionCardId::new("card_remote_to_delivered").unwrap();
+            regs1
+                .lock()
+                .unwrap()
+                .remove(&approval_id5)
+                .unwrap()
+                .send(Some(card5.clone()))
+                .unwrap();
+
+            match out_rx.recv().await.expect("TurnApprovalCancel 5") {
+                TunnelFrame::TurnApprovalCancel {
+                    approval_id: cancel_id,
+                    resolution,
+                    ..
+                } => {
+                    assert_eq!(cancel_id, approval_id5);
+                    assert_eq!(resolution, "timed_out");
+                    // Strict FIFO order: `TurnApprovalResponse` arrives BEFORE `TurnApprovalCancelAck`.
+                    appr1
+                        .lock()
+                        .unwrap()
+                        .remove(&approval_id5)
+                        .unwrap()
+                        .send(ChatApprovalDecision::Approved {
+                            decision_card_id: card5,
+                            resolution: "approved".to_string(),
+                        })
+                        .unwrap();
+                    acks1
+                        .lock()
+                        .unwrap()
+                        .remove(&cancel_id)
+                        .unwrap()
+                        .send(CancelApprovalOutcome::AlreadyResolved)
+                        .unwrap();
+                }
+                other => panic!("expected TurnApprovalCancel, got {other:?}"),
+            }
+        });
+
+        let mut p1 = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Run tests 1".to_string(),
+                repository: None,
+            })
+            .await
+            .expect("pending 1");
+        assert_eq!(p1.decision_card_id(), &card1);
+        let outcome1 = bridge
+            .cancel_approval(&card1, "cancelled", "turn interrupted")
+            .await;
+        assert_eq!(outcome1, CancelApprovalOutcome::AlreadyResolved);
+        assert!(
+            !p1.take_waiter(),
+            "take_waiter must return false when server reported AlreadyResolved"
+        );
+        drop(p1);
+
+        // 2. Server responds `Cancelled`: `take_waiter()` MUST return `true` so the harness emits
+        //    `ApprovalResolved(cancelled)` cleanly!
+        let mut p2 = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Run tests 2".to_string(),
+                repository: None,
+            })
+            .await
+            .expect("pending 2");
+        let card2 = p2.decision_card_id().clone();
+        let outcome2 = bridge
+            .cancel_approval(&card2, "cancelled", "turn interrupted")
+            .await;
+        assert_eq!(outcome2, CancelApprovalOutcome::Cancelled);
+        assert!(
+            p2.take_waiter(),
+            "take_waiter must return true when server reported Cancelled"
+        );
+        drop(p2);
+
+        // 3. `timed_out` + authoritative `AlreadyResolved` ACK (even if host drain exits before
+        //    reading a response): `take_waiter()` MUST return `false` to prevent duplicate events!
+        let mut p3 = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Run tests 3".to_string(),
+                repository: None,
+            })
+            .await
+            .expect("pending 3");
+        let card3 = p3.decision_card_id().clone();
+        let outcome3 = bridge
+            .cancel_approval(&card3, "timed_out", "approval timed out")
+            .await;
+        assert_eq!(outcome3, CancelApprovalOutcome::AlreadyResolved);
+        assert!(
+            !p3.take_waiter(),
+            "timed_out + authoritative AlreadyResolved must return false from take_waiter"
+        );
+        drop(p3);
+
+        // 4. `timed_out` + authoritative `Cancelled` ACK (server drain expired and stole waiter):
+        //    `take_waiter()` MUST return `true` so host emits `ApprovalResolved(timed_out)` cleanly!
+        let mut p4 = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Run tests 4".to_string(),
+                repository: None,
+            })
+            .await
+            .expect("pending 4");
+        let card4 = p4.decision_card_id().clone();
+        let outcome4 = bridge
+            .cancel_approval(&card4, "timed_out", "approval timed out")
+            .await;
+        assert_eq!(outcome4, CancelApprovalOutcome::Cancelled);
+        assert!(
+            p4.take_waiter(),
+            "timed_out + authoritative Cancelled must return true from take_waiter"
+        );
+        drop(p4);
+
+        // 5. `timed_out` + FIFO `TurnApprovalResponse` followed by `AlreadyResolved` ACK:
+        //    receiver delivers decision AND `take_waiter()` returns `false`!
+        let mut p5 = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Run tests 5".to_string(),
+                repository: None,
+            })
+            .await
+            .expect("pending 5");
+        let card5 = p5.decision_card_id().clone();
+        let outcome5 = bridge
+            .cancel_approval(&card5, "timed_out", "approval timed out")
+            .await;
+        assert_eq!(outcome5, CancelApprovalOutcome::AlreadyResolved);
+        let dec5 = p5
+            .receiver_mut()
+            .await
+            .expect("delivered TurnApprovalResponse");
+        assert!(dec5.is_approved());
+        assert!(
+            !p5.take_waiter(),
+            "timed_out + delivered TurnApprovalResponse must return false from take_waiter"
+        );
+        drop(p5);
+
+        srv1.await.unwrap();
+        assert!(pending_approvals.lock().unwrap().is_empty());
+        assert!(card_to_approval.lock().unwrap().is_empty());
+        assert!(card_server_claimed.lock().unwrap().is_empty());
+    }
+}

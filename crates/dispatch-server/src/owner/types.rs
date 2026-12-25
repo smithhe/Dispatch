@@ -15,6 +15,7 @@ use serde_json::Value;
 use utoipa::{IntoParams, ToSchema};
 
 use crate::db::{BoardLayoutMode, PendingQuestionStatus, ProjectStatus, SavedViewFilters};
+use crate::hosts::{AgentHarnessAuthStatus, HostConnectionStatus, HostKind};
 use crate::runtime::HarnessProviderDescriptor;
 
 /// Optional organization scope query parameter accepted by owner workspace endpoints.
@@ -916,6 +917,21 @@ pub struct OwnerAgentDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub host_id: Option<HostId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub host_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub host_kind: Option<HostKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub host_status: Option<HostConnectionStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub harness_auth_status: Option<AgentHarnessAuthStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub harness_account_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub reports_to: Option<AgentId>,
@@ -1940,6 +1956,26 @@ pub struct CreateChatTurnResponse {
 pub struct InterruptChatTurnRequest {
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+/// Request payload for `POST /api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveChatApprovalRequest {
+    pub approve: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub org_id: Option<String>,
+}
+
+/// Response payload for `POST /api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ResolveChatApprovalResponse {
+    pub session_id: ChatSessionId,
+    pub decision_card_id: DecisionCardId,
+    pub approved: bool,
+    pub resolution: String,
 }
 
 /// Response returned by `POST /api/v1/chat/sessions/{session_id}/turns/{turn_id}/interrupt`.
