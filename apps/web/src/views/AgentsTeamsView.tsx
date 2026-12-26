@@ -772,6 +772,12 @@ export function AgentsTeamsView({
                   hasPersistedSynthetic || hasDraftSynthetic;
                 const pendingRuntimeChange =
                   !agent.active_execution && editRuntime !== agent.runtime;
+                const savedHostId = agent.host_id ?? LOCAL_HOST_ID;
+                const draftHostId = editHostId.trim() || LOCAL_HOST_ID;
+                const pendingHostChange =
+                  !agent.active_execution &&
+                  !pendingRuntimeChange &&
+                  draftHostId !== savedHostId;
                 const allowlistActive = Boolean(
                   agentModelsQuery.data?.allowlist_active,
                 );
@@ -902,6 +908,12 @@ export function AgentsTeamsView({
                       <span className="chat-hub-field-hint">
                         Filtered by organization model policy (
                         {liveModels.length} allowed).
+                      </span>
+                    ) : null}
+                    {pendingHostChange ? (
+                      <span className="chat-hub-field-hint">
+                        Listed models reflect {targetHostLabel} until you save
+                        the host change.
                       </span>
                     ) : null}
                   </>

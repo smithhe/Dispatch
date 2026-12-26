@@ -6782,13 +6782,19 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       expect(modelSelect).not.toBeDisabled();
     });
 
-    // Changing only the Assigned Host keeps Model select & Refresh enabled and does NOT send clear_model: true.
+    // Changing only the Assigned Host keeps Model select & Refresh enabled, shows the host-catalog hint,
+    // and does NOT send clear_model: true.
     await user.selectOptions(
       agentSettings().getByLabelText("Assigned Host"),
       "host_remote_1",
     );
     expect(modelSelect).not.toBeDisabled();
     expect(refreshBtn).not.toBeDisabled();
+    expect(
+      agentSettings().getByText(
+        /Listed models reflect Local Host until you save the host change/i,
+      ),
+    ).toBeInTheDocument();
 
     await user.click(
       agentSettings().getByRole("button", { name: "Save Config" }),
