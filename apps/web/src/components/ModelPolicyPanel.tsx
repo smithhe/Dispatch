@@ -16,10 +16,12 @@ function policyError(error: unknown) {
 
 function RuntimePolicy({
   orgId,
+  queryOrgId,
   runtime,
   saved,
 }: {
   orgId: string;
+  queryOrgId?: string;
   runtime: RuntimeKind;
   saved: string[];
 }) {
@@ -40,7 +42,10 @@ function RuntimePolicy({
         { orgId },
       ),
     onSuccess: async (policy) => {
-      queryClient.setQueryData(["model-policy", orgId], policy);
+      queryClient.setQueryData(["model-policy", queryOrgId], policy);
+      if (policy.org_id !== queryOrgId) {
+        queryClient.setQueryData(["model-policy", policy.org_id], policy);
+      }
       setDraft(null);
       setInput("");
       await Promise.all([
@@ -172,6 +177,7 @@ export function ModelPolicyPanel({ orgId }: { orgId?: string }) {
           <RuntimePolicy
             key={runtime}
             orgId={query.data.org_id}
+            queryOrgId={orgId}
             runtime={runtime}
             saved={
               query.data.policies.find((item) => item.runtime_kind === runtime)

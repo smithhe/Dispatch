@@ -285,6 +285,7 @@ export function ChatHubView({
   >("");
   const [newChatError, setNewChatError] = useState<string | null>(null);
   const newChatTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const newChatDialogRef = useRef<HTMLFormElement | null>(null);
   const modalAgentSelectRef = useRef<HTMLSelectElement | null>(null);
 
   function closeNewChatModal() {
@@ -658,6 +659,10 @@ export function ChatHubView({
     }
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented) return;
+      const hasBlockingModal = Array.from(
+        document.querySelectorAll('[role="dialog"][aria-modal="true"]'),
+      ).some((el) => el !== newChatDialogRef.current);
+      if (hasBlockingModal) return;
       event.preventDefault();
       if (newChatOpen) {
         closeNewChatModal();
@@ -1714,6 +1719,7 @@ export function ChatHubView({
           }}
         >
           <form
+            ref={newChatDialogRef}
             className="modal-dialog"
             role="dialog"
             aria-modal="true"

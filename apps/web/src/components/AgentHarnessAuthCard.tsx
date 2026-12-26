@@ -135,12 +135,15 @@ function AgentBrowserAuthModal({
     },
   });
 
+  const cancelInFlightRef = useRef(false);
+
   const cancelMutation = useMutation({
     mutationFn: () =>
       api.cancelAgentAuth(agent.id, {
         sessionId: sessionRef.current?.session_id,
       }),
     onSettled: () => {
+      cancelInFlightRef.current = false;
       onCancelOrCloseRef.current();
     },
   });
@@ -150,10 +153,11 @@ function AgentBrowserAuthModal({
   const triggerCancel = cancelMutation.mutate;
 
   const handleCloseAction = useCallback(() => {
-    if (cancelPending) return;
+    if (cancelPending || cancelInFlightRef.current) return;
     if (isStarting) {
       onCancelOrCloseRef.current();
     } else if (isAuthSessionActive(session)) {
+      cancelInFlightRef.current = true;
       triggerCancel();
     } else {
       onCancelOrCloseRef.current();

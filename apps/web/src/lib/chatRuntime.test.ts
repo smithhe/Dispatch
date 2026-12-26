@@ -14,6 +14,7 @@ import {
   mergeSessionSummary,
   parseCustomSnoozeIso,
   reconcileOrgChatEvent,
+  subAgentDetails,
 } from "./chatRuntime";
 
 const TS = "2026-12-20T12:00:00Z";
@@ -618,5 +619,52 @@ describe("chatRuntime state machine & helpers", () => {
         "2026-12-20T12:00:00.200Z",
       ),
     ).toBe("<1s");
+  });
+
+  it("normalizes untrimmed IDs, blank summaries, and omitted status in subAgentDetails", () => {
+    const events = [
+      makeEvent(1, "sub_agent_updated", {
+        sub_agent_id: "  sa_trim  ",
+        role: "  Verifier  ",
+        summary: "   ",
+      }),
+      makeEvent(2, "sub_agent_updated", {
+        sub_agent_id: "sa_trim",
+        status: "   ",
+        runtime_kind: "  codex  ",
+        model: "  gpt-5  ",
+        summary: "  Checking test suite  ",
+      }),
+      makeEvent(3, "sub_agent_updated", {
+        sub_agent_id: " sa_trim ",
+        status: "running",
+        runtime_kind: "   ",
+        model: "",
+        summary: "Still running tests",
+      }),
+      makeEvent(4, "sub_agent_updated", {
+        sub_agent_id: "sa_trim ",
+        status: "completed",
+        summary: "  All 12 tests passed  ",
+      }),
+      makeEvent(5, "sub_agent_updated", {
+        sub_agent_id: "sa_trim",
+        status: "completed",
+        output: "   ",
+        summary: "",
+      }),
+    ];
+
+    const state = deriveChatRuntimeState([], events);
+    expect(state.subAgents).toHaveLength(1);
+    const agent = state.subAgents[0]!;
+    expect(agent.id).toBe("sa_trim");
+
+    expect(subAgentDetails(agent, events)).toEqual({
+      runtime: "codex",
+      model: "gpt-5",
+      task: "Checking test suite",
+      output: "All 12 tests passed",
+    });
   });
 });

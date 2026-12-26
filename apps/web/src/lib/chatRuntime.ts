@@ -542,6 +542,11 @@ function asString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+function asTrimmedString(value: unknown): string | undefined {
+  const trimmed = asString(value)?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
 function asBool(value: unknown): boolean | undefined {
   return typeof value === "boolean" ? value : undefined;
 }
@@ -558,21 +563,35 @@ export function subAgentDetails(
   agent: ChatSubAgentItem,
   events: AgentChatEventItem[],
 ) {
-  let runtime, model, prompt, task, output;
+  const targetId = agent.id.trim();
+  let runtime: string | undefined;
+  let model: string | undefined;
+  let prompt: string | undefined;
+  let task: string | undefined;
+  let output: string | undefined;
   for (const event of events) {
     if (event.event_type !== "sub_agent_updated") continue;
     const payload = asRecord(event.payload);
-    if (payload.sub_agent_id !== agent.id) continue;
-    runtime = asString(payload.runtime_kind) || runtime;
-    model = asString(payload.model) || model;
-    prompt = asString(payload.prompt) || prompt;
-    const summary = asString(payload.summary);
-    if (payload.status === "running") task ??= summary;
-    const terminal =
-      payload.status === "completed" || payload.status === "failed";
-    output = asString(payload.output) || (terminal && summary) || output;
+    if (asTrimmedString(payload.sub_agent_id) !== targetId) continue;
+    runtime = asTrimmedString(payload.runtime_kind) ?? runtime;
+    model = asTrimmedString(payload.model) ?? model;
+    prompt = asTrimmedString(payload.prompt) ?? prompt;
+    const summary = asTrimmedString(payload.summary);
+    const rawStatus = asTrimmedString(payload.status) ?? "running";
+    const status: ChatSubAgentStatus =
+      rawStatus === "completed"
+        ? "completed"
+        : rawStatus === "failed"
+          ? "failed"
+          : "running";
+    if (status === "running" && summary) task ??= summary;
+    const terminal = status === "completed" || status === "failed";
+    output =
+      asTrimmedString(payload.output) ??
+      (terminal ? summary : undefined) ??
+      output;
   }
-  return { runtime, model, task: prompt || task, output };
+  return { runtime, model, task: prompt ?? task, output };
 }
 
 export function deriveChatRuntimeState(

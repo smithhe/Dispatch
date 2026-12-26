@@ -697,6 +697,7 @@ export function AgentChatPanel({
   );
   const [actionError, setActionError] = useState<string | null>(null);
   const snoozeWrapRef = useRef<HTMLDivElement | null>(null);
+  const drawerRef = useRef<HTMLElement | null>(null);
 
   // Composer, slash command palette, compaction notice & sub-agent strip state
   const [messageDraft, setMessageDraft] = useState("");
@@ -1875,10 +1876,10 @@ export function AgentChatPanel({
       if (event.key !== "Escape" || event.defaultPrevented) {
         return;
       }
-      if (
-        variant === "embedded" &&
-        document.querySelector('[role="dialog"][aria-modal="true"]')
-      ) {
+      const hasBlockingModal = Array.from(
+        document.querySelectorAll('[role="dialog"][aria-modal="true"]'),
+      ).some((el) => el !== drawerRef.current);
+      if (hasBlockingModal) {
         return;
       }
       if (activeDiffTurnId) {
@@ -5563,6 +5564,7 @@ export function AgentChatPanel({
       }}
     >
       <aside
+        ref={drawerRef}
         className="agent-chat-drawer"
         role="dialog"
         aria-modal="true"

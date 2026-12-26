@@ -772,11 +772,6 @@ export function AgentsTeamsView({
                   hasPersistedSynthetic || hasDraftSynthetic;
                 const pendingRuntimeChange =
                   !agent.active_execution && editRuntime !== agent.runtime;
-                const pendingTargetChange =
-                  pendingRuntimeChange ||
-                  (!agent.active_execution &&
-                    (editHostId.trim() || LOCAL_HOST_ID) !==
-                      (agent.host_id ?? LOCAL_HOST_ID));
                 const allowlistActive = Boolean(
                   agentModelsQuery.data?.allowlist_active,
                 );
@@ -820,7 +815,7 @@ export function AgentsTeamsView({
                         type="button"
                         className="inbox-btn roster-btn-sm"
                         disabled={
-                          agentModelsQuery.isFetching || pendingTargetChange
+                          agentModelsQuery.isFetching || pendingRuntimeChange
                         }
                         onClick={() => void agentModelsQuery.refetch()}
                       >
@@ -835,7 +830,7 @@ export function AgentsTeamsView({
                       value={editModel}
                       onChange={(e) => setEditModel(e.target.value)}
                       disabled={
-                        pendingTargetChange ||
+                        pendingRuntimeChange ||
                         Boolean(blockedStatus) ||
                         (agentModelsQuery.isLoading &&
                           !agentModelsQuery.data &&
@@ -869,10 +864,10 @@ export function AgentsTeamsView({
                         </option>
                       ))}
                     </select>
-                    {pendingTargetChange ? (
+                    {pendingRuntimeChange ? (
                       <span className="chat-hub-field-hint">
-                        Save Harness or Assigned Host changes first to discover
-                        models for the new target.
+                        Save Harness changes first to discover models for the
+                        new harness.
                       </span>
                     ) : agentModelsQuery.isLoading ? (
                       <span className="chat-hub-field-hint">
@@ -988,8 +983,7 @@ export function AgentsTeamsView({
                 const nextEffectiveHost = trimmedHost || LOCAL_HOST_ID;
                 const hostChanged = nextEffectiveHost !== prevEffectiveHost;
                 const runtimeChanged = editRuntime !== agent.runtime;
-                const willSwitchTarget =
-                  !hasActiveExec && (runtimeChanged || hostChanged);
+                const willSwitchRuntime = !hasActiveExec && runtimeChanged;
                 const effectiveRuntime: RuntimeKind = hasActiveExec
                   ? agent.runtime
                   : editRuntime;
@@ -1027,10 +1021,10 @@ export function AgentsTeamsView({
                   availability: editAvailability,
                   chat_autonomy_mode: effectiveAutonomyMode,
                   model:
-                    !willSwitchTarget && modelChanged && trimmedModel.length > 0
+                    !willSwitchRuntime && modelChanged && trimmedModel.length > 0
                       ? trimmedModel
                       : undefined,
-                  clear_model: willSwitchTarget
+                  clear_model: willSwitchRuntime
                     ? prevModel.length > 0
                       ? true
                       : undefined

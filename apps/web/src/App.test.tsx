@@ -6238,15 +6238,20 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       }),
     ).toBeInTheDocument();
     await user.selectOptions(hostSelect, "host_local");
-    expect(agentSettings().getByLabelText("Model")).toBeDisabled();
-    expect(agentSettings().getByRole("button", { name: /Refresh/ })).toBeDisabled();
+    expect(agentSettings().getByLabelText("Model")).not.toBeDisabled();
+    expect(
+      agentSettings().getByRole("button", { name: /Refresh/ }),
+    ).not.toBeDisabled();
     await user.click(
       agentSettings().getByRole("button", { name: "Save Config" }),
     );
     await waitFor(() => {
       expect(client.updateAgentConfig).toHaveBeenCalledWith(
         "agent_codex",
-        expect.objectContaining({ host_id: "host_local", clear_model: true }),
+        expect.objectContaining({
+          host_id: "host_local",
+          clear_model: undefined,
+        }),
       );
     });
     agentsView.unmount();
@@ -6720,5 +6725,255 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
         /Sign in to this agent's harness above to load available models/i,
       ),
     ).toBeInTheDocument();
+  });
+
+  it("preserves pinned model on host-only reassignment while resetting model on harness switch", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    vi.mocked(client.listAgentModels).mockResolvedValue({
+      agent_id: "agent_cursor",
+      runtime_kind: "cursor_cloud",
+      host_id: "host_local",
+      host_name: "Local Host",
+      host_status: "online",
+      status: "ok",
+      models: [
+        {
+          id: "claude-4-sonnet",
+          display_name: "Claude 4 Sonnet",
+          is_default: true,
+        },
+        {
+          id: "gpt-5",
+          display_name: "GPT-5",
+          is_default: false,
+        },
+      ],
+      allowlist_active: true,
+      current_model: "gpt-5",
+    });
+
+    // Pin a model on agent_cursor first.
+    await client.updateAgentConfig("agent_cursor", {
+      availability: "active",
+      model: "gpt-5",
+    });
+    vi.mocked(client.updateAgentConfig).mockClear();
+
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/agents"] })}
+      />,
+    );
+
+    const agentCard = await screen.findByLabelText("Agent CursorCloud Reviewer");
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Configure" }),
+    );
+
+    const modelSelect = (await agentSettings().findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+    const refreshBtn = agentSettings().getByRole("button", { name: "Refresh" });
+    await waitFor(() => {
+      expect(modelSelect.value).toBe("gpt-5");
+      expect(modelSelect).not.toBeDisabled();
+    });
+
+    // Changing only the Assigned Host keeps Model select & Refresh enabled and does NOT send clear_model: true.
+    await user.selectOptions(
+      agentSettings().getByLabelText("Assigned Host"),
+      "host_remote_1",
+    );
+    expect(modelSelect).not.toBeDisabled();
+    expect(refreshBtn).not.toBeDisabled();
+
+    await user.click(
+      agentSettings().getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledTimes(1);
+    });
+    const hostOnlyPayload = vi.mocked(client.updateAgentConfig).mock.calls[0]?.[1];
+    expect(hostOnlyPayload?.host_id).toBe("host_remote_1");
+    expect(hostOnlyPayload?.runtime_kind).toBeUndefined();
+    expect(hostOnlyPayload?.clear_model).toBeUndefined();
+
+    // Changing Harness disables Model select & Refresh and sends clear_model: true.
+    vi.mocked(client.updateAgentConfig).mockClear();
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Configure" }),
+    );
+    const modelSelectForHarness = (await agentSettings().findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+    const refreshBtnForHarness = agentSettings().getByRole("button", {
+      name: "Refresh",
+    });
+    await user.selectOptions(
+      agentSettings().getByLabelText("Harness"),
+      "codex",
+    );
+    expect(modelSelectForHarness).toBeDisabled();
+    expect(refreshBtnForHarness).toBeDisabled();
+
+    await user.click(
+      agentSettings().getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_cursor",
+        expect.objectContaining({
+          runtime_kind: "codex",
+          model: undefined,
+          clear_model: true,
+        }),
+      );
+    });
+  });
+
+  it("guards Escape dismissal against duplicate cancelAgentAuth requests and closes only SubAgentInspector inside drawer chat", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    // 1. Browser OAuth modal: Escape + synchronous cancel triggers cancelAgentAuth at most once.
+    let resolveCancel!: (v: ProviderAuthSessionSnapshot) => void;
+    vi.mocked(client.cancelAgentAuth).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveCancel = resolve;
+        }),
+    );
+
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/agents"] })}
+      />,
+    );
+
+    const agyCard = await screen.findByLabelText("Agent Antigravity Planner");
+    await user.click(
+      within(agyCard).getByRole("button", { name: "Auth Required" }),
+    );
+    const authPanel = await agentSettings().findByLabelText(
+      "Single-Harness Authentication for Antigravity Planner",
+    );
+    await user.click(
+      within(authPanel).getByRole("button", { name: "Sign In with Browser" }),
+    );
+    const oauthDialog = await screen.findByRole("dialog", {
+      name: "Sign in to Antigravity — Antigravity Planner",
+    });
+    await within(oauthDialog).findByRole("link", { name: "Open in Browser" });
+
+    fireEvent.keyDown(oauthDialog, { key: "Escape" });
+    fireEvent(oauthDialog, new Event("cancel", { cancelable: true }));
+    await waitFor(() => {
+      expect(client.cancelAgentAuth).toHaveBeenCalledTimes(1);
+    });
+    await Promise.resolve();
+    expect(client.cancelAgentAuth).toHaveBeenCalledTimes(1);
+
+    resolveCancel({
+      session_id: "pauth_agent_antigravity_1",
+      runtime_kind: "antigravity",
+      status: "cancelled",
+      needs_code_input: false,
+      started_at: "2026-12-20T12:00:00Z",
+      updated_at: "2026-12-20T12:00:01Z",
+      expires_at: "2026-12-20T12:10:00Z",
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", {
+          name: "Sign in to Antigravity — Antigravity Planner",
+        }),
+      ).not.toBeInTheDocument();
+    });
+    await user.click(agentSettings().getByRole("button", { name: "Close" }));
+
+    // 2. Chat drawer + SubAgentInspector: Escape closes only SubAgentInspector, keeping the chat drawer open.
+    const originalGetSession = client.getChatSession;
+    client.getChatSession = vi.fn(async (sessionId, orgIdArg, signal) => {
+      const res = await originalGetSession(sessionId, orgIdArg, signal);
+      return {
+        ...res,
+        sub_agents: [
+          {
+            id: "sa_drawer_1",
+            role: "Drawer Inspector Helper",
+            status: "completed" as const,
+            summary: "Reviewed diff safely",
+            started_at: "2026-12-20T12:00:00Z",
+            completed_at: "2026-12-20T12:00:12Z",
+          },
+        ],
+      };
+    });
+
+    const codexCard = await screen.findByRole("article", {
+      name: "Agent Codex Builder",
+    });
+    await user.click(within(codexCard).getByRole("button", { name: "Chat" }));
+
+    const drawer = await screen.findByRole("dialog", {
+      name: "Chat with Codex Builder",
+    });
+    const subAgentsToggle = await within(drawer).findByRole("button", {
+      name: /Sub-agents \(1\)/i,
+    });
+    await user.click(subAgentsToggle);
+    await user.click(
+      within(drawer).getByRole("button", {
+        name: /Drawer Inspector Helper/i,
+      }),
+    );
+
+    const inspector = await screen.findByRole("dialog", {
+      name: "Drawer Inspector Helper",
+    });
+    expect(inspector).toBeInTheDocument();
+
+    // Pressing Escape while SubAgentInspector is open closes only SubAgentInspector.
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Drawer Inspector Helper" }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole("dialog", { name: "Chat with Codex Builder" }),
+    ).toBeInTheDocument();
+
+    // Reopen SubAgentInspector and move focus to document.body to confirm window Escape
+    // handler in drawer mode still defers to the open modal dialog.
+    await user.click(
+      within(drawer).getByRole("button", {
+        name: /Drawer Inspector Helper/i,
+      }),
+    );
+    await screen.findByRole("dialog", { name: "Drawer Inspector Helper" });
+    (document.activeElement as HTMLElement | null)?.blur();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Drawer Inspector Helper" }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole("dialog", { name: "Chat with Codex Builder" }),
+    ).toBeInTheDocument();
+
+    // Subsequent Escape with no modal over the drawer closes the chat drawer itself.
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Chat with Codex Builder" }),
+      ).not.toBeInTheDocument();
+    });
   });
 });
