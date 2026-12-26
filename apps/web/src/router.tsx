@@ -145,12 +145,17 @@ const inboxRoute = createRoute({
 const agentsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/agents",
-  validateSearch: (search: Record<string, unknown>): { agentId?: string } => ({
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): { agentId?: string; configure?: string } => ({
+    configure: parseOptionalString(search.configure),
     agentId: parseOptionalString(search.agentId),
   }),
   component: function AgentsRouteComponent() {
     const search = agentsRoute.useSearch();
-    return <AgentsTeamsView initialAgentId={search.agentId} />;
+    return (
+      <AgentsTeamsView initialAgentId={search.configure ?? search.agentId} />
+    );
   },
 });
 
@@ -195,8 +200,9 @@ const productsRoute = createRoute({
 });
 
 const VALID_SETTINGS_TABS: readonly SettingsTab[] = [
-  "hosts",
   "general",
+  "hosts",
+  "models",
   "linear",
   "system",
 ];

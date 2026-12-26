@@ -1949,6 +1949,31 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("directs a missing CLI to the affected agent on its assigned host", async () => {
+    const mock = createChatHubMockClient();
+    const roster = await mock.client.listAgentsAndTeams();
+    vi.mocked(mock.client.listAgentsAndTeams).mockResolvedValue({
+      ...roster,
+      agents: roster.agents.map((agent) => ({
+        ...agent,
+        host_name: "Worker Node",
+        harness_auth_status: "binary_missing",
+      })),
+    });
+    const history = createMemoryHistory({
+      initialEntries: ["/chat?session=chat_attn_1"],
+    });
+    render(<App apiClient={mock.client} history={history} />);
+    const notice = await screen.findByText(/Harness CLI not found/);
+    expect(notice).toHaveTextContent("Codex on Worker Node");
+    await userEvent.click(
+      screen.getByRole("button", { name: "Open Agent Settings" }),
+    );
+    await waitFor(() =>
+      expect(history.location.search).toContain("configure=agent_codex"),
+    );
+  });
+
   it("keeps Input needed active on pending approvals until resolved, supports slash palette /compact & skills, context ring, sub-agents strip, and isolates out-of-window historical events", async () => {
     const user = userEvent.setup();
     const mock = createChatHubMockClient();
@@ -2102,7 +2127,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     ).toBeInTheDocument();
 
     // 4. Collapsible sub-agents strip shows 1 running sub-agent, expands on click,
-    //    and clicking the sub-agent row opens/collapses its inline detail inspector!
+    //    and clicking the sub-agent row opens its inspector dialog.
     const subAgentsBtn = within(mainPane).getByRole("button", {
       name: /Sub-agents \(1\)/i,
     });
@@ -2112,18 +2137,23 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     const saRowBtn = within(mainPane).getByRole("button", {
       name: /Codebase Researcher/i,
     });
-    expect(saRowBtn).toHaveAttribute("aria-expanded", "false");
+    expect(saRowBtn).toHaveAttribute("aria-haspopup", "dialog");
     await user.click(saRowBtn);
-    expect(saRowBtn).toHaveAttribute("aria-expanded", "true");
-    const saDetailRegion = within(mainPane).getByRole("region", {
-      name: "Details for sub-agent Codebase Researcher",
+    const inspector = screen.getByRole("dialog", {
+      name: "Codebase Researcher",
     });
-    expect(within(saDetailRegion).getByText("sa_explorer")).toBeInTheDocument();
-    expect(
-      within(saDetailRegion).getByText("Inspecting chat engine"),
-    ).toBeInTheDocument();
-    await user.click(saRowBtn);
-    expect(saRowBtn).toHaveAttribute("aria-expanded", "false");
+    for (const text of [
+      "sa_explorer",
+      "Inspecting chat engine",
+      "Session model",
+      "gpt-5-codex",
+      "Codex",
+      "Awaiting output…",
+    ]) {
+      expect(within(inspector).getByText(text)).toBeInTheDocument();
+    }
+    await user.keyboard("{Escape}");
+    expect(inspector).not.toBeInTheDocument();
 
     // 4b. Live sub_agent_updated SSE event after markChatSessionRead is NOT suppressed
     //     by session-summary latest_event_seq patches (telemetry watermark stays decoupled).
@@ -2151,6 +2181,38 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     expect(
       within(mainPane).getByRole("button", { name: /Security Auditor/i }),
     ).toBeInTheDocument();
+
+    await user.click(
+      within(mainPane).getByRole("button", { name: /Security Auditor/ }),
+    );
+    const liveInspector = screen.getByRole("dialog", {
+      name: "Security Auditor",
+    });
+    act(() => {
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 6,
+        turn_id: "turn_old_pending_approval",
+        event_type: "sub_agent_updated",
+        payload: {
+          sub_agent_id: "sa_live_2",
+          role: "Security Auditor",
+          status: "completed",
+          summary: "Headers verified",
+        },
+        created_at: mock.nowIso,
+      });
+    });
+    expect(
+      await within(liveInspector).findByText("Headers verified"),
+    ).toBeInTheDocument();
+    expect(
+      within(liveInspector).getByText("Checking CSRF headers"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(liveInspector).getByRole("button", { name: "Close" }),
+    );
 
     // 5. Approving the pending card + receiving turn_completed & org SSE approval_resolved
     //    clears Input needed immediately and settles the turn to idle!

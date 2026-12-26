@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
+import { ModelPolicyPanel } from "../components/ModelPolicyPanel";
 import { HostsPanel } from "../components/HostsPanel";
 import { formatStageLabel, stagePillClass } from "../lib/format";
 import { formatGuardrailDuration } from "../lib/meta";
@@ -263,10 +264,11 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
   );
 }
 
-export type SettingsTab = "general" | "hosts" | "linear" | "system";
+export type SettingsTab = "general" | "hosts" | "models" | "linear" | "system";
 
 export function SettingsView({ initialTab }: { initialTab?: SettingsTab }) {
   const api = useWorkspaceApi();
+  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const [prefs, updatePrefs] = useWorkspacePreferences();
   const [activeTab, setActiveTab] = useState<SettingsTab>(
@@ -362,6 +364,11 @@ export function SettingsView({ initialTab }: { initialTab?: SettingsTab }) {
             onClick={() => {
               void settingsQuery.refetch();
               void hostsSummaryQuery.refetch();
+              if (activeTab === "models") {
+                void queryClient.invalidateQueries({
+                  queryKey: ["model-policy"],
+                });
+              }
             }}
           >
             <svg
@@ -465,6 +472,30 @@ export function SettingsView({ initialTab }: { initialTab?: SettingsTab }) {
         <button
           type="button"
           role="tab"
+          aria-selected={activeTab === "models"}
+          className={`settings-tab-btn${activeTab === "models" ? " active" : ""}`}
+          onClick={() => selectTab("models")}
+        >
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              d="m8 2 6 3-6 3-6-3 6-3ZM2 8l6 3 6-3M2 11l6 3 6-3"
+              stroke="currentColor"
+              strokeWidth="1.35"
+              strokeLinejoin="round"
+            />
+          </svg>
+          Models
+        </button>
+
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeTab === "linear"}
           className={`settings-tab-btn${activeTab === "linear" ? " active" : ""}`}
           onClick={() => selectTab("linear")}
@@ -534,6 +565,12 @@ export function SettingsView({ initialTab }: { initialTab?: SettingsTab }) {
 
       {activeTab === "hosts" ? (
         <HostsPanel />
+      ) : activeTab === "models" ? (
+        settingsQuery.isPending ? (
+          <p role="status">Loading settings…</p>
+        ) : (
+          <ModelPolicyPanel key={data?.org_id} orgId={data?.org_id} />
+        )
       ) : activeTab === "general" ? (
         <div className="settings-stack" role="tabpanel" aria-label="General">
           {/* Workspace Preferences */}

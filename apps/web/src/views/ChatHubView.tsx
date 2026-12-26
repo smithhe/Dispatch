@@ -1086,7 +1086,7 @@ export function ChatHubView({
                     </svg>
                   </span>
                 ) : null}
-                <span className="chat-hub-row-title">{session.title}</span>
+                <span className="chat-hub-row-title" title={session.title}>{session.title}</span>
                 {isRunning ? (
                   <span
                     className="chat-hub-row-spinner"
@@ -1122,7 +1122,7 @@ export function ChatHubView({
                 ) : null}
               </div>
               <div className="chat-hub-row-line2">
-                <span className="chat-hub-row-agent">{session.agent_name}</span>
+                <span className="chat-hub-row-agent" title={session.agent_name}>{session.agent_name}</span>
                 {statusIndicator ? (
                   <span
                     className={`chat-hub-row-status is-${statusIndicator.tone}`}
@@ -1530,7 +1530,7 @@ export function ChatHubView({
             onSessionSelect={handleSelectSession}
             onOpenNewChat={openNewChatModal}
             onNavigateAgentSettings={(agentId) =>
-              void navigate({ to: "/agents", search: { agentId } })
+              void navigate({ to: "/agents", search: { configure: agentId } })
             }
             onNavigateHosts={() =>
               void navigate({ to: "/settings", search: { tab: "hosts" } })
@@ -1823,7 +1823,7 @@ export function ChatHubView({
                               setNewChatOpen(false);
                               void navigate({
                                 to: "/agents",
-                                search: { agentId: selectedModalAgent.id },
+                                search: { configure: selectedModalAgent.id },
                               });
                             }}
                           >
@@ -1856,7 +1856,7 @@ export function ChatHubView({
                             setNewChatOpen(false);
                             void navigate({
                               to: "/agents",
-                              search: { agentId: selectedModalAgent.id },
+                              search: { configure: selectedModalAgent.id },
                             });
                           }}
                         >

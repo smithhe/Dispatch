@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { formatRelativeTime } from "../lib/format";
@@ -7,6 +8,7 @@ import type {
   CreateHostPairingTokenResponse,
   HostItem,
   InstalledRuntimesSummary,
+  OwnerAgentDetail,
   UpdateHostRequest,
 } from "../types";
 
@@ -42,11 +44,12 @@ function formatCountdown(expiresAtIso: string, nowMs: number): string {
 
 interface HostCardProps {
   host: HostItem;
+  needsAuth: OwnerAgentDetail[];
   highlighted?: boolean;
   onMutated: () => void;
 }
 
-function HostCard({ host, highlighted, onMutated }: HostCardProps) {
+function HostCard({ host, needsAuth, highlighted, onMutated }: HostCardProps) {
   const api = useWorkspaceApi();
   const [renaming, setRenaming] = useState(false);
   const [nameDraft, setNameDraft] = useState(host.name);
@@ -116,7 +119,9 @@ function HostCard({ host, highlighted, onMutated }: HostCardProps) {
 
   const isLocal = host.kind === "local";
   const isOnline = host.connection_status === "online";
-  const runtimeChips = formatRuntimeChips(host.installed_runtimes);
+  const runtimeChips = formatRuntimeChips(host.installed_runtimes).filter(
+    (chip) => chip.installed,
+  );
   const activeRuns = host.active_runs ?? 0;
   const queuedRuns = host.queued_runs ?? 0;
   const hasLimit =
@@ -219,24 +224,41 @@ function HostCard({ host, highlighted, onMutated }: HostCardProps) {
         </span>
       </div>
 
-      <div
-        className="provider-cap-chips"
-        aria-label={`Detected CLIs on ${host.name}`}
+      <section
+        className="host-harnesses"
+        aria-label={`Available Harnesses on ${host.name}`}
       >
-        {runtimeChips.map((chip) => (
-          <span
-            key={chip.key}
-            className={`provider-cap-chip${chip.installed ? " is-supported" : " is-unsupported"}`}
-            title={
-              chip.installed
-                ? `${chip.label} CLI detected on ${host.name}`
-                : `${chip.label} CLI not found on ${host.name}`
-            }
-          >
-            {chip.label}
+        <h4 className="host-concurrency-label">Available Harnesses</h4>
+        {runtimeChips.length ? (
+          <div className="provider-cap-chips">
+            {runtimeChips.map((chip) => (
+              <span key={chip.key} className="provider-cap-chip is-supported">
+                {chip.label}
+              </span>
+            ))}
+          </div>
+        ) : (
+          <span className="pref-toggle-hint">
+            No harnesses detected on this host
           </span>
-        ))}
-      </div>
+        )}
+      </section>
+
+      {isOnline && needsAuth.length > 0 && (
+        <div className="provider-card-actions">
+          <span className="pref-toggle-hint">Sign-in required</span>
+          {needsAuth.map((agent) => (
+            <Link
+              key={agent.id}
+              className="roster-inline-link"
+              to="/agents"
+              search={{ configure: agent.id }}
+            >
+              Configure {agent.name}
+            </Link>
+          ))}
+        </div>
+      )}
 
       <form
         className="host-concurrency-row"
@@ -296,8 +318,10 @@ function HostCard({ host, highlighted, onMutated }: HostCardProps) {
         </div>
       ) : null}
 
-      {!isLocal ? (
-        renaming ? (
+      <footer className="host-card-footer">
+        {isLocal ? (
+          <span className="pref-toggle-hint">Built-in control plane host</span>
+        ) : renaming ? (
           <form className="host-rename-form" onSubmit={handleRenameSubmit}>
             <input
               type="text"
@@ -327,7 +351,11 @@ function HostCard({ host, highlighted, onMutated }: HostCardProps) {
             </button>
           </form>
         ) : confirmUnlink ? (
-          <div className="host-unlink-confirm" role="region" aria-label="Confirm unlink host">
+          <div
+            className="host-unlink-confirm"
+            role="region"
+            aria-label="Confirm unlink host"
+          >
             <span className="pref-toggle-hint">
               Revoke <strong>{host.name}</strong> and disconnect its tunnel
               immediately?
@@ -377,8 +405,8 @@ function HostCard({ host, highlighted, onMutated }: HostCardProps) {
               Unlink / Revoke
             </button>
           </div>
-        )
-      ) : null}
+        )}
+      </footer>
     </article>
   );
 }
@@ -677,6 +705,13 @@ export function HostsPanel() {
     retry: false,
   });
 
+  const roster = useQuery({
+    queryKey: ["agents-teams"],
+    queryFn: ({ signal }) => api.listAgentsAndTeams(undefined, signal),
+    staleTime: 15_000,
+    retry: false,
+  });
+
   const refreshHosts = () => {
     void queryClient.invalidateQueries({ queryKey: ["hosts"] });
     void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
@@ -718,8 +753,8 @@ export function HostsPanel() {
         <p className="pref-toggle-hint">
           Manage the control plane&apos;s Local Host and remote work machines
           linked via <code>dispatch-host</code>. Authenticate each agent&apos;s
-          single harness inside <strong>Agents &amp; Teams → Agent Settings</strong>
-          — CLI credentials never leave their host machine.
+          single harness inside <strong>Agents &amp; Teams → Configure</strong>—
+          CLI credentials never leave their host machine.
         </p>
         <button
           type="button"
@@ -738,6 +773,13 @@ export function HostsPanel() {
           <HostCard
             key={host.id}
             host={host}
+            needsAuth={
+              roster.data?.agents.filter(
+                (agent) =>
+                  (agent.host_id ?? "host_local") === host.id &&
+                  agent.harness_auth_status === "auth_required",
+              ) ?? []
+            }
             highlighted={highlightedHostId === host.id}
             onMutated={refreshHosts}
           />

@@ -21,6 +21,8 @@ import type {
   RuntimeKind,
 } from "../types";
 
+import { ModalLayer } from "./ModalLayer";
+
 export { agentAuthStatusPillClass, formatAgentAuthStatusLabel };
 
 function formatModeLabel(runtimeKind: RuntimeKind, mode: string): string {
@@ -159,17 +161,6 @@ function AgentBrowserAuthModal({
   }, [cancelPending, triggerCancel, isStarting, session]);
 
   useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        handleCloseAction();
-      }
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleCloseAction]);
-
-  useEffect(() => {
     if (!isAuthSessionActive(session)) return;
     let disposed = false;
     let timerId: number | null = null;
@@ -304,13 +295,8 @@ function AgentBrowserAuthModal({
       session?.status === "awaiting_browser");
 
   return (
-    <div className="modal-backdrop" role="presentation">
-      <div
-        className="modal-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="agent-auth-modal-title"
-      >
+    <ModalLayer labelledBy="agent-auth-modal-title" onDismiss={handleCloseAction}>
+      <div className="modal-dialog">
         <div className="modal-head">
           <h2 id="agent-auth-modal-title" className="modal-title">
             Sign in to {authItem.display_name} — {agent.name}
@@ -509,7 +495,7 @@ function AgentBrowserAuthModal({
           )}
         </div>
       </div>
-    </div>
+    </ModalLayer>
   );
 }
 

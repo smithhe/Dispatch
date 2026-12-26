@@ -30,6 +30,7 @@ import {
   isTerminalTurnStatus,
   mergeSessionSummary,
   parseCustomSnoozeIso,
+  subAgentDetails,
   type ChatApprovalCardState,
   type ChatToolCallCardState,
   type DerivedTurnStatus,
@@ -51,6 +52,7 @@ import type {
   ChatContextUsage,
   ChatEventsListResponse,
   ChatScopeKind,
+  ChatSubAgentItem,
   ChatSessionListResponse,
   ChatSkillsCatalogResponse,
   ChatTurnListResponse,
@@ -60,6 +62,7 @@ import {
   formatAgentAuthStatusLabel,
   formatProviderStatusLabel,
 } from "../lib/agentAuth";
+import { ModalLayer } from "./ModalLayer";
 import { SafeMarkdown } from "./SafeMarkdown";
 
 const INITIAL_CHAT_HISTORY_PAGE_SIZE = 30;
@@ -98,7 +101,7 @@ export interface AgentChatPanelProps {
   onOpenNewChat?: () => void;
   /** Optional callback to navigate to `/settings?tab=providers` via router (legacy fallback). */
   onNavigateProviders?: () => void;
-  /** Optional callback to navigate directly to an agent's Settings panel (`/agents?agentId=...`). */
+  /** Optional callback to navigate directly to an agent's Settings panel (`/agents?configure=...`). */
   onNavigateAgentSettings?: (agentId: string) => void;
   /** Optional callback to navigate to `Settings → Hosts` (`/settings?tab=hosts`). */
   onNavigateHosts?: () => void;
@@ -448,6 +451,87 @@ function UnifiedDiffViewer({ diff }: { diff: string }) {
   );
 }
 
+function SubAgentInspector({
+  agent,
+  session,
+  events,
+  onClose,
+}: {
+  agent: ChatSubAgentItem;
+  session: AgentChatSessionSummary;
+  events: AgentChatEventItem[];
+  onClose: () => void;
+}) {
+  const details = subAgentDetails(agent, events);
+  const elapsed = formatTurnWorkDuration(agent.started_at, agent.completed_at);
+  const summary =
+    agent.summary !== details.task && agent.summary !== details.output
+      ? agent.summary
+      : undefined;
+  return (
+    <ModalLayer labelledBy="subagent-title" onDismiss={onClose}>
+      <div className="modal-dialog modal-dialog-wide">
+        <div className="modal-head">
+          <h2 className="modal-title" id="subagent-title">
+            {agent.role}
+          </h2>
+          <button
+            className="btn btn-sm btn-ghost"
+            type="button"
+            onClick={onClose}
+          >
+            Close
+          </button>
+        </div>
+        <div className="modal-body chat-subagent-detail">
+          <div className="chat-subagent-detail-meta">
+            <span
+              className={`pill ${agent.status === "completed" ? "pill-done" : agent.status === "failed" ? "pill-stopped" : "pill-running"}`}
+            >
+              {agent.status}
+            </span>
+            <code className="mono-ref">{agent.id}</code>
+            <span>Started {formatRelativeTime(agent.started_at)}</span>
+            {agent.completed_at && (
+              <span>Completed {formatRelativeTime(agent.completed_at)}</span>
+            )}
+            {elapsed && <span>Elapsed {elapsed}</span>}
+          </div>
+          <dl className="subagent-fields">
+            <dt>{details.runtime ? "Harness" : "Session harness"}</dt>
+            <dd>
+              {formatRuntimeLabel(
+                details.runtime ?? session.agent_runtime_kind,
+              )}
+            </dd>
+            <dt>{details.model ? "Model" : "Session model"}</dt>
+            <dd>{details.model ?? session.agent_model ?? "Harness default"}</dd>
+            <dt>Task</dt>
+            <dd>
+              {details.task ||
+                (agent.status === "running" && summary) ||
+                "No task reported."}
+            </dd>
+            {summary && (details.task || agent.status !== "running") && (
+              <>
+                <dt>Latest summary</dt>
+                <dd>{summary}</dd>
+              </>
+            )}
+            <dt>Output</dt>
+            <dd>
+              {details.output ||
+                (agent.status === "running"
+                  ? "Awaiting output…"
+                  : "No separate output reported.")}
+            </dd>
+          </dl>
+        </div>
+      </div>
+    </ModalLayer>
+  );
+}
+
 export function AgentChatPanel({
   variant = "drawer",
   hideSessionRail = false,
@@ -626,9 +710,7 @@ export function AgentChatPanel({
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [compactNotice, setCompactNotice] = useState<string | null>(null);
   const [subAgentsExpanded, setSubAgentsExpanded] = useState(false);
-  const [expandedSubAgentIds, setExpandedSubAgentIds] = useState<
-    Record<string, boolean>
-  >({});
+  const [inspectedId, setInspectedId] = useState<string | null>(null);
   // Per-session monotonic telemetry snapshots stamped ONLY by full `getChatSession` fetches
   // (and independent context-usage updates on `compactSessionMutation`), preserved across
   // session switches so cached revisits within `staleTime` retain their fold watermark.
@@ -847,7 +929,7 @@ export function AgentChatPanel({
     setSlashDismissedDraft(null);
     setSlashActiveIndex(0);
     setSubAgentsExpanded(false);
-    setExpandedSubAgentIds({});
+    setInspectedId(null);
     setExpandedWorkGroups({});
   }
 
@@ -1707,6 +1789,7 @@ export function AgentChatPanel({
     [turns, mergedEvents, initialTelemetry],
   );
 
+  const inspectedAgent = runtimeState.subAgents.find((agent) => agent.id === inspectedId);
   const isTranscriptReady = Boolean(
     activeSession &&
       !detailQuery.isLoading &&
@@ -3902,8 +3985,9 @@ export function AgentChatPanel({
                       <div className="provider-readiness-callout" role="status">
                         <span>
                           <strong>{selectedNewAgent.name}</strong> (
-                          {formatRuntimeLabel(selectedNewAgent.runtime)}) is{" "}
-                          {formatAgentAuthStatusLabel(agentAuth).toLowerCase()}.
+                          {formatRuntimeLabel(selectedNewAgent.runtime)} on{" "}
+                          {selectedNewAgent.host_name ?? selectedNewAgent.host_id ?? "Local Host"}) ·{" "}
+                          {formatAgentAuthStatusLabel(agentAuth)}
                         </span>
                         {onNavigateAgentSettings ? (
                           <button
@@ -3917,7 +4001,7 @@ export function AgentChatPanel({
                           </button>
                         ) : (
                           <a
-                            href={`/agents?agentId=${encodeURIComponent(selectedNewAgent.id)}`}
+                            href={`/agents?configure=${encodeURIComponent(selectedNewAgent.id)}`}
                             className="roster-inline-link"
                           >
                             Open Agent Settings
@@ -3957,7 +4041,7 @@ export function AgentChatPanel({
                         </button>
                       ) : (
                         <a
-                          href={`/agents?agentId=${encodeURIComponent(selectedNewAgent.id)}`}
+                          href={`/agents?configure=${encodeURIComponent(selectedNewAgent.id)}`}
                           className="roster-inline-link"
                         >
                           Open Agent Settings
@@ -4409,11 +4493,14 @@ export function AgentChatPanel({
                   role="status"
                 >
                   <span>
-                    <strong>{activeSession.agent_name}</strong> (
+                    <strong>{activeSession.agent_name}</strong> ·{" "}
                     {formatRuntimeLabel(activeSession.agent_runtime_kind)} on{" "}
-                    {activeSessionAgent?.host_name ?? "Local Host"}) is{" "}
-                    {disconnectedProviderStatusText}. Sign in inside Agent
-                    Settings to run live chat turns.
+                    {activeSessionAgent?.host_name ?? activeSessionAgent?.host_id ?? "Local Host"}.{" "}
+                    {activeAgentAuthStatus === "binary_missing"
+                      ? "Harness CLI not found. Install it on this host or change the assigned host."
+                      : activeAgentAuthStatus === "auth_required"
+                        ? "Sign in to this harness to run live chat turns."
+                        : `Harness status: ${disconnectedProviderStatusText}. Check Agent Settings to run live chat turns.`}
                   </span>
                   {onNavigateAgentSettings ? (
                     <button
@@ -4435,7 +4522,7 @@ export function AgentChatPanel({
                     </button>
                   ) : (
                     <a
-                      href={`/agents?agentId=${encodeURIComponent(activeSession.agent_id)}`}
+                      href={`/agents?configure=${encodeURIComponent(activeSession.agent_id)}`}
                       className="roster-inline-link"
                     >
                       Open Agent Settings
@@ -5070,13 +5157,7 @@ export function AgentChatPanel({
                     {subAgentsExpanded ? (
                       <ul className="chat-subagents-list">
                         {runtimeState.subAgents.map((sa) => {
-                          const isDetailOpen = Boolean(
-                            expandedSubAgentIds[sa.id],
-                          );
-                          const elapsedLabel = formatTurnWorkDuration(
-                            sa.started_at,
-                            sa.completed_at,
-                          );
+                          const isDetailOpen = inspectedId === sa.id;
                           return (
                             <li
                               key={sa.id}
@@ -5085,13 +5166,8 @@ export function AgentChatPanel({
                               <button
                                 type="button"
                                 className="chat-subagent-row-btn"
-                                aria-expanded={isDetailOpen}
-                                onClick={() =>
-                                  setExpandedSubAgentIds((prev) => ({
-                                    ...prev,
-                                    [sa.id]: !prev[sa.id],
-                                  }))
-                                }
+                                aria-haspopup="dialog"
+                                onClick={() => setInspectedId(sa.id)}
                               >
                                 <span
                                   className={`chat-subagent-status-icon is-${sa.status}`}
@@ -5119,52 +5195,8 @@ export function AgentChatPanel({
                                 <span className="chat-subagent-status-label">
                                   {sa.status}
                                 </span>
-                                <span
-                                  className={`chat-work-summary-chevron${isDetailOpen ? " is-open" : ""}`}
-                                  aria-hidden="true"
-                                >
-                                  ▸
-                                </span>
+                                <span className="roster-inline-link">Inspect</span>
                               </button>
-                              {isDetailOpen ? (
-                                <div
-                                  className="chat-subagent-detail"
-                                  role="region"
-                                  aria-label={`Details for sub-agent ${sa.role}`}
-                                >
-                                  <div className="chat-subagent-detail-meta">
-                                    <span
-                                      className={`pill ${
-                                        sa.status === "completed"
-                                          ? "pill-done"
-                                          : sa.status === "failed"
-                                            ? "pill-stopped"
-                                            : "pill-running"
-                                      }`}
-                                    >
-                                      {sa.status}
-                                    </span>
-                                    <code className="mono-ref">{sa.id}</code>
-                                    <span>
-                                      Started{" "}
-                                      {formatRelativeTime(sa.started_at)}
-                                    </span>
-                                    {sa.completed_at ? (
-                                      <span>
-                                        · Completed{" "}
-                                        {formatRelativeTime(sa.completed_at)}
-                                      </span>
-                                    ) : null}
-                                    {elapsedLabel ? (
-                                      <span>· Elapsed {elapsedLabel}</span>
-                                    ) : null}
-                                  </div>
-                                  <p className="chat-subagent-detail-summary">
-                                    {sa.summary ??
-                                      "No summary reported yet."}
-                                  </p>
-                                </div>
-                              ) : null}
                             </li>
                           );
                         })}
@@ -5173,6 +5205,15 @@ export function AgentChatPanel({
                   </div>
                 );
               })() : null}
+
+              {inspectedAgent && (
+                <SubAgentInspector
+                  agent={inspectedAgent}
+                  session={activeSession}
+                  events={mergedEvents}
+                  onClose={() => setInspectedId(null)}
+                />
+              )}
 
               {/* Composer */}
               <div

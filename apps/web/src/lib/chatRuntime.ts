@@ -552,6 +552,29 @@ function asFiniteNumber(value: unknown): number | undefined {
     : undefined;
 }
 
+// Session snapshots keep only the latest summary. Recover earlier task and
+// result text from the selected sub-agent's ordered event history when available.
+export function subAgentDetails(
+  agent: ChatSubAgentItem,
+  events: AgentChatEventItem[],
+) {
+  let runtime, model, prompt, task, output;
+  for (const event of events) {
+    if (event.event_type !== "sub_agent_updated") continue;
+    const payload = asRecord(event.payload);
+    if (payload.sub_agent_id !== agent.id) continue;
+    runtime = asString(payload.runtime_kind) || runtime;
+    model = asString(payload.model) || model;
+    prompt = asString(payload.prompt) || prompt;
+    const summary = asString(payload.summary);
+    if (payload.status === "running") task ??= summary;
+    const terminal =
+      payload.status === "completed" || payload.status === "failed";
+    output = asString(payload.output) || (terminal && summary) || output;
+  }
+  return { runtime, model, task: prompt || task, output };
+}
+
 export function deriveChatRuntimeState(
   turns: readonly AgentChatTurnItem[],
   events: readonly AgentChatEventItem[],

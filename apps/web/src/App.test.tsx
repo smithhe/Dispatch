@@ -37,6 +37,10 @@ import type {
   WorkspaceAiChatResponse,
 } from "./types";
 
+function agentSettings() {
+  return within(screen.getByRole("dialog", { name: /^Agent Settings —/ }));
+}
+
 function createMockClient() {
   const now = "2026-12-13T18:00:00Z";
 
@@ -1441,26 +1445,30 @@ function createMockClient() {
         };
       },
     ),
-    createAgent: vi.fn<DispatchApiClient["createAgent"]>(async (body) => ({
-      id: "agent_created",
-      org_id: body.org_id ?? "org_acme",
-      team_id: body.team_id,
-      team_name: "Core Engineering",
-      name: body.name,
-      role: body.role,
-      runtime: body.runtime_kind,
-      host_id: body.host_id ?? undefined,
-      reports_to: body.reports_to ?? undefined,
-      direct_report_ids: [],
-      status: "active",
-      chat_autonomy_mode: body.chat_autonomy_mode ?? "approval_required",
-      presence: "idle",
-      model: body.model ?? undefined,
-      profile: body.profile ?? undefined,
-      credential_grants: [],
-      execution_permissions: [],
-      tokens: [],
-    })),
+    createAgent: vi.fn<DispatchApiClient["createAgent"]>(async (body) => {
+      const agent: AgentsTeamsResponse["agents"][number] = {
+        id: "agent_created",
+        org_id: body.org_id ?? "org_acme",
+        team_id: body.team_id,
+        team_name: "Core Engineering",
+        name: body.name,
+        role: body.role,
+        runtime: body.runtime_kind,
+        host_id: body.host_id ?? undefined,
+        reports_to: body.reports_to ?? undefined,
+        direct_report_ids: [],
+        status: "active",
+        chat_autonomy_mode: body.chat_autonomy_mode ?? "approval_required",
+        presence: "idle",
+        model: body.model ?? undefined,
+        profile: body.profile ?? undefined,
+        credential_grants: [],
+        execution_permissions: [],
+        tokens: [],
+      };
+      agentsState = { ...agentsState, agents: [...agentsState.agents, agent] };
+      return agent;
+    }),
     listChatProviders: vi.fn<DispatchApiClient["listChatProviders"]>(
       async () => ({ providers: [] }),
     ),
@@ -2947,21 +2955,21 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       name: "Agent Antigravity Planner",
     });
     await user.click(
-      within(plannerCard).getByRole("button", { name: "Agent Settings" }),
+      within(plannerCard).getByRole("button", { name: "Configure" }),
     );
-    const nameInput = within(plannerCard).getByLabelText("Name");
+    const nameInput = agentSettings().getByLabelText("Name");
     await user.clear(nameInput);
     await user.type(nameInput, "Codex Planner");
     await user.selectOptions(
-      within(plannerCard).getByLabelText("Role"),
+      agentSettings().getByLabelText("Role"),
       "Engineer",
     );
     await user.selectOptions(
-      within(plannerCard).getByLabelText("Harness"),
+      agentSettings().getByLabelText("Harness"),
       "codex",
     );
     await user.click(
-      within(plannerCard).getByRole("button", { name: "Save Config" }),
+      agentSettings().getByRole("button", { name: "Save Config" }),
     );
 
     await waitFor(() => {
@@ -5606,6 +5614,159 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     });
   });
 
+  it("shows an empty harness list when a host reports no installations", async () => {
+    const { client } = createMockClient();
+    const data = await client.listHosts();
+    data.hosts[0]!.installed_runtimes = {
+      codex: false,
+      antigravity: false,
+      cursor_cloud: false,
+    };
+    vi.mocked(client.listHosts).mockResolvedValue(data);
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({
+          initialEntries: ["/settings?tab=hosts"],
+        })}
+      />,
+    );
+    const local = await screen.findByRole("region", {
+      name: "Available Harnesses on Local Host",
+    });
+    expect(
+      within(local).getByText("No harnesses detected on this host"),
+    ).toBeInTheDocument();
+    expect(within(local).queryByText("Codex")).not.toBeInTheDocument();
+    await userEvent.click(
+      await screen.findByRole("link", {
+        name: "Configure Antigravity Planner",
+      }),
+    );
+    expect(
+      await screen.findByRole("dialog", {
+        name: "Agent Settings — Antigravity Planner",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("dismisses deep-linked settings, discards drafts and isolates token rotation", async () => {
+    const { client } = createMockClient();
+    const user = userEvent.setup();
+    const history = createMemoryHistory({
+      initialEntries: ["/agents?configure=agent_cursor"],
+    });
+    render(<App apiClient={client} history={history} />);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Agent Settings — CursorCloud Reviewer",
+    });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    await user.clear(agentSettings().getByLabelText("Name"));
+    await user.keyboard("{Escape}");
+    expect(dialog).not.toBeInTheDocument();
+    await waitFor(() => expect(history.location.search).toBe(""));
+    const card = screen.getByLabelText("Agent CursorCloud Reviewer");
+    const configure = within(card).getByRole("button", { name: "Configure" });
+    await user.click(configure);
+    expect(agentSettings().getByLabelText("Name")).toHaveValue(
+      "CursorCloud Reviewer",
+    );
+    await user.click(
+      agentSettings().getByRole("button", { name: "Rotate Worker Token" }),
+    );
+    const rotate = screen.getByRole("dialog", { name: /Rotate Worker Token/ });
+    await user.click(
+      within(rotate).getByRole("button", { name: "Confirm Rotate" }),
+    );
+    await within(rotate).findByLabelText("One-time Worker Bearer Token");
+    await user.keyboard("{Escape}");
+    expect(rotate).not.toBeInTheDocument();
+    await user.click(agentSettings().getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.click(configure);
+    await user.click(screen.getByRole("dialog"));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(client.updateAgentConfig).not.toHaveBeenCalled();
+  });
+
+  it("loads, edits and resets a harness policy without losing another harness draft", async () => {
+    const { client } = createMockClient();
+    const user = userEvent.setup();
+    const history = createMemoryHistory({ initialEntries: ["/settings"] });
+    const policy = await client.getModelPolicy();
+    policy.policies[0]!.allowed_models = ["original"];
+    vi.mocked(client.getModelPolicy).mockImplementation(async () =>
+      structuredClone(policy),
+    );
+    vi.mocked(client.updateModelPolicy).mockImplementation(async (body) => {
+      policy.policies.find(
+        (item) => item.runtime_kind === body.runtime_kind,
+      )!.allowed_models = body.allowed_models;
+      return structuredClone(policy);
+    });
+    render(<App apiClient={client} history={history} />);
+    await user.click(await screen.findByRole("tab", { name: "Models" }));
+    const codex = within(
+      await screen.findByRole("region", { name: "Codex model policy" }),
+    );
+    expect(history.location.search).toContain("tab=models");
+    expect(codex.getByText("Restricted · 1 allowed")).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Cursor model IDs"), "draft{Enter}");
+    await user.click(codex.getByRole("button", { name: "Remove original" }));
+    const input = codex.getByLabelText("Codex model IDs");
+    await user.type(input, " one, two  one {Enter}");
+    await user.type(input, "two,three");
+    await user.click(codex.getByRole("button", { name: "Add" }));
+    vi.mocked(client.updateModelPolicy).mockRejectedValueOnce(
+      new TypeError("offline"),
+    );
+    await user.click(codex.getByRole("button", { name: "Save Policy" }));
+    expect(await codex.findByRole("alert")).toHaveTextContent(
+      "Check your connection",
+    );
+    await user.click(codex.getByRole("button", { name: "Save Policy" }));
+    expect(await codex.findByText("Policy saved.")).toBeInTheDocument();
+    expect(client.updateModelPolicy).toHaveBeenLastCalledWith(
+      { runtime_kind: "codex", allowed_models: ["one", "two", "three"] },
+      { orgId: "org_demo" },
+    );
+    expect(codex.getByText("Restricted · 3 allowed")).toBeInTheDocument();
+    await user.click(
+      codex.getByRole("button", { name: "Reset to Unrestricted" }),
+    );
+    expect(
+      await codex.findByText("Unrestricted — all models allowed"),
+    ).toBeInTheDocument();
+    expect(client.updateModelPolicy).toHaveBeenLastCalledWith(
+      { runtime_kind: "codex", allowed_models: [] },
+      { orgId: "org_demo" },
+    );
+    expect(
+      screen.getByRole("button", { name: "Remove draft" }),
+    ).toBeInTheDocument();
+  });
+
+  it("recovers from an unauthorized Models tab request", async () => {
+    const { client } = createMockClient();
+    vi.mocked(client.getModelPolicy).mockRejectedValueOnce(
+      new ApiError(401, "unauthorized", "Expired"),
+    );
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({
+          initialEntries: ["/settings?tab=models"],
+        })}
+      />,
+    );
+    const error = await screen.findByRole("alert");
+    expect(error).toHaveTextContent("Sign in again");
+    await userEvent.click(within(error).getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByLabelText("Antigravity model IDs"),
+    ).toBeInTheDocument();
+  });
+
   it("renders Settings -> Hosts with Local Host, Linked Remote Hosts, pairing modal, rename, and unlink", async () => {
     const user = userEvent.setup();
     const { client } = createMockClient();
@@ -5627,6 +5788,19 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     const remoteCard = await screen.findByLabelText("Host Worker Node A");
     expect(within(remoteCard).getByText("Linked Remote")).toBeInTheDocument();
     expect(within(remoteCard).getByText("Online")).toBeInTheDocument();
+
+    for (const card of [localCard, remoteCard]) {
+      expect(card).toHaveClass("host-card");
+      expect(card.lastElementChild).toHaveClass("host-card-footer");
+      expect(within(card).getByText("Available Harnesses")).toBeInTheDocument();
+    }
+    expect(within(localCard).getByText("Built-in control plane host")).toBeInTheDocument();
+    const harnesses = within(remoteCard).getByRole("region", {
+      name: "Available Harnesses on Worker Node A",
+    });
+    expect(within(harnesses).getByText("Codex")).toBeInTheDocument();
+    expect(within(harnesses).getByText("Antigravity")).toBeInTheDocument();
+    expect(within(harnesses).queryByText("Cursor")).not.toBeInTheDocument();
 
     // Open + Link Remote Host modal -> generates one-time dispatch-host link command.
     await user.click(
@@ -5758,7 +5932,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
 
     // Clicking the per-agent auth status pill opens Agent Settings with single-harness auth panel!
     await user.click(authPill);
-    const authPanel = await within(agyAgentCard).findByLabelText(
+    const authPanel = await agentSettings().findByLabelText(
       "Single-Harness Authentication for Antigravity Planner",
     );
     expect(
@@ -5845,6 +6019,8 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     );
     expect(client.signOutAgentAuth).toHaveBeenCalledWith("agent_antigravity");
 
+    await user.click(agentSettings().getByRole("button", { name: "Cancel" }));
+
     // Hire Agent modal lets operator pick Host + 1 Harness and opens Agent Settings right after hiring.
     await user.click(screen.getByRole("button", { name: /^Hire Agent$/i }));
     const hireDialog = await screen.findByRole("dialog", { name: "Hire Agent" });
@@ -5882,11 +6058,11 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     });
   });
 
-  it("supports inline Team reassignment, empty/error Hire guards, autonomy editing, and Settings tab sync", async () => {
+  it("supports Team reassignment, empty/error Hire guards, autonomy editing, and Settings tab sync", async () => {
     const user = userEvent.setup();
     const { client } = createMockClient();
 
-    // Verify inline Team reassignment via agent's own Agent Settings panel calls
+    // Verify Team reassignment via agent's own Agent Settings panel calls
     // updateAgentConfig with team_id.
     const baseAgents = await client.listAgentsAndTeams();
     vi.mocked(client.listAgentsAndTeams).mockResolvedValue({
@@ -5912,14 +6088,14 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       "Agent Antigravity Planner",
     );
     await user.click(
-      within(agyCardAfter).getByRole("button", { name: "Agent Settings" }),
+      within(agyCardAfter).getByRole("button", { name: "Configure" }),
     );
     await user.selectOptions(
-      within(agyCardAfter).getByLabelText("Team"),
+      agentSettings().getByLabelText("Team"),
       "team_platform",
     );
     await user.click(
-      within(agyCardAfter).getByRole("button", { name: "Save Config" }),
+      agentSettings().getByRole("button", { name: "Save Config" }),
     );
     await waitFor(() => {
       expect(client.updateAgentConfig).toHaveBeenCalledWith(
@@ -5957,7 +6133,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     ).toBeDisabled();
     emptyRender.unmount();
 
-    // Verify per-agent chat_autonomy_mode in both Hire modal and inline Agent Settings panel.
+    // Verify per-agent chat_autonomy_mode in both Hire modal and Agent Settings dialog.
     const { client: autonomyClient } = createMockClient();
     const autonomyRender = render(
       <App
@@ -5969,14 +6145,14 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       "Agent Codex Builder",
     );
     await user.click(
-      within(codexAgentCard).getByRole("button", { name: "Agent Settings" }),
+      within(codexAgentCard).getByRole("button", { name: "Configure" }),
     );
-    const editAutonomySelect = within(codexAgentCard).getByLabelText(
+    const editAutonomySelect = agentSettings().getByLabelText(
       "Chat Autonomy Mode",
     );
     await user.selectOptions(editAutonomySelect, "plan_read_only");
     await user.click(
-      within(codexAgentCard).getByRole("button", { name: "Save Config" }),
+      agentSettings().getByRole("button", { name: "Save Config" }),
     );
     await waitFor(() => {
       expect(autonomyClient.updateAgentConfig).toHaveBeenCalledWith(
@@ -6053,22 +6229,24 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       "Agent Codex Builder",
     );
     await user.click(
-      within(codexCard).getByRole("button", { name: "Agent Settings" }),
+      within(codexCard).getByRole("button", { name: "Configure" }),
     );
-    const hostSelect = within(codexCard).getByLabelText("Assigned Host");
+    const hostSelect = agentSettings().getByLabelText("Assigned Host");
     expect(
       within(hostSelect).getByRole("option", {
         name: /Retired Box \(Offline \/ Revoked\)/i,
       }),
     ).toBeInTheDocument();
     await user.selectOptions(hostSelect, "host_local");
+    expect(agentSettings().getByLabelText("Model")).toBeDisabled();
+    expect(agentSettings().getByRole("button", { name: /Refresh/ })).toBeDisabled();
     await user.click(
-      within(codexCard).getByRole("button", { name: "Save Config" }),
+      agentSettings().getByRole("button", { name: "Save Config" }),
     );
     await waitFor(() => {
       expect(client.updateAgentConfig).toHaveBeenCalledWith(
         "agent_codex",
-        expect.objectContaining({ host_id: "host_local" }),
+        expect.objectContaining({ host_id: "host_local", clear_model: true }),
       );
     });
     agentsView.unmount();
@@ -6094,16 +6272,16 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
         })}
       />,
     );
-    const oauthCodexCard = await within(oauthRender.container).findByLabelText(
-      "Agent Codex Builder",
-    );
+    const oauthCodexCard = await within(oauthRender.container).findByRole("dialog", {
+      name: "Agent Settings — Codex Builder",
+    });
     const authPanel = await within(oauthCodexCard).findByLabelText(
       "Single-Harness Authentication for Codex Builder",
     );
     await user.click(
       within(authPanel).getByRole("button", { name: /Sign In with Browser/i }),
     );
-    const modal = await screen.findByRole("dialog");
+    const modal = await screen.findByRole("dialog", { name: /Sign in to Codex/ });
     expect(
       within(modal).getByText(/blocked it for security/i),
     ).toBeInTheDocument();
@@ -6116,7 +6294,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     oauthRender.unmount();
 
     // 3. Chat Hub renders distinct `host_offline` banner (links to Settings -> Hosts) vs
-    // unauthenticated banner (links to Agent Settings `/agents?agentId=...`).
+    // unauthenticated banner (links to Agent Settings `/agents?configure=...`).
     const { client: hubClient } = createMockClient();
     const hubRoster = await hubClient.listAgentsAndTeams();
     vi.mocked(hubClient.listAgentsAndTeams).mockResolvedValue({
@@ -6157,7 +6335,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     });
     hubRender.unmount();
 
-    // 4. Unauthenticated agent on an online host renders Agent Settings banner linking to `/agents?agentId=...`.
+    // 4. Unauthenticated agent on an online host renders Agent Settings banner linking to `/agents?configure=...`.
     const { client: unauthHubClient } = createMockClient();
     const unauthRoster = await unauthHubClient.listAgentsAndTeams();
     vi.mocked(unauthHubClient.listAgentsAndTeams).mockResolvedValue({
@@ -6188,8 +6366,11 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     );
     await waitFor(() => {
       expect(unauthHubHistory.location.pathname).toBe("/agents");
-      expect(unauthHubHistory.location.search).toContain("agentId=agent_codex");
+      expect(unauthHubHistory.location.search).toContain("configure=agent_codex");
     });
+    expect(await screen.findByRole("dialog", {
+      name: "Agent Settings — Codex Builder",
+    })).toBeInTheDocument();
     unauthHubRender.unmount();
   });
 
@@ -6278,16 +6459,19 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       );
     });
 
+    await screen.findByRole("dialog", { name: /Agent Settings — Full Access Bot/ });
+    await user.click(agentSettings().getByRole("button", { name: "Cancel" }));
+
     // Open Agent Settings for an idle agent (`CursorCloud Reviewer`): Profile input is hidden,
     // Auto-Approve is absent on Cursor Cloud, appears when switching Harness to Codex, steps
     // down when switching to Antigravity, and Full Access saves cleanly.
     const agentCard = await screen.findByLabelText("Agent CursorCloud Reviewer");
     await user.click(
-      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+      within(agentCard).getByRole("button", { name: "Configure" }),
     );
-    expect(within(agentCard).queryByLabelText("Profile")).not.toBeInTheDocument();
-    const editHarness = within(agentCard).getByLabelText("Harness");
-    const editAutonomy = within(agentCard).getByLabelText(
+    expect(agentSettings().queryByLabelText("Profile")).not.toBeInTheDocument();
+    const editHarness = agentSettings().getByLabelText("Harness");
+    const editAutonomy = agentSettings().getByLabelText(
       "Chat Autonomy Mode",
     ) as HTMLSelectElement;
     expect(
@@ -6305,7 +6489,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(editAutonomy.value).toBe("approval_required");
     await user.selectOptions(editAutonomy, "full_access");
     await user.click(
-      within(agentCard).getByRole("button", { name: "Save Config" }),
+      agentSettings().getByRole("button", { name: "Save Config" }),
     );
     await waitFor(() => {
       expect(client.updateAgentConfig).toHaveBeenCalledWith(
@@ -6364,10 +6548,10 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
 
     const agentCard = await screen.findByLabelText("Agent CursorCloud Reviewer");
     await user.click(
-      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+      within(agentCard).getByRole("button", { name: "Configure" }),
     );
 
-    const modelSelect = (await within(agentCard).findByLabelText(
+    const modelSelect = (await agentSettings().findByLabelText(
       "Model",
     )) as HTMLSelectElement;
 
@@ -6389,7 +6573,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       }),
     ).not.toBeInTheDocument();
     expect(
-      within(agentCard).getByText(/Filtered by organization model policy/i),
+      agentSettings().getByText(/Filtered by organization model policy/i),
     ).toBeInTheDocument();
 
     // Selecting a live model and clicking Save Config persists the chosen model ID.
@@ -6400,7 +6584,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     const callsBeforeRefresh = vi.mocked(client.listAgentModels).mock.calls
       .length;
     await user.click(
-      within(agentCard).getByRole("button", { name: "Refresh" }),
+      agentSettings().getByRole("button", { name: "Refresh" }),
     );
     await waitFor(() => {
       expect(vi.mocked(client.listAgentModels).mock.calls.length).toBeGreaterThan(
@@ -6409,7 +6593,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     });
 
     await user.click(
-      within(agentCard).getByRole("button", { name: "Save Config" }),
+      agentSettings().getByRole("button", { name: "Save Config" }),
     );
     await waitFor(() => {
       expect(client.updateAgentConfig).toHaveBeenCalledWith(
@@ -6425,14 +6609,14 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     // omits BOTH `model` and `clear_model` from PATCH /api/v1/agents/{id}.
     vi.mocked(client.updateAgentConfig).mockClear();
     await user.click(
-      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+      within(agentCard).getByRole("button", { name: "Configure" }),
     );
     await user.selectOptions(
-      within(agentCard).getByLabelText("Availability"),
+      agentSettings().getByLabelText("Availability"),
       "paused",
     );
     await user.click(
-      within(agentCard).getByRole("button", { name: "Save Config" }),
+      agentSettings().getByRole("button", { name: "Save Config" }),
     );
     await waitFor(() => {
       expect(client.updateAgentConfig).toHaveBeenCalledTimes(1);
@@ -6447,14 +6631,17 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     // enabled and retains the `(Current)` option until saved.
     const codexCard = await screen.findByLabelText("Agent Codex Builder");
     await user.click(
-      within(codexCard).getByRole("button", { name: "Agent Settings" }),
+      within(codexCard).getByRole("button", { name: "Configure" }),
     );
     expect(
-      await within(codexCard).findByText(/Host Worker 1 is offline/i),
+      await agentSettings().findByText(/Host Worker 1 is offline/i),
     ).toBeInTheDocument();
-    const codexModelSelect = within(codexCard).getByLabelText(
+    const codexModelSelect = agentSettings().getByLabelText(
       "Model",
     ) as HTMLSelectElement;
+    expect(agentSettings().getByLabelText("Harness")).toBeDisabled();
+    expect(agentSettings().getByLabelText("Team")).toBeDisabled();
+    expect(agentSettings().getByLabelText("Assigned Host")).toBeDisabled();
     expect(codexModelSelect).not.toBeDisabled();
     await user.selectOptions(codexModelSelect, "");
     expect(codexModelSelect).not.toBeDisabled();
@@ -6464,29 +6651,31 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       }),
     ).toBeInTheDocument();
 
+    await user.click(agentSettings().getByRole("button", { name: "Cancel" }));
+
     // Switching Harness on an idle agent with a pinned model (`agent_cursor`, pinned to `gpt-5`)
     // disables Model select & Refresh while pending, and Save Config omits `model` and sends `clear_model: true`.
     await user.click(
-      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+      within(agentCard).getByRole("button", { name: "Configure" }),
     );
-    const modelSelectBeforeSwitch = within(agentCard).getByLabelText(
+    const modelSelectBeforeSwitch = agentSettings().getByLabelText(
       "Model",
     ) as HTMLSelectElement;
-    const refreshBtnBeforeSwitch = within(agentCard).getByRole("button", {
+    const refreshBtnBeforeSwitch = agentSettings().getByRole("button", {
       name: "Refresh",
     });
     expect(modelSelectBeforeSwitch).not.toBeDisabled();
     expect(refreshBtnBeforeSwitch).not.toBeDisabled();
 
     await user.selectOptions(
-      within(agentCard).getByLabelText("Harness"),
+      agentSettings().getByLabelText("Harness"),
       "antigravity",
     );
     expect(modelSelectBeforeSwitch).toBeDisabled();
     expect(refreshBtnBeforeSwitch).toBeDisabled();
 
     await user.click(
-      within(agentCard).getByRole("button", { name: "Save Config" }),
+      agentSettings().getByRole("button", { name: "Save Config" }),
     );
     await waitFor(() => {
       expect(client.updateAgentConfig).toHaveBeenCalledWith(
@@ -6513,9 +6702,9 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       allowlist_active: false,
     });
     await user.click(
-      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+      within(agentCard).getByRole("button", { name: "Configure" }),
     );
-    const blockedModelSelect = (await within(agentCard).findByLabelText(
+    const blockedModelSelect = (await agentSettings().findByLabelText(
       "Model",
     )) as HTMLSelectElement;
     await waitFor(() => {
@@ -6527,7 +6716,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       ).toBeInTheDocument();
     });
     expect(
-      within(agentCard).getByText(
+      agentSettings().getByText(
         /Sign in to this agent's harness above to load available models/i,
       ),
     ).toBeInTheDocument();
