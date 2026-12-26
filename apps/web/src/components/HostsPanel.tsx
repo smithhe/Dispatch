@@ -294,21 +294,6 @@ function HostCard({ host, needsAuth, highlighted, onMutated }: HostCardProps) {
           >
             {concurrencyMutation.isPending ? "Saving..." : "Save Limit"}
           </button>
-          {hasLimit ? (
-            <button
-              type="button"
-              className="inbox-btn roster-btn-sm"
-              disabled={concurrencyMutation.isPending}
-              onClick={() => {
-                setActionError(null);
-                concurrencyMutation.mutate({
-                  clear_max_concurrent_runs: true,
-                });
-              }}
-            >
-              Unlimited
-            </button>
-          ) : null}
         </div>
       </form>
 
@@ -320,7 +305,26 @@ function HostCard({ host, needsAuth, highlighted, onMutated }: HostCardProps) {
 
       <footer className="host-card-footer">
         {isLocal ? (
-          <span className="pref-toggle-hint">Built-in control plane host</span>
+          <>
+            <span className="pref-toggle-hint">Built-in control plane host</span>
+            {hasLimit ? (
+              <div className="provider-card-actions">
+                <button
+                  type="button"
+                  className="inbox-btn roster-btn-sm"
+                  disabled={concurrencyMutation.isPending}
+                  onClick={() => {
+                    setActionError(null);
+                    concurrencyMutation.mutate({
+                      clear_max_concurrent_runs: true,
+                    });
+                  }}
+                >
+                  Unlimited
+                </button>
+              </div>
+            ) : null}
+          </>
         ) : renaming ? (
           <form className="host-rename-form" onSubmit={handleRenameSubmit}>
             <input
@@ -404,6 +408,21 @@ function HostCard({ host, needsAuth, highlighted, onMutated }: HostCardProps) {
             >
               Unlink / Revoke
             </button>
+            {hasLimit ? (
+              <button
+                type="button"
+                className="inbox-btn roster-btn-sm"
+                disabled={concurrencyMutation.isPending}
+                onClick={() => {
+                  setActionError(null);
+                  concurrencyMutation.mutate({
+                    clear_max_concurrent_runs: true,
+                  });
+                }}
+              >
+                Unlimited
+              </button>
+            ) : null}
           </div>
         )}
       </footer>

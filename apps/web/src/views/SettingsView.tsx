@@ -6,6 +6,7 @@ import { useWorkspaceApi } from "../api/workspace";
 import { ModelPolicyPanel } from "../components/ModelPolicyPanel";
 import { HostsPanel } from "../components/HostsPanel";
 import { formatStageLabel, stagePillClass } from "../lib/format";
+import { formatAgentRoleLabel } from "../lib/formatRole";
 import { formatGuardrailDuration } from "../lib/meta";
 import {
   DEFAULT_AGENT_ROLES,
@@ -664,7 +665,7 @@ export function SettingsView({ initialTab }: { initialTab?: SettingsTab }) {
                 >
                   {prefs.agentRoles.map((role) => (
                     <span key={role} className="pref-role-chip" role="listitem">
-                      <span>{role}</span>
+                      <span>{formatAgentRoleLabel(role)}</span>
                       <button
                         type="button"
                         className="pref-role-remove"

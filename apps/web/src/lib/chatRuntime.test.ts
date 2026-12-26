@@ -667,4 +667,127 @@ describe("chatRuntime state machine & helpers", () => {
       output: "All 12 tests passed",
     });
   });
+
+  it("filters userMessage/agentMessage tool wrappers and classifies commands, file edits, and reasoning", () => {
+    const events = [
+      makeEvent(
+        1,
+        "tool_call_started",
+        { call_id: "msg_user", tool_name: "userMessage", summary: "hi" },
+        "turn_1",
+      ),
+      makeEvent(
+        2,
+        "tool_call_completed",
+        {
+          call_id: "msg_user",
+          tool_name: "user_message",
+          succeeded: true,
+          summary: "hi",
+        },
+        "turn_1",
+      ),
+      makeEvent(
+        3,
+        "tool_call_started",
+        { call_id: "msg_agent", tool_name: "agentMessage" },
+        "turn_1",
+      ),
+      makeEvent(
+        4,
+        "tool_call_completed",
+        { call_id: "msg_agent", succeeded: true },
+        "turn_1",
+      ),
+      makeEvent(
+        5,
+        "tool_call_completed",
+        {
+          call_id: "msg_assistant",
+          tool_name: "assistant_message",
+          succeeded: true,
+        },
+        "turn_1",
+      ),
+      makeEvent(
+        6,
+        "tool_call_started",
+        {
+          call_id: "call_reason",
+          tool_name: "reasoning",
+          summary: "Checking database schema before editing",
+        },
+        "turn_1",
+      ),
+      makeEvent(
+        7,
+        "tool_call_completed",
+        {
+          call_id: "call_reason",
+          tool_name: "reasoning",
+          succeeded: true,
+          summary: "Confirmed indexes are in place",
+        },
+        "turn_1",
+      ),
+      makeEvent(
+        8,
+        "tool_call_completed",
+        {
+          call_id: "call_cmd",
+          tool_name: "commandExecution",
+          succeeded: true,
+          summary: "pnpm test",
+        },
+        "turn_1",
+      ),
+      makeEvent(
+        9,
+        "tool_call_completed",
+        {
+          call_id: "call_edit",
+          tool_name: "fileChange",
+          succeeded: true,
+          summary: "Updated src/app.ts",
+        },
+        "turn_1",
+      ),
+      makeEvent(
+        10,
+        "tool_call_completed",
+        {
+          call_id: "call_mcp",
+          tool_name: "mcpToolCall",
+          succeeded: true,
+          summary: "Fetched PR metadata",
+        },
+        "turn_1",
+      ),
+    ];
+
+    const state = deriveChatRuntimeState([], events);
+    expect(state.toolCalls.map((c) => c.callId)).toEqual([
+      "call_reason",
+      "call_cmd",
+      "call_edit",
+      "call_mcp",
+    ]);
+    expect(state.toolCalls[0]).toMatchObject({
+      kind: "reasoning",
+      displayName: "Reasoning",
+      status: "succeeded",
+    });
+    expect(state.toolCalls[1]).toMatchObject({
+      kind: "command",
+      displayName: "Command",
+    });
+    expect(state.toolCalls[2]).toMatchObject({
+      kind: "file_edit",
+      displayName: "File Edit",
+    });
+    expect(state.toolCalls[3]).toMatchObject({
+      kind: "tool",
+      displayName: "MCP Tool",
+    });
+  });
 });

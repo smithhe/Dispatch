@@ -41,6 +41,7 @@ import {
   formatRelativeTime,
   formatRuntimeLabel,
 } from "../lib/format";
+import { formatAgentRoleLabel } from "../lib/formatRole";
 import { useGlobalChatStream } from "../lib/globalChatStream";
 import type {
   AgentChatEventItem,
@@ -155,7 +156,7 @@ function formatScopeLabel(
 }
 
 function formatAgentOptionLabel(agent: OwnerAgentDetail): string {
-  const parts = [agent.name, agent.role];
+  const parts = [agent.name, formatAgentRoleLabel(agent.role)];
   const runtimeParts = [formatRuntimeLabel(agent.runtime)];
   if (agent.model) {
     runtimeParts.push(agent.model);
@@ -263,29 +264,55 @@ function ToolCallCard({ card }: { card: ChatToolCallCardState }) {
   const [expanded, setExpanded] = useState(false);
   const hasDetails = Boolean(card.startedSummary || card.completedSummary);
   const preview = truncatePreview(card.completedSummary ?? card.startedSummary);
+  const isReasoning = card.kind === "reasoning";
 
   return (
     <div
-      className={`chat-tool-card is-${card.status}`}
+      className={`chat-tool-card is-${card.status} is-kind-${card.kind}`}
       data-testid={`tool-card-${card.callId}`}
     >
       <div className="chat-tool-card-head">
-        <span
-          className={`pill ${
-            card.status === "running"
-              ? "pill-running"
-              : card.status === "succeeded"
-                ? "pill-done"
-                : "pill-stopped"
-          }`}
-        >
-          {card.status === "running"
-            ? "Running"
-            : card.status === "succeeded"
-              ? "Tool Done"
-              : "Tool Failed"}
-        </span>
-        <code className="chat-tool-name">{card.toolName}</code>
+        {isReasoning ? (
+          <span
+            className={`pill ${
+              card.status === "running"
+                ? "pill-running"
+                : card.status === "failed"
+                  ? "pill-stopped"
+                  : "chat-reasoning-pill"
+            }`}
+          >
+            {card.status === "running"
+              ? "Thinking"
+              : card.status === "failed"
+                ? "Reasoning Failed"
+                : "Reasoning"}
+          </span>
+        ) : (
+          <>
+            <span
+              className={`pill ${
+                card.status === "running"
+                  ? "pill-running"
+                  : card.status === "succeeded"
+                    ? "pill-done"
+                    : "pill-stopped"
+              }`}
+            >
+              {card.status === "running"
+                ? "Running"
+                : card.status === "succeeded"
+                  ? "Done"
+                  : "Failed"}
+            </span>
+            <span
+              className={`chat-tool-name${card.displayName === card.toolName ? " is-mono" : ""}`}
+              title={card.toolName}
+            >
+              {card.displayName}
+            </span>
+          </>
+        )}
         {preview && !expanded ? (
           <span className="chat-tool-preview">{preview}</span>
         ) : null}
@@ -304,15 +331,31 @@ function ToolCallCard({ card }: { card: ChatToolCallCardState }) {
         <div className="chat-tool-body">
           {card.startedSummary ? (
             <div className="chat-tool-section">
-              <span className="chat-tool-section-label">Input / Summary</span>
-              <pre className="chat-tool-pre">{card.startedSummary}</pre>
+              <span className="chat-tool-section-label">
+                {isReasoning ? "Reasoning" : "Input / Summary"}
+              </span>
+              <pre
+                className={`chat-tool-pre${isReasoning ? " is-reasoning" : ""}`}
+              >
+                {card.startedSummary}
+              </pre>
             </div>
           ) : null}
           {card.completedSummary &&
           card.completedSummary !== card.startedSummary ? (
             <div className="chat-tool-section">
-              <span className="chat-tool-section-label">Output</span>
-              <pre className="chat-tool-pre">{card.completedSummary}</pre>
+              <span className="chat-tool-section-label">
+                {isReasoning
+                  ? card.startedSummary
+                    ? "Summary"
+                    : "Reasoning"
+                  : "Output"}
+              </span>
+              <pre
+                className={`chat-tool-pre${isReasoning ? " is-reasoning" : ""}`}
+              >
+                {card.completedSummary}
+              </pre>
             </div>
           ) : null}
         </div>
@@ -473,7 +516,7 @@ function SubAgentInspector({
       <div className="modal-dialog modal-dialog-wide">
         <div className="modal-head">
           <h2 className="modal-title" id="subagent-title">
-            {agent.role}
+            {formatAgentRoleLabel(agent.role)}
           </h2>
           <button
             className="btn btn-sm btn-ghost"
@@ -3634,10 +3677,21 @@ export function AgentChatPanel({
     const durationLabel = !isGroupActive
       ? formatTurnWorkDuration(turn?.started_at, turn?.completed_at)
       : null;
-    const countLabel = `${tools.length} tool ${tools.length === 1 ? "call" : "calls"}`;
+    const reasoningItems = tools.filter((tc) => tc.kind === "reasoning");
+    const realToolItems = tools.filter((tc) => tc.kind !== "reasoning");
+    const countParts: string[] = [];
+    if (realToolItems.length > 0) {
+      countParts.push(
+        `${realToolItems.length} tool ${realToolItems.length === 1 ? "call" : "calls"}`,
+      );
+    }
+    if (reasoningItems.length > 0) {
+      countParts.push(`${reasoningItems.length} reasoning`);
+    }
+    const countLabel = countParts.join(" · ");
     const isExpanded = Boolean(expandedWorkGroups[groupKey]);
     const summaryText = isGroupActive
-      ? `Working · ${countLabel}${runningTool ? ` · ${runningTool.toolName}` : ""}`
+      ? `Working · ${countLabel}${runningTool ? ` · ${runningTool.displayName}` : ""}`
       : `Worked${durationLabel ? ` for ${durationLabel}` : ""} · ${countLabel}`;
 
     return (
@@ -4258,7 +4312,9 @@ export function AgentChatPanel({
                     <div className="agent-chat-session-bar-sub">
                       <span>{activeSession.agent_name}</span>
                       <span>·</span>
-                      <span>{activeSession.agent_role}</span>
+                      <span>
+                        {formatAgentRoleLabel(activeSession.agent_role)}
+                      </span>
                       <span>·</span>
                       <span>
                         {formatRuntimeLabel(activeSession.agent_runtime_kind)}
@@ -5186,7 +5242,7 @@ export function AgentChatPanel({
                                   )}
                                 </span>
                                 <span className="chat-subagent-role">
-                                  {sa.role}
+                                  {formatAgentRoleLabel(sa.role)}
                                 </span>
                                 {sa.summary ? (
                                   <span className="chat-subagent-summary">

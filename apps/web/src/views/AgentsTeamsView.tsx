@@ -21,6 +21,12 @@ import {
   formatRelativeTime,
   formatRuntimeLabel,
 } from "../lib/format";
+import { formatAgentRoleLabel } from "../lib/formatRole";
+import {
+  parseModelCatalog,
+  pickDefaultVariantForBase,
+  resolveVariantForCapabilityChange,
+} from "../lib/modelOptions";
 import { useWorkspacePreferences } from "../lib/preferences";
 import {
   ALL_RUNTIMES,
@@ -81,21 +87,6 @@ function formatAvailabilityLabel(status: OwnerAgentStatus): string {
     case "disabled":
       return "Disabled";
   }
-}
-
-function formatRoleLabel(role: string): string {
-  const trimmed = role.trim();
-  if (!trimmed) return "Agent";
-  if (trimmed.toLowerCase() === "qa") return "QA";
-  return trimmed
-    .split(/[-_\s]+/)
-    .filter(Boolean)
-    .map((part) =>
-      part.toLowerCase() === "qa"
-        ? "QA"
-        : part.charAt(0).toUpperCase() + part.slice(1),
-    )
-    .join(" ");
 }
 
 function formatElapsedCompact(startedAt?: string | null): string | null {
@@ -613,7 +604,7 @@ export function AgentsTeamsView({
                     : [editRole, ...prefs.agentRoles]
                   ).map((roleOption) => (
                     <option key={roleOption} value={roleOption}>
-                      {roleOption}
+                      {formatAgentRoleLabel(roleOption)}
                     </option>
                   ))}
                 </select>
@@ -759,17 +750,32 @@ export function AgentsTeamsView({
             <div className="form-field">
               {(() => {
                 const liveModels = agentModelsQuery.data?.models ?? [];
+                const modelCatalog = parseModelCatalog(liveModels);
                 const persistedModel = (agent.model ?? "").trim();
                 const trimmedCurrent = editModel.trim();
+                const selectedEntry = trimmedCurrent
+                  ? (modelCatalog.byVariantId.get(trimmedCurrent) ?? null)
+                  : null;
+                const selectedBase = selectedEntry?.base ?? null;
+                const selectedVariant = selectedEntry?.variant ?? null;
                 const hasPersistedSynthetic =
                   persistedModel.length > 0 &&
-                  !liveModels.some((m) => m.id === persistedModel);
+                  !modelCatalog.byVariantId.has(persistedModel);
                 const hasDraftSynthetic =
                   trimmedCurrent.length > 0 &&
                   trimmedCurrent !== persistedModel &&
-                  !liveModels.some((m) => m.id === trimmedCurrent);
+                  !modelCatalog.byVariantId.has(trimmedCurrent);
                 const hasSyntheticCurrent =
                   hasPersistedSynthetic || hasDraftSynthetic;
+                const syntheticValueFor = (rawId: string) =>
+                  modelCatalog.byBaseId.has(rawId)
+                    ? `__synthetic__:${rawId}`
+                    : rawId;
+                const modelSelectValue = selectedBase
+                  ? selectedBase.baseId
+                  : trimmedCurrent
+                    ? syntheticValueFor(trimmedCurrent)
+                    : "";
                 const pendingRuntimeChange =
                   !agent.active_execution && editRuntime !== agent.runtime;
                 const savedHostId = agent.host_id ?? LOCAL_HOST_ID;
@@ -806,6 +812,32 @@ export function AgentsTeamsView({
                   agentModelsQuery.data?.host_name ??
                   agent.host_name ??
                   "Local Host";
+                const modelPickerDisabled =
+                  pendingRuntimeChange ||
+                  Boolean(blockedStatus) ||
+                  (agentModelsQuery.isLoading &&
+                    !agentModelsQuery.data &&
+                    !trimmedCurrent &&
+                    persistedModel.length === 0);
+                const supportsEffort = Boolean(
+                  selectedBase &&
+                    selectedVariant &&
+                    selectedBase.effortOptions.length > 0,
+                );
+                const supportsContext = Boolean(
+                  selectedBase &&
+                    selectedVariant &&
+                    selectedBase.contextOptions.length > 0,
+                );
+                const supportsFast = Boolean(
+                  selectedBase &&
+                    selectedVariant &&
+                    selectedBase.fastOptions.length > 0,
+                );
+                const extraDimensions =
+                  selectedBase && selectedVariant
+                    ? selectedBase.extraDimensions
+                    : [];
                 return (
                   <>
                     <div
@@ -833,16 +865,28 @@ export function AgentsTeamsView({
                     <select
                       id={`model-${agent.id}`}
                       className="field-select inbox-field-control"
-                      value={editModel}
-                      onChange={(e) => setEditModel(e.target.value)}
-                      disabled={
-                        pendingRuntimeChange ||
-                        Boolean(blockedStatus) ||
-                        (agentModelsQuery.isLoading &&
-                          !agentModelsQuery.data &&
-                          !trimmedCurrent &&
-                          persistedModel.length === 0)
-                      }
+                      value={modelSelectValue}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        if (!nextVal) {
+                          setEditModel("");
+                          return;
+                        }
+                        if (nextVal.startsWith("__synthetic__:")) {
+                          setEditModel(nextVal.slice("__synthetic__:".length));
+                          return;
+                        }
+                        const targetBase = modelCatalog.byBaseId.get(nextVal);
+                        if (targetBase) {
+                          if (selectedBase?.baseId === targetBase.baseId) {
+                            return;
+                          }
+                          setEditModel(pickDefaultVariantForBase(targetBase).id);
+                          return;
+                        }
+                        setEditModel(nextVal);
+                      }}
+                      disabled={modelPickerDisabled}
                     >
                       {blockedPlaceholder ? (
                         <option value="">{blockedPlaceholder}</option>
@@ -856,20 +900,173 @@ export function AgentsTeamsView({
                         <option value="">Default (harness default)</option>
                       )}
                       {hasPersistedSynthetic ? (
-                        <option value={persistedModel}>
+                        <option value={syntheticValueFor(persistedModel)}>
                           {persistedModel} (Current)
                         </option>
                       ) : null}
                       {hasDraftSynthetic ? (
-                        <option value={editModel}>{editModel} (Current)</option>
+                        <option value={syntheticValueFor(trimmedCurrent)}>
+                          {editModel} (Current)
+                        </option>
                       ) : null}
-                      {liveModels.map((model) => (
-                        <option key={model.id} value={model.id}>
-                          {model.display_name}
-                          {model.is_default ? " (default)" : ""}
+                      {modelCatalog.baseModels.map((base) => (
+                        <option key={base.baseId} value={base.baseId}>
+                          {base.displayName}
+                          {base.isDefault ? " (default)" : ""}
                         </option>
                       ))}
                     </select>
+
+                    <div
+                      className="model-capabilities-grid"
+                      aria-label="Model capabilities"
+                    >
+                      <div className="model-capability-field">
+                        <label htmlFor={`model-effort-${agent.id}`}>
+                          Effort Level
+                        </label>
+                        <select
+                          id={`model-effort-${agent.id}`}
+                          className="field-select inbox-field-control"
+                          value={
+                            supportsEffort
+                              ? (selectedVariant!.effort ?? "")
+                              : ""
+                          }
+                          disabled={modelPickerDisabled || !supportsEffort}
+                          onChange={(e) => {
+                            if (!selectedBase || !selectedVariant) return;
+                            const resolved = resolveVariantForCapabilityChange(
+                              selectedBase,
+                              selectedVariant,
+                              { kind: "effort", value: e.target.value },
+                            );
+                            setEditModel(resolved.id);
+                          }}
+                        >
+                          {supportsEffort ? (
+                            selectedBase!.effortOptions.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))
+                          ) : (
+                            <option value="">Not supported</option>
+                          )}
+                        </select>
+                      </div>
+
+                      <div className="model-capability-field">
+                        <label htmlFor={`model-context-${agent.id}`}>
+                          Context Window
+                        </label>
+                        <select
+                          id={`model-context-${agent.id}`}
+                          className="field-select inbox-field-control"
+                          value={
+                            supportsContext
+                              ? (selectedVariant!.context ?? "")
+                              : ""
+                          }
+                          disabled={modelPickerDisabled || !supportsContext}
+                          onChange={(e) => {
+                            if (!selectedBase || !selectedVariant) return;
+                            const resolved = resolveVariantForCapabilityChange(
+                              selectedBase,
+                              selectedVariant,
+                              { kind: "context", value: e.target.value },
+                            );
+                            setEditModel(resolved.id);
+                          }}
+                        >
+                          {supportsContext ? (
+                            selectedBase!.contextOptions.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))
+                          ) : (
+                            <option value="">Default</option>
+                          )}
+                        </select>
+                      </div>
+
+                      <div className="model-capability-field">
+                        <label htmlFor={`model-fast-${agent.id}`}>
+                          Fast Mode
+                        </label>
+                        <select
+                          id={`model-fast-${agent.id}`}
+                          className="field-select inbox-field-control"
+                          value={
+                            supportsFast
+                              ? String(Boolean(selectedVariant!.fast))
+                              : ""
+                          }
+                          disabled={modelPickerDisabled || !supportsFast}
+                          onChange={(e) => {
+                            if (!selectedBase || !selectedVariant) return;
+                            const resolved = resolveVariantForCapabilityChange(
+                              selectedBase,
+                              selectedVariant,
+                              {
+                                kind: "fast",
+                                value: e.target.value as "true" | "false",
+                              },
+                            );
+                            setEditModel(resolved.id);
+                          }}
+                        >
+                          {supportsFast ? (
+                            selectedBase!.fastOptions.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))
+                          ) : (
+                            <option value="">Not supported</option>
+                          )}
+                        </select>
+                      </div>
+
+                      {extraDimensions.map((dim) => (
+                        <div
+                          key={dim.key}
+                          className="model-capability-field"
+                        >
+                          <label htmlFor={`model-extra-${dim.key}-${agent.id}`}>
+                            {dim.label}
+                          </label>
+                          <select
+                            id={`model-extra-${dim.key}-${agent.id}`}
+                            className="field-select inbox-field-control"
+                            value={selectedVariant!.extras[dim.key] ?? ""}
+                            disabled={modelPickerDisabled}
+                            onChange={(e) => {
+                              if (!selectedBase || !selectedVariant) return;
+                              const resolved =
+                                resolveVariantForCapabilityChange(
+                                  selectedBase,
+                                  selectedVariant,
+                                  {
+                                    kind: "extra",
+                                    key: dim.key,
+                                    value: e.target.value,
+                                  },
+                                );
+                              setEditModel(resolved.id);
+                            }}
+                          >
+                            {dim.options.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      ))}
+                    </div>
+
                     {pendingRuntimeChange ? (
                       <span className="chat-hub-field-hint">
                         Save Harness changes first to discover models for the
@@ -1294,7 +1491,7 @@ export function AgentsTeamsView({
                                   {agent.name}
                                 </div>
                                 <div className="roster-role">
-                                  {formatRoleLabel(agent.role)}
+                                  {formatAgentRoleLabel(agent.role)}
                                 </div>
                               </div>
                             </div>
@@ -1686,7 +1883,7 @@ export function AgentsTeamsView({
                       : ["Engineer"]
                     ).map((roleOption) => (
                       <option key={roleOption} value={roleOption}>
-                        {roleOption}
+                        {formatAgentRoleLabel(roleOption)}
                       </option>
                     ))}
                   </select>
@@ -1909,7 +2106,7 @@ export function AgentsTeamsView({
           defaultAgentId={chatAgent.id}
           filterByDefaultAgent
           heading={`Chat with ${chatAgent.name}`}
-          subheading={`${formatRoleLabel(chatAgent.role)} · ${formatRuntimeLabel(chatAgent.runtime)}${chatAgent.model ? ` · ${chatAgent.model}` : ""}`}
+          subheading={`${formatAgentRoleLabel(chatAgent.role)} · ${formatRuntimeLabel(chatAgent.runtime)}${chatAgent.model ? ` · ${chatAgent.model}` : ""}`}
           onNavigateAgentSettings={(agentId) => {
             setChatAgentId(null);
             const target = agentsById.get(agentId);

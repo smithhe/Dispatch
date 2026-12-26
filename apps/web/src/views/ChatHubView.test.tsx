@@ -2338,4 +2338,152 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       );
     });
   });
+
+  it("hides userMessage/agentMessage tool wrappers and surfaces Command, File Edit, and Reasoning cards cleanly", async () => {
+    const user = userEvent.setup();
+    const mock = createChatHubMockClient();
+
+    const history = createMemoryHistory({
+      initialEntries: ["/chat?session=chat_attn_1"],
+    });
+    render(<App apiClient={mock.client} history={history} />);
+
+    const mainPane = await screen.findByLabelText("Active chat thread");
+    const transcript = await within(mainPane).findByRole("log", {
+      name: /Transcript for/i,
+    });
+
+    // Emit ONLY hidden message wrappers for a turn -> no empty work-group strip should appear.
+    act(() => {
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 20,
+        turn_id: "turn_wrappers_only",
+        event_type: "tool_call_started",
+        payload: {
+          event_type: "tool_call_started",
+          call_id: "wrap_u1",
+          tool_name: "userMessage",
+          summary: "Hello",
+        },
+        created_at: mock.nowIso,
+      });
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 21,
+        turn_id: "turn_wrappers_only",
+        event_type: "tool_call_completed",
+        payload: {
+          event_type: "tool_call_completed",
+          call_id: "wrap_a1",
+          tool_name: "agentMessage",
+          succeeded: true,
+          summary: "Done",
+        },
+        created_at: mock.nowIso,
+      });
+    });
+
+    expect(
+      within(transcript).queryByRole("button", { name: /Worked|Working/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(transcript).queryByTestId("tool-card-wrap_u1"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(transcript).queryByTestId("tool-card-wrap_a1"),
+    ).not.toBeInTheDocument();
+
+    // Emit a mix of hidden message wrappers + real tools (commandExecution, fileChange) + reasoning.
+    act(() => {
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 22,
+        turn_id: "turn_real_work",
+        event_type: "tool_call_completed",
+        payload: {
+          event_type: "tool_call_completed",
+          call_id: "wrap_ignored",
+          tool_name: "userMessage",
+          succeeded: true,
+        },
+        created_at: mock.nowIso,
+      });
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 23,
+        turn_id: "turn_real_work",
+        event_type: "tool_call_completed",
+        payload: {
+          event_type: "tool_call_completed",
+          call_id: "reason_1",
+          tool_name: "reasoning",
+          succeeded: true,
+          summary: "Analyzing API contract before updating handler",
+        },
+        created_at: mock.nowIso,
+      });
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 24,
+        turn_id: "turn_real_work",
+        event_type: "tool_call_completed",
+        payload: {
+          event_type: "tool_call_completed",
+          call_id: "cmd_1",
+          tool_name: "commandExecution",
+          succeeded: true,
+          summary: "pnpm test",
+        },
+        created_at: mock.nowIso,
+      });
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 25,
+        turn_id: "turn_real_work",
+        event_type: "tool_call_completed",
+        payload: {
+          event_type: "tool_call_completed",
+          call_id: "edit_1",
+          tool_name: "fileChange",
+          succeeded: true,
+          summary: "src/app.ts (+4 -1)",
+        },
+        created_at: mock.nowIso,
+      });
+    });
+
+    // Work group header accurately counts 2 tool calls and 1 reasoning (excluding userMessage).
+    const summaryBtn = await within(transcript).findByRole("button", {
+      name: /Worked · 2 tool calls · 1 reasoning/i,
+    });
+    await user.click(summaryBtn);
+
+    expect(
+      within(transcript).queryByTestId("tool-card-wrap_ignored"),
+    ).not.toBeInTheDocument();
+
+    const reasonCard = within(transcript).getByTestId("tool-card-reason_1");
+    expect(within(reasonCard).getByText("Reasoning")).toBeInTheDocument();
+    await user.click(
+      within(reasonCard).getByRole("button", { name: "Details" }),
+    );
+    expect(
+      within(reasonCard).getByText(
+        "Analyzing API contract before updating handler",
+      ),
+    ).toBeInTheDocument();
+
+    const cmdCard = within(transcript).getByTestId("tool-card-cmd_1");
+    expect(within(cmdCard).getByText("Command")).toBeInTheDocument();
+
+    const editCard = within(transcript).getByTestId("tool-card-edit_1");
+    expect(within(editCard).getByText("File Edit")).toBeInTheDocument();
+  });
 });

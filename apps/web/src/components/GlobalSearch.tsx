@@ -8,6 +8,7 @@ import {
   formatStageLabel,
   resolveProductName,
 } from "../lib/format";
+import { formatAgentRoleLabel } from "../lib/formatRole";
 
 export function GlobalSearch() {
   const api = useWorkspaceApi();
@@ -267,7 +268,7 @@ export function GlobalSearch() {
                       }}
                     >
                       <span>
-                        {agent.name} ({agent.role})
+                        {agent.name} ({formatAgentRoleLabel(agent.role)})
                       </span>
                       <span className="search-result-meta">
                         {formatRuntimeLabel(agent.runtime)}

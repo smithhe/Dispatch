@@ -20,6 +20,7 @@ import {
   formatProviderStatusLabel,
   providerStatusPillClass,
 } from "../lib/agentAuth";
+import { formatAgentRoleLabel } from "../lib/formatRole";
 import {
   allowedAutonomyStepDownOptions,
   classifySessionBucket,
@@ -529,6 +530,7 @@ export function ChatHubView({
           s.title,
           s.agent_name,
           s.agent_role,
+          formatAgentRoleLabel(s.agent_role),
           s.product_name ?? "",
           s.repository ?? "",
           s.last_message_preview ?? "",
@@ -1768,7 +1770,7 @@ export function ChatHubView({
                           : "";
                       return (
                         <option key={agent.id} value={agent.id}>
-                          {agent.name} · {agent.role} (
+                          {agent.name} · {formatAgentRoleLabel(agent.role)} (
                           {formatRuntimeLabel(agent.runtime)} ·{" "}
                           {agent.host_name ?? "Local Host"}
                           {statusText})

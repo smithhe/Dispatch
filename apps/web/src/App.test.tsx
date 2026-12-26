@@ -5863,6 +5863,31 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       await within(localCard).findByText("Limit: 1 concurrent"),
     ).toBeInTheDocument();
 
+    // Unlimited button is rendered in the host card footer row (not inside .host-concurrency-controls)
+    // on both Local Host and linked remote hosts.
+    const localFooter = localCard.querySelector("footer.host-card-footer")!;
+    expect(localFooter).not.toBeNull();
+    expect(
+      within(localFooter as HTMLElement).getByRole("button", {
+        name: "Unlimited",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      localCard.querySelector(".host-concurrency-controls button[type='button']"),
+    ).toBeNull();
+    const remoteFooter = remoteCard.querySelector("footer.host-card-footer")!;
+    expect(remoteFooter).not.toBeNull();
+    expect(
+      within(remoteFooter as HTMLElement).getByRole("button", {
+        name: "Unlimited",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(remoteFooter as HTMLElement).getByRole("button", {
+        name: "Rename",
+      }),
+    ).toBeInTheDocument();
+
     // Failed Unlimited PATCH must preserve the input draft instead of blanking it out.
     vi.mocked(client.updateHost).mockRejectedValueOnce(
       new ApiError(500, "internal_error", "Transient host update failure"),
@@ -6981,5 +7006,253 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
         screen.queryByRole("dialog", { name: "Chat with Codex Builder" }),
       ).not.toBeInTheDocument();
     });
+  });
+
+  it("renders structured model capability dropdowns for Cursor, Antigravity, and Codex models and formats CEO role in ALL CAPS", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    // Give agent_cursor a lowercase `ceo` role and a persisted fast=true model to verify both
+    // ALL CAPS role display and faithful fast=true preservation on open.
+    const baseListAgentsAndTeams = client.listAgentsAndTeams;
+    client.listAgentsAndTeams = vi.fn(async (orgId, signal) => {
+      const res = await baseListAgentsAndTeams(orgId, signal);
+      return {
+        ...res,
+        agents: res.agents.map((a) =>
+          a.id === "agent_cursor"
+            ? { ...a, role: "ceo", model: "grok-4.6[effort=high,fast=true]" }
+            : a,
+        ),
+      };
+    });
+
+    vi.mocked(client.listAgentModels).mockImplementation(async (agentId) => {
+      if (agentId === "agent_cursor") {
+        return {
+          agent_id: agentId,
+          runtime_kind: "cursor_cloud",
+          host_id: "host_local",
+          host_name: "Local Host",
+          host_status: "online",
+          status: "ok",
+          models: [
+            {
+              id: "grok-4.6[effort=high,fast=true]",
+              display_name: "Grok 4.6 (High, Fast)",
+              is_default: true,
+            },
+            {
+              id: "grok-4.6[effort=high]",
+              display_name: "Grok 4.6 (High)",
+              is_default: false,
+            },
+            {
+              id: "grok-4.7[context=500k,fast=true,reasoning_effort=high]",
+              display_name: "Grok 4.7 (500k, High, Fast)",
+              is_default: false,
+            },
+            {
+              id: "grok-4.7[context=500k,reasoning_effort=high]",
+              display_name: "Grok 4.7 (500k, High)",
+              is_default: false,
+            },
+            {
+              id: "grok-4.7[context=1m,reasoning_effort=medium]",
+              display_name: "Grok 4.7 (1M, Medium)",
+              is_default: false,
+            },
+            {
+              id: "auto-smart[optimize_for=balanced]",
+              display_name: "Auto Smart [optimize_for=balanced]",
+              is_default: false,
+            },
+            {
+              id: "auto-smart[optimize_for=speed]",
+              display_name: "Auto Smart [optimize_for=speed]",
+              is_default: false,
+            },
+          ],
+          allowlist_active: false,
+          current_model: "grok-4.6[effort=high,fast=true]",
+        };
+      }
+      if (agentId === "agent_antigravity") {
+        return {
+          agent_id: agentId,
+          runtime_kind: "antigravity",
+          host_id: "host_local",
+          host_name: "Local Host",
+          host_status: "online",
+          status: "ok",
+          models: [
+            { id: "gemini-4-neon-low", display_name: "Gemini 4 Neon (Low)" },
+            {
+              id: "gemini-4-neon-medium",
+              display_name: "Gemini 4 Neon (Medium)",
+            },
+            {
+              id: "gemini-4-neon-high",
+              display_name: "Gemini 4 Neon (High)",
+              is_default: true,
+            },
+            {
+              id: "gemini-4-neon-xhigh",
+              display_name: "Gemini 4 Neon (XHigh)",
+            },
+          ],
+          allowlist_active: false,
+        };
+      }
+      return {
+        agent_id: agentId,
+        runtime_kind: "codex",
+        host_id: "host_local",
+        host_name: "Local Host",
+        host_status: "online",
+        status: "ok",
+        models: [
+          {
+            id: "gpt-6.3-astra",
+            display_name: "GPT-6.3 Astra",
+            is_default: true,
+          },
+        ],
+        allowlist_active: false,
+      };
+    });
+
+    const history = createMemoryHistory({ initialEntries: ["/agents"] });
+    render(<App apiClient={client} history={history} />);
+
+    // 1. CEO role renders in ALL CAPS on the roster card while keeping stored value intact.
+    const cursorCard = await screen.findByLabelText("Agent CursorCloud Reviewer");
+    expect(within(cursorCard).getByText("CEO")).toBeInTheDocument();
+
+    await user.click(
+      within(cursorCard).getByRole("button", { name: "Configure" }),
+    );
+    const roleSelect = agentSettings().getByLabelText(
+      "Role",
+    ) as HTMLSelectElement;
+    expect(roleSelect.value).toBe("ceo");
+    expect(
+      within(roleSelect).getByRole("option", { name: "CEO" }),
+    ).toBeInTheDocument();
+
+    // 2. Persisted fast=true Cursor Grok model reflects Fast Mode = On when opened.
+    const modelSelect = (await agentSettings().findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+    const effortSelect = agentSettings().getByLabelText(
+      "Effort Level",
+    ) as HTMLSelectElement;
+    const contextSelect = agentSettings().getByLabelText(
+      "Context Window",
+    ) as HTMLSelectElement;
+    const fastSelect = agentSettings().getByLabelText(
+      "Fast Mode",
+    ) as HTMLSelectElement;
+
+    await waitFor(() => {
+      expect(modelSelect.value).toBe("grok-4.6");
+      expect(effortSelect.value).toBe("high");
+      expect(fastSelect.value).toBe("true");
+    });
+    expect(contextSelect).toBeDisabled();
+
+    // 3. Switching to Grok 4.7 defaults Fast Mode to Off (false) rather than fast=true!
+    await user.selectOptions(modelSelect, "grok-4.7");
+    expect(fastSelect).not.toBeDisabled();
+    expect(fastSelect.value).toBe("false");
+    expect(contextSelect).not.toBeDisabled();
+    expect(contextSelect.value).toBe("1m");
+    expect(effortSelect.value).toBe("medium");
+
+    // Changing Context Window to 500k and toggling Fast Mode On resolves to the exact variant ID.
+    await user.selectOptions(contextSelect, "500k");
+    expect(effortSelect.value).toBe("high");
+    expect(fastSelect.value).toBe("false");
+    await user.selectOptions(fastSelect, "true");
+    expect(fastSelect.value).toBe("true");
+
+    // Switching to auto-smart exposes the extra "Optimize For" dropdown.
+    await user.selectOptions(modelSelect, "auto-smart");
+    const optimizeSelect = agentSettings().getByLabelText(
+      "Optimize For",
+    ) as HTMLSelectElement;
+    expect(optimizeSelect.value).toBe("balanced");
+    await user.selectOptions(optimizeSelect, "speed");
+
+    // Switch back to Grok 4.7 -> defaults Fast Mode to Off -> toggle On -> Save Config.
+    await user.selectOptions(modelSelect, "grok-4.7");
+    expect(fastSelect.value).toBe("false");
+    await user.selectOptions(contextSelect, "500k");
+    await user.selectOptions(fastSelect, "true");
+    await user.click(
+      agentSettings().getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_cursor",
+        expect.objectContaining({
+          model: "grok-4.7[context=500k,fast=true,reasoning_effort=high]",
+        }),
+      );
+    });
+
+    // 4. Antigravity effort-suffixed models group into one base model with Effort Level enabled
+    // and Context Window + Fast Mode disabled.
+    vi.mocked(client.updateAgentConfig).mockClear();
+    const agCard = await screen.findByLabelText("Agent Antigravity Planner");
+    await user.click(within(agCard).getByRole("button", { name: "Configure" }));
+    const agModelSelect = (await agentSettings().findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(
+        within(agModelSelect).getByRole("option", {
+          name: "Gemini 4 Neon (default)",
+        }),
+      ).toBeInTheDocument();
+    });
+    await user.selectOptions(agModelSelect, "gemini-4-neon");
+    const agEffort = agentSettings().getByLabelText(
+      "Effort Level",
+    ) as HTMLSelectElement;
+    expect(agEffort).not.toBeDisabled();
+    expect(agEffort.value).toBe("high");
+    expect(agentSettings().getByLabelText("Context Window")).toBeDisabled();
+    expect(agentSettings().getByLabelText("Fast Mode")).toBeDisabled();
+    await user.selectOptions(agEffort, "xhigh");
+    await user.click(
+      agentSettings().getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_antigravity",
+        expect.objectContaining({ model: "gemini-4-neon-xhigh" }),
+      );
+    });
+
+    // 5. Codex flat model keeps all 3 capability dropdowns disabled.
+    const codexCard = await screen.findByLabelText("Agent Codex Builder");
+    await user.click(
+      within(codexCard).getByRole("button", { name: "Configure" }),
+    );
+    const codexModelSelect = (await agentSettings().findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(
+        within(codexModelSelect).getByRole("option", {
+          name: "GPT-6.3 Astra (default)",
+        }),
+      ).toBeInTheDocument();
+    });
+    await user.selectOptions(codexModelSelect, "gpt-6.3-astra");
+    expect(agentSettings().getByLabelText("Effort Level")).toBeDisabled();
+    expect(agentSettings().getByLabelText("Context Window")).toBeDisabled();
+    expect(agentSettings().getByLabelText("Fast Mode")).toBeDisabled();
   });
 });

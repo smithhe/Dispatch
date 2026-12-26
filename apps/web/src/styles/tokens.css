@@ -27,6 +27,13 @@
   --text-muted: #b0ada5;
   --text-faint: #807d75;
 
+  /* Calmer chat transcript reading surface & typography */
+  --chat-prose-text: #c2c6cf;
+  --chat-prose-strong: #dde2ec;
+  --chat-prose-heading: #e4e8f0;
+  --chat-agent-surface: #1b1a18;
+  --chat-agent-border: #2a2926;
+
   /* Restrained accent tokens */
   --accent-primary: #7ca7dc;
   --accent-spinner: #3b82f6;
@@ -89,6 +96,12 @@
   --text-prose: #334155;
   --text-muted: #4b5563;
   --text-faint: #6b7280;
+
+  --chat-prose-text: #334155;
+  --chat-prose-strong: #1e293b;
+  --chat-prose-heading: #0f172a;
+  --chat-agent-surface: #f3f5f8;
+  --chat-agent-border: #dfe4ec;
 
   --accent-primary: #4f46e5;
   --accent-spinner: #2563eb;
