@@ -906,6 +906,17 @@ pub fn extract_device_code(line: &str) -> Option<String> {
     None
 }
 
+/// Callback invoked asynchronously when a scoped CLI login session finishes with exit code `0`.
+pub type OnScopedAuthCompletedCallback = Arc<
+    dyn Fn(
+            String,
+            RuntimeKind,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Callback invoked asynchronously when a CLI login session finishes with exit code `0`.
 ///
 /// Awaited **before** publishing [`ProviderAuthSessionState::Completed`] so the UI never observes
@@ -928,14 +939,15 @@ struct AuthSessionEntry {
     code_submitted: bool,
 }
 
-/// Org-scoped manager for official browser-OAuth CLI login sessions.
+/// Scoped manager for official browser-OAuth CLI login sessions (supporting both org-level and
+/// per-agent scopes).
 ///
-/// Enforces at most 1 active auth session per `(org_id, runtime_kind)`, bounded TTL with automatic
-/// process-group teardown, strict output redaction, and clean shutdown on [`Drop`].
+/// Enforces at most 1 active auth session per `(scope_key, runtime_kind)`, bounded TTL with
+/// automatic process-group teardown, strict output redaction, and clean shutdown on [`Drop`].
 pub struct ProviderAuthManager {
     transport: Arc<dyn ProviderCliTransport>,
     session_ttl: Duration,
-    sessions: Arc<StdMutex<HashMap<(OrgId, RuntimeKind), AuthSessionEntry>>>,
+    sessions: Arc<StdMutex<HashMap<(String, RuntimeKind), AuthSessionEntry>>>,
 }
 
 impl fmt::Debug for ProviderAuthManager {
@@ -995,14 +1007,27 @@ impl ProviderAuthManager {
         &self.transport
     }
 
+    fn org_scope_key(org_id: &OrgId) -> String {
+        format!("org:{}", org_id.as_str())
+    }
+
     /// Returns the current or most recent auth session snapshot for `(org_id, runtime_kind)`.
     pub fn get_status(
         &self,
         org_id: &OrgId,
         runtime_kind: RuntimeKind,
     ) -> Option<ProviderAuthSessionSnapshot> {
+        self.get_status_scoped(&Self::org_scope_key(org_id), runtime_kind)
+    }
+
+    /// Returns the current or most recent auth session snapshot for `(scope_key, runtime_kind)`.
+    pub fn get_status_scoped(
+        &self,
+        scope_key: &str,
+        runtime_kind: RuntimeKind,
+    ) -> Option<ProviderAuthSessionSnapshot> {
         let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&(org_id.clone(), runtime_kind))
+        map.get(&(scope_key.to_string(), runtime_kind))
             .map(|entry| entry.snapshot.clone())
     }
 
@@ -1042,8 +1067,24 @@ impl ProviderAuthManager {
         spec: CliLoginSpec,
         on_completed: Option<OnAuthCompletedCallback>,
     ) -> Result<ProviderAuthSessionSnapshot, ProviderAuthError> {
+        let scope_key = Self::org_scope_key(&org_id);
+        let wrapped = on_completed.map(|cb| -> OnScopedAuthCompletedCallback {
+            let org_id = org_id.clone();
+            Arc::new(move |_scope, kind| cb(org_id.clone(), kind))
+        });
+        self.start_login_scoped(scope_key, spec, wrapped).await
+    }
+
+    /// Starts an official browser-OAuth CLI login session for an arbitrary `(scope_key, runtime_kind)`
+    /// (such as `agent:<agent_id>`).
+    pub async fn start_login_scoped(
+        &self,
+        scope_key: String,
+        spec: CliLoginSpec,
+        on_completed: Option<OnScopedAuthCompletedCallback>,
+    ) -> Result<ProviderAuthSessionSnapshot, ProviderAuthError> {
         let runtime_kind = spec.runtime_kind;
-        let key = (org_id.clone(), runtime_kind);
+        let key = (scope_key.clone(), runtime_kind);
         let needs_code_input = spec.needs_code_input;
         let session_id = generate_public_id("pauth_", 12)
             .map_err(|_| ProviderAuthError::CommandFailed("CSPRNG unavailable".to_string()))?;
@@ -1315,7 +1356,7 @@ impl ProviderAuthManager {
         // already includes the sign-in URL and device code without waiting for the first poll.
         let quick_deadline = tokio::time::Instant::now() + Duration::from_millis(400);
         while tokio::time::Instant::now() < quick_deadline {
-            let current = self.get_status(&org_id, runtime_kind);
+            let current = self.get_status_scoped(&scope_key, runtime_kind);
             if let Some(ref snap) = current
                 && (snap.auth_url.is_some() || !snap.status.is_active())
             {
@@ -1325,7 +1366,7 @@ impl ProviderAuthManager {
         }
 
         Ok(self
-            .get_status(&org_id, runtime_kind)
+            .get_status_scoped(&scope_key, runtime_kind)
             .unwrap_or(initial_snapshot))
     }
 
@@ -1334,6 +1375,16 @@ impl ProviderAuthManager {
     pub fn submit_code(
         &self,
         org_id: &OrgId,
+        runtime_kind: RuntimeKind,
+        raw_code: SecretToken,
+    ) -> Result<ProviderAuthSessionSnapshot, ProviderAuthError> {
+        self.submit_code_scoped(&Self::org_scope_key(org_id), runtime_kind, raw_code)
+    }
+
+    /// Pipes a user-pasted OAuth authorization code to the active scoped login session's stdin.
+    pub fn submit_code_scoped(
+        &self,
+        scope_key: &str,
         runtime_kind: RuntimeKind,
         raw_code: SecretToken,
     ) -> Result<ProviderAuthSessionSnapshot, ProviderAuthError> {
@@ -1356,7 +1407,7 @@ impl ProviderAuthManager {
         let sanitized = SecretToken::new(trimmed.to_string());
 
         let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = map.get_mut(&(org_id.clone(), runtime_kind)) else {
+        let Some(entry) = map.get_mut(&(scope_key.to_string(), runtime_kind)) else {
             return Err(ProviderAuthError::NoActiveSession);
         };
         if !entry.snapshot.status.is_active() {
@@ -1387,9 +1438,25 @@ impl ProviderAuthManager {
         runtime_kind: RuntimeKind,
         expected_session_id: Option<&str>,
     ) -> Result<ProviderAuthSessionSnapshot, ProviderAuthError> {
+        self.cancel_scoped(
+            &Self::org_scope_key(org_id),
+            runtime_kind,
+            expected_session_id,
+        )
+        .await
+    }
+
+    /// Cancels any active login session for `(scope_key, runtime_kind)` and terminates its process
+    /// group cleanly.
+    pub async fn cancel_scoped(
+        &self,
+        scope_key: &str,
+        runtime_kind: RuntimeKind,
+        expected_session_id: Option<&str>,
+    ) -> Result<ProviderAuthSessionSnapshot, ProviderAuthError> {
         let (killer, snapshot) = {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = map.get_mut(&(org_id.clone(), runtime_kind)) else {
+            let Some(entry) = map.get_mut(&(scope_key.to_string(), runtime_kind)) else {
                 return Err(ProviderAuthError::NoActiveSession);
             };
             if let Some(expected) = expected_session_id.map(str::trim).filter(|s| !s.is_empty())

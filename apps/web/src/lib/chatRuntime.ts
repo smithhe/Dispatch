@@ -8,6 +8,7 @@ import type {
   ChatSubAgentStatus,
   ChatTurnStatus,
   OrgChatStreamEvent,
+  RuntimeKind,
 } from "../types";
 
 export const CHAT_AUTONOMY_MODES: readonly {
@@ -41,7 +42,38 @@ export const CHAT_AUTONOMY_MODES: readonly {
     description:
       "Apply worktree edits automatically up to Product safety policy ceilings.",
   },
+  {
+    value: "auto_approve",
+    label: "Auto-Approve",
+    shortLabel: "Auto-Approve",
+    rank: 3,
+    description:
+      "Run workspace-scoped edits and commands automatically without prompts (Codex only).",
+  },
+  {
+    value: "full_access",
+    label: "Full Access",
+    shortLabel: "Full Access",
+    rank: 4,
+    description:
+      "Allow all edits and tool executions automatically without approval prompts up to Product safety policy ceilings.",
+  },
 ];
+
+export function supportsAutoApproveForRuntime(
+  runtime: RuntimeKind | undefined,
+): boolean {
+  return runtime === "codex";
+}
+
+export function getSupportedAutonomyModes(
+  runtime: RuntimeKind | undefined,
+): typeof CHAT_AUTONOMY_MODES {
+  if (runtime === undefined || supportsAutoApproveForRuntime(runtime)) {
+    return CHAT_AUTONOMY_MODES;
+  }
+  return CHAT_AUTONOMY_MODES.filter((opt) => opt.value !== "auto_approve");
+}
 
 export function formatAutonomyModeLabel(
   mode: ChatAutonomyMode | undefined,
@@ -53,6 +85,10 @@ export function formatAutonomyModeLabel(
       return "Approval-Required";
     case "auto_edit":
       return "Auto-Edit";
+    case "auto_approve":
+      return "Auto-Approve";
+    case "full_access":
+      return "Full Access";
     default:
       return "Approval-Required";
   }
@@ -64,6 +100,10 @@ export function autonomyModeRank(mode: ChatAutonomyMode | undefined): number {
       return 0;
     case "auto_edit":
       return 2;
+    case "auto_approve":
+      return 3;
+    case "full_access":
+      return 4;
     case "approval_required":
     default:
       return 1;
@@ -72,13 +112,17 @@ export function autonomyModeRank(mode: ChatAutonomyMode | undefined): number {
 
 /**
  * Returns the monotonic step-down options allowed for a chat session override given
- * the target agent's hired `chat_autonomy_mode` (a session can narrow or match, never escalate).
+ * the target agent's hired `chat_autonomy_mode` and harness runtime (a session can narrow
+ * or match, never escalate, and never select harness-unsupported modes).
  */
 export function allowedAutonomyStepDownOptions(
   agentMode: ChatAutonomyMode | undefined,
+  runtime?: RuntimeKind,
 ): typeof CHAT_AUTONOMY_MODES {
   const maxRank = autonomyModeRank(agentMode);
-  return CHAT_AUTONOMY_MODES.filter((opt) => opt.rank <= maxRank);
+  return getSupportedAutonomyModes(runtime).filter(
+    (opt) => opt.rank <= maxRank,
+  );
 }
 
 export type SnoozePreset = "1h" | "4h" | "tomorrow";

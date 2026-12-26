@@ -162,11 +162,26 @@ define_id!(
     ExecutionId,
     "execution ID"
 );
+/// Built-in identifier for the control plane's own Local Host (`dispatch-server`).
+pub const LOCAL_HOST_ID: &str = "host_local";
+
 define_id!(
     /// Strongly typed execution host identifier (e.g. a dedicated host bound to an agent).
     HostId,
     "host ID"
 );
+
+impl HostId {
+    /// Returns the built-in [`HostId`] representing the control plane's Local Host (`host_local`).
+    pub fn local() -> Self {
+        Self(LOCAL_HOST_ID.to_string())
+    }
+
+    /// Returns `true` if this host identifier refers to the built-in Local Host (`host_local`).
+    pub fn is_local(&self) -> bool {
+        self.0 == LOCAL_HOST_ID
+    }
+}
 define_id!(
     /// Opaque handle referencing a stored credential; never contains raw secret material.
     CredentialId,

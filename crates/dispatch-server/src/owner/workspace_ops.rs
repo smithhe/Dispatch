@@ -415,7 +415,17 @@ impl OwnerService {
                 name: agent.name().to_string(),
                 role: agent.role().to_string(),
                 runtime: agent.runtime(),
-                host_id: agent.host_id().cloned(),
+                host_id: Some(
+                    agent
+                        .host_id()
+                        .cloned()
+                        .unwrap_or_else(dispatch_core::HostId::local),
+                ),
+                host_name: None,
+                host_kind: None,
+                host_status: None,
+                harness_auth_status: None,
+                harness_account_hint: None,
                 reports_to: agent.reports_to().cloned(),
                 direct_report_ids: direct_reports_by_manager
                     .get(agent.id())
@@ -488,7 +498,7 @@ impl OwnerService {
             Some(raw) => {
                 let trimmed = validate_non_empty_bounded(
                     &raw,
-                    MAX_SHORT_LABEL_LEN,
+                    crate::hosts::MAX_MODEL_ID_LEN,
                     "model must not be empty",
                     "model exceeds maximum length",
                 )?;
@@ -521,25 +531,17 @@ impl OwnerService {
 
         let agent_id =
             AgentId::new(generate_random_hex_id("agent_")?).map_err(|_| OwnerError::Internal)?;
-        let mut agent = match req.host_id {
-            Some(host_id) => Agent::new_with_host(
-                agent_id.clone(),
-                org_id.clone(),
-                req.team_id,
-                name,
-                role,
-                req.runtime_kind,
-                host_id,
-            ),
-            None => Agent::new(
-                agent_id.clone(),
-                org_id.clone(),
-                req.team_id,
-                name,
-                role,
-                req.runtime_kind,
-            ),
-        }
+        super::validate_runtime_chat_autonomy(req.runtime_kind, req.chat_autonomy_mode)?;
+        let assigned_host_id = req.host_id.unwrap_or_else(dispatch_core::HostId::local);
+        let mut agent = Agent::new_with_host(
+            agent_id.clone(),
+            org_id.clone(),
+            req.team_id,
+            name,
+            role,
+            req.runtime_kind,
+            assigned_host_id,
+        )
         .map_err(|_| OwnerError::BadRequest("invalid agent attributes"))?
         .with_chat_autonomy_mode(req.chat_autonomy_mode);
 
@@ -629,7 +631,7 @@ impl OwnerService {
         } else if let Some(raw) = req.model {
             let trimmed = validate_non_empty_bounded(
                 &raw,
-                MAX_SHORT_LABEL_LEN,
+                crate::hosts::MAX_MODEL_ID_LEN,
                 "model must not be empty",
                 "model exceeds maximum length",
             )?;
@@ -2567,6 +2569,9 @@ impl OwnerService {
             .get_agent(&org_id, &req.agent_id)
             .await?
             .ok_or(OwnerError::NotFound("agent not found in organization"))?;
+        if let Some(requested_override) = req.autonomy_override {
+            super::validate_runtime_chat_autonomy(agent.runtime(), requested_override)?;
+        }
 
         let scope_label = match req.scope_kind {
             ChatScopeKind::Workspace => None,
@@ -3120,9 +3125,6 @@ impl OwnerService {
         if let Some(host_id) = agent.host_id() {
             context_lines.push(format!("Agent Host: {host_id}"));
         }
-        if let Some(m) = meta.and_then(|m| m.model.as_deref()) {
-            context_lines.push(format!("Agent Model: {m}"));
-        }
         if let Some(p) = meta.and_then(|m| m.profile.as_deref()) {
             context_lines.push(format!("Agent Profile: {p}"));
         }
@@ -3547,11 +3549,14 @@ impl ChatEnrichmentContext {
             .and_then(|r| RepoIdentifier::parse(r).ok());
         let effective = compute_effective_chat_autonomy(
             agent_chat_autonomy_mode,
-            rec.autonomy_override,
+            rec.autonomy_override
+                .map(|ov| dispatch_core::clamp_autonomy_for_runtime(agent_runtime_kind, ov)),
             policy,
             auto_merge,
             parsed_repo.as_ref(),
         );
+        let effective_mode =
+            dispatch_core::clamp_autonomy_for_runtime(agent_runtime_kind, effective.effective_mode);
         let agent_model = self
             .agent_metadata
             .get(&rec.agent_id)
@@ -3561,9 +3566,11 @@ impl ChatEnrichmentContext {
             .as_ref()
             .and_then(|pid| self.product_name_by_id.get(pid).cloned());
 
-        // Elide any stale override that now exceeds the agent's lowered hire-time ceiling.
+        // Elide any stale override that now exceeds the agent's lowered hire-time ceiling,
+        // and defensively clamp runtime-unsupported overrides.
         let visible_override = rec
             .autonomy_override
+            .map(|ov| dispatch_core::clamp_autonomy_for_runtime(agent_runtime_kind, ov))
             .filter(|ov| agent_chat_autonomy_mode.allows_step_down_to(*ov));
         let unread_count = (rec.latest_event_seq - rec.last_read_seq).max(0) as u64;
 
@@ -3577,7 +3584,7 @@ impl ChatEnrichmentContext {
             agent_status,
             agent_chat_autonomy_mode,
             autonomy_override: visible_override,
-            effective_autonomy_mode: effective.effective_mode,
+            effective_autonomy_mode: effective_mode,
             agent_model,
             scope_kind: rec.scope_kind,
             product_id: rec.product_id.clone(),

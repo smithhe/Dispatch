@@ -101,6 +101,8 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let providers_for_shutdown = state.providers.clone();
+    let hosts_for_shutdown = state.hosts.clone();
+    let chat_runtime_for_shutdown = state.chat_runtime.clone();
     let router = build_router(state).context("failed to initialize Dispatch HTTP router")?;
 
     let listener = TcpListener::bind(bind_addr)
@@ -114,6 +116,8 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("dispatch-server terminated with error");
 
+    chat_runtime_for_shutdown.shutdown();
+    hosts_for_shutdown.shutdown_all().await;
     providers_for_shutdown.shutdown_all().await;
 
     if let Some(handle) = purge_handle {

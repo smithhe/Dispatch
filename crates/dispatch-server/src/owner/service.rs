@@ -97,7 +97,7 @@ impl OwnerService {
     /// When `requested` is `Some`, validates its format and verifies the organization exists
     /// (failing closed with `404` when absent). When `None`, deterministically selects the first
     /// organization by sorted ID, or `Ok(None)` when the workspace has no organizations yet.
-    pub(super) async fn resolve_org(
+    pub(crate) async fn resolve_org(
         &self,
         requested: Option<&str>,
     ) -> Result<Option<(OrgId, String)>, OwnerError> {
@@ -123,7 +123,7 @@ impl OwnerService {
             .map(|o| (o.id().clone(), o.name().to_string())))
     }
 
-    pub(super) async fn resolve_required_org(
+    pub(crate) async fn resolve_required_org(
         &self,
         requested: Option<&OrgId>,
     ) -> Result<OrgId, OwnerError> {

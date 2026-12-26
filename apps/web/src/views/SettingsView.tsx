@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
-import { ProviderSetupPanel } from "../components/ProviderSetupPanel";
+import { HostsPanel } from "../components/HostsPanel";
 import { formatStageLabel, stagePillClass } from "../lib/format";
 import { formatGuardrailDuration } from "../lib/meta";
 import {
@@ -263,7 +263,7 @@ function TeamLinearMappingEditor({ team }: { team: TeamLinearMappingsItem }) {
   );
 }
 
-export type SettingsTab = "general" | "providers" | "linear" | "system";
+export type SettingsTab = "general" | "hosts" | "linear" | "system";
 
 export function SettingsView({ initialTab }: { initialTab?: SettingsTab }) {
   const api = useWorkspaceApi();
@@ -326,18 +326,17 @@ export function SettingsView({ initialTab }: { initialTab?: SettingsTab }) {
     retry: false,
   });
 
-  const providersSummaryQuery = useQuery({
-    queryKey: ["providers"],
-    queryFn: ({ signal }) => api.listProviders(undefined, signal),
+  const hostsSummaryQuery = useQuery({
+    queryKey: ["hosts"],
+    queryFn: ({ signal }) => api.listHosts(undefined, signal),
     staleTime: 10_000,
     retry: false,
   });
 
-  const connectedProvidersCount =
-    providersSummaryQuery.data?.providers.filter((p) => p.status === "connected")
+  const onlineHostsCount =
+    hostsSummaryQuery.data?.hosts.filter((h) => h.connection_status === "online")
       .length ?? 0;
-  const totalProvidersCount =
-    providersSummaryQuery.data?.providers.length ?? 0;
+  const totalHostsCount = hostsSummaryQuery.data?.hosts.length ?? 0;
 
   const data = settingsQuery.data;
 
@@ -357,12 +356,12 @@ export function SettingsView({ initialTab }: { initialTab?: SettingsTab }) {
         <div className="proj-header-controls">
           <button
             type="button"
-            className={`dash-action-icon${settingsQuery.isFetching || providersSummaryQuery.isFetching ? " is-spinning" : ""}`}
+            className={`dash-action-icon${settingsQuery.isFetching || hostsSummaryQuery.isFetching ? " is-spinning" : ""}`}
             aria-label="Refresh"
             title="Refresh workspace settings"
             onClick={() => {
               void settingsQuery.refetch();
-              void providersSummaryQuery.refetch();
+              void hostsSummaryQuery.refetch();
             }}
           >
             <svg
@@ -423,9 +422,9 @@ export function SettingsView({ initialTab }: { initialTab?: SettingsTab }) {
         <button
           type="button"
           role="tab"
-          aria-selected={activeTab === "providers"}
-          className={`settings-tab-btn${activeTab === "providers" ? " active" : ""}`}
-          onClick={() => selectTab("providers")}
+          aria-selected={activeTab === "hosts"}
+          className={`settings-tab-btn${activeTab === "hosts" ? " active" : ""}`}
+          onClick={() => selectTab("hosts")}
         >
           <svg
             width="13"
@@ -434,18 +433,31 @@ export function SettingsView({ initialTab }: { initialTab?: SettingsTab }) {
             fill="none"
             aria-hidden="true"
           >
-            <path
-              d="M5.5 2.5v3M10.5 2.5v3M3.5 5.5h9v2.25a4.5 4.5 0 0 1-9 0V5.5ZM8 12.25V14"
+            <rect
+              x="2.25"
+              y="2.75"
+              width="11.5"
+              height="4.25"
+              rx="1.1"
               stroke="currentColor"
               strokeWidth="1.35"
-              strokeLinecap="round"
-              strokeLinejoin="round"
             />
+            <rect
+              x="2.25"
+              y="9"
+              width="11.5"
+              height="4.25"
+              rx="1.1"
+              stroke="currentColor"
+              strokeWidth="1.35"
+            />
+            <circle cx="4.75" cy="4.85" r="0.7" fill="currentColor" />
+            <circle cx="4.75" cy="11.15" r="0.7" fill="currentColor" />
           </svg>
-          <span>Providers</span>
-          {totalProvidersCount > 0 ? (
+          <span>Hosts</span>
+          {totalHostsCount > 0 ? (
             <span className="settings-tab-count">
-              {connectedProvidersCount}/{totalProvidersCount}
+              {onlineHostsCount}/{totalHostsCount}
             </span>
           ) : null}
         </button>
@@ -520,8 +532,8 @@ export function SettingsView({ initialTab }: { initialTab?: SettingsTab }) {
         </div>
       ) : null}
 
-      {activeTab === "providers" ? (
-        <ProviderSetupPanel />
+      {activeTab === "hosts" ? (
+        <HostsPanel />
       ) : activeTab === "general" ? (
         <div className="settings-stack" role="tabpanel" aria-label="General">
           {/* Workspace Preferences */}

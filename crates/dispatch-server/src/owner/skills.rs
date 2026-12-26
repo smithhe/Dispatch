@@ -22,20 +22,50 @@ pub fn discover_chat_skills_catalog() -> ChatSkillsCatalogResponse {
     discover_chat_skills_catalog_for_workspace(None)
 }
 
+/// Returns the built-in slash commands with an empty `skills` list (used when a session's
+/// assigned remote host is offline or unavailable so local host skills never leak).
+pub fn builtin_chat_skills_catalog() -> ChatSkillsCatalogResponse {
+    ChatSkillsCatalogResponse {
+        commands: vec![
+            ChatSlashCommandSummary {
+                name: "compact".to_string(),
+                description: "Compact conversation context to free up context window".to_string(),
+            },
+            ChatSlashCommandSummary {
+                name: "skills".to_string(),
+                description: "Browse available skills for this chat".to_string(),
+            },
+        ],
+        skills: Vec::new(),
+    }
+}
+
 /// Returns the built-in slash commands and read-only discovered `SKILL.md` metadata,
-/// prioritizing skills inside an active session's isolated `worktree_path` when provided.
-pub fn discover_chat_skills_catalog_for_workspace(
+/// prioritizing skills inside an active session's isolated `worktree_path` when provided
+/// and optionally scoping user-level skill lookup to an isolated agent home directory.
+pub fn discover_chat_skills_catalog_for_agent_workspace(
     session_worktree: Option<&Path>,
+    isolated_home: Option<&Path>,
 ) -> ChatSkillsCatalogResponse {
     let env_dirs = std::env::var("DISPATCH_SKILLS_DIRS").ok();
     let cwd = std::env::current_dir().ok();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = isolated_home
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
     discover_chat_skills_catalog_from_scoped(
         session_worktree,
         env_dirs.as_deref(),
         cwd.as_deref(),
         home.as_deref(),
     )
+}
+
+/// Returns the built-in slash commands and read-only discovered `SKILL.md` metadata,
+/// prioritizing skills inside an active session's isolated `worktree_path` when provided.
+pub fn discover_chat_skills_catalog_for_workspace(
+    session_worktree: Option<&Path>,
+) -> ChatSkillsCatalogResponse {
+    discover_chat_skills_catalog_for_agent_workspace(session_worktree, None)
 }
 
 /// Deterministic helper used by both production discovery and unit tests.

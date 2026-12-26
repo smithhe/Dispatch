@@ -46,11 +46,12 @@ pub use managed_codex::{
 };
 pub use provider_auth::{
     CliCommandOutput, CliCommandSpec, CliLoginSpec, DEFAULT_AUTH_SESSION_TTL,
-    DEFAULT_CLI_PROBE_TIMEOUT, MAX_AUTH_CODE_BYTES, OnAuthCompletedCallback, ProviderAuthError,
-    ProviderAuthKiller, ProviderAuthManager, ProviderAuthProcess, ProviderAuthSessionSnapshot,
-    ProviderAuthSessionState, ProviderCliTransport, StdProviderCliTransport,
-    build_official_login_spec, build_official_logout_spec, build_official_status_spec,
-    extract_account_hint, extract_device_code, extract_official_auth_url, is_cli_authenticated,
+    DEFAULT_CLI_PROBE_TIMEOUT, MAX_AUTH_CODE_BYTES, OnAuthCompletedCallback,
+    OnScopedAuthCompletedCallback, ProviderAuthError, ProviderAuthKiller, ProviderAuthManager,
+    ProviderAuthProcess, ProviderAuthSessionSnapshot, ProviderAuthSessionState,
+    ProviderCliTransport, StdProviderCliTransport, build_official_login_spec,
+    build_official_logout_spec, build_official_status_spec, extract_account_hint,
+    extract_device_code, extract_official_auth_url, is_cli_authenticated,
     is_cli_explicitly_signed_out, resolve_binary_exists,
 };
 pub use store::{

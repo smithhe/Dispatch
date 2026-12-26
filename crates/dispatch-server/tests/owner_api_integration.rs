@@ -13,10 +13,10 @@ use chrono::{Duration as ChronoDuration, Utc};
 use dispatch_core::{
     ActionType, Agent, AgentId, AgentStatus, DecisionCard, DecisionCardId, DecisionCardKind,
     EnvironmentTier, ExecutionGuardrails, ExecutionId, ExecutionOutcome, ExecutionRecord,
-    GitCommitSha, OrgId, Organization, PolicyScope, ProductId, ProductPolicy, ProjectGuardrails,
-    ProjectId, ProjectUsage, PullRequestRef, RepoIdentifier, ReviewGate, ReviewId, ReviewPolicy,
-    ReviewRecord, ReviewVerdict, RuntimeKind, ServerConfig, TargetEnvironment, Team, TeamId,
-    TicketId, TicketKind, TicketStage, TicketWorkflow,
+    GitCommitSha, HostId, OrgId, Organization, PolicyScope, ProductId, ProductPolicy,
+    ProjectGuardrails, ProjectId, ProjectUsage, PullRequestRef, RepoIdentifier, ReviewGate,
+    ReviewId, ReviewPolicy, ReviewRecord, ReviewVerdict, RuntimeKind, ServerConfig,
+    TargetEnvironment, Team, TeamId, TicketId, TicketKind, TicketStage, TicketWorkflow,
 };
 use dispatch_server::auth::crypto::{
     NATIVE_OWNER_TOKEN_PREFIX, WEB_SESSION_TOKEN_PREFIX, hash_csrf_token, hash_native_owner_token,
@@ -1666,6 +1666,25 @@ async fn agents_config_update_token_rotation_and_roster_request_to_inbox() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Valid name + role + runtime + host + model + profile + availability update on idle/paused agent succeeds.
+    h.backend
+        .seed_linked_host(dispatch_server::owner::backend::LinkedHostRecord {
+            id: HostId::new("runner-01").unwrap(),
+            org_id: h.org_a.clone(),
+            name: "Runner 01".to_string(),
+            kind: "remote".to_string(),
+            token_hash: None,
+            status: "active".to_string(),
+            hostname: Some("runner-01.local".to_string()),
+            os: Some("linux".to_string()),
+            arch: Some("x86_64".to_string()),
+            daemon_version: Some("0.1.0".to_string()),
+            installed_runtimes_json: json!({"codex": true}),
+            max_concurrent_runs: None,
+            last_seen_at: Some(Utc::now()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .await;
     let (status, updated) = send_json(
         &h.app,
         Method::PATCH,
@@ -9149,6 +9168,10 @@ async fn chat_persistent_input_needed_and_non_repo_product_local_approvals() {
             "ls -la && git status",
             "ls -la && git status",
             "git push origin main",
+            "touch approval-test.txt",
+            "terraform apply -auto-approve",
+            "deploy release to production",
+            "gh pr merge 123",
         ];
         for (idx, cmd) in commands.iter().enumerate() {
             let (stream, _) = codex_listener.accept().await.unwrap();
@@ -9414,8 +9437,9 @@ async fn chat_persistent_input_needed_and_non_repo_product_local_approvals() {
     assert_eq!(res2_st, StatusCode::OK);
     wait_done(&app, &h.org_a, &h.owner_bearer, &sid, &t2_id).await;
 
-    // Turn 3: privileged `git push origin main` (`PushCode`) without bound repository
-    // MUST STILL fail closed (`policy_blocked`, zero approval card created, "decline" sent).
+    // Turn 3: `git push origin main` (`PushCode`) on a Product-scoped session without a bound
+    // repository MUST fail closed (`approval request blocked`, zero approval card created,
+    // "decline" sent) — never falling back to an ephemeral session-scoped approval!
     let (t3_st, t3_res) = send_json(
         &app,
         Method::POST,
@@ -9449,7 +9473,7 @@ async fn chat_persistent_input_needed_and_non_repo_product_local_approvals() {
         !t3_evs
             .iter()
             .any(|e| e["event_type"] == "approval_requested"),
-        "privileged PushCode without bound repository must not create an approval card"
+        "PushCode on a Product-scoped session without bound repository must not create an approval card"
     );
     assert!(
         t3_evs.iter().any(|e| {
@@ -9460,10 +9484,351 @@ async fn chat_persistent_input_needed_and_non_repo_product_local_approvals() {
                     .as_str()
                     .is_some_and(|r| r.contains("approval request blocked"))
         }),
-        "privileged PushCode without bound repository must emit blocked approval_resolved"
+        "PushCode on a Product-scoped session without bound repository must emit blocked approval_resolved"
     );
+
+    // Unattached Workspace chat (`product_id: None`):
+    // Turn 4: non-privileged `touch approval-test.txt` creates a live session-scoped approval
+    // resolvable via `POST /api/v1/chat/sessions/{ws_sid}/approvals/{card_id}/resolve`!
+    let (ws_st, ws_res) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a.as_str(),
+            "agent_id": h.agent_codex.as_str(),
+            "scope_kind": "workspace",
+            "title": "Workspace Live Approval Chat"
+        })),
+    )
+    .await;
+    assert_eq!(ws_st, StatusCode::CREATED);
+    let ws_sid = ws_res["session"]["id"].as_str().unwrap().to_string();
+
+    let (t4_st, t4_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{ws_sid}/turns?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "content": "Create local workspace file", "mode": "send" })),
+    )
+    .await;
+    assert_eq!(t4_st, StatusCode::ACCEPTED);
+    let t4_id = t4_res["turn"]["id"].as_str().unwrap().to_string();
+    let card4 = wait_for_card_id(&app, &h.org_a, &h.owner_bearer, &ws_sid, &t4_id).await;
+
+    let (read4_st, read4_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/chat/sessions/{ws_sid}/read?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(read4_st, StatusCode::OK);
+    assert_eq!(read4_res["session"]["pending_approval_count"], 1);
+    assert_eq!(read4_res["session"]["needs_attention"], true);
+
+    let (res4_st, res4_body) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/v1/chat/sessions/{ws_sid}/approvals/{card4}/resolve?org_id={}",
+            h.org_a
+        ),
+        Some(&h.owner_bearer),
+        Some(json!({ "approve": true })),
+    )
+    .await;
+    assert_eq!(res4_st, StatusCode::OK);
+    assert_eq!(res4_body["approved"], true);
+    assert_eq!(res4_body["resolution"], "approved");
+    wait_done(&app, &h.org_a, &h.owner_bearer, &ws_sid, &t4_id).await;
+
+    let (_, after4) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{ws_sid}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(after4["session"]["pending_approval_count"], 0);
+
+    // Turns 5, 6 & 7: privileged `ModifyInfrastructure` (`terraform apply`), `DeployProduction`
+    // (`deploy release to production`), and `MergePullRequest` (`gh pr merge 123`) on an
+    // unattached Workspace session MUST fail closed immediately (`approval request blocked`, zero
+    // approval card created, "decline" sent).
+    for (label, prompt) in [
+        ("ModifyInfrastructure", "Apply terraform changes"),
+        ("DeployProduction", "Deploy release to production"),
+        ("MergePullRequest", "Merge pull request #123"),
+    ] {
+        let (t_st, t_res) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/chat/sessions/{ws_sid}/turns?org_id={}", h.org_a),
+            Some(&h.owner_bearer),
+            Some(json!({ "content": prompt, "mode": "send" })),
+        )
+        .await;
+        assert_eq!(t_st, StatusCode::ACCEPTED);
+        let t_id = t_res["turn"]["id"].as_str().unwrap().to_string();
+        wait_done(&app, &h.org_a, &h.owner_bearer, &ws_sid, &t_id).await;
+
+        let (_, evs_priv) = send_json(
+            &app,
+            Method::GET,
+            &format!(
+                "/api/v1/chat/sessions/{ws_sid}/events?org_id={}&since_seq=0",
+                h.org_a
+            ),
+            Some(&h.owner_bearer),
+            None,
+        )
+        .await;
+        let priv_evs: Vec<&Value> = evs_priv["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["turn_id"] == t_id.as_str())
+            .collect();
+        assert!(
+            !priv_evs
+                .iter()
+                .any(|e| e["event_type"] == "approval_requested"),
+            "privileged {label} without required target context must not create an approval card"
+        );
+        assert!(
+            priv_evs.iter().any(|e| {
+                e["event_type"] == "approval_resolved"
+                    && e["payload"]["approved"] == false
+                    && e["payload"].get("decision_card_id").is_none()
+                    && e["payload"]["reason"]
+                        .as_str()
+                        .is_some_and(|r| r.contains("approval request blocked"))
+            }),
+            "privileged {label} without required target context must emit blocked approval_resolved"
+        );
+    }
 
     codex_server.await.unwrap();
     let got = decisions.lock().unwrap().clone();
-    assert_eq!(got, vec!["accept", "decline", "decline"]);
+    assert_eq!(
+        got,
+        vec![
+            "accept", "decline", "decline", "accept", "decline", "decline", "decline"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn harness_gated_auto_approve_and_full_access_validation() {
+    let h = setup_harness().await;
+
+    // 1. Hiring with `auto_approve` on Antigravity or Cursor Cloud MUST fail with 400 BadRequest.
+    for (runtime, expected_msg) in [
+        (
+            "antigravity",
+            "auto_approve autonomy mode is not supported by antigravity",
+        ),
+        (
+            "cursor_cloud",
+            "auto_approve autonomy mode is not supported by cursor_cloud",
+        ),
+    ] {
+        let (status, body) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/v1/agents",
+            Some(&h.owner_bearer),
+            Some(json!({
+                "org_id": h.org_a,
+                "team_id": h.team_a,
+                "name": format!("Bad {runtime}"),
+                "role": "Engineer",
+                "runtime_kind": runtime,
+                "chat_autonomy_mode": "auto_approve"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["message"], expected_msg);
+    }
+
+    // 2. Hiring with `auto_approve` on Codex succeeds, and switching that agent to Antigravity
+    //    without stepping down autonomy fails closed with 400 BadRequest.
+    let (codex_st, codex_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a,
+            "team_id": h.team_a,
+            "name": "Codex AutoApprove",
+            "role": "Engineer",
+            "runtime_kind": "codex",
+            "chat_autonomy_mode": "auto_approve"
+        })),
+    )
+    .await;
+    assert_eq!(codex_st, StatusCode::CREATED);
+    assert_eq!(codex_body["chat_autonomy_mode"], "auto_approve");
+    let codex_id = codex_body["id"].as_str().unwrap().to_string();
+
+    let (switch_err_st, switch_err_body) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{codex_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "runtime_kind": "antigravity" })),
+    )
+    .await;
+    assert_eq!(switch_err_st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        switch_err_body["message"],
+        "auto_approve autonomy mode is not supported by antigravity"
+    );
+
+    // 3. Hiring with `full_access` on Antigravity succeeds, while creating or mutating a chat
+    //    session with `autonomy_override: "auto_approve"` on that Antigravity agent returns 400.
+    let (agy_st, agy_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a,
+            "team_id": h.team_a,
+            "name": "Antigravity FullAccess",
+            "role": "Engineer",
+            "runtime_kind": "antigravity",
+            "chat_autonomy_mode": "full_access"
+        })),
+    )
+    .await;
+    assert_eq!(agy_st, StatusCode::CREATED);
+    assert_eq!(agy_body["chat_autonomy_mode"], "full_access");
+    let agy_id = agy_body["id"].as_str().unwrap().to_string();
+
+    let (bad_sess_st, bad_sess_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a,
+            "agent_id": agy_id,
+            "scope_kind": "workspace",
+            "autonomy_override": "auto_approve"
+        })),
+    )
+    .await;
+    assert_eq!(bad_sess_st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bad_sess_body["message"],
+        "auto_approve autonomy mode is not supported by antigravity"
+    );
+
+    let (ok_sess_st, ok_sess_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a,
+            "agent_id": agy_id,
+            "scope_kind": "workspace",
+            "autonomy_override": "full_access"
+        })),
+    )
+    .await;
+    assert_eq!(ok_sess_st, StatusCode::CREATED);
+    let sess_id = ok_sess_body["session"]["id"].as_str().unwrap().to_string();
+
+    let (patch_bad_st, patch_bad_body) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/chat/sessions/{sess_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "autonomy_override": "auto_approve" })),
+    )
+    .await;
+    assert_eq!(patch_bad_st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        patch_bad_body["message"],
+        "auto_approve autonomy mode is not supported by antigravity"
+    );
+
+    // 4. Switching a FullAccess Codex agent (with a session pinned to `auto_approve`) to
+    //    Antigravity MUST monotonically step down that session's override to `auto_edit`
+    //    (NEVER clearing to NULL which would escalate back to `full_access`!).
+    let (codex_fa_st, codex_fa_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/agents",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a,
+            "team_id": h.team_a,
+            "name": "Codex FullAccess",
+            "role": "Engineer",
+            "runtime_kind": "codex",
+            "chat_autonomy_mode": "full_access"
+        })),
+    )
+    .await;
+    assert_eq!(codex_fa_st, StatusCode::CREATED);
+    let codex_fa_id = codex_fa_body["id"].as_str().unwrap().to_string();
+
+    let (fa_sess_st, fa_sess_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        Some(&h.owner_bearer),
+        Some(json!({
+            "org_id": h.org_a,
+            "agent_id": codex_fa_id,
+            "scope_kind": "workspace",
+            "autonomy_override": "auto_approve"
+        })),
+    )
+    .await;
+    assert_eq!(fa_sess_st, StatusCode::CREATED);
+    let fa_sess_id = fa_sess_body["session"]["id"].as_str().unwrap().to_string();
+    assert_eq!(fa_sess_body["session"]["autonomy_override"], "auto_approve");
+    assert_eq!(
+        fa_sess_body["session"]["effective_autonomy_mode"],
+        "auto_approve"
+    );
+
+    let (switch_fa_st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/agents/{codex_fa_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        Some(json!({ "runtime_kind": "antigravity" })),
+    )
+    .await;
+    assert_eq!(switch_fa_st, StatusCode::OK);
+
+    let (get_fa_sess_st, get_fa_sess_body) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{fa_sess_id}?org_id={}", h.org_a),
+        Some(&h.owner_bearer),
+        None,
+    )
+    .await;
+    assert_eq!(get_fa_sess_st, StatusCode::OK);
+    assert_eq!(
+        get_fa_sess_body["session"]["autonomy_override"],
+        "auto_edit"
+    );
+    assert_eq!(
+        get_fa_sess_body["session"]["effective_autonomy_mode"],
+        "auto_edit"
+    );
 }

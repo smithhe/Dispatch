@@ -64,6 +64,10 @@ export type ResolveInboxCardRequest =
   components["schemas"]["ResolveInboxCardRequest"];
 export type ResolveInboxCardResponse =
   components["schemas"]["ResolveInboxCardResponse"];
+export type ResolveChatApprovalRequest =
+  components["schemas"]["ResolveChatApprovalRequest"];
+export type ResolveChatApprovalResponse =
+  components["schemas"]["ResolveChatApprovalResponse"];
 
 export type OwnerAgentStatus = components["schemas"]["OwnerAgentStatus"];
 export type ChatAutonomyMode = components["schemas"]["ChatAutonomyMode"];
@@ -131,6 +135,29 @@ export type SubmitProviderAuthCodeRequest =
   components["schemas"]["SubmitProviderAuthCodeRequest"];
 export type ProviderAuthStatusResponse =
   components["schemas"]["ProviderAuthStatusResponse"];
+
+export type HostKind = components["schemas"]["HostKind"];
+export type HostConnectionStatus =
+  components["schemas"]["HostConnectionStatus"];
+export type InstalledRuntimesSummary =
+  components["schemas"]["InstalledRuntimesSummary"];
+export type HostItem = components["schemas"]["HostItem"];
+export type HostsListResponse = components["schemas"]["HostsListResponse"];
+export type CreateHostPairingTokenRequest =
+  components["schemas"]["CreateHostPairingTokenRequest"];
+export type CreateHostPairingTokenResponse =
+  components["schemas"]["CreateHostPairingTokenResponse"];
+export type UpdateHostRequest = components["schemas"]["UpdateHostRequest"];
+export type RenameHostRequest = UpdateHostRequest;
+export type UnlinkHostResponse = components["schemas"]["UnlinkHostResponse"];
+export type AgentHarnessAuthStatus =
+  components["schemas"]["AgentHarnessAuthStatus"];
+export type AgentHarnessAuthItem =
+  components["schemas"]["AgentHarnessAuthItem"];
+export type UpdateAgentHarnessAuthRequest =
+  components["schemas"]["UpdateAgentHarnessAuthRequest"];
+export type AgentAuthStatusResponse =
+  components["schemas"]["AgentAuthStatusResponse"];
 
 export type AiChatRole = components["schemas"]["AiChatRole"];
 export type WorkspaceAiHistoryTurn =
@@ -210,6 +237,14 @@ export type ChatSkillsCatalogResponse =
   components["schemas"]["ChatSkillsCatalogResponse"];
 export type CompactChatSessionResponse =
   components["schemas"]["CompactChatSessionResponse"];
+export type AgentModelOption = components["schemas"]["AgentModelOption"];
+export type AgentModelsStatus = components["schemas"]["AgentModelsStatus"];
+export type AgentModelsResponse = components["schemas"]["AgentModelsResponse"];
+export type OrgRuntimeModelPolicyItem =
+  components["schemas"]["OrgRuntimeModelPolicyItem"];
+export type ModelPolicyResponse = components["schemas"]["ModelPolicyResponse"];
+export type UpdateModelPolicyRequest =
+  components["schemas"]["UpdateModelPolicyRequest"];
 
 export const ALL_ACTION_TYPES: readonly ActionType[] = [
   "read_repo",

@@ -727,6 +727,22 @@ impl ManagedCodexSupervisor {
     /// Returns a live [`CodexChatProvider`] connected to the supervised loopback `codex app-server`,
     /// lazily spawning or restarting the managed process if needed.
     pub async fn ensure_provider(&self) -> Result<Arc<CodexChatProvider>, ChatProviderError> {
+        let (provider, _, _) = self.ensure_provider_and_endpoint().await?;
+        Ok(provider)
+    }
+
+    /// Ensures the managed loopback `codex app-server` is running and returns its WebSocket URL
+    /// and optional per-process bearer auth token (used by live `model/list` discovery).
+    pub async fn ensure_ws_endpoint(
+        &self,
+    ) -> Result<(String, Option<RuntimeSecret>), ChatProviderError> {
+        let (_, ws_url, auth_token) = self.ensure_provider_and_endpoint().await?;
+        Ok((ws_url, auth_token))
+    }
+
+    async fn ensure_provider_and_endpoint(
+        &self,
+    ) -> Result<(Arc<CodexChatProvider>, String, Option<RuntimeSecret>), ChatProviderError> {
         // Loop until `self.active` is empty (or live), reaping any dead instance outside the mutex
         // and releasing its tracked port inside the `spawn_blocking` closure so cancelling
         // `ensure_provider()` never leaks a tracked port.
@@ -734,7 +750,11 @@ impl ManagedCodexSupervisor {
             let mut guard = self.active.lock().await;
             if let Some(ref inst) = *guard {
                 if inst.process.is_alive() {
-                    return Ok(Arc::clone(&inst.provider));
+                    return Ok((
+                        Arc::clone(&inst.provider),
+                        inst.process.ws_url().to_string(),
+                        inst.process.auth_token().cloned(),
+                    ));
                 }
                 if let Some(dead) = guard.take() {
                     *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -755,9 +775,10 @@ impl ManagedCodexSupervisor {
 
         let process = self.transport.spawn(&self.config).await?;
         let ws_url = process.ws_url().to_string();
+        let auth_token = process.auth_token().cloned();
         let port = Url::parse(&ws_url).ok().and_then(|u| u.port());
-        let mut cfg = CodexAdapterConfig::new(ws_url).with_mcp_bin(&self.config.mcp_bin);
-        if let Some(token) = process.auth_token() {
+        let mut cfg = CodexAdapterConfig::new(ws_url.clone()).with_mcp_bin(&self.config.mcp_bin);
+        if let Some(ref token) = auth_token {
             cfg = cfg.with_auth_token(token.clone());
         }
         let provider = match CodexChatProvider::new(cfg) {
@@ -775,7 +796,7 @@ impl ManagedCodexSupervisor {
             provider,
             port,
         });
-        Ok(cloned)
+        Ok((cloned, ws_url, auth_token))
     }
 
     /// Returns the currently active loopback WebSocket URL if a managed server is running.

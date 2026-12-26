@@ -15,9 +15,11 @@ import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { AgentChatPanel } from "../components/AgentChatPanel";
 import {
+  agentAuthStatusPillClass,
+  formatAgentAuthStatusLabel,
   formatProviderStatusLabel,
   providerStatusPillClass,
-} from "../components/ProviderSetupPanel";
+} from "../lib/agentAuth";
 import {
   allowedAutonomyStepDownOptions,
   classifySessionBucket,
@@ -437,9 +439,16 @@ export function ChatHubView({
     retry: false,
   });
 
+  const needsLegacyProviderFallback =
+    agentsQuery.isSuccess &&
+    (agentsQuery.data?.agents ?? []).some(
+      (a) => a.harness_auth_status === undefined,
+    );
+
   const providersQuery = useQuery({
     queryKey: ["providers"],
     queryFn: ({ signal }) => api.listProviders(undefined, signal),
+    enabled: needsLegacyProviderFallback,
     staleTime: 10_000,
     retry: false,
   });
@@ -963,6 +972,7 @@ export function ChatHubView({
     : undefined;
   const modalAllowedAutonomyOptions = allowedAutonomyStepDownOptions(
     selectedModalAgent?.chat_autonomy_mode,
+    selectedModalAgent?.runtime,
   );
 
   // Scope-aware product resolution so repository suggestions populate for Product, Project, and Ticket scopes.
@@ -1519,8 +1529,11 @@ export function ChatHubView({
             autoMarkRead={explicitSelection}
             onSessionSelect={handleSelectSession}
             onOpenNewChat={openNewChatModal}
-            onNavigateProviders={() =>
-              void navigate({ to: "/settings", search: { tab: "providers" } })
+            onNavigateAgentSettings={(agentId) =>
+              void navigate({ to: "/agents", search: { agentId } })
+            }
+            onNavigateHosts={() =>
+              void navigate({ to: "/settings", search: { tab: "hosts" } })
             }
           />
         </section>
@@ -1737,14 +1750,21 @@ export function ChatHubView({
                     <option value="">No active agents available</option>
                   ) : (
                     selectableAgents.map((agent) => {
-                      const prov = providersByRuntime.get(agent.runtime);
-                      const statusText = prov
-                        ? ` · ${formatProviderStatusLabel(prov.status)}`
-                        : "";
+                      const authStatus = agent.harness_auth_status;
+                      const prov =
+                        authStatus === undefined
+                          ? providersByRuntime.get(agent.runtime)
+                          : undefined;
+                      const statusText = authStatus
+                        ? ` · ${formatAgentAuthStatusLabel(authStatus)}`
+                        : prov
+                          ? ` · ${formatProviderStatusLabel(prov.status)}`
+                          : "";
                       return (
                         <option key={agent.id} value={agent.id}>
                           {agent.name} · {agent.role} (
-                          {formatRuntimeLabel(agent.runtime)}
+                          {formatRuntimeLabel(agent.runtime)} ·{" "}
+                          {agent.host_name ?? "Local Host"}
                           {statusText})
                         </option>
                       );
@@ -1753,34 +1773,99 @@ export function ChatHubView({
                 </select>
               </div>
 
-              {selectedModalAgent && selectedModalProvider ? (
-                <div className="chat-hub-provider-row">
-                  <span className="chat-hub-provider-label">
-                    Runtime provider: {selectedModalProvider.display_name}
-                  </span>
-                  <span
-                    className={providerStatusPillClass(
-                      selectedModalProvider.status,
-                    )}
-                  >
-                    {formatProviderStatusLabel(selectedModalProvider.status)}
-                  </span>
-                  {selectedModalProvider.status !== "connected" ? (
-                    <button
-                      type="button"
-                      className="roster-inline-link"
-                      onClick={() => {
-                        setNewChatOpen(false);
-                        void navigate({
-                          to: "/settings",
-                          search: { tab: "providers" },
-                        });
-                      }}
-                    >
-                      Configure in Settings → Providers
-                    </button>
-                  ) : null}
-                </div>
+              {selectedModalAgent ? (
+                (() => {
+                  const hostOffline =
+                    selectedModalAgent.harness_auth_status === "host_offline" ||
+                    selectedModalAgent.host_status === "offline";
+                  const authStatus = selectedModalAgent.harness_auth_status;
+                  if (hostOffline) {
+                    return (
+                      <div className="chat-hub-provider-row">
+                        <span className="chat-hub-provider-label">
+                          Host:{" "}
+                          {selectedModalAgent.host_name ??
+                            selectedModalAgent.host_id ??
+                            "Remote Host"}
+                        </span>
+                        <span className="pill pill-stopped">Host Offline</span>
+                        <button
+                          type="button"
+                          className="roster-inline-link"
+                          onClick={() => {
+                            setNewChatOpen(false);
+                            void navigate({
+                              to: "/settings",
+                              search: { tab: "hosts" },
+                            });
+                          }}
+                        >
+                          Open Settings → Hosts
+                        </button>
+                      </div>
+                    );
+                  }
+                  if (authStatus !== undefined) {
+                    return (
+                      <div className="chat-hub-provider-row">
+                        <span className="chat-hub-provider-label">
+                          {formatRuntimeLabel(selectedModalAgent.runtime)} on{" "}
+                          {selectedModalAgent.host_name ?? "Local Host"}
+                        </span>
+                        <span className={agentAuthStatusPillClass(authStatus)}>
+                          {formatAgentAuthStatusLabel(authStatus)}
+                        </span>
+                        {authStatus !== "connected" ? (
+                          <button
+                            type="button"
+                            className="roster-inline-link"
+                            onClick={() => {
+                              setNewChatOpen(false);
+                              void navigate({
+                                to: "/agents",
+                                search: { agentId: selectedModalAgent.id },
+                              });
+                            }}
+                          >
+                            Open Agent Settings
+                          </button>
+                        ) : null}
+                      </div>
+                    );
+                  }
+                  if (!selectedModalProvider) return null;
+                  return (
+                    <div className="chat-hub-provider-row">
+                      <span className="chat-hub-provider-label">
+                        Harness: {selectedModalProvider.display_name}
+                      </span>
+                      <span
+                        className={providerStatusPillClass(
+                          selectedModalProvider.status,
+                        )}
+                      >
+                        {formatProviderStatusLabel(
+                          selectedModalProvider.status,
+                        )}
+                      </span>
+                      {selectedModalProvider.status !== "connected" ? (
+                        <button
+                          type="button"
+                          className="roster-inline-link"
+                          onClick={() => {
+                            setNewChatOpen(false);
+                            void navigate({
+                              to: "/agents",
+                              search: { agentId: selectedModalAgent.id },
+                            });
+                          }}
+                        >
+                          Open Agent Settings
+                        </button>
+                      ) : null}
+                    </div>
+                  );
+                })()
               ) : null}
 
               <div className="form-row-2">

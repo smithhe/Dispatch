@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod db;
 pub mod github_poller;
+pub mod hosts;
 pub mod linear_identities;
 pub mod linear_subscriptions;
 pub mod linear_sync;
@@ -33,6 +34,7 @@ use utoipa::ToSchema;
 
 use crate::auth::{AuthPolicy, AuthService, CSRF_HEADER_NAME, system_clock};
 use crate::db::{PostgresSessionStore, PostgresWorkerTokenStore, Repositories};
+use crate::hosts::HostService;
 use crate::owner::{
     ChatRuntimeEngine, ChatWorktreeManager, InMemoryOwnerBackend, OwnerBackend, OwnerService,
     PostgresOwnerBackend, ProviderSetupService, WorkspaceAiHarness, WorkspaceAiService,
@@ -55,6 +57,7 @@ pub struct AppState {
     pub ai_chat: WorkspaceAiService,
     pub chat_runtime: ChatRuntimeEngine,
     pub providers: ProviderSetupService,
+    pub hosts: HostService,
 }
 
 /// Builds an optional shared [`WritingPipeline`] from environment key/value pairs using fail-open
@@ -157,8 +160,9 @@ impl AppState {
         let owner = OwnerService::new(Arc::new(InMemoryOwnerBackend::new()), Arc::clone(&config));
         let ai_chat =
             WorkspaceAiService::from_env().with_extra_secrets(collect_ai_extra_secrets(&config));
-        let chat_runtime = ChatRuntimeEngine::from_env();
         let providers = ProviderSetupService::in_memory_default();
+        let hosts = providers.build_host_service();
+        let chat_runtime = ChatRuntimeEngine::from_env().with_host_service(hosts.clone());
         Self {
             config,
             auth,
@@ -169,6 +173,7 @@ impl AppState {
             ai_chat,
             chat_runtime,
             providers,
+            hosts,
         }
     }
 
@@ -182,8 +187,9 @@ impl AppState {
         let owner = OwnerService::new(Arc::new(InMemoryOwnerBackend::new()), Arc::clone(&config));
         let ai_chat =
             WorkspaceAiService::from_env().with_extra_secrets(collect_ai_extra_secrets(&config));
-        let chat_runtime = ChatRuntimeEngine::from_env();
         let providers = ProviderSetupService::in_memory_default();
+        let hosts = providers.build_host_service();
+        let chat_runtime = ChatRuntimeEngine::from_env().with_host_service(hosts.clone());
         Self {
             config,
             auth,
@@ -194,6 +200,7 @@ impl AppState {
             ai_chat,
             chat_runtime,
             providers,
+            hosts,
         }
     }
 
@@ -224,8 +231,9 @@ impl AppState {
         );
         let ai_chat =
             WorkspaceAiService::from_env().with_extra_secrets(collect_ai_extra_secrets(&config));
-        let chat_runtime = ChatRuntimeEngine::from_env();
         let providers = ProviderSetupService::in_memory_default();
+        let hosts = providers.build_host_service();
+        let chat_runtime = ChatRuntimeEngine::from_env().with_host_service(hosts.clone());
         Self {
             config,
             auth,
@@ -236,6 +244,7 @@ impl AppState {
             ai_chat,
             chat_runtime,
             providers,
+            hosts,
         }
     }
 
@@ -332,15 +341,28 @@ impl AppState {
         self
     }
 
-    /// Replaces the [`ProviderSetupService`] backing `/api/v1/providers*`.
+    /// Replaces the [`ProviderSetupService`] backing `/api/v1/providers*` and rebuilds the
+    /// paired [`HostService`] sharing its cipher, transports, and data directory.
     pub fn with_provider_setup_service(mut self, providers: ProviderSetupService) -> Self {
+        let hosts = providers.build_host_service();
         self.providers = providers;
+        self.hosts = hosts.clone();
+        self.chat_runtime = self.chat_runtime.with_host_service(hosts);
+        self
+    }
+
+    /// Replaces the [`HostService`] backing `/api/v1/hosts*` and `/api/v1/agents/{agent_id}/auth*`.
+    pub fn with_host_service(mut self, hosts: HostService) -> Self {
+        self.hosts = hosts.clone();
+        self.chat_runtime = self.chat_runtime.with_host_service(hosts);
         self
     }
 
     /// Replaces the [`ProviderAuthManager`] used for official CLI login/probe/logout flows.
     pub fn with_provider_auth_manager(mut self, auth_manager: Arc<ProviderAuthManager>) -> Self {
-        self.providers = self.providers.with_auth_manager(auth_manager);
+        self.providers = self.providers.with_auth_manager(Arc::clone(&auth_manager));
+        self.hosts = self.hosts.with_auth_manager(auth_manager);
+        self.chat_runtime = self.chat_runtime.with_host_service(self.hosts.clone());
         self
     }
 
@@ -349,7 +371,9 @@ impl AppState {
         mut self,
         transport: Arc<dyn ManagedCodexTransport>,
     ) -> Self {
-        self.providers = self.providers.with_codex_transport(transport);
+        self.providers = self.providers.with_codex_transport(Arc::clone(&transport));
+        self.hosts = self.hosts.with_codex_transport(transport);
+        self.chat_runtime = self.chat_runtime.with_host_service(self.hosts.clone());
         self
     }
 }
@@ -528,6 +552,16 @@ define_api_routes!(
         "/api/v1/settings/linear-mappings/{team_id}",
         owner::handlers::update_linear_mappings
     ),
+    (
+        get,
+        "/api/v1/settings/model-policy",
+        hosts::get_model_policy
+    ),
+    (
+        put,
+        "/api/v1/settings/model-policy",
+        hosts::update_model_policy
+    ),
     (get, "/api/v1/providers", owner::handlers::list_providers),
     (
         put,
@@ -563,6 +597,57 @@ define_api_routes!(
         delete,
         "/api/v1/providers/{runtime_kind}/credentials",
         owner::handlers::delete_provider_credentials
+    ),
+    (get, "/api/v1/hosts", hosts::list_hosts),
+    (
+        post,
+        "/api/v1/hosts/pairing-tokens",
+        hosts::create_host_pairing_token
+    ),
+    (post, "/api/v1/hosts/link", hosts::link_host),
+    (get, "/api/v1/hosts/ws", hosts::ws_host_tunnel),
+    (patch, "/api/v1/hosts/{host_id}", hosts::rename_host),
+    (delete, "/api/v1/hosts/{host_id}", hosts::unlink_host),
+    (get, "/api/v1/agents/{agent_id}/auth", hosts::get_agent_auth),
+    (
+        put,
+        "/api/v1/agents/{agent_id}/auth",
+        hosts::update_agent_auth
+    ),
+    (
+        post,
+        "/api/v1/agents/{agent_id}/auth/start",
+        hosts::start_agent_auth
+    ),
+    (
+        get,
+        "/api/v1/agents/{agent_id}/auth/status",
+        hosts::get_agent_auth_status
+    ),
+    (
+        post,
+        "/api/v1/agents/{agent_id}/auth/submit-code",
+        hosts::submit_agent_auth_code
+    ),
+    (
+        post,
+        "/api/v1/agents/{agent_id}/auth/cancel",
+        hosts::cancel_agent_auth
+    ),
+    (
+        post,
+        "/api/v1/agents/{agent_id}/auth/test",
+        hosts::test_agent_auth
+    ),
+    (
+        delete,
+        "/api/v1/agents/{agent_id}/auth",
+        hosts::sign_out_agent_auth
+    ),
+    (
+        get,
+        "/api/v1/agents/{agent_id}/models",
+        hosts::list_agent_models
     ),
     (post, "/api/v1/ai/chat", owner::handlers::workspace_ai_chat),
     (
@@ -629,6 +714,11 @@ define_api_routes!(
         post,
         "/api/v1/chat/sessions/{session_id}/turns/{turn_id}/steer",
         owner::handlers::steer_chat_turn
+    ),
+    (
+        post,
+        "/api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve",
+        owner::handlers::resolve_chat_approval
     ),
     (
         get,

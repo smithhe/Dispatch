@@ -28,13 +28,16 @@ use sqlx::Row;
 use super::OwnerError;
 use super::backend::{
     AgentChatEventRecord, AgentChatMessageRecord, AgentChatRuntimeHandleRecord,
-    AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentMetadata,
-    AppendChatEventInput, AppendChatMessageInput, ChatSessionMutation, ClaimNextChatTurnResult,
-    CompleteChatTurnInput, DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord,
-    DecisionCardResolutionPlan, EnqueueChatTurnInput, NewChatSessionInput, OwnerBackend,
-    ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
-    RoutineMutation, RuntimeProviderConfigRecord, TicketMutation, format_chat_message_preview,
-    merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
+    AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentHarnessAuthRecord,
+    AgentMetadata, AppendChatEventInput, AppendChatMessageInput, ChatSessionMutation,
+    ClaimNextChatTurnResult, CompleteChatTurnInput, ConsumeHostPairingInput,
+    DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord, DecisionCardResolutionPlan,
+    EnqueueChatTurnInput, HostPairingTokenRecord, LinkedHostRecord, NewChatSessionInput,
+    OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation, ProductPolicyMutation,
+    ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
+    RuntimeProviderConfigRecord, TicketMutation, UpdateLinkedHostInput,
+    UpdateLinkedHostPresenceInput, format_chat_message_preview, merge_locked_product_policy,
+    resolve_locked_decision_card, resolve_locked_workflow,
 };
 
 /// PostgreSQL-backed [`OwnerBackend`] wired into `AppState::with_postgres`.
@@ -821,6 +824,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         model: Option<&str>,
         profile: Option<&str>,
     ) -> Result<(), OwnerError> {
+        super::validate_runtime_chat_autonomy(agent.runtime(), agent.chat_autonomy_mode())?;
         let mut tx = self
             .repos
             .pool()
@@ -863,6 +867,24 @@ impl OwnerBackend for PostgresOwnerBackend {
             }
         }
 
+        if let Some(host_id) = agent.host_id()
+            && !host_id.is_local()
+        {
+            let host_exists = sqlx::query(
+                "SELECT 1 FROM linked_hosts WHERE org_id = $1 AND id = $2 AND status = 'active' FOR SHARE",
+            )
+            .bind(agent.org_id().as_str())
+            .bind(host_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            if host_exists.is_none() {
+                return Err(OwnerError::BadRequest(
+                    "assigned host_id must be host_local or an active linked host in this organization",
+                ));
+            }
+        }
+
         let credentials: Vec<String> = agent
             .credential_grants()
             .iter()
@@ -875,6 +897,26 @@ impl OwnerBackend for PostgresOwnerBackend {
             .collect();
         let clean_model = model.map(str::trim).filter(|s| !s.is_empty());
         let clean_profile = profile.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(m) = clean_model {
+            let policy_row = sqlx::query(
+                "SELECT allowed_models FROM org_runtime_model_policies WHERE org_id = $1 AND runtime_kind = $2 FOR SHARE",
+            )
+            .bind(agent.org_id().as_str())
+            .bind(runtime_kind_to_str(agent.runtime()))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            if let Some(row) = policy_row {
+                let allowed: Vec<String> = row
+                    .try_get("allowed_models")
+                    .map_err(|e| map_db_err(e.into()))?;
+                if !allowed.is_empty() && !allowed.iter().any(|item| item == m) {
+                    return Err(OwnerError::BadRequest(
+                        "selected model is not permitted by organization model policy",
+                    ));
+                }
+            }
+        }
 
         sqlx::query(
             r#"
@@ -1000,9 +1042,17 @@ impl OwnerBackend for PostgresOwnerBackend {
             Some(opt) => opt.as_ref().map(HostId::as_str),
             None => current_host.as_deref(),
         };
+        let prev_effective_host = current_host
+            .as_deref()
+            .unwrap_or(dispatch_core::LOCAL_HOST_ID);
+        let next_effective_host = next_host.unwrap_or(dispatch_core::LOCAL_HOST_ID);
         let team_changes = next_team_str != current_team.as_str();
-        let host_changes = next_host != current_host.as_deref();
+        let host_changes = next_effective_host != prev_effective_host;
         let runtime_changes = next_runtime_str != current_runtime.as_str();
+        let next_status_str = mutation
+            .status
+            .map(agent_status_to_str)
+            .unwrap_or(current_status.as_str());
 
         if team_changes || host_changes || runtime_changes {
             let has_active_run = sqlx::query(
@@ -1027,14 +1077,32 @@ impl OwnerBackend for PostgresOwnerBackend {
             }
         }
 
+        let reenabling_from_disabled =
+            current_status == "disabled" && matches!(next_status_str, "active" | "paused");
+        if (host_changes || reenabling_from_disabled)
+            && let Some(requested_host) = next_host
+            && requested_host != dispatch_core::LOCAL_HOST_ID
+        {
+            let host_exists = sqlx::query(
+                "SELECT 1 FROM linked_hosts WHERE org_id = $1 AND id = $2 AND status = 'active' FOR SHARE",
+            )
+            .bind(org_id.as_str())
+            .bind(requested_host)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            if host_exists.is_none() {
+                return Err(OwnerError::BadRequest(
+                    "assigned host_id must be host_local or an active linked host in this organization",
+                ));
+            }
+        }
+
         let next_name: &str = mutation.name.as_deref().unwrap_or(current_name.as_str());
         let next_role: &str = mutation.role.as_deref().unwrap_or(current_role.as_str());
-        let next_status_str = mutation
-            .status
-            .map(agent_status_to_str)
-            .unwrap_or(current_status.as_str());
         let next_model: Option<&str> = match &mutation.model {
             Some(opt) => opt.as_deref(),
+            None if runtime_changes => None,
             None => current_model.as_deref(),
         };
         let next_profile: Option<&str> = match &mutation.profile {
@@ -1045,6 +1113,45 @@ impl OwnerBackend for PostgresOwnerBackend {
             .chat_autonomy_mode
             .map(ChatAutonomyMode::as_str)
             .unwrap_or(current_autonomy.as_str());
+        let parsed_next_runtime = runtime_kind_from_str(next_runtime_str).map_err(map_db_err)?;
+        let parsed_next_autonomy: ChatAutonomyMode =
+            next_autonomy
+                .parse()
+                .map_err(|e: dispatch_core::ChatError| {
+                    map_db_err(DbError::InvalidData(e.to_string()))
+                })?;
+        super::validate_runtime_chat_autonomy(parsed_next_runtime, parsed_next_autonomy)?;
+        if mutation.model.is_some() || runtime_changes {
+            let policy_row = sqlx::query(
+                "SELECT allowed_models FROM org_runtime_model_policies WHERE org_id = $1 AND runtime_kind = $2 FOR SHARE",
+            )
+            .bind(org_id.as_str())
+            .bind(next_runtime_str)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            if let Some(row) = policy_row {
+                let allowed: Vec<String> = row
+                    .try_get("allowed_models")
+                    .map_err(|e| map_db_err(e.into()))?;
+                if !allowed.is_empty() {
+                    match next_model.map(str::trim).filter(|s| !s.is_empty()) {
+                        None if !runtime_changes => {
+                            return Err(OwnerError::BadRequest(
+                                "organization model policy requires selecting an allowlisted model",
+                            ));
+                        }
+                        None => {}
+                        Some(m) if !allowed.iter().any(|item| item == m) => {
+                            return Err(OwnerError::BadRequest(
+                                "selected model is not permitted by organization model policy",
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
 
         sqlx::query(
             r#"
@@ -1077,6 +1184,30 @@ impl OwnerBackend for PostgresOwnerBackend {
         .execute(&mut *tx)
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        if runtime_changes || host_changes {
+            sqlx::query("DELETE FROM agent_harness_auth WHERE org_id = $1 AND agent_id = $2")
+                .bind(org_id.as_str())
+                .bind(agent_id.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
+        }
+
+        if runtime_changes && !parsed_next_runtime.supports_auto_approve() {
+            sqlx::query(
+                r#"
+                UPDATE agent_chat_sessions
+                SET autonomy_override = 'auto_edit', updated_at = NOW()
+                WHERE org_id = $1 AND agent_id = $2 AND autonomy_override = 'auto_approve'
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(agent_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+        }
 
         tx.commit().await.map_err(|e| map_db_err(e.into()))?;
         Ok(true)
@@ -2746,7 +2877,7 @@ impl OwnerBackend for PostgresOwnerBackend {
 
         // Validate target agent exists in org_id, is not disabled, and permits any autonomy override.
         let agent_row = sqlx::query(
-            "SELECT status, chat_autonomy_mode FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE",
+            "SELECT status, runtime_kind, chat_autonomy_mode FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE",
         )
         .bind(input.org_id.as_str())
         .bind(input.agent_id.as_str())
@@ -2765,6 +2896,10 @@ impl OwnerBackend for PostgresOwnerBackend {
                 "cannot create chat session with a disabled agent",
             ));
         }
+        let agent_runtime_raw: String = agent_row
+            .try_get("runtime_kind")
+            .map_err(|e| map_db_err(e.into()))?;
+        let agent_runtime = runtime_kind_from_str(&agent_runtime_raw).map_err(map_db_err)?;
         let agent_autonomy: ChatAutonomyMode = agent_row
             .try_get::<String, _>("chat_autonomy_mode")
             .map_err(|e| map_db_err(e.into()))?
@@ -2773,6 +2908,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                 map_db_err(DbError::InvalidData(e.to_string()))
             })?;
         if let Some(requested_override) = input.autonomy_override {
+            super::validate_runtime_chat_autonomy(agent_runtime, requested_override)?;
             validate_session_autonomy_override(agent_autonomy, requested_override).map_err(
                 |_| {
                     OwnerError::Forbidden(
@@ -2875,15 +3011,17 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
-        // Discover parent product_id without locking, then lock `products FOR SHARE` FIRST
-        // to preserve top-down lock order (`products` -> `agent_chat_sessions`).
-        let lookup =
-            sqlx::query("SELECT product_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2")
-                .bind(org_id.as_str())
-                .bind(session_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(e.into()))?;
+        // Discover parent product_id and agent_id without locking, then acquire locks in strict
+        // canonical order (`products FOR SHARE` -> `agents FOR SHARE` -> `agent_chat_sessions FOR UPDATE`)
+        // to eliminate AB-BA deadlocks with `mutate_agent_config`.
+        let lookup = sqlx::query(
+            "SELECT product_id, agent_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2",
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
         let Some(lookup) = lookup else {
             return Ok(None);
         };
@@ -2892,6 +3030,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?
             .map(ProductId::new)
             .transpose()
+            .map_err(|e| map_db_err(e.into()))?;
+        let lookup_agent_id: String = lookup
+            .try_get("agent_id")
             .map_err(|e| map_db_err(e.into()))?;
 
         if let Some(ref pid) = lookup_product_id {
@@ -2908,6 +3049,34 @@ impl OwnerBackend for PostgresOwnerBackend {
                 ));
             }
         }
+
+        let agent_autonomy_check = if mutation.autonomy_override.is_some_and(|ov| ov.is_some()) {
+            let agent_row = sqlx::query(
+                "SELECT runtime_kind, chat_autonomy_mode FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE",
+            )
+            .bind(org_id.as_str())
+            .bind(&lookup_agent_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            let Some(agent_row) = agent_row else {
+                return Err(OwnerError::NotFound("agent not found in organization"));
+            };
+            let agent_runtime_raw: String = agent_row
+                .try_get("runtime_kind")
+                .map_err(|e| map_db_err(e.into()))?;
+            let agent_runtime = runtime_kind_from_str(&agent_runtime_raw).map_err(map_db_err)?;
+            let agent_autonomy: ChatAutonomyMode = agent_row
+                .try_get::<String, _>("chat_autonomy_mode")
+                .map_err(|e| map_db_err(e.into()))?
+                .parse()
+                .map_err(|e: dispatch_core::ChatError| {
+                    map_db_err(DbError::InvalidData(e.to_string()))
+                })?;
+            Some((agent_runtime, agent_autonomy))
+        } else {
+            None
+        };
 
         let existing = sqlx::query(
             r#"
@@ -2938,25 +3107,15 @@ impl OwnerBackend for PostgresOwnerBackend {
         let agent_id_raw: String = existing
             .try_get("agent_id")
             .map_err(|e| map_db_err(e.into()))?;
-        if let Some(Some(requested_override)) = mutation.autonomy_override {
-            let agent_row = sqlx::query(
-                "SELECT chat_autonomy_mode FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE",
-            )
-            .bind(org_id.as_str())
-            .bind(&agent_id_raw)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| map_db_err(e.into()))?;
-            let Some(agent_row) = agent_row else {
-                return Err(OwnerError::NotFound("agent not found in organization"));
-            };
-            let agent_autonomy: ChatAutonomyMode = agent_row
-                .try_get::<String, _>("chat_autonomy_mode")
-                .map_err(|e| map_db_err(e.into()))?
-                .parse()
-                .map_err(|e: dispatch_core::ChatError| {
-                    map_db_err(DbError::InvalidData(e.to_string()))
-                })?;
+        if agent_id_raw != lookup_agent_id {
+            return Err(OwnerError::Conflict(
+                "chat session agent binding changed concurrently",
+            ));
+        }
+        if let (Some(Some(requested_override)), Some((agent_runtime, agent_autonomy))) =
+            (mutation.autonomy_override, agent_autonomy_check)
+        {
+            super::validate_runtime_chat_autonomy(agent_runtime, requested_override)?;
             validate_session_autonomy_override(agent_autonomy, requested_override).map_err(
                 |_| {
                     OwnerError::Forbidden(
@@ -3053,15 +3212,16 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
-        // Discover parent product_id without locking, then lock `products FOR SHARE` FIRST
-        // to preserve strict top-down lock order (`products` -> `agent_chat_sessions` -> `agents`).
-        let lookup =
-            sqlx::query("SELECT product_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2")
-                .bind(input.org_id.as_str())
-                .bind(input.session_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(e.into()))?;
+        // Discover parent product_id and agent_id without locking, then acquire locks in strict
+        // canonical order (`products FOR SHARE` -> `agents FOR SHARE` -> `agent_chat_sessions FOR UPDATE`).
+        let lookup = sqlx::query(
+            "SELECT product_id, agent_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2",
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.session_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
         let Some(lookup) = lookup else {
             return Err(OwnerError::NotFound("chat session not found"));
         };
@@ -3070,6 +3230,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?
             .map(ProductId::new)
             .transpose()
+            .map_err(|e| map_db_err(e.into()))?;
+        let lookup_agent_id: String = lookup
+            .try_get("agent_id")
             .map_err(|e| map_db_err(e.into()))?;
 
         if let Some(ref pid) = lookup_product_id {
@@ -3086,6 +3249,14 @@ impl OwnerBackend for PostgresOwnerBackend {
                 ));
             }
         }
+
+        let agent_row =
+            sqlx::query("SELECT status FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
+                .bind(input.org_id.as_str())
+                .bind(&lookup_agent_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
 
         let session_row = sqlx::query(
             r#"
@@ -3129,13 +3300,11 @@ impl OwnerBackend for PostgresOwnerBackend {
         let agent_id_raw: String = session_row
             .try_get("agent_id")
             .map_err(|e| map_db_err(e.into()))?;
-        let agent_row =
-            sqlx::query("SELECT status FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
-                .bind(input.org_id.as_str())
-                .bind(&agent_id_raw)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(e.into()))?;
+        if agent_id_raw != lookup_agent_id {
+            return Err(OwnerError::Conflict(
+                "chat session agent binding changed concurrently",
+            ));
+        }
         let Some(agent_row) = agent_row else {
             return Err(OwnerError::NotFound("agent not found in organization"));
         };
@@ -3211,15 +3380,16 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
-        // Strict top-down lock order: `products FOR SHARE` -> `agent_chat_sessions FOR UPDATE`
-        // -> `agent_chat_messages`/`agent_chat_turns` -> `agents FOR SHARE`.
-        let lookup =
-            sqlx::query("SELECT product_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2")
-                .bind(input.org_id.as_str())
-                .bind(input.session_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(e.into()))?;
+        // Strict canonical lock order: `products FOR SHARE` -> `agents FOR SHARE`
+        // -> `agent_chat_sessions FOR UPDATE` -> `agent_chat_messages`/`agent_chat_turns`.
+        let lookup = sqlx::query(
+            "SELECT product_id, agent_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2",
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.session_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
         let Some(lookup) = lookup else {
             return Err(OwnerError::NotFound("chat session not found"));
         };
@@ -3228,6 +3398,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?
             .map(ProductId::new)
             .transpose()
+            .map_err(|e| map_db_err(e.into()))?;
+        let lookup_agent_id: String = lookup
+            .try_get("agent_id")
             .map_err(|e| map_db_err(e.into()))?;
 
         if let Some(ref pid) = lookup_product_id {
@@ -3244,6 +3417,14 @@ impl OwnerBackend for PostgresOwnerBackend {
                 ));
             }
         }
+
+        let agent_row =
+            sqlx::query("SELECT status FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
+                .bind(input.org_id.as_str())
+                .bind(&lookup_agent_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
 
         let session_row = sqlx::query(
             r#"
@@ -3287,13 +3468,11 @@ impl OwnerBackend for PostgresOwnerBackend {
         let agent_id_raw: String = session_row
             .try_get("agent_id")
             .map_err(|e| map_db_err(e.into()))?;
-        let agent_row =
-            sqlx::query("SELECT status FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
-                .bind(input.org_id.as_str())
-                .bind(&agent_id_raw)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(e.into()))?;
+        if agent_id_raw != lookup_agent_id {
+            return Err(OwnerError::Conflict(
+                "chat session agent binding changed concurrently",
+            ));
+        }
         let Some(agent_row) = agent_row else {
             return Err(OwnerError::NotFound("agent not found in organization"));
         };
@@ -3531,20 +3710,25 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
-        // Read immutable `product_id` before locking so we strictly preserve top-down lock order:
-        // `products FOR SHARE` -> `agent_chat_sessions FOR UPDATE` -> `agents FOR SHARE` -> `agent_chat_turns FOR UPDATE`.
-        let pre_row =
-            sqlx::query("SELECT product_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2")
-                .bind(org_id.as_str())
-                .bind(session_id.as_str())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| map_db_err(e.into()))?;
+        // Read immutable `product_id` and `agent_id` before locking so we strictly preserve
+        // canonical lock order: `products FOR SHARE` -> `agents FOR SHARE`
+        // -> `agent_chat_sessions FOR UPDATE` -> `agent_chat_turns FOR UPDATE`.
+        let pre_row = sqlx::query(
+            "SELECT product_id, agent_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2",
+        )
+        .bind(org_id.as_str())
+        .bind(session_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
         let Some(pre_row) = pre_row else {
             return Ok(ClaimNextChatTurnResult::default());
         };
         let pre_product_id: Option<String> = pre_row
             .try_get("product_id")
+            .map_err(|e| map_db_err(e.into()))?;
+        let pre_agent_id: String = pre_row
+            .try_get("agent_id")
             .map_err(|e| map_db_err(e.into()))?;
 
         let mut blocked_reason: Option<&'static str> = None;
@@ -3565,6 +3749,17 @@ impl OwnerBackend for PostgresOwnerBackend {
             }
         }
 
+        let agent_row = if blocked_reason.is_none() {
+            sqlx::query("SELECT status FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
+                .bind(org_id.as_str())
+                .bind(&pre_agent_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?
+        } else {
+            None
+        };
+
         let session_row = sqlx::query(
             "SELECT status, agent_id FROM agent_chat_sessions WHERE org_id = $1 AND id = $2 FOR UPDATE",
         )
@@ -3582,18 +3777,16 @@ impl OwnerBackend for PostgresOwnerBackend {
         let agent_id_str: String = session_row
             .try_get("agent_id")
             .map_err(|e| map_db_err(e.into()))?;
+        if agent_id_str != pre_agent_id {
+            return Err(OwnerError::Conflict(
+                "chat session agent binding changed concurrently",
+            ));
+        }
         if blocked_reason.is_none() && status_str != "active" {
             blocked_reason = Some("cannot execute queued turn on an archived chat session");
         }
 
         if blocked_reason.is_none() {
-            let agent_row =
-                sqlx::query("SELECT status FROM agents WHERE org_id = $1 AND id = $2 FOR SHARE")
-                    .bind(org_id.as_str())
-                    .bind(&agent_id_str)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|e| map_db_err(e.into()))?;
             match agent_row {
                 Some(row) => {
                     let agent_status: String =
@@ -4675,6 +4868,751 @@ impl OwnerBackend for PostgresOwnerBackend {
         }
         Ok(out)
     }
+
+    async fn list_linked_hosts(&self, org_id: &OrgId) -> Result<Vec<LinkedHostRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, name, kind, token_hash, status,
+                hostname, os, arch, daemon_version,
+                installed_runtimes_json, max_concurrent_runs, last_seen_at,
+                created_at, updated_at
+            FROM linked_hosts
+            WHERE org_id = $1 AND status = 'active'
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        rows.iter()
+            .map(map_linked_host_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn get_linked_host(
+        &self,
+        org_id: &OrgId,
+        host_id: &HostId,
+    ) -> Result<Option<LinkedHostRecord>, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, name, kind, token_hash, status,
+                hostname, os, arch, daemon_version,
+                installed_runtimes_json, max_concurrent_runs, last_seen_at,
+                created_at, updated_at
+            FROM linked_hosts
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(host_id.as_str())
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        row.as_ref()
+            .map(map_linked_host_row)
+            .transpose()
+            .map_err(map_db_err)
+    }
+
+    async fn find_linked_host_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<LinkedHostRecord>, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, name, kind, token_hash, status,
+                hostname, os, arch, daemon_version,
+                installed_runtimes_json, max_concurrent_runs, last_seen_at,
+                created_at, updated_at
+            FROM linked_hosts
+            WHERE token_hash = $1
+            "#,
+        )
+        .bind(token_hash)
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        row.as_ref()
+            .map(map_linked_host_row)
+            .transpose()
+            .map_err(map_db_err)
+    }
+
+    async fn create_host_pairing_token(
+        &self,
+        record: &HostPairingTokenRecord,
+    ) -> Result<HostPairingTokenRecord, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO host_pairing_tokens (
+                id, org_id, token_hash, label, expires_at,
+                consumed_at, consumed_host_id, created_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            RETURNING
+                id, org_id, token_hash, label, expires_at,
+                consumed_at, consumed_host_id, created_at
+            "#,
+        )
+        .bind(&record.id)
+        .bind(record.org_id.as_str())
+        .bind(&record.token_hash)
+        .bind(record.label.as_deref())
+        .bind(record.expires_at)
+        .bind(record.consumed_at)
+        .bind(record.consumed_host_id.as_ref().map(HostId::as_str))
+        .bind(record.created_at)
+        .fetch_one(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        map_host_pairing_token_row(&row).map_err(map_db_err)
+    }
+
+    async fn consume_host_pairing_token_and_create_host(
+        &self,
+        input: &ConsumeHostPairingInput,
+    ) -> Result<LinkedHostRecord, OwnerError> {
+        if !input.installed_runtimes_json.is_object() {
+            return Err(OwnerError::BadRequest(
+                "installed_runtimes_json must be a JSON object",
+            ));
+        }
+
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let pairing_row = sqlx::query(
+            r#"
+            SELECT id, org_id, label, expires_at, consumed_at
+            FROM host_pairing_tokens
+            WHERE token_hash = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(&input.pairing_token_hash)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let Some(pairing_row) = pairing_row else {
+            return Err(OwnerError::Unauthorized("invalid or expired pairing token"));
+        };
+
+        let pairing_id: String = pairing_row
+            .try_get("id")
+            .map_err(|e| map_db_err(e.into()))?;
+        let org_id_raw: String = pairing_row
+            .try_get("org_id")
+            .map_err(|e| map_db_err(e.into()))?;
+        let label: Option<String> = pairing_row
+            .try_get("label")
+            .map_err(|e| map_db_err(e.into()))?;
+        let expires_at: DateTime<Utc> = pairing_row
+            .try_get("expires_at")
+            .map_err(|e| map_db_err(e.into()))?;
+        let consumed_at: Option<DateTime<Utc>> = pairing_row
+            .try_get("consumed_at")
+            .map_err(|e| map_db_err(e.into()))?;
+
+        if consumed_at.is_some() || expires_at <= input.now {
+            return Err(OwnerError::Unauthorized("invalid or expired pairing token"));
+        }
+
+        let host_name = input
+            .requested_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| label.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                input
+                    .hostname
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("Remote Host");
+
+        sqlx::query(
+            r#"
+            UPDATE host_pairing_tokens
+            SET consumed_at = $2, consumed_host_id = $3
+            WHERE id = $1
+            "#,
+        )
+        .bind(&pairing_id)
+        .bind(input.now)
+        .bind(input.host_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let host_row = sqlx::query(
+            r#"
+            INSERT INTO linked_hosts (
+                id, org_id, name, kind, token_hash, status,
+                hostname, os, arch, daemon_version,
+                installed_runtimes_json, max_concurrent_runs, last_seen_at,
+                created_at, updated_at
+            )
+            VALUES ($1, $2, $3, 'remote', $4, 'active', $5, $6, $7, $8, $9, NULL, $10, $10, $10)
+            RETURNING
+                id, org_id, name, kind, token_hash, status,
+                hostname, os, arch, daemon_version,
+                installed_runtimes_json, max_concurrent_runs, last_seen_at,
+                created_at, updated_at
+            "#,
+        )
+        .bind(input.host_id.as_str())
+        .bind(&org_id_raw)
+        .bind(host_name)
+        .bind(&input.host_token_hash)
+        .bind(input.hostname.as_deref())
+        .bind(input.os.as_deref())
+        .bind(input.arch.as_deref())
+        .bind(input.daemon_version.as_deref())
+        .bind(sqlx::types::Json(&input.installed_runtimes_json))
+        .bind(input.now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        map_linked_host_row(&host_row).map_err(map_db_err)
+    }
+
+    async fn update_linked_host_presence(
+        &self,
+        input: &UpdateLinkedHostPresenceInput,
+    ) -> Result<Option<LinkedHostRecord>, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE linked_hosts
+            SET hostname = COALESCE($2, hostname),
+                os = COALESCE($3, os),
+                arch = COALESCE($4, arch),
+                daemon_version = COALESCE($5, daemon_version),
+                installed_runtimes_json = CASE
+                    WHEN jsonb_typeof($6) = 'object' THEN $6
+                    ELSE installed_runtimes_json
+                END,
+                last_seen_at = $7,
+                updated_at = $7
+            WHERE id = $1 AND kind = 'remote' AND status = 'active'
+            RETURNING
+                id, org_id, name, kind, token_hash, status,
+                hostname, os, arch, daemon_version,
+                installed_runtimes_json, max_concurrent_runs, last_seen_at,
+                created_at, updated_at
+            "#,
+        )
+        .bind(input.host_id.as_str())
+        .bind(input.hostname.as_deref())
+        .bind(input.os.as_deref())
+        .bind(input.arch.as_deref())
+        .bind(input.daemon_version.as_deref())
+        .bind(sqlx::types::Json(&input.installed_runtimes_json))
+        .bind(input.last_seen_at)
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        row.as_ref()
+            .map(map_linked_host_row)
+            .transpose()
+            .map_err(map_db_err)
+    }
+
+    async fn update_linked_host(
+        &self,
+        input: &UpdateLinkedHostInput,
+    ) -> Result<Option<LinkedHostRecord>, OwnerError> {
+        let update_limit = input.max_concurrent_runs.is_some();
+        let next_limit_i32: Option<i32> = match input.max_concurrent_runs.flatten() {
+            Some(v) => Some(i32::try_from(v).map_err(|_| {
+                OwnerError::BadRequest("max_concurrent_runs is out of supported range")
+            })?),
+            None => None,
+        };
+
+        if input.host_id.is_local() {
+            if input.name.is_some() {
+                return Err(OwnerError::BadRequest(
+                    "the built-in Local Host cannot be renamed",
+                ));
+            }
+            let row = sqlx::query(
+                r#"
+                INSERT INTO linked_hosts (
+                    id, org_id, name, kind, token_hash, status,
+                    installed_runtimes_json, max_concurrent_runs,
+                    created_at, updated_at
+                )
+                VALUES ($1, $2, 'Local Host', 'local', NULL, 'active', '{}'::jsonb, $3, NOW(), NOW())
+                ON CONFLICT (org_id, id) DO UPDATE
+                SET max_concurrent_runs = CASE
+                        WHEN $4 THEN $3
+                        ELSE linked_hosts.max_concurrent_runs
+                    END,
+                    updated_at = NOW()
+                RETURNING
+                    id, org_id, name, kind, token_hash, status,
+                    hostname, os, arch, daemon_version,
+                    installed_runtimes_json, max_concurrent_runs, last_seen_at,
+                    created_at, updated_at
+                "#,
+            )
+            .bind(input.host_id.as_str())
+            .bind(input.org_id.as_str())
+            .bind(next_limit_i32)
+            .bind(update_limit)
+            .fetch_one(self.repos.pool())
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+
+            return map_linked_host_row(&row).map(Some).map_err(map_db_err);
+        }
+
+        let trimmed_name = input.name.as_deref().map(str::trim);
+        let row = sqlx::query(
+            r#"
+            UPDATE linked_hosts
+            SET name = COALESCE($3, name),
+                max_concurrent_runs = CASE
+                    WHEN $4 THEN $5
+                    ELSE max_concurrent_runs
+                END,
+                updated_at = NOW()
+            WHERE org_id = $1 AND id = $2 AND kind = 'remote' AND status = 'active'
+            RETURNING
+                id, org_id, name, kind, token_hash, status,
+                hostname, os, arch, daemon_version,
+                installed_runtimes_json, max_concurrent_runs, last_seen_at,
+                created_at, updated_at
+            "#,
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.host_id.as_str())
+        .bind(trimmed_name)
+        .bind(update_limit)
+        .bind(next_limit_i32)
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        row.as_ref()
+            .map(map_linked_host_row)
+            .transpose()
+            .map_err(map_db_err)
+    }
+
+    async fn revoke_linked_host(
+        &self,
+        org_id: &OrgId,
+        host_id: &HostId,
+    ) -> Result<bool, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let existing = sqlx::query(
+            r#"
+            SELECT 1
+            FROM linked_hosts
+            WHERE org_id = $1 AND id = $2 AND kind = 'remote' AND status = 'active'
+            FOR UPDATE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(host_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        if existing.is_none() {
+            return Ok(false);
+        }
+
+        let assigned = sqlx::query(
+            r#"
+            SELECT 1
+            FROM agents
+            WHERE org_id = $1
+              AND host_id = $2
+              AND status IN ('active', 'paused')
+            LIMIT 1
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(host_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        if assigned.is_some() {
+            return Err(OwnerError::Conflict(
+                "cannot unlink host while active or paused agents are assigned to it; reassign or disable them first",
+            ));
+        }
+
+        sqlx::query(
+            r#"
+            UPDATE linked_hosts
+            SET status = 'revoked', updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(host_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(true)
+    }
+
+    async fn list_agent_harness_auth_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<AgentHarnessAuthRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                agent_id, org_id, runtime_kind, mode, config_json,
+                encrypted_secret_blob, secret_nonce, account_hint,
+                last_verified_at, last_status, last_error,
+                created_at, updated_at
+            FROM agent_harness_auth
+            WHERE org_id = $1
+            ORDER BY agent_id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        rows.iter()
+            .map(map_agent_harness_auth_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn get_agent_harness_auth(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+    ) -> Result<Option<AgentHarnessAuthRecord>, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                agent_id, org_id, runtime_kind, mode, config_json,
+                encrypted_secret_blob, secret_nonce, account_hint,
+                last_verified_at, last_status, last_error,
+                created_at, updated_at
+            FROM agent_harness_auth
+            WHERE org_id = $1 AND agent_id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(agent_id.as_str())
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        row.as_ref()
+            .map(map_agent_harness_auth_row)
+            .transpose()
+            .map_err(map_db_err)
+    }
+
+    async fn upsert_agent_harness_auth(
+        &self,
+        record: &AgentHarnessAuthRecord,
+    ) -> Result<AgentHarnessAuthRecord, OwnerError> {
+        if record.mode.trim().is_empty() {
+            return Err(OwnerError::BadRequest(
+                "harness auth mode must not be empty",
+            ));
+        }
+        if !record.config_json.is_object() {
+            return Err(OwnerError::BadRequest(
+                "harness auth config_json must be a JSON object",
+            ));
+        }
+        match (&record.encrypted_secret_blob, &record.secret_nonce) {
+            (None, None) => {}
+            (Some(_), Some(nonce)) if nonce.len() == 12 => {}
+            _ => {
+                return Err(OwnerError::BadRequest(
+                    "harness auth secret ciphertext and 12-byte nonce must be paired",
+                ));
+            }
+        }
+        let row = sqlx::query(
+            r#"
+            INSERT INTO agent_harness_auth (
+                agent_id, org_id, runtime_kind, mode, config_json,
+                encrypted_secret_blob, secret_nonce, account_hint,
+                last_verified_at, last_status, last_error,
+                created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            ON CONFLICT (agent_id)
+            DO UPDATE SET
+                runtime_kind = EXCLUDED.runtime_kind,
+                mode = EXCLUDED.mode,
+                config_json = EXCLUDED.config_json,
+                encrypted_secret_blob = EXCLUDED.encrypted_secret_blob,
+                secret_nonce = EXCLUDED.secret_nonce,
+                account_hint = EXCLUDED.account_hint,
+                last_verified_at = EXCLUDED.last_verified_at,
+                last_status = EXCLUDED.last_status,
+                last_error = EXCLUDED.last_error,
+                updated_at = EXCLUDED.updated_at
+            WHERE agent_harness_auth.org_id = EXCLUDED.org_id
+            RETURNING
+                agent_id, org_id, runtime_kind, mode, config_json,
+                encrypted_secret_blob, secret_nonce, account_hint,
+                last_verified_at, last_status, last_error,
+                created_at, updated_at
+            "#,
+        )
+        .bind(record.agent_id.as_str())
+        .bind(record.org_id.as_str())
+        .bind(runtime_kind_to_str(record.runtime_kind))
+        .bind(record.mode.trim())
+        .bind(sqlx::types::Json(&record.config_json))
+        .bind(record.encrypted_secret_blob.as_deref())
+        .bind(record.secret_nonce.as_deref())
+        .bind(record.account_hint.as_deref())
+        .bind(record.last_verified_at)
+        .bind(record.last_status.as_deref())
+        .bind(record.last_error.as_deref())
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| {
+            if let sqlx::Error::Database(ref db_err) = e
+                && db_err.code().as_deref() == Some("23503")
+            {
+                return OwnerError::NotFound("agent not found in organization");
+            }
+            map_db_err(map_write_error(e))
+        })?;
+
+        let Some(row) = row else {
+            return Err(OwnerError::NotFound("agent not found in organization"));
+        };
+        map_agent_harness_auth_row(&row).map_err(map_db_err)
+    }
+
+    async fn delete_agent_harness_auth(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+    ) -> Result<bool, OwnerError> {
+        let res = sqlx::query("DELETE FROM agent_harness_auth WHERE org_id = $1 AND agent_id = $2")
+            .bind(org_id.as_str())
+            .bind(agent_id.as_str())
+            .execute(self.repos.pool())
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn list_org_runtime_model_policies(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<OrgRuntimeModelPolicyRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT org_id, runtime_kind, allowed_models, updated_at
+            FROM org_runtime_model_policies
+            WHERE org_id = $1
+            ORDER BY runtime_kind ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        rows.iter()
+            .map(map_org_runtime_model_policy_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn get_org_runtime_model_policy(
+        &self,
+        org_id: &OrgId,
+        runtime_kind: RuntimeKind,
+    ) -> Result<Option<OrgRuntimeModelPolicyRecord>, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            SELECT org_id, runtime_kind, allowed_models, updated_at
+            FROM org_runtime_model_policies
+            WHERE org_id = $1 AND runtime_kind = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(runtime_kind_to_str(runtime_kind))
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        row.as_ref()
+            .map(map_org_runtime_model_policy_row)
+            .transpose()
+            .map_err(map_db_err)
+    }
+
+    async fn upsert_org_runtime_model_policy(
+        &self,
+        record: &OrgRuntimeModelPolicyRecord,
+    ) -> Result<OrgRuntimeModelPolicyRecord, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO org_runtime_model_policies (org_id, runtime_kind, allowed_models, updated_at)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (org_id, runtime_kind)
+            DO UPDATE SET
+                allowed_models = EXCLUDED.allowed_models,
+                updated_at = EXCLUDED.updated_at
+            RETURNING org_id, runtime_kind, allowed_models, updated_at
+            "#,
+        )
+        .bind(record.org_id.as_str())
+        .bind(runtime_kind_to_str(record.runtime_kind))
+        .bind(&record.allowed_models)
+        .bind(record.updated_at)
+        .fetch_one(self.repos.pool())
+        .await
+        .map_err(|e| {
+            if let sqlx::Error::Database(ref db_err) = e
+                && db_err.code().as_deref() == Some("23503")
+            {
+                return OwnerError::NotFound("organization not found");
+            }
+            map_db_err(map_write_error(e))
+        })?;
+
+        map_org_runtime_model_policy_row(&row).map_err(map_db_err)
+    }
+}
+
+fn map_org_runtime_model_policy_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<OrgRuntimeModelPolicyRecord, DbError> {
+    let org_id_raw: String = row.try_get("org_id")?;
+    let runtime_raw: String = row.try_get("runtime_kind")?;
+    Ok(OrgRuntimeModelPolicyRecord {
+        org_id: OrgId::new(org_id_raw)
+            .map_err(|e| DbError::InvalidData(format!("invalid org_id: {e}")))?,
+        runtime_kind: runtime_kind_from_str(&runtime_raw)?,
+        allowed_models: row.try_get("allowed_models")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn map_linked_host_row(row: &sqlx::postgres::PgRow) -> Result<LinkedHostRecord, DbError> {
+    let id_raw: String = row.try_get("id")?;
+    let org_id_raw: String = row.try_get("org_id")?;
+    let installed: sqlx::types::Json<Value> = row.try_get("installed_runtimes_json")?;
+    let max_concurrent_raw: Option<i32> = row.try_get("max_concurrent_runs")?;
+    let max_concurrent_runs = max_concurrent_raw
+        .map(|v| {
+            u32::try_from(v)
+                .map_err(|_| DbError::InvalidData(format!("invalid max_concurrent_runs: {v}")))
+        })
+        .transpose()?;
+    Ok(LinkedHostRecord {
+        id: HostId::new(id_raw)
+            .map_err(|e| DbError::InvalidData(format!("invalid host_id: {e}")))?,
+        org_id: OrgId::new(org_id_raw)
+            .map_err(|e| DbError::InvalidData(format!("invalid org_id: {e}")))?,
+        name: row.try_get("name")?,
+        kind: row.try_get("kind")?,
+        token_hash: row.try_get("token_hash")?,
+        status: row.try_get("status")?,
+        hostname: row.try_get("hostname")?,
+        os: row.try_get("os")?,
+        arch: row.try_get("arch")?,
+        daemon_version: row.try_get("daemon_version")?,
+        installed_runtimes_json: installed.0,
+        max_concurrent_runs,
+        last_seen_at: row.try_get("last_seen_at")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn map_host_pairing_token_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<HostPairingTokenRecord, DbError> {
+    let org_id_raw: String = row.try_get("org_id")?;
+    let consumed_host_raw: Option<String> = row.try_get("consumed_host_id")?;
+    let consumed_host_id = consumed_host_raw
+        .map(HostId::new)
+        .transpose()
+        .map_err(|e| DbError::InvalidData(format!("invalid consumed_host_id: {e}")))?;
+    Ok(HostPairingTokenRecord {
+        id: row.try_get("id")?,
+        org_id: OrgId::new(org_id_raw)
+            .map_err(|e| DbError::InvalidData(format!("invalid org_id: {e}")))?,
+        token_hash: row.try_get("token_hash")?,
+        label: row.try_get("label")?,
+        expires_at: row.try_get("expires_at")?,
+        consumed_at: row.try_get("consumed_at")?,
+        consumed_host_id,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+fn map_agent_harness_auth_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<AgentHarnessAuthRecord, DbError> {
+    let agent_id_raw: String = row.try_get("agent_id")?;
+    let org_id_raw: String = row.try_get("org_id")?;
+    let runtime_raw: String = row.try_get("runtime_kind")?;
+    let config_json: sqlx::types::Json<Value> = row.try_get("config_json")?;
+    Ok(AgentHarnessAuthRecord {
+        agent_id: AgentId::new(agent_id_raw)
+            .map_err(|e| DbError::InvalidData(format!("invalid agent_id: {e}")))?,
+        org_id: OrgId::new(org_id_raw)
+            .map_err(|e| DbError::InvalidData(format!("invalid org_id: {e}")))?,
+        runtime_kind: runtime_kind_from_str(&runtime_raw)?,
+        mode: row.try_get("mode")?,
+        config_json: config_json.0,
+        encrypted_secret_blob: row.try_get("encrypted_secret_blob")?,
+        secret_nonce: row.try_get("secret_nonce")?,
+        account_hint: row.try_get("account_hint")?,
+        last_verified_at: row.try_get("last_verified_at")?,
+        last_status: row.try_get("last_status")?,
+        last_error: row.try_get("last_error")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
 }
 
 fn map_runtime_provider_config_row(

@@ -8,7 +8,7 @@ use chrono::Utc;
 use dispatch_core::{
     Agent, AgentId, AgentStatus, ChatMessageRole, ChatMessageStatus, ChatSessionId,
     ChatSessionStatus, ChatTurnId, ChatTurnStatus, DecisionCard, DecisionCardId, ExecutionId,
-    ExecutionOutcome, ExecutionRecord, OrgId, OrgRoster, Organization, Product, ProductId,
+    ExecutionOutcome, ExecutionRecord, HostId, OrgId, OrgRoster, Organization, Product, ProductId,
     ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope, RepoIdentifier,
     ReviewGate, RosterError, RuntimeKind, StopControl, StopScope, Team, TeamId, TicketId,
     TicketStage, default_product_name_from_id, slugify_product_name, validate_chat_base_ref,
@@ -27,13 +27,15 @@ use crate::db::{
 use super::OwnerError;
 use super::backend::{
     AgentChatEventRecord, AgentChatMessageRecord, AgentChatRuntimeHandleRecord,
-    AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentMetadata,
-    AppendChatEventInput, AppendChatMessageInput, ChatSessionMutation, ClaimNextChatTurnResult,
-    CompleteChatTurnInput, DecisionCardRecord, DecisionCardResolutionPlan, EnqueueChatTurnInput,
-    NewChatSessionInput, OwnerBackend, ProductMutation, ProductPolicyMutation,
-    ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
-    RuntimeProviderConfigRecord, TicketMutation, format_chat_message_preview,
-    merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
+    AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentHarnessAuthRecord,
+    AgentMetadata, AppendChatEventInput, AppendChatMessageInput, ChatSessionMutation,
+    ClaimNextChatTurnResult, CompleteChatTurnInput, ConsumeHostPairingInput, DecisionCardRecord,
+    DecisionCardResolutionPlan, EnqueueChatTurnInput, HostPairingTokenRecord, LinkedHostRecord,
+    NewChatSessionInput, OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation,
+    ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
+    RuntimeProviderConfigRecord, TicketMutation, UpdateLinkedHostInput,
+    UpdateLinkedHostPresenceInput, format_chat_message_preview, merge_locked_product_policy,
+    resolve_locked_decision_card, resolve_locked_workflow,
 };
 
 #[derive(Default)]
@@ -67,6 +69,10 @@ struct MemoryOwnerState {
     chat_events: HashMap<(OrgId, ChatSessionId), Vec<AgentChatEventRecord>>,
     chat_runtime_handles: HashMap<(OrgId, ChatSessionId), AgentChatRuntimeHandleRecord>,
     runtime_provider_configs: HashMap<(OrgId, RuntimeKind), RuntimeProviderConfigRecord>,
+    linked_hosts: HashMap<(OrgId, HostId), LinkedHostRecord>,
+    host_pairing_tokens: HashMap<String, HostPairingTokenRecord>,
+    agent_harness_auth: HashMap<(OrgId, AgentId), AgentHarnessAuthRecord>,
+    org_runtime_model_policies: HashMap<(OrgId, RuntimeKind), OrgRuntimeModelPolicyRecord>,
 }
 
 /// Reference in-memory [`OwnerBackend`] used by `AppState::new` and offline test harnesses.
@@ -92,6 +98,13 @@ impl InMemoryOwnerBackend {
         guard.roster.register_organization(org.clone())?;
         guard.organizations.insert(org.id().clone(), org);
         Ok(())
+    }
+
+    pub async fn seed_linked_host(&self, host: LinkedHostRecord) {
+        let mut guard = self.inner.write().await;
+        guard
+            .linked_hosts
+            .insert((host.org_id.clone(), host.id.clone()), host);
     }
 
     pub async fn seed_team(&self, team: Team) -> Result<(), RosterError> {
@@ -993,6 +1006,18 @@ impl OwnerBackend for InMemoryOwnerBackend {
         if !guard.organizations.contains_key(agent.org_id()) {
             return Err(OwnerError::NotFound("organization not found"));
         }
+        super::validate_runtime_chat_autonomy(agent.runtime(), agent.chat_autonomy_mode())?;
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(policy) = guard
+                .org_runtime_model_policies
+                .get(&(agent.org_id().clone(), agent.runtime()))
+            && !policy.allowed_models.is_empty()
+            && !policy.allowed_models.iter().any(|allowed| allowed == m)
+        {
+            return Err(OwnerError::BadRequest(
+                "selected model is not permitted by organization model policy",
+            ));
+        }
         if !guard
             .teams
             .contains_key(&(agent.org_id().clone(), agent.team_id().clone()))
@@ -1007,6 +1032,19 @@ impl OwnerBackend for InMemoryOwnerBackend {
             return Err(OwnerError::NotFound(
                 "reporting manager agent not found in organization",
             ));
+        }
+        if let Some(host_id) = agent.host_id()
+            && !host_id.is_local()
+        {
+            let host_valid = guard
+                .linked_hosts
+                .get(&(agent.org_id().clone(), host_id.clone()))
+                .is_some_and(|h| h.status == "active");
+            if !host_valid {
+                return Err(OwnerError::BadRequest(
+                    "assigned host_id must be host_local or an active linked host in this organization",
+                ));
+            }
         }
         let key = (agent.org_id().clone(), agent.id().clone());
         if guard.agents.keys().any(|(_, id)| id == agent.id()) {
@@ -1062,9 +1100,18 @@ impl OwnerBackend for InMemoryOwnerBackend {
             Some(opt) => opt.clone(),
             None => existing.host_id().cloned(),
         };
+        let prev_effective_host = existing
+            .host_id()
+            .map(HostId::as_str)
+            .unwrap_or(dispatch_core::LOCAL_HOST_ID);
+        let next_effective_host = next_host
+            .as_ref()
+            .map(HostId::as_str)
+            .unwrap_or(dispatch_core::LOCAL_HOST_ID);
         let team_changes = &next_team != existing.team_id();
-        let host_changes = next_host.as_ref() != existing.host_id();
+        let host_changes = next_effective_host != prev_effective_host;
         let runtime_changes = next_runtime != existing.runtime();
+        let next_status = mutation.status.unwrap_or_else(|| existing.status());
         if team_changes || host_changes || runtime_changes {
             let has_active = guard.executions.values().any(|run| {
                 run.record.org_id() == org_id
@@ -1077,13 +1124,59 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 ));
             }
         }
+        let reenabling_from_disabled = existing.status() == AgentStatus::Disabled
+            && matches!(next_status, AgentStatus::Active | AgentStatus::Paused);
+        if (host_changes || reenabling_from_disabled)
+            && let Some(ref requested_host) = next_host
+            && !requested_host.is_local()
+        {
+            let host_valid = guard
+                .linked_hosts
+                .get(&(org_id.clone(), requested_host.clone()))
+                .is_some_and(|h| h.status == "active");
+            if !host_valid {
+                return Err(OwnerError::BadRequest(
+                    "assigned host_id must be host_local or an active linked host in this organization",
+                ));
+            }
+        }
 
         let next_name = mutation.name.as_deref().unwrap_or_else(|| existing.name());
         let next_role = mutation.role.as_deref().unwrap_or_else(|| existing.role());
-        let next_status = mutation.status.unwrap_or_else(|| existing.status());
         let next_autonomy = mutation
             .chat_autonomy_mode
             .unwrap_or_else(|| existing.chat_autonomy_mode());
+        super::validate_runtime_chat_autonomy(next_runtime, next_autonomy)?;
+        let next_model_candidate: Option<String> = match &mutation.model {
+            Some(opt) => opt.clone(),
+            None if runtime_changes => None,
+            None => guard.agent_metadata.get(&key).and_then(|m| m.model.clone()),
+        };
+        if (mutation.model.is_some() || runtime_changes)
+            && let Some(policy) = guard
+                .org_runtime_model_policies
+                .get(&(org_id.clone(), next_runtime))
+            && !policy.allowed_models.is_empty()
+        {
+            match next_model_candidate
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None if !runtime_changes => {
+                    return Err(OwnerError::BadRequest(
+                        "organization model policy requires selecting an allowlisted model",
+                    ));
+                }
+                None => {}
+                Some(m) if !policy.allowed_models.iter().any(|allowed| allowed == m) => {
+                    return Err(OwnerError::BadRequest(
+                        "selected model is not permitted by organization model policy",
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
 
         let mut rebuilt = match next_host {
             Some(host) => Agent::new_with_host(
@@ -1117,9 +1210,27 @@ impl OwnerBackend for InMemoryOwnerBackend {
         }
 
         guard.agents.insert(key.clone(), rebuilt);
+        if runtime_changes || host_changes {
+            guard.agent_harness_auth.remove(&key);
+        }
+        if runtime_changes && !next_runtime.supports_auto_approve() {
+            let now = Utc::now();
+            for session in guard.chat_sessions.values_mut() {
+                if session.org_id == *org_id
+                    && session.agent_id == *agent_id
+                    && session.autonomy_override
+                        == Some(dispatch_core::ChatAutonomyMode::AutoApprove)
+                {
+                    session.autonomy_override = Some(dispatch_core::ChatAutonomyMode::AutoEdit);
+                    session.updated_at = now;
+                }
+            }
+        }
         let meta = guard.agent_metadata.entry(key).or_default();
         if let Some(ref model_opt) = mutation.model {
             meta.model = model_opt.clone();
+        } else if runtime_changes {
+            meta.model = None;
         }
         if let Some(ref profile_opt) = mutation.profile {
             meta.profile = profile_opt.clone();
@@ -1977,6 +2088,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             ));
         }
         if let Some(requested_override) = input.autonomy_override {
+            super::validate_runtime_chat_autonomy(agent.runtime(), requested_override)?;
             validate_session_autonomy_override(agent.chat_autonomy_mode(), requested_override)
                 .map_err(|_| {
                     OwnerError::Forbidden(
@@ -2100,6 +2212,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             let Some(agent) = guard.agents.get(&(org_id.clone(), agent_id)) else {
                 return Err(OwnerError::NotFound("agent not found in organization"));
             };
+            super::validate_runtime_chat_autonomy(agent.runtime(), requested_override)?;
             validate_session_autonomy_override(agent.chat_autonomy_mode(), requested_override)
                 .map_err(|_| {
                     OwnerError::Forbidden(
@@ -3091,6 +3204,385 @@ impl OwnerBackend for InMemoryOwnerBackend {
             })
         });
         Ok(records)
+    }
+
+    async fn list_linked_hosts(&self, org_id: &OrgId) -> Result<Vec<LinkedHostRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut out: Vec<LinkedHostRecord> = guard
+            .linked_hosts
+            .values()
+            .filter(|h| h.org_id == *org_id && h.status == "active")
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+        });
+        Ok(out)
+    }
+
+    async fn get_linked_host(
+        &self,
+        org_id: &OrgId,
+        host_id: &HostId,
+    ) -> Result<Option<LinkedHostRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .linked_hosts
+            .get(&(org_id.clone(), host_id.clone()))
+            .cloned())
+    }
+
+    async fn find_linked_host_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<LinkedHostRecord>, OwnerError> {
+        use subtle::ConstantTimeEq as _;
+        let guard = self.inner.read().await;
+        let target = token_hash.as_bytes();
+        let mut matched: Option<LinkedHostRecord> = None;
+        for host in guard.linked_hosts.values() {
+            if let Some(ref stored) = host.token_hash {
+                let stored_bytes = stored.as_bytes();
+                if stored_bytes.len() == target.len() && bool::from(stored_bytes.ct_eq(target)) {
+                    matched = Some(host.clone());
+                }
+            }
+        }
+        Ok(matched)
+    }
+
+    async fn create_host_pairing_token(
+        &self,
+        record: &HostPairingTokenRecord,
+    ) -> Result<HostPairingTokenRecord, OwnerError> {
+        let mut guard = self.inner.write().await;
+        if !guard.organizations.contains_key(&record.org_id) {
+            return Err(OwnerError::NotFound("organization not found"));
+        }
+        guard
+            .host_pairing_tokens
+            .insert(record.id.clone(), record.clone());
+        Ok(record.clone())
+    }
+
+    async fn consume_host_pairing_token_and_create_host(
+        &self,
+        input: &ConsumeHostPairingInput,
+    ) -> Result<LinkedHostRecord, OwnerError> {
+        use subtle::ConstantTimeEq as _;
+        if !input.installed_runtimes_json.is_object() {
+            return Err(OwnerError::BadRequest(
+                "installed_runtimes_json must be a JSON object",
+            ));
+        }
+        let mut guard = self.inner.write().await;
+        let target = input.pairing_token_hash.as_bytes();
+        let mut matched_id: Option<String> = None;
+        for (id, tok) in &guard.host_pairing_tokens {
+            let stored = tok.token_hash.as_bytes();
+            if stored.len() == target.len() && bool::from(stored.ct_eq(target)) {
+                matched_id = Some(id.clone());
+            }
+        }
+        let Some(token_id) = matched_id else {
+            return Err(OwnerError::Unauthorized("invalid or expired pairing token"));
+        };
+        let tok = guard
+            .host_pairing_tokens
+            .get_mut(&token_id)
+            .ok_or(OwnerError::Unauthorized("invalid or expired pairing token"))?;
+        if tok.consumed_at.is_some() || tok.expires_at <= input.now {
+            return Err(OwnerError::Unauthorized("invalid or expired pairing token"));
+        }
+        let org_id = tok.org_id.clone();
+        let host_name = input
+            .requested_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                tok.label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                input
+                    .hostname
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("Remote Host")
+            .to_string();
+        tok.consumed_at = Some(input.now);
+        tok.consumed_host_id = Some(input.host_id.clone());
+
+        let record = LinkedHostRecord {
+            id: input.host_id.clone(),
+            org_id,
+            name: host_name,
+            kind: "remote".to_string(),
+            token_hash: Some(input.host_token_hash.clone()),
+            status: "active".to_string(),
+            hostname: input.hostname.clone(),
+            os: input.os.clone(),
+            arch: input.arch.clone(),
+            daemon_version: input.daemon_version.clone(),
+            installed_runtimes_json: input.installed_runtimes_json.clone(),
+            max_concurrent_runs: None,
+            last_seen_at: Some(input.now),
+            created_at: input.now,
+            updated_at: input.now,
+        };
+        guard
+            .linked_hosts
+            .insert((record.org_id.clone(), record.id.clone()), record.clone());
+        Ok(record)
+    }
+
+    async fn update_linked_host_presence(
+        &self,
+        input: &UpdateLinkedHostPresenceInput,
+    ) -> Result<Option<LinkedHostRecord>, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let Some(host) = guard
+            .linked_hosts
+            .values_mut()
+            .find(|h| h.id == input.host_id && h.kind == "remote" && h.status == "active")
+        else {
+            return Ok(None);
+        };
+        if input.hostname.is_some() {
+            host.hostname = input.hostname.clone();
+        }
+        if input.os.is_some() {
+            host.os = input.os.clone();
+        }
+        if input.arch.is_some() {
+            host.arch = input.arch.clone();
+        }
+        if input.daemon_version.is_some() {
+            host.daemon_version = input.daemon_version.clone();
+        }
+        if input.installed_runtimes_json.is_object() {
+            host.installed_runtimes_json = input.installed_runtimes_json.clone();
+        }
+        host.last_seen_at = Some(input.last_seen_at);
+        host.updated_at = input.last_seen_at;
+        Ok(Some(host.clone()))
+    }
+
+    async fn update_linked_host(
+        &self,
+        input: &UpdateLinkedHostInput,
+    ) -> Result<Option<LinkedHostRecord>, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (input.org_id.clone(), input.host_id.clone());
+        if input.host_id.is_local() {
+            if !guard.organizations.contains_key(&input.org_id) {
+                return Ok(None);
+            }
+            if input.name.is_some() {
+                return Err(OwnerError::BadRequest(
+                    "the built-in Local Host cannot be renamed",
+                ));
+            }
+            let now = Utc::now();
+            let entry = guard
+                .linked_hosts
+                .entry(key)
+                .or_insert_with(|| LinkedHostRecord {
+                    id: HostId::local(),
+                    org_id: input.org_id.clone(),
+                    name: "Local Host".to_string(),
+                    kind: "local".to_string(),
+                    token_hash: None,
+                    status: "active".to_string(),
+                    hostname: None,
+                    os: None,
+                    arch: None,
+                    daemon_version: None,
+                    installed_runtimes_json: serde_json::json!({}),
+                    max_concurrent_runs: None,
+                    last_seen_at: None,
+                    created_at: now,
+                    updated_at: now,
+                });
+            if let Some(limit) = input.max_concurrent_runs {
+                entry.max_concurrent_runs = limit;
+            }
+            entry.updated_at = now;
+            return Ok(Some(entry.clone()));
+        }
+
+        let Some(host) = guard.linked_hosts.get_mut(&key) else {
+            return Ok(None);
+        };
+        if host.kind != "remote" || host.status != "active" {
+            return Ok(None);
+        }
+        if let Some(ref name) = input.name {
+            host.name = name.trim().to_string();
+        }
+        if let Some(limit) = input.max_concurrent_runs {
+            host.max_concurrent_runs = limit;
+        }
+        host.updated_at = Utc::now();
+        Ok(Some(host.clone()))
+    }
+
+    async fn revoke_linked_host(
+        &self,
+        org_id: &OrgId,
+        host_id: &HostId,
+    ) -> Result<bool, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), host_id.clone());
+        let Some(existing) = guard.linked_hosts.get(&key) else {
+            return Ok(false);
+        };
+        if existing.kind != "remote" || existing.status != "active" {
+            return Ok(false);
+        }
+        let assigned_active = guard.agents.values().any(|a| {
+            a.org_id() == org_id
+                && a.host_id() == Some(host_id)
+                && matches!(a.status(), AgentStatus::Active | AgentStatus::Paused)
+        });
+        if assigned_active {
+            return Err(OwnerError::Conflict(
+                "cannot unlink host while active or paused agents are assigned to it; reassign or disable them first",
+            ));
+        }
+        if let Some(host) = guard.linked_hosts.get_mut(&key) {
+            host.status = "revoked".to_string();
+            host.updated_at = Utc::now();
+        }
+        Ok(true)
+    }
+
+    async fn list_agent_harness_auth_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<AgentHarnessAuthRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut out: Vec<AgentHarnessAuthRecord> = guard
+            .agent_harness_auth
+            .iter()
+            .filter(|((o, _), _)| o == org_id)
+            .map(|(_, v)| v.clone())
+            .collect();
+        out.sort_by(|a, b| a.agent_id.as_str().cmp(b.agent_id.as_str()));
+        Ok(out)
+    }
+
+    async fn get_agent_harness_auth(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+    ) -> Result<Option<AgentHarnessAuthRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .agent_harness_auth
+            .get(&(org_id.clone(), agent_id.clone()))
+            .cloned())
+    }
+
+    async fn upsert_agent_harness_auth(
+        &self,
+        record: &AgentHarnessAuthRecord,
+    ) -> Result<AgentHarnessAuthRecord, OwnerError> {
+        if record.mode.trim().is_empty() {
+            return Err(OwnerError::BadRequest(
+                "harness auth mode must not be empty",
+            ));
+        }
+        if !record.config_json.is_object() {
+            return Err(OwnerError::BadRequest(
+                "harness auth config_json must be a JSON object",
+            ));
+        }
+        match (&record.encrypted_secret_blob, &record.secret_nonce) {
+            (None, None) => {}
+            (Some(_), Some(nonce)) if nonce.len() == 12 => {}
+            _ => {
+                return Err(OwnerError::BadRequest(
+                    "harness auth secret ciphertext and 12-byte nonce must be paired",
+                ));
+            }
+        }
+        let mut guard = self.inner.write().await;
+        let key = (record.org_id.clone(), record.agent_id.clone());
+        if !guard.agents.contains_key(&key) {
+            return Err(OwnerError::NotFound("agent not found in organization"));
+        }
+        let created_at = guard
+            .agent_harness_auth
+            .get(&key)
+            .map(|existing| existing.created_at)
+            .unwrap_or(record.created_at);
+        let stored = AgentHarnessAuthRecord {
+            created_at,
+            ..record.clone()
+        };
+        guard.agent_harness_auth.insert(key, stored.clone());
+        Ok(stored)
+    }
+
+    async fn delete_agent_harness_auth(
+        &self,
+        org_id: &OrgId,
+        agent_id: &AgentId,
+    ) -> Result<bool, OwnerError> {
+        let mut guard = self.inner.write().await;
+        Ok(guard
+            .agent_harness_auth
+            .remove(&(org_id.clone(), agent_id.clone()))
+            .is_some())
+    }
+
+    async fn list_org_runtime_model_policies(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<OrgRuntimeModelPolicyRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut out: Vec<OrgRuntimeModelPolicyRecord> = guard
+            .org_runtime_model_policies
+            .values()
+            .filter(|rec| rec.org_id == *org_id)
+            .cloned()
+            .collect();
+        out.sort_by_key(|rec| runtime_kind_sort_key(rec.runtime_kind));
+        Ok(out)
+    }
+
+    async fn get_org_runtime_model_policy(
+        &self,
+        org_id: &OrgId,
+        runtime_kind: RuntimeKind,
+    ) -> Result<Option<OrgRuntimeModelPolicyRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .org_runtime_model_policies
+            .get(&(org_id.clone(), runtime_kind))
+            .cloned())
+    }
+
+    async fn upsert_org_runtime_model_policy(
+        &self,
+        record: &OrgRuntimeModelPolicyRecord,
+    ) -> Result<OrgRuntimeModelPolicyRecord, OwnerError> {
+        let mut guard = self.inner.write().await;
+        if !guard.organizations.contains_key(&record.org_id) {
+            return Err(OwnerError::NotFound("organization not found"));
+        }
+        guard
+            .org_runtime_model_policies
+            .insert((record.org_id.clone(), record.runtime_kind), record.clone());
+        Ok(record.clone())
     }
 }
 

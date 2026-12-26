@@ -200,6 +200,7 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
         scripted: VecDeque::from(vec![
             json!({ "jsonrpc": "2.0", "id": 1, "result": { "agentCapabilities": { "loadSession": true } } }),
             json!({ "jsonrpc": "2.0", "id": 2, "result": { "sessionId": "cur_sess_42" } }),
+            json!({ "jsonrpc": "2.0", "id": 3, "result": {} }),
             // Mid-turn permission request requiring owner Decision Inbox approval.
             json!({
                 "jsonrpc": "2.0",
@@ -239,7 +240,7 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
                     }
                 }
             }),
-            json!({ "jsonrpc": "2.0", "id": 3, "result": { "stopReason": "end_turn", "model": "claude-4.5-sonnet" } }),
+            json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": "end_turn", "model": "claude-4.5-sonnet" } }),
         ]),
         alive: Arc::new(AtomicBool::new(true)),
         terminated: Arc::new(AtomicBool::new(false)),
@@ -251,6 +252,7 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
         scripted: VecDeque::from(vec![
             json!({ "jsonrpc": "2.0", "id": 1, "result": { "agentCapabilities": { "loadSession": true } } }),
             json!({ "jsonrpc": "2.0", "id": 2, "result": { "sessionId": "cur_sess_42" } }),
+            json!({ "jsonrpc": "2.0", "id": 3, "result": {} }),
             json!({
                 "jsonrpc": "2.0",
                 "method": "session/update",
@@ -261,7 +263,7 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
                     }
                 }
             }),
-            json!({ "jsonrpc": "2.0", "id": 3, "result": { "stopReason": "end_turn" } }),
+            json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": "end_turn" } }),
         ]),
         alive: Arc::new(AtomicBool::new(true)),
         terminated: Arc::new(AtomicBool::new(false)),
@@ -349,6 +351,9 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
         assert!(sent1.iter().any(|f| f.get("method").and_then(Value::as_str)
             == Some("session/new")
             && f["params"]["mcpServers"][0]["command"] == "/usr/local/bin/dispatch-mcp"));
+        assert!(sent1.iter().any(|f| f.get("method").and_then(Value::as_str)
+            == Some("session/set_model")
+            && f["params"]["modelId"] == "claude-4.5-sonnet"));
         assert!(
             sent1
                 .iter()

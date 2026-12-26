@@ -694,6 +694,81 @@ export interface DispatchApiClient {
     JsonResponse<"/api/v1/providers/{runtime_kind}/credentials", "delete">
   >;
 
+  // Linked Remote Hosts & Per-Agent Single-Harness Auth
+  listHosts(
+    orgId?: string,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/hosts", "get">>;
+  createHostPairingToken(
+    body: JsonRequestBody<"/api/v1/hosts/pairing-tokens", "post">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/hosts/pairing-tokens", "post", 201>>;
+  updateHost(
+    hostId: components["schemas"]["HostId"],
+    body: JsonRequestBody<"/api/v1/hosts/{host_id}", "patch">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/hosts/{host_id}", "patch">>;
+  renameHost(
+    hostId: components["schemas"]["HostId"],
+    body: JsonRequestBody<"/api/v1/hosts/{host_id}", "patch">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/hosts/{host_id}", "patch">>;
+  unlinkHost(
+    hostId: components["schemas"]["HostId"],
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/hosts/{host_id}", "delete">>;
+  getAgentAuth(
+    agentId: components["schemas"]["AgentId"],
+    orgId?: string,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/agents/{agent_id}/auth", "get">>;
+  updateAgentAuth(
+    agentId: components["schemas"]["AgentId"],
+    body: JsonRequestBody<"/api/v1/agents/{agent_id}/auth", "put">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/agents/{agent_id}/auth", "put">>;
+  startAgentAuth(
+    agentId: components["schemas"]["AgentId"],
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/agents/{agent_id}/auth/start", "post">>;
+  getAgentAuthStatus(
+    agentId: components["schemas"]["AgentId"],
+    orgId?: string,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/agents/{agent_id}/auth/status", "get">>;
+  submitAgentAuthCode(
+    agentId: components["schemas"]["AgentId"],
+    body: JsonRequestBody<"/api/v1/agents/{agent_id}/auth/submit-code", "post">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<
+    JsonResponse<"/api/v1/agents/{agent_id}/auth/submit-code", "post">
+  >;
+  cancelAgentAuth(
+    agentId: components["schemas"]["AgentId"],
+    options?: MutationRequestOptions & { orgId?: string; sessionId?: string },
+  ): Promise<JsonResponse<"/api/v1/agents/{agent_id}/auth/cancel", "post">>;
+  testAgentAuth(
+    agentId: components["schemas"]["AgentId"],
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/agents/{agent_id}/auth/test", "post">>;
+  signOutAgentAuth(
+    agentId: components["schemas"]["AgentId"],
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/agents/{agent_id}/auth", "delete">>;
+  listAgentModels(
+    agentId: components["schemas"]["AgentId"],
+    orgId?: string,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/agents/{agent_id}/models", "get">>;
+  getModelPolicy(
+    orgId?: string,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/settings/model-policy", "get">>;
+  updateModelPolicy(
+    body: JsonRequestBody<"/api/v1/settings/model-policy", "put">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/settings/model-policy", "put">>;
+
   // Workspace AI Assistant
   sendAiChat(
     body: JsonRequestBody<"/api/v1/ai/chat", "post">,
@@ -806,6 +881,20 @@ export interface DispatchApiClient {
   ): Promise<
     JsonResponse<
       "/api/v1/chat/sessions/{session_id}/checkpoints/{turn_id}/rollback",
+      "post"
+    >
+  >;
+  resolveChatApproval(
+    sessionId: components["schemas"]["ChatSessionId"],
+    decisionCardId: components["schemas"]["DecisionCardId"],
+    body: JsonRequestBody<
+      "/api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve",
+      "post"
+    >,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<
+    JsonResponse<
+      "/api/v1/chat/sessions/{session_id}/approvals/{decision_card_id}/resolve",
       "post"
     >
   >;
@@ -1771,6 +1860,194 @@ export function createApiClient(
       );
     },
 
+    listHosts(orgId, signal) {
+      const qs = buildQueryString({ org_id: orgId });
+      return requestJson(`/api/v1/hosts${qs}`, {
+        method: "GET",
+        auth: "owner",
+        signal,
+      });
+    },
+    createHostPairingToken(body, opts) {
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(`/api/v1/hosts/pairing-tokens${qs}`, {
+        method: "POST",
+        auth: "owner",
+        body,
+        csrfToken: opts?.csrfToken,
+        signal: opts?.signal,
+      });
+    },
+    async updateHost(hostId, body, opts) {
+      assertValidDomainId(hostId, "hostId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(`/api/v1/hosts/${encodeURIComponent(hostId)}${qs}`, {
+        method: "PATCH",
+        auth: "owner",
+        body,
+        csrfToken: opts?.csrfToken,
+        signal: opts?.signal,
+      });
+    },
+    async renameHost(hostId, body, opts) {
+      assertValidDomainId(hostId, "hostId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(`/api/v1/hosts/${encodeURIComponent(hostId)}${qs}`, {
+        method: "PATCH",
+        auth: "owner",
+        body,
+        csrfToken: opts?.csrfToken,
+        signal: opts?.signal,
+      });
+    },
+    async unlinkHost(hostId, opts) {
+      assertValidDomainId(hostId, "hostId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(`/api/v1/hosts/${encodeURIComponent(hostId)}${qs}`, {
+        method: "DELETE",
+        auth: "owner",
+        csrfToken: opts?.csrfToken,
+        signal: opts?.signal,
+      });
+    },
+    async getAgentAuth(agentId, orgId, signal) {
+      assertValidDomainId(agentId, "agentId");
+      const qs = buildQueryString({ org_id: orgId });
+      return requestJson(
+        `/api/v1/agents/${encodeURIComponent(agentId)}/auth${qs}`,
+        {
+          method: "GET",
+          auth: "owner",
+          signal,
+        },
+      );
+    },
+    async updateAgentAuth(agentId, body, opts) {
+      assertValidDomainId(agentId, "agentId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/agents/${encodeURIComponent(agentId)}/auth${qs}`,
+        {
+          method: "PUT",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    async startAgentAuth(agentId, opts) {
+      assertValidDomainId(agentId, "agentId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/agents/${encodeURIComponent(agentId)}/auth/start${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    async getAgentAuthStatus(agentId, orgId, signal) {
+      assertValidDomainId(agentId, "agentId");
+      const qs = buildQueryString({ org_id: orgId });
+      return requestJson(
+        `/api/v1/agents/${encodeURIComponent(agentId)}/auth/status${qs}`,
+        {
+          method: "GET",
+          auth: "owner",
+          signal,
+        },
+      );
+    },
+    async submitAgentAuthCode(agentId, body, opts) {
+      assertValidDomainId(agentId, "agentId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/agents/${encodeURIComponent(agentId)}/auth/submit-code${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    async cancelAgentAuth(agentId, opts) {
+      assertValidDomainId(agentId, "agentId");
+      const qs = buildQueryString({
+        org_id: opts?.orgId,
+        session_id: opts?.sessionId,
+      });
+      return requestJson(
+        `/api/v1/agents/${encodeURIComponent(agentId)}/auth/cancel${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    async testAgentAuth(agentId, opts) {
+      assertValidDomainId(agentId, "agentId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/agents/${encodeURIComponent(agentId)}/auth/test${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    async signOutAgentAuth(agentId, opts) {
+      assertValidDomainId(agentId, "agentId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/agents/${encodeURIComponent(agentId)}/auth${qs}`,
+        {
+          method: "DELETE",
+          auth: "owner",
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    async listAgentModels(agentId, orgId, signal) {
+      assertValidDomainId(agentId, "agentId");
+      const qs = buildQueryString({ org_id: orgId });
+      return requestJson(
+        `/api/v1/agents/${encodeURIComponent(agentId)}/models${qs}`,
+        {
+          method: "GET",
+          auth: "owner",
+          signal,
+        },
+      );
+    },
+    getModelPolicy(orgId, signal) {
+      const qs = buildQueryString({ org_id: orgId });
+      return requestJson(`/api/v1/settings/model-policy${qs}`, {
+        method: "GET",
+        auth: "owner",
+        signal,
+      });
+    },
+    updateModelPolicy(body, opts) {
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(`/api/v1/settings/model-policy${qs}`, {
+        method: "PUT",
+        auth: "owner",
+        body,
+        csrfToken: opts?.csrfToken,
+        signal: opts?.signal,
+      });
+    },
+
     sendAiChat(body, opts) {
       return requestJson("/api/v1/ai/chat", {
         method: "POST",
@@ -2022,6 +2299,21 @@ export function createApiClient(
         {
           method: "POST",
           auth: "owner",
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    async resolveChatApproval(sessionId, decisionCardId, body, opts) {
+      assertValidDomainId(sessionId, "sessionId");
+      assertValidDomainId(decisionCardId, "decisionCardId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/chat/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(decisionCardId)}/resolve${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          body,
           csrfToken: opts?.csrfToken,
           signal: opts?.signal,
         },

@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use crate::chat::ChatAutonomyMode;
+
 /// First-class agent execution runtimes supported by Dispatch.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema,
@@ -14,6 +16,43 @@ pub enum RuntimeKind {
 
 impl RuntimeKind {
     pub const ALL: [Self; 3] = [Self::Codex, Self::CursorCloud, Self::Antigravity];
+
+    const CODEX_AUTONOMY_MODES: [ChatAutonomyMode; 5] = [
+        ChatAutonomyMode::PlanReadOnly,
+        ChatAutonomyMode::ApprovalRequired,
+        ChatAutonomyMode::AutoEdit,
+        ChatAutonomyMode::AutoApprove,
+        ChatAutonomyMode::FullAccess,
+    ];
+
+    const STANDARD_AUTONOMY_MODES: [ChatAutonomyMode; 4] = [
+        ChatAutonomyMode::PlanReadOnly,
+        ChatAutonomyMode::ApprovalRequired,
+        ChatAutonomyMode::AutoEdit,
+        ChatAutonomyMode::FullAccess,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::CursorCloud => "cursor_cloud",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    /// Returns `true` when the runtime harness natively supports workspace-scoped `AutoApprove`
+    /// execution without prompts (currently Codex only).
+    pub const fn supports_auto_approve(self) -> bool {
+        matches!(self, Self::Codex)
+    }
+
+    /// Returns the ordered chat autonomy modes supported by this runtime harness.
+    pub const fn supported_chat_autonomy_modes(self) -> &'static [ChatAutonomyMode] {
+        match self {
+            Self::Codex => &Self::CODEX_AUTONOMY_MODES,
+            Self::Antigravity | Self::CursorCloud => &Self::STANDARD_AUTONOMY_MODES,
+        }
+    }
 }
 
 /// Consolidated pull-request review verdicts.

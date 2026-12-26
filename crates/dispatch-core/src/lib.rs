@@ -22,9 +22,9 @@ pub use chat::{
     ChatAutonomyMode, ChatError, ChatMessageRole, ChatMessageStatus, ChatScopeKind,
     ChatSessionStatus, ChatTurnEventKind, ChatTurnMode, ChatTurnStatus, EffectiveChatAutonomy,
     MAX_CHAT_BASE_REF_LEN, MAX_CHAT_MESSAGE_CONTENT_LEN, MAX_CHAT_SESSION_TITLE_LEN,
-    compute_effective_chat_autonomy, default_chat_session_title, validate_chat_base_ref,
-    validate_chat_message_content, validate_chat_scope_binding, validate_chat_session_title,
-    validate_session_autonomy_override,
+    clamp_autonomy_for_runtime, compute_effective_chat_autonomy, default_chat_session_title,
+    validate_chat_base_ref, validate_chat_message_content, validate_chat_scope_binding,
+    validate_chat_session_title, validate_session_autonomy_override,
 };
 pub use config::{ConfigError, ObjectStoreBackend, ObjectStoreConfig, OidcConfig, ServerConfig};
 pub use decision::{
@@ -43,8 +43,8 @@ pub use guardrails::{
 };
 pub use ids::{
     AgentId, ChatMessageId, ChatSessionId, ChatTurnId, CredentialId, DecisionCardId, DigestError,
-    ExecutionId, GitCommitSha, HostId, IdError, OrgId, ProductId, ProjectId, ReviewId,
-    Sha256Digest, TeamId, TicketId,
+    ExecutionId, GitCommitSha, HostId, IdError, LOCAL_HOST_ID, OrgId, ProductId, ProjectId,
+    ReviewId, Sha256Digest, TeamId, TicketId,
 };
 pub use org::{Agent, AgentStatus, OrgRoster, Organization, RosterError, Team};
 pub use policy::{

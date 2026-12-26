@@ -4362,6 +4362,17 @@ async fn postgres_owner_workspace_api_and_saved_views_migration() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(agents_resp["agents"].as_array().unwrap().len(), 1);
 
+    sqlx::query(
+        r#"
+        INSERT INTO linked_hosts (id, org_id, name, kind, token_hash, status, installed_runtimes_json)
+        VALUES ('pg-worker-hold', $1, 'PG Worker Hold', 'remote', 'test-hash-pg-worker-hold', 'active', '{"antigravity": true}'::jsonb)
+        "#,
+    )
+    .bind(org_id.as_str())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
     let (status, updated_agent) = send(
         Method::PATCH,
         format!("/api/v1/agents/{agent_id}?org_id={org_id}"),
@@ -6793,18 +6804,130 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
         updated_agent.chat_autonomy_mode(),
         ChatAutonomyMode::AutoEdit
     );
-    // Reset to ApprovalRequired so we can verify monotonic attenuation below.
+    // Verify 0014 widened CHECK constraints persist `auto_approve` (Codex) and `full_access` on
+    // both `agents` and `agent_chat_sessions`, while rejecting `auto_approve` on non-Codex runtimes.
+    assert!(
+        backend
+            .mutate_agent_config(
+                &org_a,
+                &agent_a,
+                &AgentConfigMutation {
+                    chat_autonomy_mode: Some(ChatAutonomyMode::AutoApprove),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("Codex agent persists auto_approve")
+    );
+    assert_eq!(
+        backend
+            .get_agent(&org_a, &agent_a)
+            .await
+            .unwrap()
+            .expect("agent exists")
+            .chat_autonomy_mode(),
+        ChatAutonomyMode::AutoApprove
+    );
+    let sess_auto_approve = ChatSessionId::new("chat_lcr_auto_approve").unwrap();
+    let created_auto_approve = backend
+        .create_chat_session(&NewChatSessionInput {
+            id: sess_auto_approve.clone(),
+            org_id: org_a.clone(),
+            agent_id: agent_a.clone(),
+            scope_kind: ChatScopeKind::Workspace,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            title: "AutoApprove Session".into(),
+            pinned: false,
+            repository: None,
+            base_ref: None,
+            autonomy_override: Some(ChatAutonomyMode::AutoApprove),
+        })
+        .await
+        .expect("Codex session persists auto_approve");
+    assert_eq!(
+        created_auto_approve.autonomy_override,
+        Some(ChatAutonomyMode::AutoApprove)
+    );
+    assert!(
+        backend
+            .mutate_agent_config(
+                &org_a,
+                &agent_a,
+                &AgentConfigMutation {
+                    chat_autonomy_mode: Some(ChatAutonomyMode::FullAccess),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("agent persists full_access")
+    );
+    let updated_full_access = backend
+        .mutate_chat_session(
+            &org_a,
+            &sess_auto_approve,
+            &ChatSessionMutation {
+                autonomy_override: Some(Some(ChatAutonomyMode::FullAccess)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("session persists full_access")
+        .expect("session exists");
+    assert_eq!(
+        updated_full_access.autonomy_override,
+        Some(ChatAutonomyMode::FullAccess)
+    );
+    let non_codex_auto_approve_err = backend
+        .mutate_agent_config(
+            &org_a,
+            &agent_a,
+            &AgentConfigMutation {
+                runtime_kind: Some(RuntimeKind::Antigravity),
+                chat_autonomy_mode: Some(ChatAutonomyMode::AutoApprove),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("non-Codex runtime must reject auto_approve");
+    assert!(matches!(
+        non_codex_auto_approve_err,
+        OwnerError::BadRequest(_)
+    ));
+    // Verify switching a FullAccess Codex agent with an `auto_approve` session override to
+    // Antigravity monotonically steps that session down to `auto_edit` inside the transaction.
+    backend
+        .mutate_chat_session(
+            &org_a,
+            &sess_auto_approve,
+            &ChatSessionMutation {
+                autonomy_override: Some(Some(ChatAutonomyMode::AutoApprove)),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("re-pin session to auto_approve");
     backend
         .mutate_agent_config(
             &org_a,
             &agent_a,
             &AgentConfigMutation {
-                chat_autonomy_mode: Some(ChatAutonomyMode::ApprovalRequired),
+                runtime_kind: Some(RuntimeKind::Antigravity),
                 ..Default::default()
             },
         )
         .await
-        .unwrap();
+        .expect("switch FullAccess Codex agent to Antigravity");
+    let stepped_down = backend
+        .get_chat_session(&org_a, &sess_auto_approve)
+        .await
+        .unwrap()
+        .expect("session exists");
+    assert_eq!(
+        stepped_down.autonomy_override,
+        Some(ChatAutonomyMode::AutoEdit)
+    );
 
     // Seed product with explicit `allowed_repositories = ["acme/core"]`.
     let allowed_repo = RepoIdentifier::parse("acme/core").unwrap();
@@ -6822,6 +6945,109 @@ async fn live_chat_runtime_engine_migration_0012_turns_events_handles_and_guards
         .create_product_with_policy(&sample_product(&org_a, &prod_a), &policy_a, &[])
         .await
         .expect("create prod_a");
+
+    // Concurrency regression on a product-scoped session: exercise concurrent
+    // `mutate_agent_config` (Codex -> Antigravity runtime flip updating `agent_chat_sessions`),
+    // `mutate_chat_session`, `enqueue_chat_turn`, and `claim_next_queued_chat_turn` to verify
+    // canonical lock ordering (`products -> agents -> agent_chat_sessions`) produces zero AB-BA
+    // deadlocks.
+    backend
+        .mutate_agent_config(
+            &org_a,
+            &agent_a,
+            &AgentConfigMutation {
+                runtime_kind: Some(RuntimeKind::Codex),
+                chat_autonomy_mode: Some(ChatAutonomyMode::FullAccess),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let sess_lock_order = ChatSessionId::new("chat_lcr_prod_lock_order").unwrap();
+    backend
+        .create_chat_session(&NewChatSessionInput {
+            id: sess_lock_order.clone(),
+            org_id: org_a.clone(),
+            agent_id: agent_a.clone(),
+            scope_kind: ChatScopeKind::Product,
+            product_id: Some(prod_a.clone()),
+            project_id: None,
+            ticket_id: None,
+            title: "Product Lock Order Session".into(),
+            pinned: false,
+            repository: Some(allowed_repo.as_str().to_string()),
+            base_ref: Some("main".into()),
+            autonomy_override: Some(ChatAutonomyMode::AutoApprove),
+        })
+        .await
+        .expect("create product-scoped lock-order session");
+    let flip_mutation = AgentConfigMutation {
+        runtime_kind: Some(RuntimeKind::Antigravity),
+        ..Default::default()
+    };
+    let sess_mutation = ChatSessionMutation {
+        title: Some("Concurrent Session Update".to_string()),
+        autonomy_override: Some(Some(ChatAutonomyMode::AutoEdit)),
+        ..Default::default()
+    };
+    let turn_id_lock_order = ChatTurnId::new("cturn_pg_lock_order").unwrap();
+    let turn_input = EnqueueChatTurnInput {
+        org_id: org_a.clone(),
+        session_id: sess_lock_order.clone(),
+        turn_id: turn_id_lock_order.clone(),
+        owner_message_id: ChatMessageId::new("cmsg_pg_lock_order").unwrap(),
+        mode: ChatTurnMode::Send,
+        initial_status: ChatTurnStatus::Queued,
+        content: "Concurrent turn submission".to_string(),
+    };
+    let (res_agent_flip, res_sess_mut, res_turn_enq, res_turn_claim) = tokio::join!(
+        backend.mutate_agent_config(&org_a, &agent_a, &flip_mutation),
+        backend.mutate_chat_session(&org_a, &sess_lock_order, &sess_mutation),
+        backend.enqueue_chat_turn(&turn_input),
+        backend.claim_next_queued_chat_turn(&org_a, &sess_lock_order),
+    );
+    res_agent_flip.expect("concurrent runtime flip must succeed without deadlock");
+    res_sess_mut.expect("concurrent session mutation must succeed without deadlock");
+    res_turn_enq.expect("concurrent turn submission must succeed without deadlock");
+    let initial_claim =
+        res_turn_claim.expect("concurrent turn claim must succeed without deadlock");
+    let post_concurrent_sess = backend
+        .get_chat_session(&org_a, &sess_lock_order)
+        .await
+        .unwrap()
+        .expect("session exists");
+    assert_eq!(post_concurrent_sess.title, "Concurrent Session Update");
+    assert_eq!(
+        post_concurrent_sess.autonomy_override,
+        Some(ChatAutonomyMode::AutoEdit)
+    );
+    let claimed_turn_id = match initial_claim.claimed {
+        Some(claimed) => claimed.id,
+        None => {
+            backend
+                .claim_next_queued_chat_turn(&org_a, &sess_lock_order)
+                .await
+                .expect("follow-up claim must succeed")
+                .claimed
+                .expect("enqueued turn must be claimable")
+                .id
+        }
+    };
+    assert_eq!(claimed_turn_id, turn_id_lock_order);
+
+    // Reset to Codex + ApprovalRequired so we can verify monotonic attenuation below.
+    backend
+        .mutate_agent_config(
+            &org_a,
+            &agent_a,
+            &AgentConfigMutation {
+                runtime_kind: Some(RuntimeKind::Codex),
+                chat_autonomy_mode: Some(ChatAutonomyMode::ApprovalRequired),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
 
     // 2. Monotonic autonomy attenuation & allowed_repositories guard on session create/mutate.
     let escalation_err = backend
@@ -7444,13 +7670,10 @@ async fn migration_0012_upgrades_populated_0011_database_cleanly() {
         .collect();
     entries.sort();
 
-    for path in entries.iter().filter(|p| {
-        !p.file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("0012_")
-    }) {
+    for path in entries
+        .iter()
+        .filter(|p| p.file_name().unwrap().to_str().unwrap() < "0012_")
+    {
         let sql = std::fs::read_to_string(path).expect("read sql");
         sqlx::raw_sql(&sql)
             .execute(&pool)
@@ -8203,6 +8426,508 @@ async fn postgres_chat_pagination_and_exclude_historical_deltas() {
         !read_after_resolve.needs_attention,
         "mark_chat_session_read must clear needs_attention once pending approvals are resolved"
     );
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn postgres_migration_0014_linked_hosts_and_agent_auth_roundtrip() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+
+    use dispatch_server::owner::PostgresOwnerBackend;
+    use dispatch_server::owner::backend::OwnerBackend as _;
+
+    let repos = db.repos();
+    let backend = PostgresOwnerBackend::new(repos.clone());
+
+    let org_id = OrgId::new("org_pg_0014").unwrap();
+    let team_id = TeamId::new("team_pg_0014").unwrap();
+    let agent_id = AgentId::new("agent_pg_0014").unwrap();
+
+    repos
+        .roster()
+        .create_organization(
+            &Organization::new(org_id.clone(), "PG 0014 Org", "pg-0014-org").unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+        .await
+        .unwrap();
+
+    // 1. Pairing token creation + atomic single-use consumption creating linked_hosts row.
+    let now = Utc::now();
+    let pair_hash = dispatch_server::hosts::hash_pairing_token("dpair_pg_secret_1");
+    let host_hash = dispatch_server::hosts::hash_host_bearer_token("dhost_pg_secret_1");
+    let host_id = HostId::new("host_pg_remote_1").unwrap();
+
+    backend
+        .create_host_pairing_token(&dispatch_server::owner::backend::HostPairingTokenRecord {
+            id: "hpair_pg_1".to_string(),
+            org_id: org_id.clone(),
+            token_hash: pair_hash.clone(),
+            label: Some("PG Remote Host".to_string()),
+            expires_at: now + chrono::Duration::minutes(10),
+            consumed_at: None,
+            consumed_host_id: None,
+            created_at: now,
+        })
+        .await
+        .unwrap();
+
+    let created = backend
+        .consume_host_pairing_token_and_create_host(
+            &dispatch_server::owner::backend::ConsumeHostPairingInput {
+                pairing_token_hash: pair_hash.clone(),
+                now,
+                host_id: host_id.clone(),
+                requested_name: None,
+                host_token_hash: host_hash.clone(),
+                hostname: Some("worker-pg.local".to_string()),
+                os: Some("linux".to_string()),
+                arch: Some("x86_64".to_string()),
+                daemon_version: Some("0.1.0".to_string()),
+                installed_runtimes_json: serde_json::json!({"codex": true, "antigravity": true}),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.id, host_id);
+    assert_eq!(created.name, "PG Remote Host");
+    assert_eq!(created.max_concurrent_runs, None);
+
+    // 1b. Update remote host name + max_concurrent_runs, and verify multi-org `host_local`
+    //     persistence via composite PRIMARY KEY (org_id, id) + DB CHECK (>= 1).
+    let updated_remote = backend
+        .update_linked_host(&dispatch_server::owner::backend::UpdateLinkedHostInput {
+            org_id: org_id.clone(),
+            host_id: host_id.clone(),
+            name: Some("PG Remote Host Renamed".to_string()),
+            max_concurrent_runs: Some(Some(3)),
+        })
+        .await
+        .unwrap()
+        .expect("remote host updated");
+    assert_eq!(updated_remote.name, "PG Remote Host Renamed");
+    assert_eq!(updated_remote.max_concurrent_runs, Some(3));
+
+    let cleared_remote = backend
+        .update_linked_host(&dispatch_server::owner::backend::UpdateLinkedHostInput {
+            org_id: org_id.clone(),
+            host_id: host_id.clone(),
+            name: None,
+            max_concurrent_runs: Some(None),
+        })
+        .await
+        .unwrap()
+        .expect("remote host limit cleared");
+    assert_eq!(cleared_remote.name, "PG Remote Host Renamed");
+    assert_eq!(cleared_remote.max_concurrent_runs, None);
+
+    let local_org_a = backend
+        .update_linked_host(&dispatch_server::owner::backend::UpdateLinkedHostInput {
+            org_id: org_id.clone(),
+            host_id: HostId::local(),
+            name: None,
+            max_concurrent_runs: Some(Some(1)),
+        })
+        .await
+        .unwrap()
+        .expect("host_local upserted for org A");
+    assert_eq!(local_org_a.max_concurrent_runs, Some(1));
+    assert_eq!(local_org_a.kind, "local");
+
+    let org_b = OrgId::new("org_pg_0014_b").unwrap();
+    repos
+        .roster()
+        .create_organization(
+            &Organization::new(org_b.clone(), "PG 0014 Org B", "pg-0014-org-b").unwrap(),
+        )
+        .await
+        .unwrap();
+    let local_org_b = backend
+        .update_linked_host(&dispatch_server::owner::backend::UpdateLinkedHostInput {
+            org_id: org_b.clone(),
+            host_id: HostId::local(),
+            name: None,
+            max_concurrent_runs: Some(Some(4)),
+        })
+        .await
+        .unwrap()
+        .expect("host_local upserted independently for org B without PK collision");
+    assert_eq!(local_org_b.max_concurrent_runs, Some(4));
+    assert_eq!(
+        backend
+            .get_linked_host(&org_id, &HostId::local())
+            .await
+            .unwrap()
+            .and_then(|h| h.max_concurrent_runs),
+        Some(1)
+    );
+    let rename_local_err = backend
+        .update_linked_host(&dispatch_server::owner::backend::UpdateLinkedHostInput {
+            org_id: org_id.clone(),
+            host_id: HostId::local(),
+            name: Some("Nope".to_string()),
+            max_concurrent_runs: None,
+        })
+        .await;
+    assert!(matches!(
+        rename_local_err,
+        Err(dispatch_server::owner::OwnerError::BadRequest(_))
+    ));
+    let check_zero_err = sqlx::query(
+        "UPDATE linked_hosts SET max_concurrent_runs = 0 WHERE org_id = $1 AND id = $2",
+    )
+    .bind(org_id.as_str())
+    .bind(HostId::local().as_str())
+    .execute(repos.pool())
+    .await;
+    assert!(
+        check_zero_err.is_err(),
+        "DB CHECK constraint must reject max_concurrent_runs = 0"
+    );
+
+    // Replaying the same pairing token MUST fail with OwnerError::Unauthorized!
+    let replay_err = backend
+        .consume_host_pairing_token_and_create_host(
+            &dispatch_server::owner::backend::ConsumeHostPairingInput {
+                pairing_token_hash: pair_hash,
+                now,
+                host_id: HostId::new("host_pg_remote_2").unwrap(),
+                requested_name: None,
+                host_token_hash: dispatch_server::hosts::hash_host_bearer_token("dhost_pg_2"),
+                hostname: None,
+                os: None,
+                arch: None,
+                daemon_version: None,
+                installed_runtimes_json: serde_json::json!({}),
+            },
+        )
+        .await;
+    assert!(matches!(
+        replay_err,
+        Err(dispatch_server::owner::OwnerError::Unauthorized(_))
+    ));
+
+    // Expired pairing token MUST fail with OwnerError::Unauthorized!
+    let expired_hash = dispatch_server::hosts::hash_pairing_token("dpair_pg_expired");
+    backend
+        .create_host_pairing_token(&dispatch_server::owner::backend::HostPairingTokenRecord {
+            id: "hpair_pg_expired".to_string(),
+            org_id: org_id.clone(),
+            token_hash: expired_hash.clone(),
+            label: Some("Expired Host".to_string()),
+            expires_at: now - chrono::Duration::minutes(1),
+            consumed_at: None,
+            consumed_host_id: None,
+            created_at: now - chrono::Duration::minutes(11),
+        })
+        .await
+        .unwrap();
+    let expired_err = backend
+        .consume_host_pairing_token_and_create_host(
+            &dispatch_server::owner::backend::ConsumeHostPairingInput {
+                pairing_token_hash: expired_hash,
+                now,
+                host_id: HostId::new("host_pg_remote_exp").unwrap(),
+                requested_name: None,
+                host_token_hash: dispatch_server::hosts::hash_host_bearer_token("dhost_pg_exp"),
+                hostname: None,
+                os: None,
+                arch: None,
+                daemon_version: None,
+                installed_runtimes_json: serde_json::json!({}),
+            },
+        )
+        .await;
+    assert!(matches!(
+        expired_err,
+        Err(dispatch_server::owner::OwnerError::Unauthorized(_))
+    ));
+
+    // 2. Create agent bound to remote host + upsert agent_harness_auth with 12-byte nonce check.
+    let agent = Agent::new_with_host(
+        agent_id.clone(),
+        org_id.clone(),
+        team_id.clone(),
+        "PG Remote Codex",
+        "Engineer",
+        RuntimeKind::Codex,
+        host_id.clone(),
+    )
+    .unwrap();
+    backend.create_agent(&agent, None, None).await.unwrap();
+
+    // Malformed nonce (8 bytes instead of 12) MUST be rejected with BadRequest!
+    let bad_nonce_err = backend
+        .upsert_agent_harness_auth(&dispatch_server::owner::backend::AgentHarnessAuthRecord {
+            agent_id: agent_id.clone(),
+            org_id: org_id.clone(),
+            runtime_kind: RuntimeKind::Codex,
+            mode: "cloud_api".to_string(),
+            config_json: serde_json::json!({}),
+            encrypted_secret_blob: Some(vec![1, 2, 3, 4]),
+            secret_nonce: Some(vec![0u8; 8]),
+            account_hint: None,
+            last_verified_at: None,
+            last_status: Some("connected".to_string()),
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    assert!(matches!(
+        bad_nonce_err,
+        Err(dispatch_server::owner::OwnerError::BadRequest(_))
+    ));
+
+    // Missing agent FK MUST map to OwnerError::NotFound!
+    let missing_agent_err = backend
+        .upsert_agent_harness_auth(&dispatch_server::owner::backend::AgentHarnessAuthRecord {
+            agent_id: AgentId::new("agent_pg_nonexistent").unwrap(),
+            org_id: org_id.clone(),
+            runtime_kind: RuntimeKind::Codex,
+            mode: "managed_local".to_string(),
+            config_json: serde_json::json!({}),
+            encrypted_secret_blob: None,
+            secret_nonce: None,
+            account_hint: None,
+            last_verified_at: None,
+            last_status: None,
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    assert!(matches!(
+        missing_agent_err,
+        Err(dispatch_server::owner::OwnerError::NotFound(_))
+    ));
+
+    // Valid 12-byte nonce + ciphertext round-trips cleanly!
+    let saved_auth = backend
+        .upsert_agent_harness_auth(&dispatch_server::owner::backend::AgentHarnessAuthRecord {
+            agent_id: agent_id.clone(),
+            org_id: org_id.clone(),
+            runtime_kind: RuntimeKind::Codex,
+            mode: "managed_local".to_string(),
+            config_json: serde_json::json!({}),
+            encrypted_secret_blob: Some(vec![9, 8, 7, 6]),
+            secret_nonce: Some(vec![42u8; 12]),
+            account_hint: Some("pg-agent@example.com".to_string()),
+            last_verified_at: Some(now),
+            last_status: Some("connected".to_string()),
+            last_error: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        saved_auth.account_hint.as_deref(),
+        Some("pg-agent@example.com")
+    );
+    assert_eq!(saved_auth.secret_nonce.as_deref(), Some(&[42u8; 12][..]));
+
+    // Revoking host while active agent is assigned fails with OwnerError::Conflict.
+    assert!(matches!(
+        backend.revoke_linked_host(&org_id, &host_id).await,
+        Err(dispatch_server::owner::OwnerError::Conflict(_))
+    ));
+
+    // Disabling agent lets host revoke succeed; re-enabling onto revoked host MUST fail with BadRequest!
+    backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                status: Some(AgentStatus::Disabled),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(backend.revoke_linked_host(&org_id, &host_id).await.unwrap());
+
+    let reenable_err = backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                status: Some(AgentStatus::Active),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(
+        reenable_err,
+        Err(dispatch_server::owner::OwnerError::BadRequest(_))
+    ));
+
+    // Reassigning agent to host_local clears stale agent_harness_auth and succeeds!
+    backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                host_id: Some(Some(HostId::local())),
+                status: Some(AgentStatus::Active),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        backend
+            .get_agent_harness_auth(&org_id, &agent_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Organization runtime model policy round-trip + enforcement on mutate_agent_config.
+    let saved_policy = backend
+        .upsert_org_runtime_model_policy(
+            &dispatch_server::owner::backend::OrgRuntimeModelPolicyRecord {
+                org_id: org_id.clone(),
+                runtime_kind: RuntimeKind::Codex,
+                allowed_models: vec!["gpt-5.3-codex".to_string()],
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved_policy.allowed_models, vec!["gpt-5.3-codex"]);
+    let fetched_policy = backend
+        .get_org_runtime_model_policy(&org_id, RuntimeKind::Codex)
+        .await
+        .unwrap()
+        .expect("policy persisted");
+    assert_eq!(fetched_policy.allowed_models, vec!["gpt-5.3-codex"]);
+    assert_eq!(
+        backend
+            .list_org_runtime_model_policies(&org_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let disallowed_model_err = backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                model: Some(Some("o4-mini".to_string())),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(
+        disallowed_model_err,
+        Err(dispatch_server::owner::OwnerError::BadRequest(_))
+    ));
+
+    let clear_under_policy_err = backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                model: Some(None),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(
+        clear_under_policy_err,
+        Err(dispatch_server::owner::OwnerError::BadRequest(_))
+    ));
+
+    backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                model: Some(Some("gpt-5.3-codex".to_string())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Switching harness from Codex (pinned `gpt-5.3-codex`) to Antigravity (active allowlist)
+    // without providing a new model MUST succeed and reset `model` to `None`.
+    backend
+        .upsert_org_runtime_model_policy(
+            &dispatch_server::owner::backend::OrgRuntimeModelPolicyRecord {
+                org_id: org_id.clone(),
+                runtime_kind: RuntimeKind::Antigravity,
+                allowed_models: vec!["gemini-2.5-pro".to_string()],
+                updated_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                runtime_kind: Some(RuntimeKind::Antigravity),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let switched_meta = backend.list_agent_metadata_for_org(&org_id).await.unwrap();
+    assert!(
+        switched_meta
+            .get(&agent_id)
+            .and_then(|m| m.model.as_deref())
+            .is_none(),
+        "switching harness under active allowlist must reset stale model to None"
+    );
+    // Switch back to Codex for the remaining allowlist clear check.
+    backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                runtime_kind: Some(RuntimeKind::Codex),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Clearing the allowlist (`[]`) permits any model again.
+    backend
+        .upsert_org_runtime_model_policy(
+            &dispatch_server::owner::backend::OrgRuntimeModelPolicyRecord {
+                org_id: org_id.clone(),
+                runtime_kind: RuntimeKind::Codex,
+                allowed_models: Vec::new(),
+                updated_at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    backend
+        .mutate_agent_config(
+            &org_id,
+            &agent_id,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                model: Some(Some("o4-mini".to_string())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
 
     db.cleanup().await;
 }

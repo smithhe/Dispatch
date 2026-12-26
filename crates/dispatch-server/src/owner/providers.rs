@@ -618,6 +618,39 @@ impl ProviderSetupService {
         &self.data_dir
     }
 
+    /// Returns a reference to the underlying [`SecretCipher`].
+    pub fn cipher(&self) -> &SecretCipher {
+        &self.cipher
+    }
+
+    /// Returns a reference to the underlying [`ManagedCodexTransport`].
+    pub fn codex_transport(&self) -> &Arc<dyn ManagedCodexTransport> {
+        &self.codex_transport
+    }
+
+    /// Returns the configured `dispatch-mcp` binary path.
+    pub fn mcp_bin(&self) -> &str {
+        &self.mcp_bin
+    }
+
+    /// Builds a [`crate::hosts::HostService`] sharing this service's cipher, auth manager,
+    /// managed Codex transport, tracked managed loopback ports, data directory, and security policy.
+    pub fn build_host_service(&self) -> crate::hosts::HostService {
+        crate::hosts::HostService::new(
+            self.cipher.clone(),
+            Arc::clone(&self.auth_manager),
+            Arc::clone(&self.codex_transport),
+            self.data_dir.clone(),
+            self.mcp_bin.clone(),
+        )
+        .with_active_managed_ports(Arc::clone(&self.active_managed_ports))
+        .with_allow_custom_binaries(self.policy.allow_custom_binaries)
+        .with_allow_local_external_ws(self.policy.allow_local_external_ws)
+        .with_allow_insecure_local_urls(self.policy.allow_insecure_local_urls)
+        .with_allowed_cursor_api_hosts(self.policy.allowed_cursor_api_hosts.clone())
+        .with_allowed_codex_ws_hosts(self.policy.allowed_codex_ws_hosts.clone())
+    }
+
     /// Returns a reference to the underlying [`ProviderAuthManager`].
     pub fn auth_manager(&self) -> &Arc<ProviderAuthManager> {
         &self.auth_manager
@@ -2369,83 +2402,28 @@ impl ProviderSetupService {
         runtime_kind: RuntimeKind,
         trimmed: &str,
     ) -> Result<(), OwnerError> {
-        if trimmed.len() > 512 || trimmed.bytes().any(|b| b.is_ascii_control()) {
-            return Err(OwnerError::BadRequest("invalid binary_path"));
-        }
-        let path = Path::new(trimmed);
-        if path.components().any(|c| matches!(c, Component::ParentDir)) {
-            return Err(OwnerError::BadRequest(
-                "binary_path must not contain parent directory traversal",
-            ));
-        }
-        if self.policy.allow_custom_binaries {
-            return Ok(());
-        }
-        if self
-            .policy
-            .env_configured_binaries
-            .get(&runtime_kind)
-            .is_some_and(|env_bin| env_bin == trimmed)
+        if !self.policy.allow_custom_binaries
+            && self
+                .policy
+                .env_configured_binaries
+                .get(&runtime_kind)
+                .is_some_and(|env_bin| env_bin == trimmed)
         {
+            if trimmed.len() > 512 || trimmed.bytes().any(|b| b.is_ascii_control()) {
+                return Err(OwnerError::BadRequest("invalid binary_path"));
+            }
+            if Path::new(trimmed)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(OwnerError::BadRequest(
+                    "binary_path must not contain parent directory traversal",
+                ));
+            }
             return Ok(());
         }
-        let allowed_names = allowed_binary_names_for(runtime_kind);
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-            return Err(OwnerError::BadRequest("invalid binary_path"));
-        };
-        if !allowed_names.contains(&file_name) {
-            return Err(OwnerError::BadRequest(
-                "binary_path is not an allowlisted executable for this runtime provider",
-            ));
-        }
-        let is_bare = path.components().count() == 1
-            && matches!(path.components().next(), Some(Component::Normal(_)));
-        if !is_bare {
-            if !path.is_absolute() {
-                return Err(OwnerError::BadRequest(
-                    "binary_path must be an allowlisted executable name or a PATH-resident executable",
-                ));
-            }
-            let Some(parent) = path.parent() else {
-                return Err(OwnerError::BadRequest("invalid binary_path"));
-            };
-            if !is_dir_on_server_path(parent) {
-                return Err(OwnerError::BadRequest(
-                    "binary_path absolute paths must reside in a directory on the server PATH",
-                ));
-            }
-        }
-        // If the target resolves to an existing binary (via PATH for bare names, or directly for
-        // absolute PATH-resident paths — never inspecting `./<name>` in CWD for bare names),
-        // canonicalize it and ensure the resolved executable basename ALSO matches the official
-        // canonical launcher allowlist (allowing e.g. npm-symlinked `codex -> .../codex.js` while
-        // preventing symlink-to-shell/interpreter bypasses).
-        let resolved_target: Option<PathBuf> = if is_bare {
-            resolve_bare_binary_on_path(file_name)
-        } else if std::fs::symlink_metadata(path).is_ok() {
-            Some(path.to_path_buf())
-        } else {
-            None
-        };
-        if let Some(target) = resolved_target {
-            let Ok(canonical) = std::fs::canonicalize(&target) else {
-                return Err(OwnerError::BadRequest(
-                    "binary_path could not be resolved safely",
-                ));
-            };
-            let Some(canon_name) = canonical.file_name().and_then(|n| n.to_str()) else {
-                return Err(OwnerError::BadRequest(
-                    "binary_path could not be resolved safely",
-                ));
-            };
-            let allowed_canonical = allowed_canonical_binary_names_for(runtime_kind);
-            if !allowed_canonical.contains(&canon_name) {
-                return Err(OwnerError::BadRequest(
-                    "binary_path resolves to a non-allowlisted executable",
-                ));
-            }
-        }
-        Ok(())
+        validate_official_binary_path(runtime_kind, trimmed, self.policy.allow_custom_binaries)
+            .map_err(OwnerError::BadRequest)
     }
 
     async fn validate_api_base_url(
@@ -2453,81 +2431,13 @@ impl ProviderSetupService {
         raw: &str,
         require_dns_resolution: bool,
     ) -> Result<Vec<SocketAddr>, OwnerError> {
-        // Always run clean endpoint validation first so `?query`, `:0`, backslashes, credentials,
-        // fragments, and control chars are rejected consistently in BOTH strict and local modes.
-        let parsed = validate_http_endpoint_url("api_base_url", raw).map_err(|_| {
-            OwnerError::BadRequest(
-                "invalid api_base_url (must be a clean https:// URL without query, fragment, credentials, or port 0)",
-            )
-        })?;
-        let Some(host_str) = parsed.host_str() else {
-            return Err(OwnerError::BadRequest("api_base_url must include a host"));
-        };
-        let host_lower = host_str.trim_end_matches('.').to_ascii_lowercase();
-
-        if !self.policy.allow_insecure_local_urls {
-            if parsed.scheme() != "https" {
-                return Err(OwnerError::BadRequest("api_base_url must use https://"));
-            }
-            if is_local_domain_name(&host_lower) {
-                return Err(OwnerError::BadRequest(
-                    "api_base_url must not target local or internal hostnames",
-                ));
-            }
-            let host_allowed = host_lower == "api.cursor.com"
-                || host_lower.ends_with(".cursor.com")
-                || self
-                    .policy
-                    .allowed_cursor_api_hosts
-                    .iter()
-                    .any(|allowed| allowed == &host_lower);
-            if !host_allowed {
-                return Err(OwnerError::BadRequest(
-                    "api_base_url host is not in the Cursor Cloud API allowlist",
-                ));
-            }
-        }
-
-        let port = parsed
-            .port_or_known_default()
-            .ok_or(OwnerError::BadRequest(
-                "api_base_url has an unsupported scheme",
-            ))?;
-
-        let validated_addrs = match parsed.host() {
-            Some(Host::Ipv4(v4)) => {
-                check_api_ip(IpAddr::V4(v4), self.policy.allow_insecure_local_urls)?;
-                vec![SocketAddr::new(IpAddr::V4(v4), port)]
-            }
-            Some(Host::Ipv6(v6)) => {
-                check_api_ip(IpAddr::V6(v6), self.policy.allow_insecure_local_urls)?;
-                vec![SocketAddr::new(IpAddr::V6(v6), port)]
-            }
-            Some(Host::Domain(domain)) => match tokio::net::lookup_host((domain, port)).await {
-                Ok(addrs) => {
-                    let mut collected = Vec::new();
-                    for addr in addrs {
-                        check_api_ip(addr.ip(), self.policy.allow_insecure_local_urls)?;
-                        collected.push(addr);
-                    }
-                    if require_dns_resolution && collected.is_empty() {
-                        return Err(OwnerError::BadRequest(
-                            "api_base_url host did not resolve to any IP address",
-                        ));
-                    }
-                    collected
-                }
-                Err(_) if require_dns_resolution => {
-                    return Err(OwnerError::BadRequest(
-                        "api_base_url host failed DNS resolution",
-                    ));
-                }
-                Err(_) => Vec::new(),
-            },
-            None => return Err(OwnerError::BadRequest("api_base_url must include a host")),
-        };
-
-        Ok(validated_addrs)
+        validate_cursor_api_base_url_for_policy(
+            raw,
+            self.policy.allow_insecure_local_urls,
+            &self.policy.allowed_cursor_api_hosts,
+            require_dns_resolution,
+        )
+        .await
     }
 
     async fn validate_ws_url(
@@ -2535,88 +2445,263 @@ impl ProviderSetupService {
         raw: &str,
         require_dns_resolution: bool,
     ) -> Result<Vec<SocketAddr>, OwnerError> {
-        let parsed = validate_ws_endpoint_url("ws_url", raw).map_err(|_| {
-            OwnerError::BadRequest("invalid ws_url (must be wss:// or loopback ws://)")
-        })?;
-        let Some(host_str) = parsed.host_str() else {
-            return Err(OwnerError::BadRequest("ws_url must include a host"));
-        };
-        let host_lower = host_str.trim_end_matches('.').to_ascii_lowercase();
-        let port = parsed
-            .port_or_known_default()
-            .ok_or(OwnerError::BadRequest("ws_url has an unsupported scheme"))?;
         let managed_ports = self.active_managed_codex_ports();
-
-        if !self.policy.allow_local_external_ws && is_local_domain_name(&host_lower) {
-            return Err(OwnerError::BadRequest(
-                "local or loopback external_ws URLs are disabled by server policy",
-            ));
-        }
-
-        if host_lower == "localhost" && managed_ports.contains(&port) {
-            return Err(OwnerError::BadRequest(
-                "external_ws URL cannot target an active Dispatch-managed local Codex port",
-            ));
-        }
-
-        let host_allowlisted = self
-            .policy
-            .allowed_codex_ws_hosts
-            .iter()
-            .any(|allowed| allowed == &host_lower);
-
-        let validated_addrs = match parsed.host() {
-            Some(Host::Ipv4(v4)) => {
-                check_ws_ip(
-                    IpAddr::V4(v4),
-                    port,
-                    self.policy.allow_local_external_ws,
-                    &managed_ports,
-                )?;
-                vec![SocketAddr::new(IpAddr::V4(v4), port)]
-            }
-            Some(Host::Ipv6(v6)) => {
-                check_ws_ip(
-                    IpAddr::V6(v6),
-                    port,
-                    self.policy.allow_local_external_ws,
-                    &managed_ports,
-                )?;
-                vec![SocketAddr::new(IpAddr::V6(v6), port)]
-            }
-            Some(Host::Domain(domain)) => match tokio::net::lookup_host((domain, port)).await {
-                Ok(addrs) => {
-                    let mut collected = Vec::new();
-                    for addr in addrs {
-                        check_ws_ip(
-                            addr.ip(),
-                            port,
-                            self.policy.allow_local_external_ws,
-                            &managed_ports,
-                        )?;
-                        collected.push(addr);
-                    }
-                    if collected.is_empty() && (require_dns_resolution || !host_allowlisted) {
-                        return Err(OwnerError::BadRequest(
-                            "ws_url host did not resolve to any IP address",
-                        ));
-                    }
-                    collected
-                }
-                Err(_) => {
-                    // Fail closed on NXDOMAIN / DNS lookup failure unless explicitly allowlisted
-                    // via DISPATCH_ALLOWED_CODEX_WS_HOSTS during non-probing config save.
-                    if require_dns_resolution || !host_allowlisted {
-                        return Err(OwnerError::BadRequest("ws_url host failed DNS resolution"));
-                    }
-                    Vec::new()
-                }
-            },
-            None => return Err(OwnerError::BadRequest("ws_url must include a host")),
-        };
-
-        Ok(validated_addrs)
+        validate_codex_ws_url_for_policy(
+            raw,
+            self.policy.allow_local_external_ws,
+            &self.policy.allowed_codex_ws_hosts,
+            &managed_ports,
+            require_dns_resolution,
+        )
+        .await
     }
+}
+
+/// Validates a harness `binary_path` against the official executable allowlist, parent-directory
+/// traversal rules, host `PATH` residency, and canonical symlink basename checks.
+///
+/// Reused by `ProviderSetupService`, `HostService` (Local Host), and `dispatch-host`.
+pub fn validate_official_binary_path(
+    runtime_kind: RuntimeKind,
+    trimmed: &str,
+    allow_custom_binaries: bool,
+) -> Result<(), &'static str> {
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err("invalid binary_path");
+    }
+    let path = Path::new(trimmed);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("binary_path must not contain parent directory traversal");
+    }
+    if allow_custom_binaries {
+        return Ok(());
+    }
+    let allowed_names = allowed_binary_names_for(runtime_kind);
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err("invalid binary_path");
+    };
+    if !allowed_names.contains(&file_name) {
+        return Err("binary_path is not an allowlisted executable for this runtime provider");
+    }
+    let is_bare = path.components().count() == 1
+        && matches!(path.components().next(), Some(Component::Normal(_)));
+    if !is_bare {
+        if !path.is_absolute() {
+            return Err(
+                "binary_path must be an allowlisted executable name or a PATH-resident executable",
+            );
+        }
+        let Some(parent) = path.parent() else {
+            return Err("invalid binary_path");
+        };
+        if !is_dir_on_server_path(parent) {
+            return Err("binary_path absolute paths must reside in a directory on PATH");
+        }
+    }
+    let resolved_target: Option<PathBuf> = if is_bare {
+        resolve_bare_binary_on_path(file_name)
+    } else if std::fs::symlink_metadata(path).is_ok() {
+        Some(path.to_path_buf())
+    } else {
+        None
+    };
+    if let Some(target) = resolved_target {
+        let Ok(canonical) = std::fs::canonicalize(&target) else {
+            return Err("binary_path could not be resolved safely");
+        };
+        let Some(canon_name) = canonical.file_name().and_then(|n| n.to_str()) else {
+            return Err("binary_path could not be resolved safely");
+        };
+        let allowed_canonical = allowed_canonical_binary_names_for(runtime_kind);
+        if !allowed_canonical.contains(&canon_name) {
+            return Err("binary_path resolves to a non-allowlisted executable");
+        }
+    }
+    Ok(())
+}
+
+/// Validates a remote-host `binary_path` saved on `dispatch-server`: when `allow_custom_binaries`
+/// is `false`, restricts to bare allowlisted executable names (no path separators) so remote
+/// filesystem paths are never accepted from the control plane.
+pub fn validate_remote_binary_path(
+    runtime_kind: RuntimeKind,
+    trimmed: &str,
+    allow_custom_binaries: bool,
+) -> Result<(), &'static str> {
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err("invalid binary_path");
+    }
+    let path = Path::new(trimmed);
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("binary_path must not contain parent directory traversal");
+    }
+    if allow_custom_binaries {
+        return Ok(());
+    }
+    let is_bare = path.components().count() == 1
+        && matches!(path.components().next(), Some(Component::Normal(_)))
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\');
+    if !is_bare {
+        return Err("remote host binary_path must be a bare allowlisted executable name");
+    }
+    let allowed_names = allowed_binary_names_for(runtime_kind);
+    if !allowed_names.contains(&trimmed) {
+        return Err("binary_path is not an allowlisted executable for this runtime provider");
+    }
+    Ok(())
+}
+
+pub(crate) async fn validate_cursor_api_base_url_for_policy(
+    raw: &str,
+    allow_insecure_local_urls: bool,
+    allowed_cursor_api_hosts: &[String],
+    require_dns_resolution: bool,
+) -> Result<Vec<SocketAddr>, OwnerError> {
+    // Always run clean endpoint validation first so `?query`, `:0`, backslashes, credentials,
+    // fragments, and control chars are rejected consistently in BOTH strict and local modes.
+    let parsed = validate_http_endpoint_url("api_base_url", raw).map_err(|_| {
+        OwnerError::BadRequest(
+            "invalid api_base_url (must be a clean https:// URL without query, fragment, credentials, or port 0)",
+        )
+    })?;
+    let Some(host_str) = parsed.host_str() else {
+        return Err(OwnerError::BadRequest("api_base_url must include a host"));
+    };
+    let host_lower = host_str.trim_end_matches('.').to_ascii_lowercase();
+
+    if !allow_insecure_local_urls {
+        if parsed.scheme() != "https" {
+            return Err(OwnerError::BadRequest("api_base_url must use https://"));
+        }
+        if is_local_domain_name(&host_lower) {
+            return Err(OwnerError::BadRequest(
+                "api_base_url must not target local or internal hostnames",
+            ));
+        }
+        let host_allowed = host_lower == "api.cursor.com"
+            || host_lower.ends_with(".cursor.com")
+            || allowed_cursor_api_hosts
+                .iter()
+                .any(|allowed| allowed == &host_lower);
+        if !host_allowed {
+            return Err(OwnerError::BadRequest(
+                "api_base_url host is not in the Cursor Cloud API allowlist",
+            ));
+        }
+    }
+
+    let port = parsed
+        .port_or_known_default()
+        .ok_or(OwnerError::BadRequest(
+            "api_base_url has an unsupported scheme",
+        ))?;
+
+    let validated_addrs = match parsed.host() {
+        Some(Host::Ipv4(v4)) => {
+            check_api_ip(IpAddr::V4(v4), allow_insecure_local_urls)?;
+            vec![SocketAddr::new(IpAddr::V4(v4), port)]
+        }
+        Some(Host::Ipv6(v6)) => {
+            check_api_ip(IpAddr::V6(v6), allow_insecure_local_urls)?;
+            vec![SocketAddr::new(IpAddr::V6(v6), port)]
+        }
+        Some(Host::Domain(domain)) => match tokio::net::lookup_host((domain, port)).await {
+            Ok(addrs) => {
+                let mut collected = Vec::new();
+                for addr in addrs {
+                    check_api_ip(addr.ip(), allow_insecure_local_urls)?;
+                    collected.push(addr);
+                }
+                if require_dns_resolution && collected.is_empty() {
+                    return Err(OwnerError::BadRequest(
+                        "api_base_url host did not resolve to any IP address",
+                    ));
+                }
+                collected
+            }
+            Err(_) if require_dns_resolution => {
+                return Err(OwnerError::BadRequest(
+                    "api_base_url host failed DNS resolution",
+                ));
+            }
+            Err(_) => Vec::new(),
+        },
+        None => return Err(OwnerError::BadRequest("api_base_url must include a host")),
+    };
+
+    Ok(validated_addrs)
+}
+
+pub(crate) async fn validate_codex_ws_url_for_policy(
+    raw: &str,
+    allow_local_external_ws: bool,
+    allowed_codex_ws_hosts: &[String],
+    managed_ports: &[u16],
+    require_dns_resolution: bool,
+) -> Result<Vec<SocketAddr>, OwnerError> {
+    let parsed = validate_ws_endpoint_url("ws_url", raw)
+        .map_err(|_| OwnerError::BadRequest("invalid ws_url (must be wss:// or loopback ws://)"))?;
+    let Some(host_str) = parsed.host_str() else {
+        return Err(OwnerError::BadRequest("ws_url must include a host"));
+    };
+    let host_lower = host_str.trim_end_matches('.').to_ascii_lowercase();
+    let port = parsed
+        .port_or_known_default()
+        .ok_or(OwnerError::BadRequest("ws_url has an unsupported scheme"))?;
+
+    if !allow_local_external_ws && is_local_domain_name(&host_lower) {
+        return Err(OwnerError::BadRequest(
+            "local or loopback external_ws URLs are disabled by server policy",
+        ));
+    }
+
+    if host_lower == "localhost" && managed_ports.contains(&port) {
+        return Err(OwnerError::BadRequest(
+            "external_ws URL cannot target an active Dispatch-managed local Codex port",
+        ));
+    }
+
+    let host_allowlisted = allowed_codex_ws_hosts
+        .iter()
+        .any(|allowed| allowed == &host_lower);
+
+    let validated_addrs = match parsed.host() {
+        Some(Host::Ipv4(v4)) => {
+            check_ws_ip(IpAddr::V4(v4), port, allow_local_external_ws, managed_ports)?;
+            vec![SocketAddr::new(IpAddr::V4(v4), port)]
+        }
+        Some(Host::Ipv6(v6)) => {
+            check_ws_ip(IpAddr::V6(v6), port, allow_local_external_ws, managed_ports)?;
+            vec![SocketAddr::new(IpAddr::V6(v6), port)]
+        }
+        Some(Host::Domain(domain)) => match tokio::net::lookup_host((domain, port)).await {
+            Ok(addrs) => {
+                let mut collected = Vec::new();
+                for addr in addrs {
+                    check_ws_ip(addr.ip(), port, allow_local_external_ws, managed_ports)?;
+                    collected.push(addr);
+                }
+                if collected.is_empty() && (require_dns_resolution || !host_allowlisted) {
+                    return Err(OwnerError::BadRequest(
+                        "ws_url host did not resolve to any IP address",
+                    ));
+                }
+                collected
+            }
+            Err(_) => {
+                // Fail closed on NXDOMAIN / DNS lookup failure unless explicitly allowlisted
+                // via DISPATCH_ALLOWED_CODEX_WS_HOSTS during non-probing config save.
+                if require_dns_resolution || !host_allowlisted {
+                    return Err(OwnerError::BadRequest("ws_url host failed DNS resolution"));
+                }
+                Vec::new()
+            }
+        },
+        None => return Err(OwnerError::BadRequest("ws_url must include a host")),
+    };
+
+    Ok(validated_addrs)
 }
 
 fn unconfigured_provider_for(kind: RuntimeKind) -> Arc<dyn HarnessProvider> {

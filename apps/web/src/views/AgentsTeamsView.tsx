@@ -4,13 +4,15 @@ import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { AgentChatPanel } from "../components/AgentChatPanel";
+import { AgentHarnessAuthCard } from "../components/AgentHarnessAuthCard";
 import {
-  formatProviderStatusLabel,
-  providerStatusPillClass,
-} from "../components/ProviderSetupPanel";
+  agentAuthStatusPillClass,
+  formatAgentAuthStatusLabel,
+} from "../lib/agentAuth";
 import {
-  CHAT_AUTONOMY_MODES,
   formatAutonomyModeLabel,
+  getSupportedAutonomyModes,
+  supportsAutoApproveForRuntime,
 } from "../lib/chatRuntime";
 import {
   formatAgentInitials,
@@ -21,12 +23,31 @@ import {
 import { useWorkspacePreferences } from "../lib/preferences";
 import {
   ALL_RUNTIMES,
+  type AgentsTeamsResponse,
   type ChatAutonomyMode,
+  type HostItem,
   type OwnerAgentDetail,
   type OwnerAgentStatus,
   type RotateAgentTokenResponse,
   type RuntimeKind,
 } from "../types";
+
+const LOCAL_HOST_ID = "host_local";
+
+function isRuntimeInstalledOnHost(
+  host: HostItem | undefined,
+  runtime: RuntimeKind,
+): boolean {
+  if (!host) return true;
+  switch (runtime) {
+    case "codex":
+      return Boolean(host.installed_runtimes.codex);
+    case "antigravity":
+      return Boolean(host.installed_runtimes.antigravity);
+    case "cursor_cloud":
+      return Boolean(host.installed_runtimes.cursor_cloud);
+  }
+}
 
 function presenceBadgeClass(presence: OwnerAgentDetail["presence"]): string {
   switch (presence) {
@@ -88,7 +109,11 @@ function formatElapsedCompact(startedAt?: string | null): string | null {
   return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
 }
 
-export function AgentsTeamsView() {
+export function AgentsTeamsView({
+  initialAgentId,
+}: {
+  initialAgentId?: string;
+} = {}) {
   const api = useWorkspaceApi();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -101,19 +126,37 @@ export function AgentsTeamsView() {
     retry: false,
   });
 
-  const providersQuery = useQuery({
-    queryKey: ["providers"],
-    queryFn: ({ signal }) => api.listProviders(undefined, signal),
+  const hostsQuery = useQuery({
+    queryKey: ["hosts"],
+    queryFn: ({ signal }) => api.listHosts(undefined, signal),
     staleTime: 10_000,
     retry: false,
   });
 
-  const providersByRuntime = new Map(
-    (providersQuery.data?.providers ?? []).map((p) => [p.runtime_kind, p]),
-  );
+  const hosts = hostsQuery.data?.hosts ?? [];
+  const hostsById = new Map(hosts.map((h) => [h.id, h]));
 
   // Inline runtime config editor state
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
+  const editingAgent =
+    editingAgentId && agentsQuery.data
+      ? (agentsQuery.data.agents.find((a) => a.id === editingAgentId) ?? null)
+      : null;
+
+  const agentModelsQuery = useQuery({
+    queryKey: [
+      "agent-models",
+      editingAgent?.id ?? null,
+      editingAgent?.runtime ?? null,
+      editingAgent?.host_id ?? LOCAL_HOST_ID,
+      editingAgent?.harness_auth_status ?? null,
+    ],
+    queryFn: ({ signal }) =>
+      api.listAgentModels(editingAgent!.id, agentsQuery.data?.org_id, signal),
+    enabled: Boolean(editingAgent),
+    staleTime: 30_000,
+    retry: false,
+  });
   const [editName, setEditName] = useState<string>("");
   const [editRole, setEditRole] = useState<string>("");
   const [editTeamId, setEditTeamId] = useState<string>("");
@@ -124,7 +167,6 @@ export function AgentsTeamsView() {
   const [editChatAutonomyMode, setEditChatAutonomyMode] =
     useState<ChatAutonomyMode>("approval_required");
   const [editModel, setEditModel] = useState<string>("");
-  const [editProfile, setEditProfile] = useState<string>("");
   const [editError, setEditError] = useState<string | null>(null);
   const editingAgentIdRef = useRef<string | null>(null);
   const editingSessionRef = useRef(0);
@@ -151,14 +193,17 @@ export function AgentsTeamsView() {
   const [hireName, setHireName] = useState<string>("");
   const [hireRole, setHireRole] = useState<string>("");
   const [hireTeamId, setHireTeamId] = useState<string>("");
+  const [hireHostId, setHireHostId] = useState<string>(LOCAL_HOST_ID);
   const [hireRuntime, setHireRuntime] = useState<RuntimeKind>("codex");
   const [hireChatAutonomyMode, setHireChatAutonomyMode] =
     useState<ChatAutonomyMode>("approval_required");
-  const [hireModel, setHireModel] = useState<string>("");
-  const [hireProfile, setHireProfile] = useState<string>("");
   const [hireError, setHireError] = useState<string | null>(null);
-  const [hireBanner, setHireBanner] = useState<{ name: string } | null>(null);
+  const [hireBanner, setHireBanner] = useState<{
+    name: string;
+    hostName: string;
+  } | null>(null);
   const hireSessionRef = useRef(0);
+  const autoOpenedAgentRef = useRef<string | null>(null);
 
   function openRotateModal(agent: OwnerAgentDetail) {
     rotateSessionRef.current += 1;
@@ -208,13 +253,32 @@ export function AgentsTeamsView() {
     setEditRole(resolveInitialRole(agent.role));
     setEditTeamId(agent.team_id);
     setEditRuntime(agent.runtime);
-    setEditHostId(agent.host_id ?? "");
+    setEditHostId(agent.host_id ?? LOCAL_HOST_ID);
     setEditAvailability(agent.status);
-    setEditChatAutonomyMode(agent.chat_autonomy_mode ?? "approval_required");
+    const initialAutonomy = agent.chat_autonomy_mode ?? "approval_required";
+    setEditChatAutonomyMode(
+      initialAutonomy === "auto_approve" &&
+        !supportsAutoApproveForRuntime(agent.runtime)
+        ? "approval_required"
+        : initialAutonomy,
+    );
     setEditModel(agent.model ?? "");
-    setEditProfile(agent.profile ?? "");
     setEditError(null);
   }
+
+  useEffect(() => {
+    if (
+      editingAgent?.active_execution &&
+      editChatAutonomyMode === "auto_approve" &&
+      !supportsAutoApproveForRuntime(editingAgent.runtime)
+    ) {
+      setEditChatAutonomyMode("approval_required");
+    }
+  }, [
+    editingAgent?.active_execution,
+    editingAgent?.runtime,
+    editChatAutonomyMode,
+  ]);
 
   function cancelEditing() {
     editingSessionRef.current += 1;
@@ -236,9 +300,7 @@ export function AgentsTeamsView() {
       availability: OwnerAgentStatus;
       chat_autonomy_mode?: ChatAutonomyMode;
       model?: string;
-      clear_model: boolean;
-      profile?: string;
-      clear_profile: boolean;
+      clear_model?: boolean;
     }) =>
       api.updateAgentConfig(payload.agent.id, {
         name: payload.name,
@@ -251,8 +313,6 @@ export function AgentsTeamsView() {
         chat_autonomy_mode: payload.chat_autonomy_mode,
         model: payload.model,
         clear_model: payload.clear_model,
-        profile: payload.profile,
-        clear_profile: payload.clear_profile,
       }),
     onSuccess: (_res, variables) => {
       if (
@@ -264,6 +324,9 @@ export function AgentsTeamsView() {
         setEditError(null);
       }
       void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
+      void queryClient.invalidateQueries({ queryKey: ["hosts"] });
+      void queryClient.invalidateQueries({ queryKey: ["agent-auth"] });
+      void queryClient.invalidateQueries({ queryKey: ["agent-models"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       void queryClient.invalidateQueries({ queryKey: ["chat-session-detail"] });
@@ -362,15 +425,35 @@ export function AgentsTeamsView() {
       body: Parameters<typeof api.createAgent>[0];
     }) => api.createAgent(payload.body),
     onSuccess: (res, variables) => {
+      queryClient.setQueryData<AgentsTeamsResponse>(
+        ["agents-teams"],
+        (prev) => {
+          if (!prev) return prev;
+          if (prev.agents.some((a) => a.id === res.id)) return prev;
+          return {
+            ...prev,
+            agents: [...prev.agents, res],
+          };
+        },
+      );
       if (hireSessionRef.current === variables.sessionId) {
         setHireModalOpen(false);
         setHireError(null);
         setHireName("");
-        setHireModel("");
-        setHireProfile("");
+        setHireBanner({
+          name: res.name,
+          hostName:
+            res.host_name ??
+            (res.host_id === LOCAL_HOST_ID
+              ? "Local Host"
+              : (res.host_id ?? "Local Host")),
+        });
+        // Immediately open Agent Settings for the newly hired agent so the operator can
+        // authenticate its single harness on its assigned host right away.
+        startEditing(res);
       }
-      setHireBanner({ name: res.name });
       void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
+      void queryClient.invalidateQueries({ queryKey: ["hosts"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
     },
     onError: (err, variables) => {
@@ -425,8 +508,6 @@ export function AgentsTeamsView() {
       setHireError("Create a team before hiring an agent.");
       return;
     }
-    const trimmedModel = hireModel.trim();
-    const trimmedProfile = hireProfile.trim();
     hireMutation.mutate({
       sessionId: hireSessionRef.current,
       body: {
@@ -435,9 +516,8 @@ export function AgentsTeamsView() {
         name: trimmedName,
         role: trimmedRole,
         runtime_kind: hireRuntime,
+        host_id: hireHostId || LOCAL_HOST_ID,
         chat_autonomy_mode: hireChatAutonomyMode,
-        model: trimmedModel || undefined,
-        profile: trimmedProfile || undefined,
       },
     });
   }
@@ -460,6 +540,18 @@ export function AgentsTeamsView() {
   const agents = data?.agents ?? [];
   const teams = data?.teams ?? [];
   const agentsById = new Map(agents.map((a) => [a.id, a]));
+
+  // Auto-open Agent Settings when navigated via `/agents?agentId=<id>` (e.g. from Chat Hub).
+  useEffect(() => {
+    if (!initialAgentId || autoOpenedAgentRef.current === initialAgentId) {
+      return;
+    }
+    const target = agents.find((a) => a.id === initialAgentId);
+    if (target) {
+      autoOpenedAgentRef.current = initialAgentId;
+      startEditing(target);
+    }
+  }, [agents, initialAgentId]);
   const chatAgent =
     chatAgentId !== null ? (agentsById.get(chatAgentId) ?? null) : null;
   const busyCount = agents.filter((a) => a.presence === "busy").length;
@@ -498,10 +590,9 @@ export function AgentsTeamsView() {
               setHireName("");
               setHireRole(prefs.agentRoles[0] ?? "Engineer");
               setHireTeamId(teams[0]?.id ?? "");
+              setHireHostId(LOCAL_HOST_ID);
               setHireRuntime("codex");
               setHireChatAutonomyMode("approval_required");
-              setHireModel("");
-              setHireProfile("");
               setHireError(null);
               setHireModalOpen(true);
             }}
@@ -567,7 +658,9 @@ export function AgentsTeamsView() {
       {hireBanner ? (
         <div className="success-banner" role="status">
           <span>
-            Hired <strong>{hireBanner.name}</strong>.
+            Hired <strong>{hireBanner.name}</strong> on{" "}
+            <strong>{hireBanner.hostName}</strong>. Sign in to its harness below
+            to activate live turns.
           </span>
           <button
             type="button"
@@ -706,35 +799,34 @@ export function AgentsTeamsView() {
                               <span className="roster-runtime-tag">
                                 {formatRuntimeLabel(agent.runtime)}
                               </span>
-                              {(() => {
-                                const runtimeProvider = providersByRuntime.get(
-                                  agent.runtime,
-                                );
-                                if (
-                                  !runtimeProvider ||
-                                  runtimeProvider.status === "connected"
-                                ) {
-                                  return null;
-                                }
-                                const statusLabel = formatProviderStatusLabel(
-                                  runtimeProvider.status,
-                                );
-                                return (
-                                  <button
-                                    type="button"
-                                    className={`${providerStatusPillClass(runtimeProvider.status)} roster-provider-pill-btn`}
-                                    title={`${runtimeProvider.display_name}: ${statusLabel} — click to configure in Settings → Providers`}
-                                    onClick={() =>
+                              {agent.harness_auth_status ? (
+                                <button
+                                  type="button"
+                                  className={`${agentAuthStatusPillClass(agent.harness_auth_status)} roster-provider-pill-btn`}
+                                  title={
+                                    agent.harness_auth_status === "host_offline"
+                                      ? `${agent.host_name ?? "Assigned host"} is offline — open Settings → Hosts`
+                                      : `${formatRuntimeLabel(agent.runtime)} on ${agent.host_name ?? "Local Host"}: ${formatAgentAuthStatusLabel(agent.harness_auth_status)}`
+                                  }
+                                  onClick={() => {
+                                    if (
+                                      agent.harness_auth_status ===
+                                      "host_offline"
+                                    ) {
                                       void navigate({
                                         to: "/settings",
-                                        search: { tab: "providers" },
-                                      })
+                                        search: { tab: "hosts" },
+                                      });
+                                    } else {
+                                      startEditing(agent);
                                     }
-                                  >
-                                    {statusLabel}
-                                  </button>
-                                );
-                              })()}
+                                  }}
+                                >
+                                  {formatAgentAuthStatusLabel(
+                                    agent.harness_auth_status,
+                                  )}
+                                </button>
+                              ) : null}
                               <span
                                 className={
                                   isHold
@@ -829,16 +921,28 @@ export function AgentsTeamsView() {
                             </div>
                             <div className="roster-prop-row">
                               <dt>Host</dt>
-                              <dd
-                                className={
-                                  agent.host_id
-                                    ? "roster-spec-mono"
-                                    : "is-muted"
-                                }
-                              >
-                                {agent.host_id ?? "Unassigned"}
+                              <dd className="roster-host-inline">
+                                <span
+                                  className={`roster-host-dot is-${agent.host_status ?? "online"}`}
+                                  aria-hidden="true"
+                                />
+                                <span>
+                                  {agent.host_name ??
+                                    (agent.host_id === LOCAL_HOST_ID ||
+                                    !agent.host_id
+                                      ? "Local Host"
+                                      : agent.host_id)}
+                                </span>
                               </dd>
                             </div>
+                            {agent.harness_account_hint ? (
+                              <div className="roster-prop-row">
+                                <dt>Account</dt>
+                                <dd title={agent.harness_account_hint}>
+                                  {agent.harness_account_hint}
+                                </dd>
+                              </div>
+                            ) : null}
                             <div className="roster-prop-row">
                               <dt>Worker tokens</dt>
                               <dd
@@ -938,33 +1042,39 @@ export function AgentsTeamsView() {
                               <div className="form-row-2">
                                 <div className="form-field">
                                   <label htmlFor={`rt-${agent.id}`}>
-                                    Runtime
+                                    Harness
                                   </label>
                                   <select
                                     id={`rt-${agent.id}`}
                                     className="field-select inbox-field-control"
-                                    value={editRuntime}
-                                    disabled={Boolean(agent.active_execution)}
-                                    onChange={(e) =>
-                                      setEditRuntime(
-                                        e.target.value as RuntimeKind,
-                                      )
+                                    value={
+                                      agent.active_execution
+                                        ? agent.runtime
+                                        : editRuntime
                                     }
+                                    disabled={Boolean(agent.active_execution)}
+                                    onChange={(e) => {
+                                      const nextRuntime = e.target
+                                        .value as RuntimeKind;
+                                      setEditRuntime(nextRuntime);
+                                      if (
+                                        editChatAutonomyMode ===
+                                          "auto_approve" &&
+                                        !supportsAutoApproveForRuntime(
+                                          nextRuntime,
+                                        )
+                                      ) {
+                                        setEditChatAutonomyMode(
+                                          "approval_required",
+                                        );
+                                      }
+                                    }}
                                   >
-                                    {ALL_RUNTIMES.map((rt) => {
-                                      const providerInfo =
-                                        providersByRuntime.get(rt);
-                                      const statusSuffix = providerInfo
-                                        ? ` (${formatProviderStatusLabel(providerInfo.status)})`
-                                        : "";
-                                      return (
-                                        <option key={rt} value={rt}>
-                                          {providerInfo?.display_name ??
-                                            formatRuntimeLabel(rt)}
-                                          {statusSuffix}
-                                        </option>
-                                      );
-                                    })}
+                                    {ALL_RUNTIMES.map((rt) => (
+                                      <option key={rt} value={rt}>
+                                        {formatRuntimeLabel(rt)}
+                                      </option>
+                                    ))}
                                   </select>
                                 </div>
                                 <div className="form-field">
@@ -1012,88 +1122,327 @@ export function AgentsTeamsView() {
                                   </div>
                                 ) : null}
                                 <div className="form-field">
-                                  <label htmlFor={`host-${agent.id}`}>
-                                    Host ID (optional)
-                                  </label>
-                                  <input
+                                  <div className="roster-label-row">
+                                    <label htmlFor={`host-${agent.id}`}>
+                                      Assigned Host
+                                    </label>
+                                    <button
+                                      type="button"
+                                      className="roster-inline-link"
+                                      onClick={() =>
+                                        void navigate({
+                                          to: "/settings",
+                                          search: { tab: "hosts" },
+                                        })
+                                      }
+                                    >
+                                      Manage hosts
+                                    </button>
+                                  </div>
+                                  <select
                                     id={`host-${agent.id}`}
-                                    className="field-input inbox-field-control"
-                                    value={editHostId}
+                                    className="field-select inbox-field-control"
+                                    value={
+                                      agent.active_execution
+                                        ? (agent.host_id ?? LOCAL_HOST_ID)
+                                        : editHostId || LOCAL_HOST_ID
+                                    }
                                     disabled={Boolean(agent.active_execution)}
                                     onChange={(e) =>
                                       setEditHostId(e.target.value)
                                     }
-                                    placeholder="worker-host-01"
-                                  />
+                                  >
+                                    {(() => {
+                                      const effectiveHostId =
+                                        agent.active_execution
+                                          ? (agent.host_id ?? LOCAL_HOST_ID)
+                                          : editHostId || LOCAL_HOST_ID;
+                                      return effectiveHostId &&
+                                        effectiveHostId !== LOCAL_HOST_ID &&
+                                        !hostsById.has(effectiveHostId) ? (
+                                        <option value={effectiveHostId}>
+                                          {agent.host_name ?? effectiveHostId}{" "}
+                                          (Offline / Revoked)
+                                        </option>
+                                      ) : null;
+                                    })()}
+                                    {hosts.length > 0 ? (
+                                      hosts.map((h) => (
+                                        <option key={h.id} value={h.id}>
+                                          {h.name} (
+                                          {h.connection_status === "online"
+                                            ? "Online"
+                                            : "Offline"}
+                                          )
+                                        </option>
+                                      ))
+                                    ) : (
+                                      <option value={LOCAL_HOST_ID}>
+                                        Local Host (Online)
+                                      </option>
+                                    )}
+                                  </select>
                                 </div>
                               </div>
 
                               {agent.active_execution ? (
                                 <p className="roster-lock-hint">
-                                  Team, runtime, and Host ID are locked while an
-                                  execution is active or on hold. Name,
-                                  availability, model, and profile can still be
-                                  updated.
+                                  Team, Harness, and Assigned Host are locked
+                                  while an execution is active or on hold. Name,
+                                  availability, and model can still be updated.
                                 </p>
                               ) : null}
 
-                              <div className="form-row-2">
-                                <div className="form-field">
-                                  <label htmlFor={`model-${agent.id}`}>
-                                    Model
-                                  </label>
-                                  <input
-                                    id={`model-${agent.id}`}
-                                    className="field-input inbox-field-control"
-                                    value={editModel}
-                                    onChange={(e) =>
-                                      setEditModel(e.target.value)
-                                    }
-                                    placeholder="default"
-                                  />
-                                </div>
-                                <div className="form-field">
-                                  <label htmlFor={`profile-${agent.id}`}>
-                                    Profile
-                                  </label>
-                                  <input
-                                    id={`profile-${agent.id}`}
-                                    className="field-input inbox-field-control"
-                                    value={editProfile}
-                                    onChange={(e) =>
-                                      setEditProfile(e.target.value)
-                                    }
-                                    placeholder="standard"
-                                  />
-                                </div>
-                              </div>
+                              <AgentHarnessAuthCard
+                                agent={agent}
+                                onNavigateHosts={() =>
+                                  void navigate({
+                                    to: "/settings",
+                                    search: { tab: "hosts" },
+                                  })
+                                }
+                              />
 
                               <div className="form-field">
-                                <label htmlFor={`autonomy-${agent.id}`}>
-                                  Chat Autonomy Mode
-                                </label>
-                                <select
-                                  id={`autonomy-${agent.id}`}
-                                  className="field-select inbox-field-control"
-                                  value={editChatAutonomyMode}
-                                  onChange={(e) =>
-                                    setEditChatAutonomyMode(
-                                      e.target.value as ChatAutonomyMode,
-                                    )
-                                  }
-                                >
-                                  {CHAT_AUTONOMY_MODES.map((opt) => (
-                                    <option key={opt.value} value={opt.value}>
-                                      {opt.label}
-                                    </option>
-                                  ))}
-                                </select>
-                                <span className="chat-hub-field-hint">
-                                  Product safety policies and Review-vs-Trust
-                                  settings always cap an agent&apos;s effective
-                                  authority.
-                                </span>
+                                {(() => {
+                                  const liveModels =
+                                    agentModelsQuery.data?.models ?? [];
+                                  const persistedModel = (
+                                    agent.model ?? ""
+                                  ).trim();
+                                  const trimmedCurrent = editModel.trim();
+                                  const hasPersistedSynthetic =
+                                    persistedModel.length > 0 &&
+                                    !liveModels.some(
+                                      (m) => m.id === persistedModel,
+                                    );
+                                  const hasDraftSynthetic =
+                                    trimmedCurrent.length > 0 &&
+                                    trimmedCurrent !== persistedModel &&
+                                    !liveModels.some(
+                                      (m) => m.id === trimmedCurrent,
+                                    );
+                                  const hasSyntheticCurrent =
+                                    hasPersistedSynthetic || hasDraftSynthetic;
+                                  const pendingRuntimeChange =
+                                    !agent.active_execution &&
+                                    editRuntime !== agent.runtime;
+                                  const pendingTargetChange =
+                                    pendingRuntimeChange ||
+                                    (!agent.active_execution &&
+                                      (editHostId.trim() || LOCAL_HOST_ID) !==
+                                        (agent.host_id ?? LOCAL_HOST_ID));
+                                  const allowlistActive = Boolean(
+                                    agentModelsQuery.data?.allowlist_active,
+                                  );
+                                  const modelStatus =
+                                    agentModelsQuery.data?.status;
+                                  const blockedStatus =
+                                    persistedModel.length === 0 &&
+                                    liveModels.length === 0 &&
+                                    !hasSyntheticCurrent &&
+                                    (modelStatus === "auth_required" ||
+                                      modelStatus === "host_offline" ||
+                                      modelStatus === "binary_missing" ||
+                                      modelStatus === "error")
+                                      ? modelStatus
+                                      : null;
+                                  const blockedPlaceholder =
+                                    blockedStatus === "auth_required"
+                                      ? "Sign in to load available models…"
+                                      : blockedStatus === "host_offline"
+                                        ? "Host offline — reconnect to load models…"
+                                        : blockedStatus === "binary_missing"
+                                          ? "Harness CLI not found on host…"
+                                          : blockedStatus === "error"
+                                            ? "Unable to load models — click Refresh…"
+                                            : null;
+                                  const targetHostLabel =
+                                    agentModelsQuery.data?.host_name ??
+                                    agent.host_name ??
+                                    "Local Host";
+                                  return (
+                                    <>
+                                      <div
+                                        style={{
+                                          display: "flex",
+                                          alignItems: "center",
+                                          justifyContent: "space-between",
+                                          gap: "8px",
+                                        }}
+                                      >
+                                        <label htmlFor={`model-${agent.id}`}>
+                                          Model
+                                        </label>
+                                        <button
+                                          type="button"
+                                          className="inbox-btn roster-btn-sm"
+                                          disabled={
+                                            agentModelsQuery.isFetching ||
+                                            pendingRuntimeChange
+                                          }
+                                          onClick={() =>
+                                            void agentModelsQuery.refetch()
+                                          }
+                                        >
+                                          {agentModelsQuery.isFetching
+                                            ? "Refreshing…"
+                                            : "Refresh"}
+                                        </button>
+                                      </div>
+                                      <select
+                                        id={`model-${agent.id}`}
+                                        className="field-select inbox-field-control"
+                                        value={editModel}
+                                        onChange={(e) =>
+                                          setEditModel(e.target.value)
+                                        }
+                                        disabled={
+                                          pendingRuntimeChange ||
+                                          Boolean(blockedStatus) ||
+                                          (agentModelsQuery.isLoading &&
+                                            !agentModelsQuery.data &&
+                                            !trimmedCurrent &&
+                                            persistedModel.length === 0)
+                                        }
+                                      >
+                                        {blockedPlaceholder ? (
+                                          <option value="">
+                                            {blockedPlaceholder}
+                                          </option>
+                                        ) : allowlistActive ? (
+                                          !trimmedCurrent ? (
+                                            <option value="" disabled>
+                                              Select an allowed model…
+                                            </option>
+                                          ) : null
+                                        ) : (
+                                          <option value="">
+                                            Default (harness default)
+                                          </option>
+                                        )}
+                                        {hasPersistedSynthetic ? (
+                                          <option value={persistedModel}>
+                                            {persistedModel} (Current)
+                                          </option>
+                                        ) : null}
+                                        {hasDraftSynthetic ? (
+                                          <option value={editModel}>
+                                            {editModel} (Current)
+                                          </option>
+                                        ) : null}
+                                        {liveModels.map((model) => (
+                                          <option
+                                            key={model.id}
+                                            value={model.id}
+                                          >
+                                            {model.display_name}
+                                            {model.is_default
+                                              ? " (default)"
+                                              : ""}
+                                          </option>
+                                        ))}
+                                      </select>
+                                      {pendingTargetChange ? (
+                                        <span className="chat-hub-field-hint">
+                                          Save Harness or Assigned Host changes
+                                          first to discover models for the new
+                                          target.
+                                        </span>
+                                      ) : agentModelsQuery.isLoading ? (
+                                        <span className="chat-hub-field-hint">
+                                          Loading models from {targetHostLabel}…
+                                        </span>
+                                      ) : agentModelsQuery.isError ? (
+                                        <span className="chat-hub-field-hint">
+                                          Unable to load live models from{" "}
+                                          {targetHostLabel}. Click Refresh to
+                                          retry.
+                                        </span>
+                                      ) : agentModelsQuery.data?.status ===
+                                        "auth_required" ? (
+                                        <span className="chat-hub-field-hint">
+                                          Sign in to this agent&apos;s harness
+                                          above to load available models.
+                                        </span>
+                                      ) : agentModelsQuery.data?.status ===
+                                        "host_offline" ? (
+                                        <span className="chat-hub-field-hint">
+                                          Host {targetHostLabel} is offline.
+                                          Reconnect dispatch-host to load live
+                                          models.
+                                        </span>
+                                      ) : agentModelsQuery.data?.status ===
+                                        "binary_missing" ? (
+                                        <span className="chat-hub-field-hint">
+                                          Install the harness CLI on{" "}
+                                          {targetHostLabel} to discover
+                                          available models.
+                                        </span>
+                                      ) : agentModelsQuery.data?.status ===
+                                        "error" ? (
+                                        <span className="chat-hub-field-hint">
+                                          {agentModelsQuery.data.error ??
+                                            `Unable to discover models on ${targetHostLabel}.`}
+                                        </span>
+                                      ) : agentModelsQuery.data
+                                          ?.allowlist_active ? (
+                                        <span className="chat-hub-field-hint">
+                                          Filtered by organization model policy
+                                          ({liveModels.length} allowed).
+                                        </span>
+                                      ) : null}
+                                    </>
+                                  );
+                                })()}
                               </div>
+
+                              {(() => {
+                                const effectiveRuntime: RuntimeKind =
+                                  agent.active_execution
+                                    ? agent.runtime
+                                    : editRuntime;
+                                const effectiveAutonomyMode: ChatAutonomyMode =
+                                  editChatAutonomyMode === "auto_approve" &&
+                                  !supportsAutoApproveForRuntime(
+                                    effectiveRuntime,
+                                  )
+                                    ? "approval_required"
+                                    : editChatAutonomyMode;
+                                return (
+                                  <div className="form-field">
+                                    <label htmlFor={`autonomy-${agent.id}`}>
+                                      Chat Autonomy Mode
+                                    </label>
+                                    <select
+                                      id={`autonomy-${agent.id}`}
+                                      className="field-select inbox-field-control"
+                                      value={effectiveAutonomyMode}
+                                      onChange={(e) =>
+                                        setEditChatAutonomyMode(
+                                          e.target.value as ChatAutonomyMode,
+                                        )
+                                      }
+                                    >
+                                      {getSupportedAutonomyModes(
+                                        effectiveRuntime,
+                                      ).map((opt) => (
+                                        <option
+                                          key={opt.value}
+                                          value={opt.value}
+                                        >
+                                          {opt.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <span className="chat-hub-field-hint">
+                                      Product safety policies and
+                                      Review-vs-Trust settings always cap an
+                                      agent&apos;s effective authority.
+                                    </span>
+                                  </div>
+                                );
+                              })()}
 
                               {editError ? (
                                 <div className="form-error" role="alert">
@@ -1118,8 +1467,33 @@ export function AgentsTeamsView() {
                                       agent.active_execution,
                                     );
                                     const trimmedHost = editHostId.trim();
+                                    const prevEffectiveHost =
+                                      agent.host_id ?? LOCAL_HOST_ID;
+                                    const nextEffectiveHost =
+                                      trimmedHost || LOCAL_HOST_ID;
+                                    const hostChanged =
+                                      nextEffectiveHost !== prevEffectiveHost;
+                                    const runtimeChanged =
+                                      editRuntime !== agent.runtime;
+                                    const willSwitchRuntime =
+                                      !hasActiveExec && runtimeChanged;
+                                    const effectiveRuntime: RuntimeKind =
+                                      hasActiveExec
+                                        ? agent.runtime
+                                        : editRuntime;
+                                    const effectiveAutonomyMode: ChatAutonomyMode =
+                                      editChatAutonomyMode === "auto_approve" &&
+                                      !supportsAutoApproveForRuntime(
+                                        effectiveRuntime,
+                                      )
+                                        ? "approval_required"
+                                        : editChatAutonomyMode;
+                                    const prevModel = (
+                                      agent.model ?? ""
+                                    ).trim();
                                     const trimmedModel = editModel.trim();
-                                    const trimmedProfile = editProfile.trim();
+                                    const modelChanged =
+                                      trimmedModel !== prevModel;
                                     updateAgentMutation.mutate({
                                       agent,
                                       sessionId: editingSessionRef.current,
@@ -1138,33 +1512,37 @@ export function AgentsTeamsView() {
                                         editTeamId !== agent.team_id
                                           ? editTeamId
                                           : undefined,
-                                      runtime_kind: hasActiveExec
-                                        ? undefined
-                                        : editRuntime,
+                                      runtime_kind: willSwitchRuntime
+                                        ? editRuntime
+                                        : undefined,
                                       host_id:
-                                        !hasActiveExec && trimmedHost.length > 0
+                                        !hasActiveExec &&
+                                        hostChanged &&
+                                        trimmedHost.length > 0
                                           ? trimmedHost
                                           : undefined,
                                       clear_host_id:
                                         !hasActiveExec &&
+                                        hostChanged &&
                                         trimmedHost.length === 0 &&
                                         Boolean(agent.host_id),
                                       availability: editAvailability,
-                                      chat_autonomy_mode: editChatAutonomyMode,
+                                      chat_autonomy_mode: effectiveAutonomyMode,
                                       model:
+                                        !willSwitchRuntime &&
+                                        modelChanged &&
                                         trimmedModel.length > 0
                                           ? trimmedModel
                                           : undefined,
-                                      clear_model:
-                                        trimmedModel.length === 0 &&
-                                        Boolean(agent.model),
-                                      profile:
-                                        trimmedProfile.length > 0
-                                          ? trimmedProfile
+                                      clear_model: willSwitchRuntime
+                                        ? prevModel.length > 0
+                                          ? true
+                                          : undefined
+                                        : modelChanged &&
+                                            trimmedModel.length === 0 &&
+                                            prevModel.length > 0
+                                          ? true
                                           : undefined,
-                                      clear_profile:
-                                        trimmedProfile.length === 0 &&
-                                        Boolean(agent.profile),
                                     });
                                   }}
                                 >
@@ -1175,7 +1553,7 @@ export function AgentsTeamsView() {
                                   className="inbox-btn roster-btn-sm"
                                   onClick={cancelEditing}
                                 >
-                                  Cancel
+                                  Close Settings
                                 </button>
                               </div>
                             </div>
@@ -1193,7 +1571,7 @@ export function AgentsTeamsView() {
                                 className="roster-action-btn"
                                 onClick={() => startEditing(agent)}
                               >
-                                Edit Runtime Config
+                                Agent Settings
                               </button>
                               <button
                                 type="button"
@@ -1424,73 +1802,97 @@ export function AgentsTeamsView() {
                 ) : null}
 
                 <div className="form-field">
-                  <label htmlFor="hire-runtime">Runtime</label>
+                  <div className="roster-label-row">
+                    <label htmlFor="hire-host">Host</label>
+                    <button
+                      type="button"
+                      className="roster-inline-link"
+                      onClick={() => {
+                        closeHireModal();
+                        void navigate({
+                          to: "/settings",
+                          search: { tab: "hosts" },
+                        });
+                      }}
+                    >
+                      Link remote host
+                    </button>
+                  </div>
                   <select
-                    id="hire-runtime"
+                    id="hire-host"
                     className="field-select inbox-field-control"
-                    value={hireRuntime}
-                    onChange={(e) =>
-                      setHireRuntime(e.target.value as RuntimeKind)
-                    }
+                    value={hireHostId}
+                    onChange={(e) => setHireHostId(e.target.value)}
                   >
-                    {ALL_RUNTIMES.map((rt) => {
-                      const providerInfo = providersByRuntime.get(rt);
-                      const statusSuffix = providerInfo
-                        ? ` — ${formatProviderStatusLabel(providerInfo.status)}`
-                        : "";
-                      return (
-                        <option key={rt} value={rt}>
-                          {providerInfo?.display_name ?? formatRuntimeLabel(rt)}
-                          {statusSuffix}
+                    {hosts.length > 0 ? (
+                      hosts.map((h) => (
+                        <option key={h.id} value={h.id}>
+                          {h.name} (
+                          {h.connection_status === "online"
+                            ? "Online"
+                            : "Offline"}
+                          )
                         </option>
-                      );
-                    })}
+                      ))
+                    ) : (
+                      <option value={LOCAL_HOST_ID}>Local Host (Online)</option>
+                    )}
                   </select>
                 </div>
               </div>
 
-              {providersQuery.data &&
-              providersQuery.data.providers.length > 0 ? (
-                <div
-                  className="provider-readiness-box"
-                  aria-label="Runtime provider readiness"
-                >
-                  <div className="provider-readiness-chips">
-                    {providersQuery.data.providers.map((item) => (
-                      <button
-                        key={item.runtime_kind}
-                        type="button"
-                        className={`provider-readiness-chip${
-                          hireRuntime === item.runtime_kind
-                            ? " is-selected"
-                            : ""
-                        }`}
-                        onClick={() => setHireRuntime(item.runtime_kind)}
-                      >
-                        <span>{item.display_name}</span>
-                        <span className={providerStatusPillClass(item.status)}>
-                          {formatProviderStatusLabel(item.status)}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                  {(() => {
-                    const selectedProvider =
-                      providersByRuntime.get(hireRuntime);
+              <div className="form-field">
+                <label htmlFor="hire-runtime">Harness (1 per agent)</label>
+                <select
+                  id="hire-runtime"
+                  className="field-select inbox-field-control"
+                  value={hireRuntime}
+                  onChange={(e) => {
+                    const nextRuntime = e.target.value as RuntimeKind;
+                    setHireRuntime(nextRuntime);
                     if (
-                      !selectedProvider ||
-                      selectedProvider.status === "connected"
+                      hireChatAutonomyMode === "auto_approve" &&
+                      !supportsAutoApproveForRuntime(nextRuntime)
                     ) {
-                      return null;
+                      setHireChatAutonomyMode("approval_required");
                     }
+                  }}
+                >
+                  {ALL_RUNTIMES.map((rt) => {
+                    const selectedHost = hostsById.get(hireHostId);
+                    const installed = isRuntimeInstalledOnHost(
+                      selectedHost,
+                      rt,
+                    );
                     return (
+                      <option key={rt} value={rt}>
+                        {formatRuntimeLabel(rt)}
+                        {selectedHost && !installed
+                          ? " — CLI not detected on host"
+                          : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              {(() => {
+                const selectedHost = hostsById.get(hireHostId);
+                if (!selectedHost) return null;
+                const selectedInstalled = isRuntimeInstalledOnHost(
+                  selectedHost,
+                  hireRuntime,
+                );
+                const hostOffline =
+                  selectedHost.connection_status === "offline";
+                return (
+                  <div className="provider-readiness-box">
+                    {hostOffline ? (
                       <div className="provider-readiness-callout" role="status">
                         <span>
-                          <strong>{selectedProvider.display_name}</strong> is{" "}
-                          {formatProviderStatusLabel(
-                            selectedProvider.status,
-                          ).toLowerCase()}
-                          . Connect it before starting live chat sessions.
+                          <strong>{selectedHost.name}</strong> is currently
+                          offline. Reconnect it in Settings → Hosts before
+                          signing in this agent.
                         </span>
                         <button
                           type="button"
@@ -1499,40 +1901,33 @@ export function AgentsTeamsView() {
                             closeHireModal();
                             void navigate({
                               to: "/settings",
-                              search: { tab: "providers" },
+                              search: { tab: "hosts" },
                             });
                           }}
                         >
-                          Configure in Settings → Providers
+                          Settings → Hosts
                         </button>
                       </div>
-                    );
-                  })()}
-                </div>
-              ) : null}
-
-              <div className="form-row-2">
-                <div className="form-field">
-                  <label htmlFor="hire-model">Model (optional)</label>
-                  <input
-                    id="hire-model"
-                    className="field-input inbox-field-control mono-ref"
-                    value={hireModel}
-                    onChange={(e) => setHireModel(e.target.value)}
-                    placeholder="Default runtime model"
-                  />
-                </div>
-                <div className="form-field">
-                  <label htmlFor="hire-profile">Profile (optional)</label>
-                  <input
-                    id="hire-profile"
-                    className="field-input inbox-field-control mono-ref"
-                    value={hireProfile}
-                    onChange={(e) => setHireProfile(e.target.value)}
-                    placeholder="Optional runtime profile"
-                  />
-                </div>
-              </div>
+                    ) : !selectedInstalled ? (
+                      <div className="provider-readiness-callout" role="status">
+                        <span>
+                          <strong>{formatRuntimeLabel(hireRuntime)}</strong> CLI
+                          was not detected on{" "}
+                          <strong>{selectedHost.name}</strong>. Install the CLI
+                          on that host (or configure an API key in Agent
+                          Settings).
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="chat-hub-field-hint">
+                        After hiring, Agent Settings will open immediately so
+                        you can sign in to {formatRuntimeLabel(hireRuntime)} on{" "}
+                        {selectedHost.name}.
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="form-field">
                 <label htmlFor="hire-autonomy">Chat Autonomy Mode</label>
@@ -1544,7 +1939,7 @@ export function AgentsTeamsView() {
                     setHireChatAutonomyMode(e.target.value as ChatAutonomyMode)
                   }
                 >
-                  {CHAT_AUTONOMY_MODES.map((opt) => (
+                  {getSupportedAutonomyModes(hireRuntime).map((opt) => (
                     <option key={opt.value} value={opt.value}>
                       {opt.label}
                     </option>
@@ -1604,9 +1999,17 @@ export function AgentsTeamsView() {
           filterByDefaultAgent
           heading={`Chat with ${chatAgent.name}`}
           subheading={`${formatRoleLabel(chatAgent.role)} · ${formatRuntimeLabel(chatAgent.runtime)}${chatAgent.model ? ` · ${chatAgent.model}` : ""}`}
-          onNavigateProviders={() =>
-            void navigate({ to: "/settings", search: { tab: "providers" } })
-          }
+          onNavigateAgentSettings={(agentId) => {
+            setChatAgentId(null);
+            const target = agentsById.get(agentId);
+            if (target) {
+              startEditing(target);
+            }
+          }}
+          onNavigateHosts={() => {
+            setChatAgentId(null);
+            void navigate({ to: "/settings", search: { tab: "hosts" } });
+          }}
           onClose={() => setChatAgentId(null)}
         />
       ) : null}
