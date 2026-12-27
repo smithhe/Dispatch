@@ -237,6 +237,10 @@ export type ChatSkillsCatalogResponse =
   components["schemas"]["ChatSkillsCatalogResponse"];
 export type CompactChatSessionResponse =
   components["schemas"]["CompactChatSessionResponse"];
+export type AgentModelOptionChoice =
+  components["schemas"]["AgentModelOptionChoice"];
+export type AgentModelCapabilityOption =
+  components["schemas"]["AgentModelCapabilityOption"];
 export type AgentModelOption = components["schemas"]["AgentModelOption"];
 export type AgentModelsStatus = components["schemas"]["AgentModelsStatus"];
 export type AgentModelsResponse = components["schemas"]["AgentModelsResponse"];

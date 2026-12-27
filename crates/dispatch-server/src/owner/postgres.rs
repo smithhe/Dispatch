@@ -910,7 +910,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                 let allowed: Vec<String> = row
                     .try_get("allowed_models")
                     .map_err(|e| map_db_err(e.into()))?;
-                if !allowed.is_empty() && !allowed.iter().any(|item| item == m) {
+                if !crate::hosts::model_allowed_by_policy(m, &allowed) {
                     return Err(OwnerError::BadRequest(
                         "selected model is not permitted by organization model policy",
                     ));
@@ -1142,7 +1142,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                             ));
                         }
                         None => {}
-                        Some(m) if !allowed.iter().any(|item| item == m) => {
+                        Some(m) if !crate::hosts::model_allowed_by_policy(m, &allowed) => {
                             return Err(OwnerError::BadRequest(
                                 "selected model is not permitted by organization model policy",
                             ));

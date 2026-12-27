@@ -25,6 +25,7 @@ import { formatAgentRoleLabel } from "../lib/formatRole";
 import {
   parseModelCatalog,
   pickDefaultVariantForBase,
+  resolveSelectedModel,
   resolveVariantForCapabilityChange,
 } from "../lib/modelOptions";
 import { useWorkspacePreferences } from "../lib/preferences";
@@ -759,17 +760,17 @@ export function AgentsTeamsView({
                 const persistedModel = (agent.model ?? "").trim();
                 const trimmedCurrent = editModel.trim();
                 const selectedEntry = trimmedCurrent
-                  ? (modelCatalog.byVariantId.get(trimmedCurrent) ?? null)
+                  ? resolveSelectedModel(modelCatalog, trimmedCurrent)
                   : null;
                 const selectedBase = selectedEntry?.base ?? null;
                 const selectedVariant = selectedEntry?.variant ?? null;
                 const hasPersistedSynthetic =
                   persistedModel.length > 0 &&
-                  !modelCatalog.byVariantId.has(persistedModel);
+                  !resolveSelectedModel(modelCatalog, persistedModel);
                 const hasDraftSynthetic =
                   trimmedCurrent.length > 0 &&
                   trimmedCurrent !== persistedModel &&
-                  !modelCatalog.byVariantId.has(trimmedCurrent);
+                  !resolveSelectedModel(modelCatalog, trimmedCurrent);
                 const hasSyntheticCurrent =
                   hasPersistedSynthetic || hasDraftSynthetic;
                 const syntheticValueFor = (rawId: string) =>

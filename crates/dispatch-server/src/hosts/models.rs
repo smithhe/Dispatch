@@ -26,7 +26,10 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use url::Url;
 
 use crate::auth::SecretToken;
-use crate::hosts::protocol::{AgentModelOption, AgentModelsStatus, RemoteModelsListResult};
+use crate::hosts::protocol::{
+    AgentModelCapabilityOption, AgentModelOption, AgentModelOptionChoice, AgentModelsStatus,
+    RemoteModelsListResult,
+};
 use crate::hosts::service::agent_isolated_home_dir;
 use crate::owner::providers::{
     MODE_CLOUD_API, MODE_EXTERNAL_WS, MODE_LOCAL_ACP, MODE_MANAGED_LOCAL, default_binary_for,
@@ -63,7 +66,139 @@ const MAX_ACP_PROBE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MODEL_ID_LEN: usize = 128;
 const MAX_MODEL_DISPLAY_NAME_LEN: usize = 200;
 const MAX_MODEL_DESCRIPTION_LEN: usize = 400;
+const MAX_MODEL_CAPABILITY_OPTIONS: usize = 16;
+const MAX_MODEL_OPTION_CHOICES: usize = 32;
+const MAX_OPTION_ID_LEN: usize = 64;
+const MAX_OPTION_VALUE_LEN: usize = 64;
+const MAX_OPTION_LABEL_LEN: usize = 100;
 const MAX_ERROR_LEN: usize = 400;
+
+/// Parses a bracket-parameterized model ID such as `grok-4.6[effort=high,fast=false]` into
+/// `(base_id, vec![("effort", "high"), ("fast", "false")])`.
+///
+/// Only splits when `raw` matches `base[k1=v1,k2=v2]` and EVERY comma-separated token is a
+/// valid non-empty `key=value` pair with no whitespace or control characters. Plain IDs and
+/// bare bracket modifiers (e.g. `claude-sonnet-4-5[1m]`) are returned verbatim as `(raw, vec![])`.
+pub fn parse_parameterized_model_id(raw: &str) -> (&str, Vec<(&str, &str)>) {
+    let Some((base, rest)) = raw.split_once('[') else {
+        return (raw, Vec::new());
+    };
+    let Some(inside) = rest.strip_suffix(']') else {
+        return (raw, Vec::new());
+    };
+    if base.is_empty()
+        || base.contains('[')
+        || base.contains(']')
+        || base.chars().any(|c| c.is_whitespace() || c.is_control())
+        || inside.is_empty()
+        || inside.contains('[')
+        || inside.contains(']')
+    {
+        return (raw, Vec::new());
+    }
+
+    let mut pairs = Vec::new();
+    for token in inside.split(',') {
+        if token.is_empty() {
+            return (raw, Vec::new());
+        }
+        let Some((key, val)) = token.split_once('=') else {
+            return (raw, Vec::new());
+        };
+        if key.is_empty()
+            || val.is_empty()
+            || key.contains('=')
+            || key.chars().any(|c| c.is_whitespace() || c.is_control())
+            || val.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return (raw, Vec::new());
+        }
+        pairs.push((key, val));
+    }
+    if pairs.is_empty() {
+        return (raw, Vec::new());
+    }
+    (base, pairs)
+}
+
+/// Checks whether `model_id` is permitted by an organization's `allowed_models` policy.
+///
+/// - An empty `allowed_models` list permits all models.
+/// - An exact match (`allowed == model_id`) is permitted.
+/// - A base-model entry without brackets (`!allowed.contains('[') && allowed == base_id`)
+///   permits any parameterized capability combination of that base model.
+/// - An exact parameterized entry (`grok-4.6[effort=high,fast=false]`) restricts to that exact variant.
+pub fn model_allowed_by_policy(model_id: &str, allowed_models: &[String]) -> bool {
+    if allowed_models.is_empty() {
+        return true;
+    }
+    let (base_id, _) = parse_parameterized_model_id(model_id);
+    allowed_models
+        .iter()
+        .any(|allowed| allowed == model_id || (!allowed.contains('[') && allowed == base_id))
+}
+
+/// Filters discovered models against an organization's `allowed_models` policy while keeping
+/// base models discoverable when exact-variant allowlist entries target them (narrowing
+/// per-option choices when all matching exact entries constrain an option).
+pub fn filter_discovered_models_by_policy(
+    models: Vec<AgentModelOption>,
+    allowed_models: &[String],
+) -> Vec<AgentModelOption> {
+    if allowed_models.is_empty() {
+        return models;
+    }
+    let mut out = Vec::with_capacity(models.len());
+    for mut model in models {
+        if model_allowed_by_policy(&model.id, allowed_models) {
+            out.push(model);
+            continue;
+        }
+        // Check whether exact-variant allowlist entries reference this base model ID.
+        let matching_variants: Vec<Vec<(&str, &str)>> = allowed_models
+            .iter()
+            .filter_map(|allowed| {
+                let (base, params) = parse_parameterized_model_id(allowed);
+                (base == model.id && !params.is_empty()).then_some(params)
+            })
+            .collect();
+        if matching_variants.is_empty() {
+            continue;
+        }
+        // Narrow each option's selectable values when every matching exact-variant entry
+        // explicitly constrains that option ID and the intersection is non-empty.
+        for opt in &mut model.options {
+            let mut constrained_vals: HashSet<&str> = HashSet::new();
+            let mut all_specify = true;
+            for params in &matching_variants {
+                if let Some((_, v)) = params.iter().find(|(k, _)| *k == opt.id.as_str()) {
+                    constrained_vals.insert(*v);
+                } else {
+                    all_specify = false;
+                    break;
+                }
+            }
+            if all_specify && !constrained_vals.is_empty() {
+                let narrowed: Vec<AgentModelOptionChoice> = opt
+                    .values
+                    .iter()
+                    .filter(|choice| constrained_vals.contains(choice.value.as_str()))
+                    .cloned()
+                    .collect();
+                if !narrowed.is_empty() {
+                    if let Some(ref def) = opt.default_value
+                        && !narrowed.iter().any(|c| &c.value == def)
+                    {
+                        opt.default_value = Some(narrowed[0].value.clone());
+                    }
+                    opt.values = narrowed;
+                }
+            }
+        }
+        out.push(model);
+    }
+    out
+}
 
 const SAFE_ACP_INHERITED_ENV: &[&str] = &["PATH", "LANG", "LC_ALL", "TERM", "TZ", "TMPDIR"];
 
@@ -639,7 +774,7 @@ pub async fn codex_ws_list_models(
 
         match read_ws_jsonrpc_response(&mut ws, req_id, deadline).await {
             Ok(Ok(result_val)) => {
-                collected.extend(parse_models_json_value(&result_val));
+                collected.extend(parse_codex_model_list_response(&result_val));
                 let next = result_val
                     .get("nextCursor")
                     .or_else(|| result_val.get("next_cursor"))
@@ -1473,13 +1608,23 @@ fn probe_acp_available_models_blocking(
     let mut reader = StdBufReader::new(stdout);
     let deadline = Instant::now() + timeout;
 
+    let client_capabilities = if runtime_kind == RuntimeKind::CursorCloud {
+        json!({
+            "_meta": {
+                "parameterizedModelPicker": true,
+            }
+        })
+    } else {
+        json!({})
+    };
+
     let init_line = serde_json::to_string(&json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "initialize",
         "params": {
             "protocolVersion": 1,
-            "clientCapabilities": {},
+            "clientCapabilities": client_capabilities,
             "clientInfo": {
                 "name": "dispatch",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -1491,20 +1636,23 @@ fn probe_acp_available_models_blocking(
     write_acp_line(&mut stdin, &init_line, deadline)?;
     let init_val = match read_acp_jsonrpc_response(&mut reader, 1, deadline)? {
         Ok(val) => val,
-        Err(rpc_err) => {
+        Err((_code, rpc_err)) => {
             guard.terminate_now();
             return Err(rpc_err);
         }
     };
 
     // Cursor ACP (`cursor-agent acp`) advertises `cursor_login` in `initialize.result.authMethods`
-    // and requires an explicit `authenticate` call before `session/new`.
-    let session_new_id: u64 = if runtime_kind == RuntimeKind::CursorCloud
+    // and requires an explicit `authenticate` call before querying models or opening sessions.
+    let mut next_rpc_id: u64 = 2;
+    if runtime_kind == RuntimeKind::CursorCloud
         && acp_advertises_auth_method(&init_val, "cursor_login")
     {
+        let auth_id = next_rpc_id;
+        next_rpc_id += 1;
         let auth_line = serde_json::to_string(&json!({
             "jsonrpc": "2.0",
-            "id": 2,
+            "id": auth_id,
             "method": "authenticate",
             "params": {
                 "methodId": "cursor_login",
@@ -1512,15 +1660,44 @@ fn probe_acp_available_models_blocking(
         }))
         .map_err(|e| e.to_string())?;
         write_acp_line(&mut stdin, &auth_line, deadline)?;
-        if let Err(rpc_err) = read_acp_jsonrpc_response(&mut reader, 2, deadline)? {
+        if let Err((_code, rpc_err)) = read_acp_jsonrpc_response(&mut reader, auth_id, deadline)? {
             guard.terminate_now();
             return Err(rpc_err);
         }
-        3
-    } else {
-        2
-    };
+    }
 
+    // Cursor ACP supports `cursor/list_available_models` returning clean base models with rich
+    // per-model `configOptions` (context, reasoning_effort, effort, fast, optimize_for, thinking).
+    // Fall back to `session/new` only if the method is unsupported (`-32601`) or returns empty/error.
+    if runtime_kind == RuntimeKind::CursorCloud {
+        let list_id = next_rpc_id;
+        next_rpc_id += 1;
+        let list_line = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": list_id,
+            "method": "cursor/list_available_models",
+            "params": {}
+        }))
+        .map_err(|e| e.to_string())?;
+        write_acp_line(&mut stdin, &list_line, deadline)?;
+        match read_acp_jsonrpc_response(&mut reader, list_id, deadline)? {
+            Ok(result_val) => {
+                let models = parse_cursor_list_available_models(&result_val);
+                if !models.is_empty() {
+                    guard.terminate_now();
+                    return Ok(models);
+                }
+            }
+            Err((_code, rpc_err)) => {
+                if looks_like_auth_error(&rpc_err) {
+                    guard.terminate_now();
+                    return Err(rpc_err);
+                }
+            }
+        }
+    }
+
+    let session_new_id = next_rpc_id;
     let session_new_line = serde_json::to_string(&json!({
         "jsonrpc": "2.0",
         "id": session_new_id,
@@ -1540,7 +1717,7 @@ fn probe_acp_available_models_blocking(
         Ok(result_val) => Ok(normalize_and_cap_models(parse_acp_session_new_models(
             &result_val,
         ))),
-        Err(rpc_err) => Err(rpc_err),
+        Err((_code, rpc_err)) => Err(rpc_err),
     }
 }
 
@@ -1581,7 +1758,7 @@ fn read_acp_jsonrpc_response<R: BufRead>(
     reader: &mut R,
     expected_id: u64,
     deadline: Instant,
-) -> Result<Result<Value, String>, String> {
+) -> Result<Result<Value, (Option<i64>, String)>, String> {
     let mut buf = Vec::new();
     let mut total_bytes_read: usize = 0;
     loop {
@@ -1618,14 +1795,191 @@ fn read_acp_jsonrpc_response<R: BufRead>(
             continue;
         }
         if let Some(err_obj) = val.get("error") {
+            let code = err_obj.get("code").and_then(Value::as_i64);
             let msg = err_obj
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("ACP server returned an error");
-            return Ok(Err(msg.to_string()));
+            return Ok(Err((code, msg.to_string())));
         }
         return Ok(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
     }
+}
+
+/// Parses Cursor ACP's `cursor/list_available_models` response (`result.models[]`) including
+/// structured per-model `configOptions` (context window, effort/reasoning, fast mode, etc.).
+pub fn parse_cursor_list_available_models(result_val: &Value) -> Vec<AgentModelOption> {
+    let Some(arr) = result_val
+        .get("models")
+        .and_then(Value::as_array)
+        .or_else(|| result_val.as_array())
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let Some(id) = obj
+            .get("value")
+            .or_else(|| obj.get("id"))
+            .or_else(|| obj.get("modelId"))
+            .or_else(|| obj.get("model_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let display_name = obj
+            .get("name")
+            .or_else(|| obj.get("displayName"))
+            .or_else(|| obj.get("display_name"))
+            .and_then(Value::as_str)
+            .map(strip_control_and_invisible_chars)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| id.to_string());
+        let description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(strip_control_and_invisible_chars)
+            .filter(|s| !s.is_empty());
+        let explicit_default = obj
+            .get("isDefault")
+            .or_else(|| obj.get("is_default"))
+            .or_else(|| obj.get("default"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_default = explicit_default || id == "auto-smart" || id == "auto";
+        let options = obj
+            .get("configOptions")
+            .or_else(|| obj.get("config_options"))
+            .and_then(Value::as_array)
+            .map(|opts| parse_cursor_config_options(opts))
+            .unwrap_or_default();
+
+        out.push(AgentModelOption {
+            id: id.to_string(),
+            display_name,
+            description,
+            is_default,
+            options,
+        });
+    }
+    normalize_and_cap_models(out)
+}
+
+fn parse_cursor_config_options(raw_options: &[Value]) -> Vec<AgentModelCapabilityOption> {
+    let mut out = Vec::new();
+    for entry in raw_options {
+        if out.len() >= MAX_MODEL_CAPABILITY_OPTIONS {
+            break;
+        }
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let Some(id) = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if id.eq_ignore_ascii_case("mode") || id.eq_ignore_ascii_case("model") {
+            continue;
+        }
+        let Some(choices_arr) = obj
+            .get("options")
+            .or_else(|| obj.get("values"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let mut values = Vec::new();
+        for choice in choices_arr {
+            if values.len() >= MAX_MODEL_OPTION_CHOICES {
+                break;
+            }
+            if let Some(val_str) = choice.as_str() {
+                let v = val_str.trim();
+                if !v.is_empty() {
+                    values.push(AgentModelOptionChoice {
+                        value: v.to_string(),
+                        label: v.to_string(),
+                        description: None,
+                    });
+                }
+                continue;
+            }
+            let Some(cobj) = choice.as_object() else {
+                continue;
+            };
+            let Some(val) = cobj
+                .get("value")
+                .or_else(|| cobj.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let label = cobj
+                .get("name")
+                .or_else(|| cobj.get("label"))
+                .and_then(Value::as_str)
+                .map(strip_control_and_invisible_chars)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| val.to_string());
+            let description = cobj
+                .get("description")
+                .and_then(Value::as_str)
+                .map(strip_control_and_invisible_chars)
+                .filter(|s| !s.is_empty());
+            values.push(AgentModelOptionChoice {
+                value: val.to_string(),
+                label,
+                description,
+            });
+        }
+        if values.is_empty() {
+            continue;
+        }
+        let name = obj
+            .get("name")
+            .or_else(|| obj.get("label"))
+            .and_then(Value::as_str)
+            .map(strip_control_and_invisible_chars)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| id.to_string());
+        let category = obj
+            .get("category")
+            .and_then(Value::as_str)
+            .map(strip_control_and_invisible_chars)
+            .filter(|s| !s.is_empty());
+        let default_value = obj
+            .get("currentValue")
+            .or_else(|| obj.get("current_value"))
+            .or_else(|| obj.get("defaultValue"))
+            .or_else(|| obj.get("default_value"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        out.push(AgentModelCapabilityOption {
+            id: id.to_string(),
+            name,
+            category,
+            default_value,
+            values,
+        });
+    }
+    out
 }
 
 /// Parses ACP `session/new` `result.models.availableModels[]` (and `currentModelId`).
@@ -1689,6 +2043,7 @@ pub fn parse_acp_session_new_models(result_val: &Value) -> Vec<AgentModelOption>
             display_name,
             description,
             is_default,
+            options: Vec::new(),
         });
     }
     normalize_and_cap_models(out)
@@ -1717,6 +2072,175 @@ fn format_acp_model_display_name(id: &str, raw_display_name: &str) -> String {
         }
     }
     raw_display_name.to_string()
+}
+
+/// Parses Codex `app-server` `model/list` responses (`result.data[]` / `models[]`), extracting
+/// per-model `supportedReasoningEfforts`, `defaultReasoningEffort`, and fast/priority service
+/// tier options into [`AgentModelCapabilityOption`] entries.
+pub fn parse_codex_model_list_response(val: &Value) -> Vec<AgentModelOption> {
+    parse_models_json_value(val)
+}
+
+fn format_codex_effort_label(effort: &str) -> String {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "minimal" => "Minimal".to_string(),
+        "low" => "Low".to_string(),
+        "medium" => "Medium".to_string(),
+        "high" => "High".to_string(),
+        "xhigh" => "Extra High".to_string(),
+        "max" => "Max".to_string(),
+        "ultra" => "Ultra".to_string(),
+        "persistent" => "Persistent".to_string(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => effort.to_string(),
+            }
+        }
+    }
+}
+
+fn parse_codex_model_options(
+    obj: &serde_json::Map<String, Value>,
+) -> Vec<AgentModelCapabilityOption> {
+    let mut options = Vec::new();
+
+    if let Some(efforts_arr) = obj
+        .get("supportedReasoningEfforts")
+        .or_else(|| obj.get("supported_reasoning_efforts"))
+        .and_then(Value::as_array)
+    {
+        let mut values = Vec::new();
+        for entry in efforts_arr {
+            if values.len() >= MAX_MODEL_OPTION_CHOICES {
+                break;
+            }
+            if let Some(raw_effort) = entry.as_str() {
+                let eff = raw_effort.trim();
+                if !eff.is_empty() {
+                    values.push(AgentModelOptionChoice {
+                        value: eff.to_string(),
+                        label: format_codex_effort_label(eff),
+                        description: None,
+                    });
+                }
+                continue;
+            }
+            let Some(eobj) = entry.as_object() else {
+                continue;
+            };
+            let Some(eff) = eobj
+                .get("reasoningEffort")
+                .or_else(|| eobj.get("reasoning_effort"))
+                .or_else(|| eobj.get("effort"))
+                .or_else(|| eobj.get("value"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let description = eobj
+                .get("description")
+                .and_then(Value::as_str)
+                .map(strip_control_and_invisible_chars)
+                .filter(|s| !s.is_empty());
+            values.push(AgentModelOptionChoice {
+                value: eff.to_string(),
+                label: format_codex_effort_label(eff),
+                description,
+            });
+        }
+        if !values.is_empty() {
+            let default_value = obj
+                .get("defaultReasoningEffort")
+                .or_else(|| obj.get("default_reasoning_effort"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            options.push(AgentModelCapabilityOption {
+                id: "effort".to_string(),
+                name: "Effort".to_string(),
+                category: Some("thought_level".to_string()),
+                default_value,
+                values,
+            });
+        }
+    }
+
+    let mut priority_description: Option<String> = None;
+    let has_priority_service_tier = obj
+        .get("serviceTiers")
+        .or_else(|| obj.get("service_tiers"))
+        .and_then(Value::as_array)
+        .is_some_and(|tiers| {
+            tiers.iter().any(|entry| {
+                if let Some(s) = entry.as_str() {
+                    return s.trim().eq_ignore_ascii_case("priority");
+                }
+                if let Some(tobj) = entry.as_object() {
+                    let is_priority = tobj
+                        .get("id")
+                        .or_else(|| tobj.get("tier"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("priority"));
+                    if is_priority && priority_description.is_none() {
+                        priority_description = tobj
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(strip_control_and_invisible_chars)
+                            .filter(|s| !s.is_empty());
+                    }
+                    return is_priority;
+                }
+                false
+            })
+        });
+    let has_fast_speed_tier = obj
+        .get("additionalSpeedTiers")
+        .or_else(|| obj.get("additional_speed_tiers"))
+        .and_then(Value::as_array)
+        .is_some_and(|tiers| {
+            tiers.iter().any(|entry| {
+                entry
+                    .as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("fast"))
+            })
+        });
+
+    if has_priority_service_tier || has_fast_speed_tier {
+        let default_is_priority = obj
+            .get("defaultServiceTier")
+            .or_else(|| obj.get("default_service_tier"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("priority"));
+        options.push(AgentModelCapabilityOption {
+            id: "fast".to_string(),
+            name: "Fast Mode".to_string(),
+            category: Some("fast_mode".to_string()),
+            default_value: Some(if default_is_priority {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }),
+            values: vec![
+                AgentModelOptionChoice {
+                    value: "false".to_string(),
+                    label: "Off".to_string(),
+                    description: None,
+                },
+                AgentModelOptionChoice {
+                    value: "true".to_string(),
+                    label: "Fast".to_string(),
+                    description: priority_description,
+                },
+            ],
+        });
+    }
+
+    options
 }
 
 /// Parses structured JSON model lists from Codex `model/list`, Cursor Cloud `/v0/models`,
@@ -1762,6 +2286,7 @@ pub fn parse_models_json_value(val: &Value) -> Vec<AgentModelOption> {
                     display_name: trimmed.to_string(),
                     description: None,
                     is_default: current_id == Some(trimmed),
+                    options: Vec::new(),
                 });
             }
             continue;
@@ -1807,11 +2332,21 @@ pub fn parse_models_json_value(val: &Value) -> Vec<AgentModelOption> {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let is_default = explicit_default || current_id == Some(id);
+        let options = if let Some(cfg_opts) = obj
+            .get("configOptions")
+            .or_else(|| obj.get("config_options"))
+            .and_then(Value::as_array)
+        {
+            parse_cursor_config_options(cfg_opts)
+        } else {
+            parse_codex_model_options(obj)
+        };
         out.push(AgentModelOption {
             id: id.to_string(),
             display_name,
             description,
             is_default,
+            options,
         });
     }
     normalize_and_cap_models(out)
@@ -1951,6 +2486,7 @@ fn parse_cli_model_lines(clean: &str) -> Vec<AgentModelOption> {
                     },
                     description: None,
                     is_default,
+                    options: Vec::new(),
                 });
                 continue;
             }
@@ -1976,6 +2512,7 @@ fn parse_cli_model_lines(clean: &str) -> Vec<AgentModelOption> {
                 display_name: display_name.to_string(),
                 description,
                 is_default,
+                options: Vec::new(),
             });
             continue;
         }
@@ -1987,6 +2524,7 @@ fn parse_cli_model_lines(clean: &str) -> Vec<AgentModelOption> {
                 display_name: line_clean.to_string(),
                 description: None,
                 is_default,
+                options: Vec::new(),
             });
         }
     }
@@ -2128,7 +2666,7 @@ fn looks_like_auth_error(text: &str) -> bool {
         || lower.contains("http 401")
 }
 
-/// Deduplicates, sanitizes, and caps discovered model options.
+/// Deduplicates, sanitizes, and caps discovered model options (including nested capability options).
 pub fn normalize_and_cap_models(raw: Vec<AgentModelOption>) -> Vec<AgentModelOption> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -2146,7 +2684,7 @@ pub fn normalize_and_cap_models(raw: Vec<AgentModelOption>) -> Vec<AgentModelOpt
         if !seen.insert(id.to_string()) {
             continue;
         }
-        let display_raw = strip_control_chars(item.display_name.trim());
+        let display_raw = strip_control_and_invisible_chars(item.display_name.trim());
         let display_name = if display_raw.is_empty() {
             id.to_string()
         } else {
@@ -2156,22 +2694,131 @@ pub fn normalize_and_cap_models(raw: Vec<AgentModelOption>) -> Vec<AgentModelOpt
             .description
             .as_deref()
             .map(str::trim)
-            .map(strip_control_chars)
+            .map(strip_control_and_invisible_chars)
             .filter(|s| !s.is_empty())
             .map(|s| truncate_chars(&s, MAX_MODEL_DESCRIPTION_LEN));
+        let options = normalize_and_cap_capability_options(item.options);
         out.push(AgentModelOption {
             id: id.to_string(),
             display_name,
             description,
             is_default: item.is_default,
+            options,
         });
     }
     out
 }
 
-fn strip_control_chars(input: &str) -> String {
+fn is_valid_option_token(token: &str, max_len: usize) -> bool {
+    !token.is_empty()
+        && token.len() <= max_len
+        && !token.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || is_invisible_format_char(c)
+                || matches!(c, '[' | ']' | ',' | '=')
+        })
+}
+
+fn normalize_and_cap_capability_options(
+    raw: Vec<AgentModelCapabilityOption>,
+) -> Vec<AgentModelCapabilityOption> {
+    let mut seen_opts = HashSet::new();
+    let mut out = Vec::new();
+    for opt in raw {
+        if out.len() >= MAX_MODEL_CAPABILITY_OPTIONS {
+            break;
+        }
+        let opt_id = opt.id.trim();
+        if !is_valid_option_token(opt_id, MAX_OPTION_ID_LEN) {
+            continue;
+        }
+        if !seen_opts.insert(opt_id.to_string()) {
+            continue;
+        }
+        let mut seen_vals = HashSet::new();
+        let mut values = Vec::new();
+        for choice in opt.values {
+            if values.len() >= MAX_MODEL_OPTION_CHOICES {
+                break;
+            }
+            let val = choice.value.trim();
+            if !is_valid_option_token(val, MAX_OPTION_VALUE_LEN) {
+                continue;
+            }
+            if !seen_vals.insert(val.to_string()) {
+                continue;
+            }
+            let label_clean = strip_control_and_invisible_chars(choice.label.trim());
+            let label = if label_clean.is_empty() {
+                val.to_string()
+            } else {
+                truncate_chars(&label_clean, MAX_OPTION_LABEL_LEN)
+            };
+            let description = choice
+                .description
+                .as_deref()
+                .map(str::trim)
+                .map(strip_control_and_invisible_chars)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_chars(&s, MAX_MODEL_DESCRIPTION_LEN));
+            values.push(AgentModelOptionChoice {
+                value: val.to_string(),
+                label,
+                description,
+            });
+        }
+        if values.is_empty() {
+            continue;
+        }
+        let name_clean = strip_control_and_invisible_chars(opt.name.trim());
+        let name = if name_clean.is_empty() {
+            opt_id.to_string()
+        } else {
+            truncate_chars(&name_clean, MAX_OPTION_LABEL_LEN)
+        };
+        let category = opt
+            .category
+            .as_deref()
+            .map(str::trim)
+            .map(strip_control_and_invisible_chars)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_chars(&s, MAX_OPTION_ID_LEN));
+        let default_value = opt
+            .default_value
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| values.iter().any(|c| c.value == *v))
+            .map(str::to_string);
+        out.push(AgentModelCapabilityOption {
+            id: opt_id.to_string(),
+            name,
+            category,
+            default_value,
+            values,
+        });
+    }
+    out
+}
+
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+fn strip_control_and_invisible_chars(input: &str) -> String {
     input
         .chars()
+        .filter(|c| !is_invisible_format_char(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
         .trim()
@@ -2577,9 +3224,12 @@ while IFS= read -r line; do
       authed=1
       printf '{"jsonrpc":"2.0","id":2,"result":{"authenticated":true}}\n'
       ;;
+    *'"method":"cursor/list_available_models"'*)
+      printf '{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"Method not found"}}\n'
+      ;;
     *'"method":"session/new"'*)
       if [ "$authed" -eq 1 ]; then
-        printf '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s_cur","models":{"currentModelId":"claude-4-sonnet","availableModels":[{"modelId":"claude-4-sonnet","name":"Claude 4 Sonnet"},{"modelId":"gpt-5","name":"GPT-5"}]}}}\n'
+        printf '{"jsonrpc":"2.0","id":4,"result":{"sessionId":"s_cur","models":{"currentModelId":"claude-4-sonnet","availableModels":[{"modelId":"claude-4-sonnet","name":"Claude 4 Sonnet"},{"modelId":"gpt-5","name":"GPT-5"}]}}}\n'
       else
         printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required. Call authenticate(cursor_login) first."}}\n'
       fi
@@ -3034,8 +3684,11 @@ while IFS= read -r line; do
     *'"method":"authenticate"'*)
       printf '{"jsonrpc":"2.0","id":2,"result":{"authenticated":true}}\n'
       ;;
+    *'"method":"cursor/list_available_models"'*)
+      printf '{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"Method not found"}}\n'
+      ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s1","models":{"currentModelId":"grok-4.6[effort=high,fast=true]","availableModels":[{"modelId":"grok-4.6[effort=high,fast=true]","name":"grok-4.6"}]}}}\n'
+      printf '{"jsonrpc":"2.0","id":4,"result":{"sessionId":"s1","models":{"currentModelId":"grok-4.6[effort=high,fast=true]","availableModels":[{"modelId":"grok-4.6[effort=high,fast=true]","name":"grok-4.6"}]}}}\n'
       ;;
   esac
 done
@@ -3225,5 +3878,331 @@ done
             !called_list_models.load(Ordering::SeqCst),
             "discover_cursor_local must not fall back to --list-models on ACP auth error"
         );
+    }
+
+    #[test]
+    fn parse_parameterized_model_id_and_policy_matching_work_strictly() {
+        assert_eq!(
+            parse_parameterized_model_id("grok-4.6[effort=high,fast=false]"),
+            ("grok-4.6", vec![("effort", "high"), ("fast", "false")])
+        );
+        assert_eq!(
+            parse_parameterized_model_id("gpt-6.3-astra"),
+            ("gpt-6.3-astra", vec![])
+        );
+        // Bare bracket modifiers and malformed params stay verbatim.
+        assert_eq!(
+            parse_parameterized_model_id("claude-sonnet-4-5[1m]"),
+            ("claude-sonnet-4-5[1m]", vec![])
+        );
+        assert_eq!(
+            parse_parameterized_model_id("grok-4.6[effort=high,fast]"),
+            ("grok-4.6[effort=high,fast]", vec![])
+        );
+        assert_eq!(
+            parse_parameterized_model_id("grok-4.6[effort=high, ]"),
+            ("grok-4.6[effort=high, ]", vec![])
+        );
+        assert_eq!(
+            parse_parameterized_model_id("grok-4.6[]"),
+            ("grok-4.6[]", vec![])
+        );
+
+        // Policy matching: empty allows all, base allows any variant, exact restricts to exact.
+        assert!(model_allowed_by_policy("anything", &[]));
+        let base_allow = vec!["grok-4.6".to_string(), "gpt-6.3-astra".to_string()];
+        assert!(model_allowed_by_policy("grok-4.6", &base_allow));
+        assert!(model_allowed_by_policy(
+            "grok-4.6[effort=xhigh,fast=false]",
+            &base_allow
+        ));
+        assert!(model_allowed_by_policy(
+            "gpt-6.3-astra[effort=high,fast=true]",
+            &base_allow
+        ));
+        assert!(!model_allowed_by_policy(
+            "grok-4.7[effort=high]",
+            &base_allow
+        ));
+        // Bare bracket modifier does NOT match base-only policy unless explicitly listed.
+        assert!(!model_allowed_by_policy("grok-4.6[1m]", &base_allow));
+
+        let exact_allow = vec!["grok-4.6[effort=high,fast=false]".to_string()];
+        assert!(model_allowed_by_policy(
+            "grok-4.6[effort=high,fast=false]",
+            &exact_allow
+        ));
+        assert!(!model_allowed_by_policy(
+            "grok-4.6[effort=xhigh,fast=false]",
+            &exact_allow
+        ));
+        assert!(!model_allowed_by_policy("grok-4.6", &exact_allow));
+    }
+
+    #[test]
+    fn filter_discovered_models_by_policy_keeps_base_model_for_exact_variant_policy() {
+        let discovered = parse_cursor_list_available_models(&json!({
+            "models": [
+                {
+                    "value": "grok-4.6",
+                    "name": "Grok 4.6",
+                    "configOptions": [
+                        {
+                            "id": "effort",
+                            "name": "Effort",
+                            "category": "thought_level",
+                            "currentValue": "medium",
+                            "options": [
+                                { "value": "low", "name": "Low" },
+                                { "value": "medium", "name": "Medium" },
+                                { "value": "high", "name": "High" }
+                            ]
+                        },
+                        {
+                            "id": "fast",
+                            "name": "Fast",
+                            "category": "model_config",
+                            "currentValue": "true",
+                            "options": [
+                                { "value": "false", "name": "Off" },
+                                { "value": "true", "name": "Fast\u{200b}\u{200b}" }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "value": "other-model",
+                    "name": "Other Model"
+                }
+            ]
+        }));
+
+        let filtered = filter_discovered_models_by_policy(
+            discovered,
+            &["grok-4.6[effort=high,fast=false]".to_string()],
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "grok-4.6");
+        assert_eq!(filtered[0].options.len(), 2);
+        assert_eq!(filtered[0].options[0].values.len(), 1);
+        assert_eq!(filtered[0].options[0].values[0].value, "high");
+        assert_eq!(
+            filtered[0].options[0].default_value.as_deref(),
+            Some("high")
+        );
+        assert_eq!(filtered[0].options[1].values.len(), 1);
+        assert_eq!(filtered[0].options[1].values[0].value, "false");
+        assert_eq!(
+            filtered[0].options[1].default_value.as_deref(),
+            Some("false")
+        );
+    }
+
+    #[test]
+    fn parse_cursor_list_available_models_extracts_options_and_strips_zero_width_chars() {
+        let val = json!({
+            "models": [
+                {
+                    "value": "auto-smart",
+                    "name": "Auto",
+                    "configOptions": [
+                        {
+                            "id": "mode",
+                            "name": "Mode",
+                            "options": [{ "value": "agent", "name": "Agent" }]
+                        },
+                        {
+                            "id": "optimize_for",
+                            "name": "Optimize For",
+                            "category": "model_config",
+                            "currentValue": "balanced",
+                            "options": [
+                                { "value": "balanced", "name": "Balanced" },
+                                { "value": "speed", "name": "Speed" }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "value": "grok-4.7",
+                    "name": "Grok 4.7",
+                    "configOptions": [
+                        {
+                            "id": "context",
+                            "name": "Context",
+                            "category": "model_config",
+                            "type": "select",
+                            "currentValue": "256k",
+                            "options": [
+                                { "value": "256k", "name": "256K" },
+                                { "value": "500k", "name": "500K" }
+                            ]
+                        },
+                        {
+                            "id": "reasoning_effort",
+                            "name": "Effort",
+                            "category": "thought_level",
+                            "type": "select",
+                            "currentValue": "high",
+                            "options": [
+                                { "value": "low", "name": "Low" },
+                                { "value": "high", "name": "High" },
+                                { "value": "xhigh", "name": "Extra High" }
+                            ]
+                        },
+                        {
+                            "id": "fast",
+                            "name": "Fast",
+                            "category": "model_config",
+                            "type": "select",
+                            "currentValue": "true",
+                            "options": [
+                                { "value": "false", "name": "Off" },
+                                { "value": "true", "name": "Fast\u{200b}\u{200b}" }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let models = parse_cursor_list_available_models(&val);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "auto-smart");
+        assert!(models[0].is_default);
+        assert_eq!(models[0].options.len(), 1);
+        assert_eq!(models[0].options[0].id, "optimize_for");
+
+        assert_eq!(models[1].id, "grok-4.7");
+        assert!(!models[1].is_default);
+        assert_eq!(models[1].options.len(), 3);
+        assert_eq!(models[1].options[0].id, "context");
+        assert_eq!(models[1].options[0].default_value.as_deref(), Some("256k"));
+        assert_eq!(models[1].options[1].id, "reasoning_effort");
+        assert_eq!(
+            models[1].options[1].category.as_deref(),
+            Some("thought_level")
+        );
+        assert_eq!(models[1].options[2].id, "fast");
+        assert_eq!(models[1].options[2].values[1].label, "Fast");
+    }
+
+    #[test]
+    fn parse_codex_model_list_response_extracts_effort_and_fast_service_tiers() {
+        let val = json!({
+            "data": [
+                {
+                    "id": "gpt-6.3-astra",
+                    "displayName": "GPT-6.3 Astra",
+                    "description": "Frontier reasoning model",
+                    "isDefault": true,
+                    "defaultReasoningEffort": "medium",
+                    "supportedReasoningEfforts": [
+                        { "reasoningEffort": "low", "description": "Fast responses" },
+                        { "reasoningEffort": "medium", "description": "Balanced" },
+                        { "reasoningEffort": "high", "description": "Deep reasoning" },
+                        { "reasoningEffort": "xhigh", "description": "Maximum reasoning" },
+                        { "reasoningEffort": "ultra" },
+                        { "reasoningEffort": "persistent" }
+                    ],
+                    "serviceTiers": [
+                        { "id": "priority", "name": "Fast", "description": "2x speed, increased usage" }
+                    ],
+                    "defaultServiceTier": null,
+                    "additionalSpeedTiers": ["fast"]
+                },
+                {
+                    "id": "o4-mini",
+                    "displayName": "o4-mini",
+                    "defaultReasoningEffort": "low",
+                    "supportedReasoningEfforts": [
+                        { "reasoningEffort": "low" },
+                        { "reasoningEffort": "high" }
+                    ]
+                }
+            ]
+        });
+
+        let models = parse_codex_model_list_response(&val);
+        assert_eq!(models.len(), 2);
+
+        let astra = &models[0];
+        assert_eq!(astra.id, "gpt-6.3-astra");
+        assert!(astra.is_default);
+        assert_eq!(astra.options.len(), 2);
+        assert_eq!(astra.options[0].id, "effort");
+        assert_eq!(astra.options[0].category.as_deref(), Some("thought_level"));
+        assert_eq!(astra.options[0].default_value.as_deref(), Some("medium"));
+        assert_eq!(astra.options[0].values[3].value, "xhigh");
+        assert_eq!(astra.options[0].values[3].label, "Extra High");
+        assert_eq!(astra.options[0].values[4].label, "Ultra");
+        assert_eq!(astra.options[0].values[5].label, "Persistent");
+
+        assert_eq!(astra.options[1].id, "fast");
+        assert_eq!(astra.options[1].name, "Fast Mode");
+        assert_eq!(astra.options[1].category.as_deref(), Some("fast_mode"));
+        assert_eq!(astra.options[1].default_value.as_deref(), Some("false"));
+        assert_eq!(astra.options[1].values.len(), 2);
+        assert_eq!(astra.options[1].values[0].value, "false");
+        assert_eq!(astra.options[1].values[0].label, "Off");
+        assert_eq!(astra.options[1].values[1].value, "true");
+        assert_eq!(astra.options[1].values[1].label, "Fast");
+        assert_eq!(
+            astra.options[1].values[1].description.as_deref(),
+            Some("2x speed, increased usage")
+        );
+
+        let mini = &models[1];
+        assert_eq!(mini.id, "o4-mini");
+        assert_eq!(mini.options.len(), 1);
+        assert_eq!(mini.options[0].id, "effort");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_acp_available_models_cursor_uses_parameterized_model_picker_and_list_available_models()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script_path = dir.path().join("mock-cursor-param-acp.sh");
+        let script = r#"#!/bin/sh
+saw_picker=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*'"parameterizedModelPicker":true'*)
+      saw_picker=1
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"authMethods":[{"id":"cursor_login"}]}}\n'
+      ;;
+    *'"method":"authenticate"'*'"methodId":"cursor_login"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"authenticated":true}}\n'
+      ;;
+    *'"method":"cursor/list_available_models"'*)
+      if [ "$saw_picker" -eq 1 ]; then
+        printf '{"jsonrpc":"2.0","id":3,"result":{"models":[{"value":"grok-4.7","name":"Grok 4.7","configOptions":[{"id":"reasoning_effort","name":"Effort","category":"thought_level","type":"select","currentValue":"high","options":[{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]},{"id":"fast","name":"Fast","category":"model_config","type":"select","currentValue":"true","options":[{"value":"false","name":"Off"},{"value":"true","name":"Fast\u200b"}]}]}]}}\n'
+      fi
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&script_path, script).expect("write script");
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+
+        let models = probe_acp_available_models(
+            RuntimeKind::CursorCloud,
+            script_path.to_str().unwrap(),
+            &[],
+            dir.path(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("cursor parameterized model probe should succeed");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "grok-4.7");
+        assert_eq!(models[0].options.len(), 2);
+        assert_eq!(models[0].options[0].id, "reasoning_effort");
+        assert_eq!(models[0].options[1].id, "fast");
+        assert_eq!(models[0].options[1].values[1].label, "Fast");
     }
 }

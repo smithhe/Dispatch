@@ -352,8 +352,9 @@ async fn acp_chat_provider_cursor_local_supports_streaming_resume_worktree_mcp_a
             == Some("session/new")
             && f["params"]["mcpServers"][0]["command"] == "/usr/local/bin/dispatch-mcp"));
         assert!(sent1.iter().any(|f| f.get("method").and_then(Value::as_str)
-            == Some("session/set_model")
-            && f["params"]["modelId"] == "claude-4.5-sonnet"));
+            == Some("session/set_config_option")
+            && f["params"]["configId"] == "model"
+            && f["params"]["value"] == "claude-4.5-sonnet"));
         assert!(
             sent1
                 .iter()

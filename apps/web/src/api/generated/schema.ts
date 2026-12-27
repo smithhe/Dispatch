@@ -1777,6 +1777,19 @@ export interface components {
         AgentHarnessAuthStatus: "connected" | "auth_required" | "binary_missing" | "host_offline" | "unconfigured" | "error";
         /** @description Strongly typed persistent agent identifier. */
         AgentId: string;
+        /** @description Structured per-model capability option reported by live harness discovery. */
+        AgentModelCapabilityOption: {
+            /** @description Optional semantic category reported by the harness (e.g. `thought_level`, `fast_mode`). */
+            category?: string;
+            /** @description Optional default choice value for this option. */
+            default_value?: string;
+            /** @description Exact harness option identifier (e.g. `effort`, `reasoning_effort`, `context`, `fast`). */
+            id: string;
+            /** @description Human-friendly option name (e.g. `Effort`, `Context`, `Fast Mode`). */
+            name: string;
+            /** @description Selectable choices for this capability option. */
+            values?: components["schemas"]["AgentModelOptionChoice"][];
+        };
         /** @description Structured model option returned by live per-agent harness model discovery. */
         AgentModelOption: {
             /** @description Optional short description reported by the harness. */
@@ -1787,6 +1800,17 @@ export interface components {
             id: string;
             /** @description Whether this model is marked as the harness default or current model. */
             is_default?: boolean;
+            /** @description Structured per-model capability options (effort, context window, fast mode, etc.). */
+            options?: components["schemas"]["AgentModelCapabilityOption"][];
+        };
+        /** @description Selectable value for a per-model capability option (e.g. effort level, context window, fast mode). */
+        AgentModelOptionChoice: {
+            /** @description Optional short description for this choice. */
+            description?: string;
+            /** @description Human-friendly display label (e.g. `High`, `500K`, `Fast`). */
+            label: string;
+            /** @description Canonical value sent to the harness (e.g. `high`, `500k`, `true`). */
+            value: string;
         };
         /** @description Live per-agent model discovery response returned by `GET /api/v1/agents/{agent_id}/models`. */
         AgentModelsResponse: {

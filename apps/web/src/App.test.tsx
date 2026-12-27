@@ -7263,4 +7263,234 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(agentSettings().getByLabelText("Context Window")).toBeDisabled();
     expect(agentSettings().getByLabelText("Fast Mode")).toBeDisabled();
   });
+
+  it("renders backend-discovered model.options for Cursor and Codex and serializes parameterized model IDs on save", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    const baseListAgentsAndTeams = client.listAgentsAndTeams;
+    client.listAgentsAndTeams = vi.fn(async (orgId, signal) => {
+      const res = await baseListAgentsAndTeams(orgId, signal);
+      return {
+        ...res,
+        agents: res.agents.map((a) => {
+          if (a.id === "agent_cursor") {
+            return { ...a, model: "grok-4.6[effort=high,fast=true]" };
+          }
+          if (a.id === "agent_codex") {
+            return { ...a, model: "gpt-6.3-astra" };
+          }
+          return a;
+        }),
+      };
+    });
+
+    vi.mocked(client.listAgentModels).mockImplementation(async (agentId) => {
+      if (agentId === "agent_cursor") {
+        return {
+          agent_id: agentId,
+          runtime_kind: "cursor_cloud",
+          host_id: "host_local",
+          host_name: "Local Host",
+          host_status: "online",
+          status: "ok",
+          models: [
+            {
+              id: "grok-4.6",
+              display_name: "Grok 4.6",
+              is_default: false,
+              options: [
+                {
+                  id: "effort",
+                  name: "Effort",
+                  category: "thought_level",
+                  default_value: "medium",
+                  values: [
+                    { value: "low", label: "Low" },
+                    { value: "medium", label: "Medium" },
+                    { value: "high", label: "High" },
+                    { value: "xhigh", label: "Extra High" },
+                  ],
+                },
+                {
+                  id: "fast",
+                  name: "Fast",
+                  category: "model_config",
+                  default_value: "true",
+                  values: [
+                    { value: "false", label: "Off" },
+                    { value: "true", label: "Fast" },
+                  ],
+                },
+              ],
+            },
+            {
+              id: "grok-4.7",
+              display_name: "Grok 4.7",
+              is_default: false,
+              options: [
+                {
+                  id: "context",
+                  name: "Context",
+                  category: "model_config",
+                  default_value: "256k",
+                  values: [
+                    { value: "256k", label: "256K" },
+                    { value: "500k", label: "500K" },
+                  ],
+                },
+                {
+                  id: "reasoning_effort",
+                  name: "Effort",
+                  category: "thought_level",
+                  default_value: "high",
+                  values: [
+                    { value: "low", label: "Low" },
+                    { value: "high", label: "High" },
+                    { value: "xhigh", label: "Extra High" },
+                  ],
+                },
+                {
+                  id: "fast",
+                  name: "Fast",
+                  category: "model_config",
+                  default_value: "true",
+                  values: [
+                    { value: "false", label: "Off" },
+                    { value: "true", label: "Fast" },
+                  ],
+                },
+              ],
+            },
+          ],
+          allowlist_active: false,
+          current_model: "grok-4.6[effort=high,fast=true]",
+        };
+      }
+      return {
+        agent_id: agentId,
+        runtime_kind: "codex",
+        host_id: "host_local",
+        host_name: "Local Host",
+        host_status: "online",
+        status: "ok",
+        models: [
+          {
+            id: "gpt-6.3-astra",
+            display_name: "GPT-6.3 Astra",
+            is_default: true,
+            options: [
+              {
+                id: "effort",
+                name: "Effort",
+                category: "thought_level",
+                default_value: "medium",
+                values: [
+                  { value: "low", label: "Low" },
+                  { value: "medium", label: "Medium" },
+                  { value: "high", label: "High" },
+                  { value: "xhigh", label: "Extra High" },
+                ],
+              },
+              {
+                id: "fast",
+                name: "Fast Mode",
+                category: "fast_mode",
+                default_value: "false",
+                values: [
+                  { value: "false", label: "Off" },
+                  { value: "true", label: "Fast" },
+                ],
+              },
+            ],
+          },
+        ],
+        allowlist_active: false,
+        current_model: "gpt-6.3-astra",
+      };
+    });
+
+    const history = createMemoryHistory({ initialEntries: ["/agents"] });
+    render(<App apiClient={client} history={history} />);
+
+    // 1. Cursor agent hydrates persisted grok-4.6[effort=high,fast=true] faithfully on open.
+    const cursorCard = await screen.findByLabelText("Agent CursorCloud Reviewer");
+    await user.click(
+      within(cursorCard).getByRole("button", { name: "Configure" }),
+    );
+    const modelSelect = (await agentSettings().findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+    const effortSelect = agentSettings().getByLabelText(
+      "Effort Level",
+    ) as HTMLSelectElement;
+    const contextSelect = agentSettings().getByLabelText(
+      "Context Window",
+    ) as HTMLSelectElement;
+    const fastSelect = agentSettings().getByLabelText(
+      "Fast Mode",
+    ) as HTMLSelectElement;
+
+    await waitFor(() => {
+      expect(modelSelect.value).toBe("grok-4.6");
+      expect(effortSelect.value).toBe("high");
+      expect(fastSelect.value).toBe("true");
+    });
+
+    // Switching to Grok 4.7 forces Fast Mode to Off even though backend default_value is "true".
+    await user.selectOptions(modelSelect, "grok-4.7");
+    expect(contextSelect.value).toBe("256k");
+    expect(effortSelect.value).toBe("high");
+    expect(fastSelect.value).toBe("false");
+    await user.selectOptions(contextSelect, "500k");
+    await user.selectOptions(effortSelect, "xhigh");
+    await user.click(
+      agentSettings().getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_cursor",
+        expect.objectContaining({
+          model: "grok-4.7[context=500k,reasoning_effort=xhigh,fast=false]",
+        }),
+      );
+    });
+
+    // 2. Codex agent hydrates plain "gpt-6.3-astra" and saves effort + fast params cleanly.
+    vi.mocked(client.updateAgentConfig).mockClear();
+    const codexCard = await screen.findByLabelText("Agent Codex Builder");
+    await user.click(
+      within(codexCard).getByRole("button", { name: "Configure" }),
+    );
+    const codexModelSelect = (await agentSettings().findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+    const codexEffort = agentSettings().getByLabelText(
+      "Effort Level",
+    ) as HTMLSelectElement;
+    const codexFast = agentSettings().getByLabelText(
+      "Fast Mode",
+    ) as HTMLSelectElement;
+
+    await waitFor(() => {
+      expect(codexModelSelect.value).toBe("gpt-6.3-astra");
+      expect(codexEffort.value).toBe("medium");
+      expect(codexFast.value).toBe("false");
+    });
+    expect(agentSettings().getByLabelText("Context Window")).toBeDisabled();
+
+    await user.selectOptions(codexEffort, "xhigh");
+    await user.selectOptions(codexFast, "true");
+    await user.click(
+      agentSettings().getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_codex",
+        expect.objectContaining({
+          model: "gpt-6.3-astra[effort=xhigh,fast=true]",
+        }),
+      );
+    });
+  });
 });

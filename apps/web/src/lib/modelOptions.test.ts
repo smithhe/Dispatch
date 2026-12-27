@@ -3,6 +3,7 @@ import type { AgentModelOption } from "../types";
 import {
   parseModelCatalog,
   pickDefaultVariantForBase,
+  resolveSelectedModel,
   resolveVariantForCapabilityChange,
 } from "./modelOptions";
 
@@ -308,5 +309,222 @@ describe("modelOptions", () => {
     expect(picked.id).toBe("grok-4.6[effort=high]");
     expect(picked.fast).toBe(false);
     expect(picked.effort).toBe("high");
+  });
+
+  it("strips both non-effort parenthetical and trailing effort word in cleanBaseDisplayName", () => {
+    const models: AgentModelOption[] = [
+      { id: "gemini-4-neon-high", display_name: "Gemini 4 Neon High (1M)" },
+      { id: "gemini-4-neon-low", display_name: "Gemini 4 Neon Low (1M)" },
+    ];
+    const catalog = parseModelCatalog(models);
+    expect(catalog.byBaseId.get("gemini-4-neon")?.displayName).toBe(
+      "Gemini 4 Neon",
+    );
+  });
+
+  it("reads backend-provided Cursor model.options first, defaults Fast Mode Off on switch, and hydrates persisted strings accurately", () => {
+    const models: AgentModelOption[] = [
+      {
+        id: "auto-smart",
+        display_name: "Auto",
+        is_default: true,
+        options: [
+          {
+            id: "optimize_for",
+            name: "Optimize For",
+            category: "model_config",
+            default_value: "balanced",
+            values: [
+              { value: "balanced", label: "Balanced" },
+              { value: "speed", label: "Speed" },
+            ],
+          },
+        ],
+      },
+      {
+        id: "grok-4.7",
+        display_name: "Grok 4.7",
+        is_default: false,
+        options: [
+          {
+            id: "context",
+            name: "Context",
+            category: "model_config",
+            default_value: "256k",
+            values: [
+              { value: "256k", label: "256K" },
+              { value: "500k", label: "500K" },
+            ],
+          },
+          {
+            id: "reasoning_effort",
+            name: "Effort",
+            category: "thought_level",
+            default_value: "high",
+            values: [
+              { value: "low", label: "Low" },
+              { value: "medium", label: "Medium" },
+              { value: "high", label: "High" },
+              { value: "xhigh", label: "Extra High" },
+            ],
+          },
+          {
+            id: "fast",
+            name: "Fast",
+            category: "model_config",
+            default_value: "true",
+            values: [
+              { value: "false", label: "Off" },
+              { value: "true", label: "Fast" },
+            ],
+          },
+        ],
+      },
+    ];
+
+    const catalog = parseModelCatalog(models);
+    expect(catalog.baseModels).toHaveLength(2);
+
+    const autoModel = catalog.byBaseId.get("auto-smart")!;
+    expect(autoModel.effortOptions).toEqual([]);
+    expect(autoModel.contextOptions).toEqual([]);
+    expect(autoModel.fastOptions).toEqual([]);
+    expect(autoModel.extraDimensions).toEqual([
+      {
+        key: "optimize_for",
+        label: "Optimize For",
+        isBoolean: false,
+        options: [
+          { value: "balanced", label: "Balanced" },
+          { value: "speed", label: "Speed" },
+        ],
+      },
+    ]);
+    expect(pickDefaultVariantForBase(autoModel).id).toBe(
+      "auto-smart[optimize_for=balanced]",
+    );
+
+    const grok47 = catalog.byBaseId.get("grok-4.7")!;
+    expect(grok47.effortOptionId).toBe("reasoning_effort");
+    expect(grok47.contextOptionId).toBe("context");
+    expect(grok47.fastOptionId).toBe("fast");
+    expect(grok47.effortOptions).toEqual([
+      { value: "low", label: "Low" },
+      { value: "medium", label: "Medium" },
+      { value: "high", label: "High" },
+      { value: "xhigh", label: "Extra High" },
+    ]);
+
+    // Switching to Grok 4.7 forces fast=false even though harness default_value is "true".
+    const switched = pickDefaultVariantForBase(grok47);
+    expect(switched.id).toBe(
+      "grok-4.7[context=256k,reasoning_effort=high,fast=false]",
+    );
+    expect(switched.fast).toBe(false);
+
+    // Changing capabilities preserves exact harness option IDs in option order.
+    const nextCtx = resolveVariantForCapabilityChange(grok47, switched, {
+      kind: "context",
+      value: "500k",
+    });
+    const nextEff = resolveVariantForCapabilityChange(grok47, nextCtx, {
+      kind: "effort",
+      value: "xhigh",
+    });
+    const nextFast = resolveVariantForCapabilityChange(grok47, nextEff, {
+      kind: "fast",
+      value: "true",
+    });
+    expect(nextFast.id).toBe(
+      "grok-4.7[context=500k,reasoning_effort=xhigh,fast=true]",
+    );
+
+    // Hydrating persisted fast=true on open preserves fast=true!
+    const hydratedFastTrue = resolveSelectedModel(
+      catalog,
+      "grok-4.7[context=500k,reasoning_effort=xhigh,fast=true]",
+    );
+    expect(hydratedFastTrue?.base.baseId).toBe("grok-4.7");
+    expect(hydratedFastTrue?.variant.context).toBe("500k");
+    expect(hydratedFastTrue?.variant.effort).toBe("xhigh");
+    expect(hydratedFastTrue?.variant.fast).toBe(true);
+
+    // Invalid option value returns null so UI keeps it as a synthetic current option.
+    expect(
+      resolveSelectedModel(catalog, "grok-4.7[reasoning_effort=bogus]"),
+    ).toBeNull();
+  });
+
+  it("reads backend-provided Codex model.options and hydrates both plain and parameterized model IDs", () => {
+    const models: AgentModelOption[] = [
+      {
+        id: "gpt-6.3-astra",
+        display_name: "GPT-6.3 Astra",
+        is_default: true,
+        options: [
+          {
+            id: "effort",
+            name: "Effort",
+            category: "thought_level",
+            default_value: "medium",
+            values: [
+              { value: "low", label: "Low" },
+              { value: "medium", label: "Medium" },
+              { value: "high", label: "High" },
+              { value: "xhigh", label: "Extra High" },
+            ],
+          },
+          {
+            id: "fast",
+            name: "Fast Mode",
+            category: "fast_mode",
+            default_value: "false",
+            values: [
+              { value: "false", label: "Off" },
+              { value: "true", label: "Fast" },
+            ],
+          },
+        ],
+      },
+      {
+        id: "o4-mini",
+        display_name: "o4-mini",
+        options: [
+          {
+            id: "effort",
+            name: "Effort",
+            category: "thought_level",
+            default_value: "low",
+            values: [
+              { value: "low", label: "Low" },
+              { value: "high", label: "High" },
+            ],
+          },
+        ],
+      },
+    ];
+
+    const catalog = parseModelCatalog(models);
+    const astra = catalog.byBaseId.get("gpt-6.3-astra")!;
+    expect(astra.effortOptions).toHaveLength(4);
+    expect(astra.fastOptions).toHaveLength(2);
+    expect(astra.contextOptions).toEqual([]);
+
+    // Plain persisted "gpt-6.3-astra" hydrates option defaults cleanly.
+    const plainHydrated = resolveSelectedModel(catalog, "gpt-6.3-astra")!;
+    expect(plainHydrated.base.baseId).toBe("gpt-6.3-astra");
+    expect(plainHydrated.variant.effort).toBe("medium");
+    expect(plainHydrated.variant.fast).toBe(false);
+
+    const updated = resolveVariantForCapabilityChange(
+      astra,
+      plainHydrated.variant,
+      { kind: "effort", value: "xhigh" },
+    );
+    expect(updated.id).toBe("gpt-6.3-astra[effort=xhigh,fast=false]");
+
+    const mini = catalog.byBaseId.get("o4-mini")!;
+    expect(mini.fastOptions).toEqual([]);
+    expect(pickDefaultVariantForBase(mini).id).toBe("o4-mini[effort=low]");
   });
 });

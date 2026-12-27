@@ -1,4 +1,7 @@
-import type { AgentModelOption } from "../types";
+import type {
+  AgentModelCapabilityOption,
+  AgentModelOption,
+} from "../types";
 
 const KNOWN_EFFORT_ORDER = [
   "",
@@ -8,6 +11,8 @@ const KNOWN_EFFORT_ORDER = [
   "high",
   "xhigh",
   "max",
+  "ultra",
+  "persistent",
 ] as const;
 
 const KNOWN_EFFORT_SET = new Set<string>([
@@ -17,9 +22,18 @@ const KNOWN_EFFORT_SET = new Set<string>([
   "high",
   "xhigh",
   "max",
+  "ultra",
+  "persistent",
 ]);
 
-const EFFORT_KEYS = new Set(["effort", "reasoning_effort", "reasoningeffort"]);
+const EFFORT_KEYS = new Set([
+  "effort",
+  "reasoning_effort",
+  "reasoningeffort",
+  "reasoning",
+  "thought_level",
+  "thoughtlevel",
+]);
 const CONTEXT_KEYS = new Set(["context", "context_window", "contextwindow"]);
 const FAST_KEYS = new Set(["fast", "fast_mode", "fastmode"]);
 
@@ -38,6 +52,17 @@ export interface ExtraCapabilityDimension {
   options: CapabilitySelectOption[];
 }
 
+export type CapabilityOptionSlot = "effort" | "context" | "fast" | "extra";
+
+export interface ModelCapabilityOptionSpec {
+  id: string;
+  name: string;
+  slot: CapabilityOptionSlot;
+  defaultValue?: string;
+  isBoolean: boolean;
+  values: CapabilitySelectOption[];
+}
+
 export interface ParsedModelVariant {
   id: string;
   raw: AgentModelOption;
@@ -47,6 +72,8 @@ export interface ParsedModelVariant {
   fast?: boolean;
   extras: Record<string, string>;
   hasExplicitBracketOrSuffix: boolean;
+  /** Exact option-id -> value map for backend-parameterized models (`base.optionSpecs.length > 0`). */
+  optionValues?: Record<string, string>;
 }
 
 export interface BaseModelGroup {
@@ -58,6 +85,13 @@ export interface BaseModelGroup {
   contextOptions: CapabilitySelectOption[];
   fastOptions: CapabilitySelectOption[];
   extraDimensions: ExtraCapabilityDimension[];
+  /** Present when built from backend-advertised `model.options`. */
+  optionSpecs: ModelCapabilityOptionSpec[];
+  effortOptionId?: string;
+  contextOptionId?: string;
+  fastOptionId?: string;
+  /** Original raw backend model for `optionSpecs`-backed models. */
+  rawModel?: AgentModelOption;
 }
 
 export interface ParsedModelCatalog {
@@ -87,6 +121,47 @@ function parseBooleanValue(raw: string): boolean | undefined {
   return undefined;
 }
 
+/**
+ * Strictly parses `base[k1=v1,k2=v2]` into `{ baseId, pairs }`.
+ * Returns `{ baseId: raw, pairs: [] }` for plain IDs or bare bracket modifiers like `claude[1m]`.
+ */
+export function parseParameterizedModelId(raw: string): {
+  baseId: string;
+  pairs: Array<[string, string]>;
+} {
+  const trimmed = raw.trim();
+  const match = trimmed.match(BRACKET_ID_RE);
+  if (!match) {
+    return { baseId: trimmed, pairs: [] };
+  }
+  const baseId = match[1]!.trim();
+  const inside = match[2]!;
+  if (!baseId || /\s/.test(baseId) || !inside) {
+    return { baseId: trimmed, pairs: [] };
+  }
+  const tokens = inside.split(",");
+  const pairs: Array<[string, string]> = [];
+  for (const rawToken of tokens) {
+    if (!rawToken || /\s/.test(rawToken)) {
+      return { baseId: trimmed, pairs: [] };
+    }
+    const eqIdx = rawToken.indexOf("=");
+    if (eqIdx <= 0) {
+      return { baseId: trimmed, pairs: [] };
+    }
+    const key = rawToken.slice(0, eqIdx);
+    const val = rawToken.slice(eqIdx + 1);
+    if (!key || !val || key.includes("=")) {
+      return { baseId: trimmed, pairs: [] };
+    }
+    pairs.push([key, val]);
+  }
+  if (pairs.length === 0) {
+    return { baseId: trimmed, pairs: [] };
+  }
+  return { baseId, pairs };
+}
+
 export function formatEffortLabel(value: string): string {
   const lower = value.trim().toLowerCase();
   if (!lower) return "Default";
@@ -103,6 +178,10 @@ export function formatEffortLabel(value: string): string {
       return "XHigh";
     case "max":
       return "Max";
+    case "ultra":
+      return "Ultra";
+    case "persistent":
+      return "Persistent";
     default:
       return lower.charAt(0).toUpperCase() + lower.slice(1);
   }
@@ -189,8 +268,39 @@ function looksLikeCapabilityAnnotation(
     ) {
       return true;
     }
-    if (/^(minimal|low|medium|high|xhigh|max)\s+effort$/.test(token)) {
+    if (
+      /^(minimal|low|medium|high|xhigh|max|ultra|persistent)\s+effort$/.test(
+        token,
+      )
+    ) {
       return true;
+    }
+    return false;
+  });
+}
+
+function parenContainsEffortAnnotation(
+  content: string,
+  effortSuffix?: string,
+): boolean {
+  const tokens = content
+    .split(/[,;/·]+/)
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean);
+  const effortLower = effortSuffix?.toLowerCase();
+  return tokens.some((token) => {
+    if (effortLower && token === effortLower) return true;
+    if (KNOWN_EFFORT_SET.has(token)) return true;
+    if (
+      /^(minimal|low|medium|high|xhigh|max|ultra|persistent)\s+effort$/.test(
+        token,
+      )
+    ) {
+      return true;
+    }
+    if (token.includes("=")) {
+      const [k] = token.split("=");
+      if (k && EFFORT_KEYS.has(normalizeParamKey(k))) return true;
     }
     return false;
   });
@@ -209,7 +319,9 @@ function cleanBaseDisplayName(
   name = name.replace(/\s*\[[^\]]+\]\s*$/, "").trim();
 
   // Strip trailing parenthetical capability summary if it only describes capabilities.
-  let strippedParen = false;
+  // Only mark `strippedEffortParen` when the parenthetical itself contained an effort/thought-level
+  // label so e.g. `"Gemini 4 Neon High (1M)"` still strips trailing `High`.
+  let strippedEffortParen = false;
   const parenMatch = name.match(/^(.*?)\s*\(([^()]+)\)\s*$/);
   if (parenMatch) {
     const candidateBase = parenMatch[1]!.trim();
@@ -221,12 +333,14 @@ function cleanBaseDisplayName(
           parenContent.toLowerCase() === effortSuffix.toLowerCase()))
     ) {
       name = candidateBase;
-      strippedParen = true;
+      if (parenContainsEffortAnnotation(parenContent, effortSuffix)) {
+        strippedEffortParen = true;
+      }
     }
   }
 
   // Strip trailing effort suffix word for effort-suffixed variants (e.g. "Gemini 4 Neon High" or "Gemini 4 Neon - XHigh").
-  if (effortSuffix && !strippedParen) {
+  if (effortSuffix && !strippedEffortParen) {
     const suffixRe = new RegExp(
       `(?:\\s+[-–—·]\\s*|\\s+|[-–—·]\\s*)${effortSuffix}\\s*$`,
       "i",
@@ -238,6 +352,230 @@ function cleanBaseDisplayName(
   }
 
   return name || baseId;
+}
+
+function classifyBackendOptionSlot(
+  opt: AgentModelCapabilityOption,
+  usedSlots: Set<CapabilityOptionSlot>,
+): CapabilityOptionSlot {
+  const catLower = (opt.category ?? "").trim().toLowerCase();
+  const idLower = normalizeParamKey(opt.id);
+
+  if (
+    !usedSlots.has("effort") &&
+    (catLower === "thought_level" || EFFORT_KEYS.has(idLower))
+  ) {
+    return "effort";
+  }
+  if (
+    !usedSlots.has("context") &&
+    (catLower === "context_window" || CONTEXT_KEYS.has(idLower))
+  ) {
+    return "context";
+  }
+  if (
+    !usedSlots.has("fast") &&
+    (catLower === "fast_mode" || FAST_KEYS.has(idLower))
+  ) {
+    const vals = opt.values ?? [];
+    const allBool =
+      vals.length > 0 &&
+      vals.every((v) => parseBooleanValue(v.value) !== undefined);
+    if (allBool) {
+      return "fast";
+    }
+  }
+  return "extra";
+}
+
+export function serializeParameterizedModelId(
+  base: BaseModelGroup,
+  optionValues: Record<string, string>,
+): string {
+  if (base.optionSpecs.length === 0) {
+    return base.baseId;
+  }
+  const pairs: string[] = [];
+  for (const spec of base.optionSpecs) {
+    const val = optionValues[spec.id];
+    if (val !== undefined && val !== "") {
+      pairs.push(`${spec.id}=${val}`);
+    }
+  }
+  if (pairs.length === 0) {
+    return base.baseId;
+  }
+  return `${base.baseId}[${pairs.join(",")}]`;
+}
+
+function buildVariantFromOptionValues(
+  base: BaseModelGroup,
+  optionValues: Record<string, string>,
+  overrideId?: string,
+): ParsedModelVariant {
+  const extras: Record<string, string> = {};
+  let effort: string | undefined;
+  let context: string | undefined;
+  let fast: boolean | undefined;
+
+  for (const spec of base.optionSpecs) {
+    const val = optionValues[spec.id];
+    if (val === undefined) continue;
+    switch (spec.slot) {
+      case "effort":
+        effort = val;
+        break;
+      case "context":
+        context = val;
+        break;
+      case "fast":
+        fast = parseBooleanValue(val) ?? false;
+        break;
+      case "extra":
+        extras[spec.id] = val;
+        break;
+    }
+  }
+
+  const id = overrideId ?? serializeParameterizedModelId(base, optionValues);
+  return {
+    id,
+    raw: base.rawModel ?? {
+      id: base.baseId,
+      display_name: base.displayName,
+      is_default: base.isDefault,
+    },
+    baseId: base.baseId,
+    effort,
+    context,
+    fast,
+    extras,
+    hasExplicitBracketOrSuffix: id !== base.baseId,
+    optionValues: { ...optionValues },
+  };
+}
+
+function buildBackendOptionsGroup(model: AgentModelOption): BaseModelGroup {
+  const baseId = model.id.trim();
+  const displayName = (model.display_name ?? "").trim() || baseId;
+  const rawOptions = model.options ?? [];
+
+  const usedSlots = new Set<CapabilityOptionSlot>();
+  const optionSpecs: ModelCapabilityOptionSpec[] = [];
+  let effortOptions: CapabilitySelectOption[] = [];
+  let contextOptions: CapabilitySelectOption[] = [];
+  let fastOptions: CapabilitySelectOption[] = [];
+  const extraDimensions: ExtraCapabilityDimension[] = [];
+  let effortOptionId: string | undefined;
+  let contextOptionId: string | undefined;
+  let fastOptionId: string | undefined;
+
+  for (const opt of rawOptions) {
+    const optId = opt.id.trim();
+    if (!optId || !opt.values || opt.values.length === 0) continue;
+    const slot = classifyBackendOptionSlot(opt, usedSlots);
+    if (slot !== "extra") {
+      usedSlots.add(slot);
+    }
+
+    const isBoolean =
+      slot === "fast" ||
+      opt.values.every((v) => parseBooleanValue(v.value) !== undefined);
+
+    const choices: CapabilitySelectOption[] = opt.values.map((choice) => {
+      const normalizedValue =
+        slot === "fast"
+          ? String(parseBooleanValue(choice.value) ?? false)
+          : choice.value.trim();
+      const label =
+        (choice.label ?? "").trim() ||
+        (slot === "effort"
+          ? formatEffortLabel(normalizedValue)
+          : slot === "context"
+            ? formatContextWindowLabel(normalizedValue)
+            : formatCapabilityValueLabel(normalizedValue, isBoolean));
+      return { value: normalizedValue, label };
+    });
+
+    const normalizedDefault = (() => {
+      const rawDef = (opt.default_value ?? "").trim();
+      if (!rawDef) return undefined;
+      if (slot === "fast") {
+        const b = parseBooleanValue(rawDef);
+        if (b !== undefined) {
+          const s = String(b);
+          if (choices.some((c) => c.value === s)) return s;
+        }
+      }
+      const exact = choices.find((c) => c.value === rawDef);
+      if (exact) return exact.value;
+      const ci = choices.find(
+        (c) => c.value.toLowerCase() === rawDef.toLowerCase(),
+      );
+      return ci?.value;
+    })();
+
+    const spec: ModelCapabilityOptionSpec = {
+      id: optId,
+      name: (opt.name ?? "").trim() || formatCapabilityKeyLabel(optId),
+      slot,
+      defaultValue: normalizedDefault,
+      isBoolean,
+      values: choices,
+    };
+    optionSpecs.push(spec);
+
+    if (slot === "effort") {
+      effortOptionId = optId;
+      effortOptions = choices;
+    } else if (slot === "context") {
+      contextOptionId = optId;
+      contextOptions = choices;
+    } else if (slot === "fast") {
+      fastOptionId = optId;
+      fastOptions =
+        choices.length === 1
+          ? choices.map((c) => ({
+              value: c.value,
+              label:
+                c.value === "true" ? "On (only option)" : "Off (only option)",
+            }))
+          : choices;
+    } else {
+      extraDimensions.push({
+        key: optId,
+        label: spec.name,
+        isBoolean,
+        options:
+          isBoolean && choices.length === 1
+            ? choices.map((c) => ({
+                value: c.value,
+                label:
+                  c.value === "true" ? "On (only option)" : "Off (only option)",
+              }))
+            : choices,
+      });
+    }
+  }
+
+  const group: BaseModelGroup = {
+    baseId,
+    displayName,
+    isDefault: Boolean(model.is_default),
+    variants: [],
+    effortOptions,
+    contextOptions,
+    fastOptions,
+    extraDimensions,
+    optionSpecs,
+    effortOptionId,
+    contextOptionId,
+    fastOptionId,
+    rawModel: model,
+  };
+
+  group.variants = [pickDefaultVariantForBase(group)];
+  return group;
 }
 
 interface RawParsedEntry {
@@ -253,13 +591,57 @@ interface RawParsedEntry {
 
 /**
  * Parses a flat list of discovered harness models into structured Base Models
- * and their selectable capability variants, always resolving back to exact
- * discovered `model.id` strings.
+ * and their selectable capability options/variants.
+ *
+ * - Models carrying backend-provided `model.options` are parsed directly from
+ *   those structured option schemas (Cursor `cursor/list_available_models`, Codex
+ *   `model/list`) and serialize deterministically to `base[id1=val1,id2=val2,...]`.
+ * - Models without `model.options` fall back to bracket-parameterized variant
+ *   grouping and Antigravity effort-suffix grouping, always resolving back to
+ *   exact discovered `model.id` strings.
  */
 export function parseModelCatalog(
   models: readonly AgentModelOption[],
 ): ParsedModelCatalog {
-  // Pass 1: Identify bracket-parameterized models and potential effort-suffixed stems.
+  const baseModels: BaseModelGroup[] = [];
+  const byBaseId = new Map<string, BaseModelGroup>();
+  const byVariantId = new Map<
+    string,
+    { base: BaseModelGroup; variant: ParsedModelVariant }
+  >();
+
+  // Preserve original discovery ordering across both backend-option models and legacy flat models.
+  type SlotItem =
+    | { kind: "backend_options"; model: AgentModelOption }
+    | { kind: "legacy_placeholder"; baseId: string };
+
+  const legacyModels: AgentModelOption[] = [];
+  const backendModels: AgentModelOption[] = [];
+  const orderedIds: Array<{
+    kind: "backend" | "legacy";
+    model: AgentModelOption;
+  }> = [];
+
+  for (const model of models) {
+    if (model.options && model.options.length > 0) {
+      backendModels.push(model);
+      orderedIds.push({ kind: "backend", model });
+    } else {
+      legacyModels.push(model);
+      orderedIds.push({ kind: "legacy", model });
+    }
+  }
+
+  // Build backend-option groups keyed by baseId.
+  const backendGroupsByBaseId = new Map<string, BaseModelGroup>();
+  for (const model of backendModels) {
+    const group = buildBackendOptionsGroup(model);
+    if (!backendGroupsByBaseId.has(group.baseId)) {
+      backendGroupsByBaseId.set(group.baseId, group);
+    }
+  }
+
+  // Pass 1 (legacy models): Identify bracket-parameterized models and potential effort-suffixed stems.
   const suffixStemCounts = new Map<string, number>();
   const parsedPreliminary: Array<
     | {
@@ -279,7 +661,7 @@ export function parseModelCatalog(
       }
   > = [];
 
-  for (const model of models) {
+  for (const model of legacyModels) {
     const trimmedId = model.id.trim();
     const bracketMatch = trimmedId.match(BRACKET_ID_RE);
     if (bracketMatch) {
@@ -361,9 +743,9 @@ export function parseModelCatalog(
     }
   }
 
-  // Pass 2: Materialize entries, only grouping effort-suffixed models when 2+ share a stem.
+  // Pass 2 (legacy models): Materialize entries, only grouping effort-suffixed models when 2+ share a stem.
   const entriesByBaseId = new Map<string, RawParsedEntry[]>();
-  const baseOrder: string[] = [];
+  const legacyRawToBaseId = new Map<AgentModelOption, string>();
 
   for (const item of parsedPreliminary) {
     let entry: RawParsedEntry;
@@ -399,28 +781,23 @@ export function parseModelCatalog(
       };
     }
 
+    legacyRawToBaseId.set(entry.raw, entry.baseId);
     if (!entriesByBaseId.has(entry.baseId)) {
-      baseOrder.push(entry.baseId);
       entriesByBaseId.set(entry.baseId, []);
     }
     entriesByBaseId.get(entry.baseId)!.push(entry);
   }
 
-  // Pass 3: Build BaseModelGroups with normalized dimensions and options.
-  const baseModels: BaseModelGroup[] = [];
-  const byBaseId = new Map<string, BaseModelGroup>();
-  const byVariantId = new Map<
-    string,
-    { base: BaseModelGroup; variant: ParsedModelVariant }
-  >();
-
-  for (const baseId of baseOrder) {
-    const rawEntries = entriesByBaseId.get(baseId)!;
+  // Pass 3 (legacy models): Build legacy BaseModelGroups.
+  const legacyGroupsByBaseId = new Map<string, BaseModelGroup>();
+  for (const [baseId, rawEntries] of entriesByBaseId.entries()) {
+    if (backendGroupsByBaseId.has(baseId)) {
+      continue;
+    }
     const hasEffort = rawEntries.some((e) => e.effort !== undefined);
     const hasContext = rawEntries.some((e) => e.context !== undefined);
     const hasFast = rawEntries.some((e) => e.fast !== undefined);
 
-    // Collect extra keys in first-seen order and check whether each extra key is boolean-like.
     const extraKeys: string[] = [];
     const extraKeySeen = new Set<string>();
     const extraExplicitValues = new Map<string, Set<string>>();
@@ -443,11 +820,6 @@ export function parseModelCatalog(
       extraIsBoolean.set(k, allBool);
     }
 
-    // Normalize variants within the base group:
-    // - When a base model has any variant with a `fast` param, treat sibling variants
-    //   without an explicit `fast` param as `fast: false`.
-    // - Similarly for boolean extra dimensions, treat omitted as `"false"`.
-    // - For effort/context/non-boolean extras, when some variants omit them, normalize omitted to `""`.
     const variants: ParsedModelVariant[] = rawEntries.map((e) => {
       const normalizedExtras: Record<string, string> = {};
       for (const k of extraKeys) {
@@ -472,7 +844,6 @@ export function parseModelCatalog(
       };
     });
 
-    // Build sorted options for each dimension.
     const effortOptions: CapabilitySelectOption[] = hasEffort
       ? Array.from(new Set(variants.map((v) => v.effort ?? "")))
           .sort((a, b) => {
@@ -557,7 +928,6 @@ export function parseModelCatalog(
       };
     });
 
-    // Compute clean base display name.
     const knownAnnotationValues = new Set<string>();
     for (const v of variants) {
       if (v.effort) knownAnnotationValues.add(v.effort.toLowerCase());
@@ -585,7 +955,7 @@ export function parseModelCatalog(
       }
     }
 
-    const group: BaseModelGroup = {
+    legacyGroupsByBaseId.set(baseId, {
       baseId,
       displayName,
       isDefault: variants.some((v) => Boolean(v.raw.is_default)),
@@ -594,11 +964,38 @@ export function parseModelCatalog(
       contextOptions,
       fastOptions,
       extraDimensions,
-    };
+      optionSpecs: [],
+    });
+  }
 
+  // Emit groups in original discovery order without duplicates.
+  const emittedBaseIds = new Set<string>();
+  const itemsToEmit: SlotItem[] = [];
+  for (const item of orderedIds) {
+    if (item.kind === "backend") {
+      const baseId = item.model.id.trim();
+      if (!emittedBaseIds.has(baseId)) {
+        emittedBaseIds.add(baseId);
+        itemsToEmit.push({ kind: "backend_options", model: item.model });
+      }
+    } else {
+      const baseId = legacyRawToBaseId.get(item.model) ?? item.model.id.trim();
+      if (!emittedBaseIds.has(baseId)) {
+        emittedBaseIds.add(baseId);
+        itemsToEmit.push({ kind: "legacy_placeholder", baseId });
+      }
+    }
+  }
+
+  for (const slotItem of itemsToEmit) {
+    const group =
+      slotItem.kind === "backend_options"
+        ? backendGroupsByBaseId.get(slotItem.model.id.trim())
+        : legacyGroupsByBaseId.get(slotItem.baseId);
+    if (!group) continue;
     baseModels.push(group);
-    byBaseId.set(baseId, group);
-    for (const variant of variants) {
+    byBaseId.set(group.baseId, group);
+    for (const variant of group.variants) {
       byVariantId.set(variant.id, { base: group, variant });
     }
   }
@@ -607,13 +1004,126 @@ export function parseModelCatalog(
 }
 
 /**
+ * Resolves a persisted or draft model ID against the parsed catalog.
+ *
+ * - Matches exact discovered legacy variants via `catalog.byVariantId`.
+ * - For backend-option models (`optionSpecs.length > 0`), matches either plain
+ *   `baseId` or parameterized `baseId[k1=v1,k2=v2,...]`, accurately hydrating
+ *   every capability dropdown (preserving explicit params such as `fast=true`
+ *   on open and falling back to backend option defaults for omitted params).
+ * - Returns `null` when an explicit parameter key or value is not supported by
+ *   the model, allowing the caller to display it safely as a synthetic option.
+ */
+export function resolveSelectedModel(
+  catalog: ParsedModelCatalog,
+  modelId: string,
+): { base: BaseModelGroup; variant: ParsedModelVariant } | null {
+  const trimmed = modelId.trim();
+  if (!trimmed) return null;
+
+  const exact = catalog.byVariantId.get(trimmed);
+  if (exact && exact.base.optionSpecs.length === 0) {
+    return exact;
+  }
+
+  const { baseId, pairs } = parseParameterizedModelId(trimmed);
+  const base = catalog.byBaseId.get(baseId);
+  if (!base || base.optionSpecs.length === 0) {
+    return exact ?? null;
+  }
+
+  // Build option values map starting with backend defaults (NOT forcing Fast Mode off on hydration).
+  const optionValues: Record<string, string> = {};
+  for (const spec of base.optionSpecs) {
+    optionValues[spec.id] = spec.defaultValue ?? spec.values[0]!.value;
+  }
+
+  for (const [rawKey, rawVal] of pairs) {
+    const keyLower = normalizeParamKey(rawKey);
+    let spec = base.optionSpecs.find(
+      (s) => s.id === rawKey || normalizeParamKey(s.id) === keyLower,
+    );
+    if (!spec) {
+      if (EFFORT_KEYS.has(keyLower)) {
+        spec = base.optionSpecs.find((s) => s.slot === "effort");
+      } else if (CONTEXT_KEYS.has(keyLower)) {
+        spec = base.optionSpecs.find((s) => s.slot === "context");
+      } else if (FAST_KEYS.has(keyLower)) {
+        spec = base.optionSpecs.find((s) => s.slot === "fast");
+      }
+    }
+    if (!spec) {
+      return null;
+    }
+
+    let matchedChoice = spec.values.find((c) => c.value === rawVal);
+    if (!matchedChoice) {
+      matchedChoice = spec.values.find(
+        (c) => c.value.toLowerCase() === rawVal.toLowerCase(),
+      );
+    }
+    if (!matchedChoice && spec.isBoolean) {
+      const parsedBool = parseBooleanValue(rawVal);
+      if (parsedBool !== undefined) {
+        matchedChoice = spec.values.find(
+          (c) => parseBooleanValue(c.value) === parsedBool,
+        );
+      }
+    }
+    if (!matchedChoice) {
+      return null;
+    }
+    optionValues[spec.id] = matchedChoice.value;
+  }
+
+  return {
+    base,
+    variant: buildVariantFromOptionValues(base, optionValues, trimmed),
+  };
+}
+
+/**
  * Picks the deterministic default variant when switching to a base model.
- * Whenever a base model offers both `fast=false` and `fast=true` variants,
- * defaults Fast Mode to `Off` (`false`) rather than `fast=true`.
+ * Whenever a base model offers both `fast=false` and `fast=true` options,
+ * defaults Fast Mode to `Off` (`false`) even if the harness default is `true`.
  */
 export function pickDefaultVariantForBase(
   base: BaseModelGroup,
 ): ParsedModelVariant {
+  if (base.optionSpecs.length > 0) {
+    const optionValues: Record<string, string> = {};
+    for (const spec of base.optionSpecs) {
+      if (spec.slot === "fast") {
+        const hasFalse = spec.values.some((v) => v.value === "false");
+        const hasTrue = spec.values.some((v) => v.value === "true");
+        if (hasFalse && hasTrue) {
+          optionValues[spec.id] = "false";
+          continue;
+        }
+      }
+      if (spec.defaultValue !== undefined) {
+        optionValues[spec.id] = spec.defaultValue;
+        continue;
+      }
+      if (spec.slot === "effort") {
+        const medium = spec.values.find(
+          (v) => v.value.toLowerCase() === "medium",
+        );
+        if (medium) {
+          optionValues[spec.id] = medium.value;
+          continue;
+        }
+        const high = spec.values.find((v) => v.value.toLowerCase() === "high");
+        if (high) {
+          optionValues[spec.id] = high.value;
+          continue;
+        }
+      }
+      optionValues[spec.id] = spec.values[0]!.value;
+    }
+    return buildVariantFromOptionValues(base, optionValues);
+  }
+
   const nonFastVariants = base.variants.filter((v) => v.fast !== true);
   const harnessDefault = base.variants.find((v) => Boolean(v.raw.is_default));
   if (harnessDefault) {
@@ -658,15 +1168,51 @@ function variantMatchesChange(
 }
 
 /**
- * Resolves a single capability dropdown change to an exact discovered variant
- * in `base.variants`, preserving as many other selected dimensions as possible
- * and falling back deterministically if the exact cross-product doesn't exist.
+ * Resolves a single capability dropdown change to a parameterized model ID (for
+ * backend-option models) or exact discovered variant (for legacy flat models),
+ * preserving all other selected dimensions.
  */
 export function resolveVariantForCapabilityChange(
   base: BaseModelGroup,
   current: ParsedModelVariant,
   change: CapabilityChange,
 ): ParsedModelVariant {
+  if (base.optionSpecs.length > 0) {
+    const nextValues: Record<string, string> = {};
+    for (const spec of base.optionSpecs) {
+      nextValues[spec.id] =
+        current.optionValues?.[spec.id] ??
+        spec.defaultValue ??
+        spec.values[0]!.value;
+    }
+
+    let targetSpec: ModelCapabilityOptionSpec | undefined;
+    let targetValue = change.value;
+    switch (change.kind) {
+      case "effort":
+        targetSpec = base.optionSpecs.find((s) => s.slot === "effort");
+        break;
+      case "context":
+        targetSpec = base.optionSpecs.find((s) => s.slot === "context");
+        break;
+      case "fast":
+        targetSpec = base.optionSpecs.find((s) => s.slot === "fast");
+        break;
+      case "extra":
+        targetSpec = base.optionSpecs.find((s) => s.id === change.key);
+        break;
+    }
+    if (!targetSpec) {
+      return current;
+    }
+    const matched = targetSpec.values.find((c) => c.value === targetValue);
+    if (!matched) {
+      return current;
+    }
+    nextValues[targetSpec.id] = matched.value;
+    return buildVariantFromOptionValues(base, nextValues);
+  }
+
   const candidates = base.variants.filter((v) =>
     variantMatchesChange(v, change),
   );

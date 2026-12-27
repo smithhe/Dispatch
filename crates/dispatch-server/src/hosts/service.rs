@@ -2862,7 +2862,8 @@ impl HostService {
 
         let mut models = normalize_and_cap_models(discovery.models);
         if allowlist_active {
-            models.retain(|m| allowed_models.iter().any(|allowed| allowed == &m.id));
+            models =
+                crate::hosts::models::filter_discovered_models_by_policy(models, &allowed_models);
         }
         let sanitized_error = discovery
             .error
@@ -3613,18 +3614,21 @@ mod tests {
                                                 display_name: "Claude\n4\tSonnet".to_string(),
                                                 description: Some("Primary\x07desc".to_string()),
                                                 is_default: true,
+                                                options: Vec::new(),
                                             },
                                             AgentModelOption {
                                                 id: "claude-4-sonnet".to_string(),
                                                 display_name: "Duplicate".to_string(),
                                                 description: None,
                                                 is_default: false,
+                                                options: Vec::new(),
                                             },
                                             AgentModelOption {
                                                 id: "bad id with spaces".to_string(),
                                                 display_name: "Invalid".to_string(),
                                                 description: None,
                                                 is_default: false,
+                                                options: Vec::new(),
                                             },
                                         ],
                                         error: Some(format!(

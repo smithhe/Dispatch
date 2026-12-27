@@ -3945,7 +3945,7 @@ impl ChatRuntimeEngine {
                     "Organization model policy requires an explicitly allowlisted model for {}; select a model in Agent Settings.",
                     crate::db::runtime_kind_to_str(runtime_kind)
                 )),
-                Some(m) if !policy.allowed_models.iter().any(|allowed| allowed == m) => {
+                Some(m) if !crate::hosts::model_allowed_by_policy(m, &policy.allowed_models) => {
                     Some(format!(
                         "Model `{m}` is not permitted by the organization model policy for this runtime. Update the agent's model in Agent Settings."
                     ))
