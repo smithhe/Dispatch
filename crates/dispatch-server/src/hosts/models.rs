@@ -121,26 +121,186 @@ pub fn parse_parameterized_model_id(raw: &str) -> (&str, Vec<(&str, &str)>) {
     (base, pairs)
 }
 
+/// Returns `true` when `key` is a reserved ACP configuration ID (`model` or `mode`) that MUST
+/// never be supplied as a bracket parameter on a model ID.
+pub fn is_reserved_model_param_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("model") || key.eq_ignore_ascii_case("mode")
+}
+
+/// Validates that a model ID's bracket parameters (if any) do not contain reserved ACP keys
+/// (`model`, `mode`, case-insensitively) or duplicate parameter keys (case-insensitively).
+pub fn validate_parameterized_model_params(model_id: &str) -> Result<(), &'static str> {
+    let (_, params) = parse_parameterized_model_id(model_id);
+    if params.is_empty() {
+        return Ok(());
+    }
+    let mut seen: HashSet<String> = HashSet::with_capacity(params.len());
+    for (key, _) in params {
+        if is_reserved_model_param_key(key) {
+            return Err("model parameters must not override reserved keys (`model` or `mode`)");
+        }
+        if !seen.insert(key.to_ascii_lowercase()) {
+            return Err("model parameters must not contain duplicate keys");
+        }
+    }
+    Ok(())
+}
+
 /// Checks whether `model_id` is permitted by an organization's `allowed_models` policy.
 ///
-/// - An empty `allowed_models` list permits all models.
-/// - An exact match (`allowed == model_id`) is permitted.
+/// - Rejects any `model_id` with reserved (`model`, `mode`) or duplicate parameter keys.
+/// - An empty `allowed_models` list permits all valid models.
 /// - A base-model entry without brackets (`!allowed.contains('[') && allowed == base_id`)
-///   permits any parameterized capability combination of that base model.
-/// - An exact parameterized entry (`grok-4.6[effort=high,fast=false]`) restricts to that exact variant.
+///   permits any valid parameterized capability combination of that base model.
+/// - A parameterized entry (`grok-4.6[effort=high]` or `grok-4.6[fast=false,effort=high]`)
+///   matches semantically and order-insensitively: `cand_base == allow_base` and every `(k, v)`
+///   constrained by the policy entry is present with equal value in `model_id`'s parameters.
+/// - A bare-bracket entry without `key=value` pairs (e.g. `grok-4.6[1m]`) requires literal equality.
 pub fn model_allowed_by_policy(model_id: &str, allowed_models: &[String]) -> bool {
+    if validate_parameterized_model_params(model_id).is_err() {
+        return false;
+    }
     if allowed_models.is_empty() {
         return true;
     }
-    let (base_id, _) = parse_parameterized_model_id(model_id);
-    allowed_models
+    let (cand_base, cand_params) = parse_parameterized_model_id(model_id);
+    allowed_models.iter().any(|allowed| {
+        if validate_parameterized_model_params(allowed).is_err() {
+            return false;
+        }
+        let (allow_base, allow_params) = parse_parameterized_model_id(allowed);
+        if allow_params.is_empty() {
+            if !allowed.contains('[') {
+                return allowed == cand_base;
+            }
+            return allowed == model_id;
+        }
+        if allow_base != cand_base {
+            return false;
+        }
+        allow_params
+            .iter()
+            .all(|(ak, av)| cand_params.iter().any(|(ck, cv)| ck == ak && cv == av))
+    })
+}
+
+fn format_concrete_variant_id(base_id: &str, pairs: &[(&str, &str)]) -> String {
+    if pairs.is_empty() {
+        return base_id.to_string();
+    }
+    let inner = pairs
         .iter()
-        .any(|allowed| allowed == model_id || (!allowed.contains('[') && allowed == base_id))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{base_id}[{inner}]")
+}
+
+fn format_concrete_variant_display_name(
+    base_name: &str,
+    options: &[AgentModelCapabilityOption],
+    pairs: &[(&str, &str)],
+) -> String {
+    if pairs.is_empty() {
+        return base_name.to_string();
+    }
+    let parts = pairs
+        .iter()
+        .map(|(k, v)| {
+            let label = options
+                .iter()
+                .find(|opt| opt.id == *k)
+                .and_then(|opt| opt.values.iter().find(|c| c.value == *v))
+                .map(|c| c.label.as_str())
+                .unwrap_or(*v);
+            format!("{k}={label}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{base_name} ({parts})")
+}
+
+/// Checks whether the Cartesian product of `narrowed_options` is completely permitted by
+/// `allowed_models` (i.e. contains no disallowed cross-combinations).
+fn narrowed_options_product_is_sound(
+    base_id: &str,
+    narrowed_options: &[AgentModelCapabilityOption],
+    satisfiable_entries: &[Vec<(&str, &str)>],
+    allowed_models: &[String],
+) -> bool {
+    if narrowed_options.is_empty() {
+        return false;
+    }
+    let product_size: Option<usize> = narrowed_options.iter().try_fold(1usize, |acc, opt| {
+        if opt.values.is_empty() {
+            None
+        } else {
+            acc.checked_mul(opt.values.len())
+        }
+    });
+
+    if let Some(total) = product_size
+        && total <= 256
+    {
+        let mut indices = vec![0usize; narrowed_options.len()];
+        loop {
+            let pairs: Vec<(&str, &str)> = narrowed_options
+                .iter()
+                .enumerate()
+                .map(|(i, opt)| (opt.id.as_str(), opt.values[indices[i]].value.as_str()))
+                .collect();
+            let candidate = format_concrete_variant_id(base_id, &pairs);
+            if !model_allowed_by_policy(&candidate, allowed_models) {
+                return false;
+            }
+            let mut pos = narrowed_options.len();
+            while pos > 0 {
+                pos -= 1;
+                indices[pos] += 1;
+                if indices[pos] < narrowed_options[pos].values.len() {
+                    break;
+                }
+                indices[pos] = 0;
+                if pos == 0 {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // For large products (> 256 combinations), only treat as a sound Cartesian product when a
+    // single policy entry constrains the model (or all entries constrain the exact same keys and
+    // differ on at most one key).
+    if satisfiable_entries.len() == 1 {
+        return true;
+    }
+    let first_keys: HashSet<&str> = satisfiable_entries[0].iter().map(|(k, _)| *k).collect();
+    if !satisfiable_entries.iter().all(|entry| {
+        entry.len() == first_keys.len() && entry.iter().all(|(k, _)| first_keys.contains(k))
+    }) {
+        return false;
+    }
+    let varying_keys = first_keys
+        .iter()
+        .filter(|key| {
+            let vals: HashSet<&str> = satisfiable_entries
+                .iter()
+                .filter_map(|entry| entry.iter().find(|(k, _)| k == *key).map(|(_, v)| *v))
+                .collect();
+            vals.len() > 1
+        })
+        .count();
+    varying_keys <= 1
 }
 
 /// Filters discovered models against an organization's `allowed_models` policy while keeping
-/// base models discoverable when exact-variant allowlist entries target them (narrowing
-/// per-option choices when all matching exact entries constrain an option).
+/// base models discoverable when parameterized allowlist entries target them:
+/// - Base-only allowlist entries keep the full model and all options.
+/// - Optionless models are excluded unless literally permitted.
+/// - Parameterized entries that form a sound Cartesian product over `model.options` narrow each
+///   constrained option's choices cleanly.
+/// - Disjoint multi-variant allowlists (whose unioned product would admit disallowed
+///   cross-combinations) are expanded into concrete allowed `AgentModelOption` variants.
 pub fn filter_discovered_models_by_policy(
     models: Vec<AgentModelOption>,
     allowed_models: &[String],
@@ -154,23 +314,48 @@ pub fn filter_discovered_models_by_policy(
             out.push(model);
             continue;
         }
-        // Check whether exact-variant allowlist entries reference this base model ID.
-        let matching_variants: Vec<Vec<(&str, &str)>> = allowed_models
+        // Only parameterized entries targeting this base model can match from here.
+        if model.options.is_empty() {
+            continue;
+        }
+        let matching_entries: Vec<Vec<(&str, &str)>> = allowed_models
             .iter()
             .filter_map(|allowed| {
+                if validate_parameterized_model_params(allowed).is_err() {
+                    return None;
+                }
                 let (base, params) = parse_parameterized_model_id(allowed);
                 (base == model.id && !params.is_empty()).then_some(params)
             })
             .collect();
-        if matching_variants.is_empty() {
+        if matching_entries.is_empty() {
             continue;
         }
-        // Narrow each option's selectable values when every matching exact-variant entry
-        // explicitly constrains that option ID and the intersection is non-empty.
-        for opt in &mut model.options {
+
+        // Keep only entries whose constraints are all satisfiable against `model.options`.
+        let satisfiable_entries: Vec<Vec<(&str, &str)>> = matching_entries
+            .into_iter()
+            .filter(|params| {
+                params.iter().all(|(k, v)| {
+                    model
+                        .options
+                        .iter()
+                        .find(|opt| opt.id == *k)
+                        .is_some_and(|opt| opt.values.iter().any(|c| c.value == *v))
+                })
+            })
+            .collect();
+        if satisfiable_entries.is_empty() {
+            continue;
+        }
+
+        // Build candidate narrowed options.
+        let mut narrowed_options = model.options.clone();
+        let mut any_empty = false;
+        for opt in &mut narrowed_options {
             let mut constrained_vals: HashSet<&str> = HashSet::new();
             let mut all_specify = true;
-            for params in &matching_variants {
+            for params in &satisfiable_entries {
                 if let Some((_, v)) = params.iter().find(|(k, _)| *k == opt.id.as_str()) {
                     constrained_vals.insert(*v);
                 } else {
@@ -178,24 +363,107 @@ pub fn filter_discovered_models_by_policy(
                     break;
                 }
             }
-            if all_specify && !constrained_vals.is_empty() {
+            if all_specify {
                 let narrowed: Vec<AgentModelOptionChoice> = opt
                     .values
                     .iter()
                     .filter(|choice| constrained_vals.contains(choice.value.as_str()))
                     .cloned()
                     .collect();
-                if !narrowed.is_empty() {
-                    if let Some(ref def) = opt.default_value
-                        && !narrowed.iter().any(|c| &c.value == def)
-                    {
-                        opt.default_value = Some(narrowed[0].value.clone());
+                if narrowed.is_empty() {
+                    any_empty = true;
+                    break;
+                }
+                if let Some(ref def) = opt.default_value
+                    && !narrowed.iter().any(|c| &c.value == def)
+                {
+                    opt.default_value = Some(narrowed[0].value.clone());
+                }
+                opt.values = narrowed;
+            }
+        }
+        if any_empty {
+            continue;
+        }
+
+        if narrowed_options_product_is_sound(
+            &model.id,
+            &narrowed_options,
+            &satisfiable_entries,
+            allowed_models,
+        ) {
+            model.options = narrowed_options;
+            out.push(model);
+            continue;
+        }
+
+        // Disjoint multi-variant allowlist: emit concrete exact variants so disallowed
+        // cross-combinations are never selectable in the UI.
+        let mut emitted_ids: HashSet<String> = HashSet::new();
+        for entry in &satisfiable_entries {
+            // Order keys consistently by `model.options` order, filling unconstrained options
+            // only if every option is enumerated; expand unconstrained options boundedly.
+            let per_opt_choices: Vec<(&str, Vec<&str>)> = model
+                .options
+                .iter()
+                .map(|opt| {
+                    if let Some((_, v)) = entry.iter().find(|(k, _)| *k == opt.id.as_str()) {
+                        (opt.id.as_str(), vec![*v])
+                    } else {
+                        (
+                            opt.id.as_str(),
+                            opt.values.iter().map(|c| c.value.as_str()).collect(),
+                        )
                     }
-                    opt.values = narrowed;
+                })
+                .collect();
+            if per_opt_choices.iter().any(|(_, vals)| vals.is_empty()) {
+                continue;
+            }
+            let mut indices = vec![0usize; per_opt_choices.len()];
+            let mut emitted_for_entry = 0usize;
+            loop {
+                let pairs: Vec<(&str, &str)> = per_opt_choices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (k, vals))| (*k, vals[indices[i]]))
+                    .collect();
+                let variant_id = format_concrete_variant_id(&model.id, &pairs);
+                if variant_id.len() <= MAX_MODEL_ID_LEN && emitted_ids.insert(variant_id.clone()) {
+                    out.push(AgentModelOption {
+                        id: variant_id,
+                        display_name: format_concrete_variant_display_name(
+                            &model.display_name,
+                            &model.options,
+                            &pairs,
+                        ),
+                        description: model.description.clone(),
+                        is_default: model.is_default && emitted_for_entry == 0,
+                        options: Vec::new(),
+                    });
+                    emitted_for_entry += 1;
+                    if emitted_for_entry >= MAX_MODEL_OPTION_CHOICES {
+                        break;
+                    }
+                }
+                let mut pos = per_opt_choices.len();
+                let mut done = false;
+                while pos > 0 {
+                    pos -= 1;
+                    indices[pos] += 1;
+                    if indices[pos] < per_opt_choices[pos].1.len() {
+                        break;
+                    }
+                    indices[pos] = 0;
+                    if pos == 0 {
+                        done = true;
+                    }
+                }
+                if done {
+                    break;
                 }
             }
         }
-        out.push(model);
     }
     out
 }
@@ -3932,11 +4200,109 @@ done
             "grok-4.6[effort=high,fast=false]",
             &exact_allow
         ));
+        // Order-insensitive semantic match for parameterized allowlist entries.
+        assert!(model_allowed_by_policy(
+            "grok-4.6[fast=false,effort=high]",
+            &exact_allow
+        ));
         assert!(!model_allowed_by_policy(
             "grok-4.6[effort=xhigh,fast=false]",
             &exact_allow
         ));
         assert!(!model_allowed_by_policy("grok-4.6", &exact_allow));
+
+        // Partial constraint allowlist permits combinations satisfying the constrained keys.
+        let partial_allow = vec!["grok-4.6[effort=high]".to_string()];
+        assert!(model_allowed_by_policy(
+            "grok-4.6[effort=high,fast=false]",
+            &partial_allow
+        ));
+        assert!(!model_allowed_by_policy(
+            "grok-4.6[effort=low,fast=false]",
+            &partial_allow
+        ));
+
+        // Reserved keys (`model`, `mode`) and duplicate keys are rejected even under base allowlist.
+        assert!(validate_parameterized_model_params("grok-4.6[model=forbidden]").is_err());
+        assert!(validate_parameterized_model_params("grok-4.6[MODE=agent]").is_err());
+        assert!(validate_parameterized_model_params("grok-4.6[effort=high,EFFORT=low]").is_err());
+        assert!(!model_allowed_by_policy(
+            "grok-4.6[model=forbidden]",
+            &base_allow
+        ));
+        assert!(!model_allowed_by_policy(
+            "grok-4.6[mode=agent]",
+            &base_allow
+        ));
+        assert!(!model_allowed_by_policy("grok-4.6[model=forbidden]", &[]));
+    }
+
+    #[test]
+    fn filter_discovered_models_by_policy_handles_disjoint_variants_and_optionless_models() {
+        let discovered = parse_cursor_list_available_models(&json!({
+            "models": [
+                {
+                    "value": "grok-4.6",
+                    "name": "Grok 4.6",
+                    "configOptions": [
+                        {
+                            "id": "effort",
+                            "name": "Effort",
+                            "category": "thought_level",
+                            "currentValue": "medium",
+                            "options": [
+                                { "value": "low", "name": "Low" },
+                                { "value": "high", "name": "High" }
+                            ]
+                        },
+                        {
+                            "id": "fast",
+                            "name": "Fast",
+                            "category": "model_config",
+                            "currentValue": "true",
+                            "options": [
+                                { "value": "false", "name": "Off" },
+                                { "value": "true", "name": "Fast" }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "value": "plain-model",
+                    "name": "Plain Model"
+                }
+            ]
+        }));
+
+        // Disjoint multi-variant allowlist must expand into concrete variants (no illegal cross-product).
+        let disjoint = filter_discovered_models_by_policy(
+            discovered.clone(),
+            &[
+                "grok-4.6[effort=high,fast=false]".to_string(),
+                "grok-4.6[effort=low,fast=true]".to_string(),
+            ],
+        );
+        let ids: Vec<&str> = disjoint.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "grok-4.6[effort=high,fast=false]",
+                "grok-4.6[effort=low,fast=true]"
+            ]
+        );
+        assert!(disjoint.iter().all(|m| m.options.is_empty()));
+
+        // Optionless model targeted only by parameterized entry must be excluded.
+        let optionless = filter_discovered_models_by_policy(
+            discovered.clone(),
+            &["plain-model[effort=high]".to_string()],
+        );
+        assert!(optionless.is_empty());
+
+        // Unsatisfiable constraint must exclude the model rather than leaking unconstrained base.
+        let unsatisfiable =
+            filter_discovered_models_by_policy(discovered, &["grok-4.6[effort=bogus]".to_string()]);
+        assert!(unsatisfiable.is_empty());
     }
 
     #[test]

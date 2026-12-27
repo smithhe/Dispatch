@@ -35,10 +35,11 @@ use crate::runtime::ProviderAuthSessionSnapshot;
 pub use dispatch_core::LOCAL_HOST_ID;
 pub use models::{
     MAX_DISCOVERED_MODELS, MAX_MODEL_ID_LEN, MODEL_DISCOVERY_TIMEOUT, ModelDiscoveryContext,
-    codex_ws_list_models, discover_agent_models, model_allowed_by_policy,
-    parse_acp_session_new_models, parse_agy_models_output, parse_codex_model_list_response,
-    parse_cursor_list_available_models, parse_cursor_models_output, parse_models_json_value,
-    parse_parameterized_model_id, probe_acp_available_models, strip_ansi_codes,
+    codex_ws_list_models, discover_agent_models, is_reserved_model_param_key,
+    model_allowed_by_policy, parse_acp_session_new_models, parse_agy_models_output,
+    parse_codex_model_list_response, parse_cursor_list_available_models,
+    parse_cursor_models_output, parse_models_json_value, parse_parameterized_model_id,
+    probe_acp_available_models, strip_ansi_codes, validate_parameterized_model_params,
 };
 pub use protocol::{
     AgentModelCapabilityOption, AgentModelOption, AgentModelOptionChoice, AgentModelsStatus,

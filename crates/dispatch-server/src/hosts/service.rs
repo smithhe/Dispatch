@@ -2947,6 +2947,9 @@ impl HostService {
                     "allowed_models entries must be non-empty model IDs without whitespace or control characters",
                 ));
             }
+            if let Err(msg) = super::models::validate_parameterized_model_params(trimmed) {
+                return Err(OwnerError::BadRequest(msg));
+            }
             if seen.insert(trimmed.to_string()) {
                 cleaned.push(trimmed.to_string());
             }

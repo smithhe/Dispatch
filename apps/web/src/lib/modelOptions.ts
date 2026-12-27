@@ -472,7 +472,10 @@ function buildBackendOptionsGroup(model: AgentModelOption): BaseModelGroup {
 
   for (const opt of rawOptions) {
     const optId = opt.id.trim();
-    if (!optId || !opt.values || opt.values.length === 0) continue;
+    const validValues = (opt.values ?? []).filter((v) =>
+      Boolean(v.value?.trim()),
+    );
+    if (!optId || validValues.length === 0) continue;
     const slot = classifyBackendOptionSlot(opt, usedSlots);
     if (slot !== "extra") {
       usedSlots.add(slot);
@@ -480,9 +483,9 @@ function buildBackendOptionsGroup(model: AgentModelOption): BaseModelGroup {
 
     const isBoolean =
       slot === "fast" ||
-      opt.values.every((v) => parseBooleanValue(v.value) !== undefined);
+      validValues.every((v) => parseBooleanValue(v.value) !== undefined);
 
-    const choices: CapabilitySelectOption[] = opt.values.map((choice) => {
+    const choices: CapabilitySelectOption[] = validValues.map((choice) => {
       const normalizedValue =
         slot === "fast"
           ? String(parseBooleanValue(choice.value) ?? false)
@@ -623,7 +626,14 @@ export function parseModelCatalog(
   }> = [];
 
   for (const model of models) {
-    if (model.options && model.options.length > 0) {
+    const hasValidBackendOption = Boolean(
+      model.options?.some(
+        (opt) =>
+          Boolean(opt.id?.trim()) &&
+          Boolean(opt.values?.some((choice) => Boolean(choice.value?.trim()))),
+      ),
+    );
+    if (hasValidBackendOption) {
       backendModels.push(model);
       orderedIds.push({ kind: "backend", model });
     } else {
@@ -990,8 +1000,10 @@ export function parseModelCatalog(
   for (const slotItem of itemsToEmit) {
     const group =
       slotItem.kind === "backend_options"
-        ? backendGroupsByBaseId.get(slotItem.model.id.trim())
-        : legacyGroupsByBaseId.get(slotItem.baseId);
+        ? (backendGroupsByBaseId.get(slotItem.model.id.trim()) ??
+          legacyGroupsByBaseId.get(slotItem.model.id.trim()))
+        : (backendGroupsByBaseId.get(slotItem.baseId) ??
+          legacyGroupsByBaseId.get(slotItem.baseId));
     if (!group) continue;
     baseModels.push(group);
     byBaseId.set(group.baseId, group);

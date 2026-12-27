@@ -507,6 +507,9 @@ impl OwnerService {
                         "model must not contain control characters",
                     ));
                 }
+                if let Err(msg) = crate::hosts::validate_parameterized_model_params(&trimmed) {
+                    return Err(OwnerError::BadRequest(msg));
+                }
                 Some(trimmed)
             }
             None => None,
@@ -639,6 +642,9 @@ impl OwnerService {
                 return Err(OwnerError::BadRequest(
                     "model must not contain control characters",
                 ));
+            }
+            if let Err(msg) = crate::hosts::validate_parameterized_model_params(&trimmed) {
+                return Err(OwnerError::BadRequest(msg));
             }
             Some(Some(trimmed))
         } else {

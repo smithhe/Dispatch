@@ -527,4 +527,49 @@ describe("modelOptions", () => {
     expect(mini.fastOptions).toEqual([]);
     expect(pickDefaultVariantForBase(mini).id).toBe("o4-mini[effort=low]");
   });
+
+  it("handles empty backend option values and mixed legacy/backend ordering without crashing or dropping models", () => {
+    const models: AgentModelOption[] = [
+      // Empty option values must safely fall back to plain legacy handling (no TypeError).
+      {
+        id: "empty-opts-model",
+        display_name: "Empty Opts Model",
+        options: [
+          {
+            id: "effort",
+            name: "Effort",
+            values: [],
+          },
+        ],
+      },
+      // Legacy entry appearing before a backend-option entry for the same baseId must not drop the model.
+      {
+        id: "grok-4.6[effort=high,fast=true]",
+        display_name: "Grok 4.6",
+      },
+      {
+        id: "grok-4.6",
+        display_name: "Grok 4.6",
+        options: [
+          {
+            id: "effort",
+            name: "Effort",
+            category: "thought_level",
+            default_value: "high",
+            values: [
+              { value: "low", label: "Low" },
+              { value: "high", label: "High" },
+            ],
+          },
+        ],
+      },
+    ];
+
+    const catalog = parseModelCatalog(models);
+    expect(catalog.byBaseId.has("empty-opts-model")).toBe(true);
+    expect(catalog.byBaseId.get("empty-opts-model")!.variants).toHaveLength(1);
+    const grok = catalog.byBaseId.get("grok-4.6");
+    expect(grok).toBeDefined();
+    expect(grok!.effortOptions).toHaveLength(2);
+  });
 });
