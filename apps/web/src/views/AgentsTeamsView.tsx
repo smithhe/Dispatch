@@ -601,7 +601,12 @@ export function AgentsTeamsView({
                 >
                   {(prefs.agentRoles.includes(editRole)
                     ? prefs.agentRoles
-                    : [editRole, ...prefs.agentRoles]
+                    : [
+                        editRole,
+                        ...prefs.agentRoles.filter(
+                          (r) => r.toLowerCase() !== editRole.toLowerCase(),
+                        ),
+                      ]
                   ).map((roleOption) => (
                     <option key={roleOption} value={roleOption}>
                       {formatAgentRoleLabel(roleOption)}

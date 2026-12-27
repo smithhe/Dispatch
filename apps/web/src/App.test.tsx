@@ -7235,11 +7235,19 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       );
     });
 
-    // 5. Codex flat model keeps all 3 capability dropdowns disabled.
+    // 5. Codex flat model keeps all 3 capability dropdowns disabled, and Role dropdown
+    // deduplicates case-only mismatches ("engineer" vs "Engineer").
     const codexCard = await screen.findByLabelText("Agent Codex Builder");
     await user.click(
       within(codexCard).getByRole("button", { name: "Configure" }),
     );
+    const codexRoleSelect = agentSettings().getByLabelText(
+      "Role",
+    ) as HTMLSelectElement;
+    const engineerRoleOptions = within(codexRoleSelect).getAllByRole("option", {
+      name: "Engineer",
+    });
+    expect(engineerRoleOptions).toHaveLength(1);
     const codexModelSelect = (await agentSettings().findByLabelText(
       "Model",
     )) as HTMLSelectElement;

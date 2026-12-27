@@ -209,6 +209,7 @@ function cleanBaseDisplayName(
   name = name.replace(/\s*\[[^\]]+\]\s*$/, "").trim();
 
   // Strip trailing parenthetical capability summary if it only describes capabilities.
+  let strippedParen = false;
   const parenMatch = name.match(/^(.*?)\s*\(([^()]+)\)\s*$/);
   if (parenMatch) {
     const candidateBase = parenMatch[1]!.trim();
@@ -220,13 +221,14 @@ function cleanBaseDisplayName(
           parenContent.toLowerCase() === effortSuffix.toLowerCase()))
     ) {
       name = candidateBase;
+      strippedParen = true;
     }
   }
 
   // Strip trailing effort suffix word for effort-suffixed variants (e.g. "Gemini 4 Neon High" or "Gemini 4 Neon - XHigh").
-  if (effortSuffix) {
+  if (effortSuffix && !strippedParen) {
     const suffixRe = new RegExp(
-      `\\s*(?:[-–—·]\\s*)?${effortSuffix}\\s*$`,
+      `(?:\\s+[-–—·]\\s*|\\s+|[-–—·]\\s*)${effortSuffix}\\s*$`,
       "i",
     );
     const stripped = name.replace(suffixRe, "").trim();
@@ -282,7 +284,11 @@ export function parseModelCatalog(
     const bracketMatch = trimmedId.match(BRACKET_ID_RE);
     if (bracketMatch) {
       const baseId = bracketMatch[1]!.trim();
-      const paramList = bracketMatch[2]!.split(",");
+      const paramList = bracketMatch[2]!
+        .split(",")
+        .map((t) => t.trim())
+        .filter(Boolean);
+      let allValid = paramList.length > 0;
       let effort: string | undefined;
       let context: string | undefined;
       let fast: boolean | undefined;
@@ -290,10 +296,16 @@ export function parseModelCatalog(
 
       for (const pair of paramList) {
         const eqIdx = pair.indexOf("=");
-        if (eqIdx <= 0) continue;
+        if (eqIdx <= 0) {
+          allValid = false;
+          break;
+        }
         const rawKey = pair.slice(0, eqIdx).trim();
         const rawVal = pair.slice(eqIdx + 1).trim();
-        if (!rawKey || !rawVal) continue;
+        if (!rawKey || !rawVal) {
+          allValid = false;
+          break;
+        }
         const keyLower = normalizeParamKey(rawKey);
         if (EFFORT_KEYS.has(keyLower)) {
           effort = rawVal.toLowerCase();
@@ -311,15 +323,22 @@ export function parseModelCatalog(
         }
       }
 
-      parsedPreliminary.push({
-        kind: "bracket",
-        raw: model,
-        baseId,
-        effort,
-        context,
-        fast,
-        extras,
-      });
+      if (allValid) {
+        parsedPreliminary.push({
+          kind: "bracket",
+          raw: model,
+          baseId,
+          effort,
+          context,
+          fast,
+          extras,
+        });
+      } else {
+        parsedPreliminary.push({
+          kind: "plain",
+          raw: model,
+        });
+      }
     } else {
       const suffixMatch = trimmedId.match(EFFORT_SUFFIX_RE);
       if (suffixMatch) {
@@ -596,12 +615,18 @@ export function pickDefaultVariantForBase(
   base: BaseModelGroup,
 ): ParsedModelVariant {
   const nonFastVariants = base.variants.filter((v) => v.fast !== true);
-  const pool = nonFastVariants.length > 0 ? nonFastVariants : base.variants;
-
-  const explicitDefault = pool.find((v) => Boolean(v.raw.is_default));
-  if (explicitDefault) {
-    return explicitDefault;
+  const harnessDefault = base.variants.find((v) => Boolean(v.raw.is_default));
+  if (harnessDefault) {
+    if (harnessDefault.fast === true && nonFastVariants.length > 0) {
+      return resolveVariantForCapabilityChange(base, harnessDefault, {
+        kind: "fast",
+        value: "false",
+      });
+    }
+    return harnessDefault;
   }
+
+  const pool = nonFastVariants.length > 0 ? nonFastVariants : base.variants;
 
   const mediumEffort = pool.find((v) => v.effort === "medium");
   if (mediumEffort) {

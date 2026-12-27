@@ -790,4 +790,19 @@ describe("chatRuntime state machine & helpers", () => {
       displayName: "MCP Tool",
     });
   });
+
+  it("removes a running placeholder card when tool_call_completed reveals a hidden message wrapper", () => {
+    const events = [
+      makeEvent(1, "tool_call_started", { call_id: "late_wrap" }, "turn_1"),
+      makeEvent(
+        2,
+        "tool_call_completed",
+        { call_id: "late_wrap", tool_name: "agentMessage", succeeded: true },
+        "turn_1",
+      ),
+    ];
+
+    const state = deriveChatRuntimeState([], events);
+    expect(state.toolCalls).toEqual([]);
+  });
 });

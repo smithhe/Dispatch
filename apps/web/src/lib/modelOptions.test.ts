@@ -247,4 +247,66 @@ describe("modelOptions", () => {
     expect(astra.extraDimensions).toEqual([]);
     expect(pickDefaultVariantForBase(astra).id).toBe("gpt-6.3-astra");
   });
+
+  it("keeps bare bracket modifiers as plain distinct models so they never collapse", () => {
+    const models: AgentModelOption[] = [
+      { id: "claude-sonnet-4-5", display_name: "Claude Sonnet 4.5" },
+      { id: "claude-sonnet-4-5[1m]", display_name: "Claude Sonnet 4.5 [1m]" },
+      {
+        id: "grok-4.6[effort=high,fast]",
+        display_name: "Grok 4.6 [effort=high,fast]",
+      },
+    ];
+
+    const catalog = parseModelCatalog(models);
+    expect(catalog.baseModels).toHaveLength(3);
+    expect(catalog.byBaseId.has("claude-sonnet-4-5")).toBe(true);
+    expect(catalog.byBaseId.has("claude-sonnet-4-5[1m]")).toBe(true);
+    expect(catalog.byBaseId.has("grok-4.6[effort=high,fast]")).toBe(true);
+    expect(catalog.byVariantId.get("claude-sonnet-4-5[1m]")?.variant.id).toBe(
+      "claude-sonnet-4-5[1m]",
+    );
+  });
+
+  it("does not double-strip or mid-word corrupt display names in cleanBaseDisplayName", () => {
+    const models: AgentModelOption[] = [
+      { id: "qwen-3-max-max", display_name: "Qwen 3 Max (Max)" },
+      { id: "qwen-3-max-low", display_name: "Qwen 3 Max (Low)" },
+      { id: "gemini-flow-low", display_name: "Gemini Flow (Low)" },
+      { id: "gemini-flow-high", display_name: "Gemini Flow (High)" },
+    ];
+
+    const catalog = parseModelCatalog(models);
+    expect(catalog.byBaseId.get("qwen-3-max")?.displayName).toBe("Qwen 3 Max");
+    expect(catalog.byBaseId.get("gemini-flow")?.displayName).toBe(
+      "Gemini Flow",
+    );
+  });
+
+  it("preserves harness default effort when turning Fast Mode off in pickDefaultVariantForBase", () => {
+    const models: AgentModelOption[] = [
+      {
+        id: "grok-4.6[effort=medium]",
+        display_name: "Grok 4.6 (Medium)",
+        is_default: false,
+      },
+      {
+        id: "grok-4.6[effort=high,fast=true]",
+        display_name: "Grok 4.6 (High, Fast)",
+        is_default: true,
+      },
+      {
+        id: "grok-4.6[effort=high]",
+        display_name: "Grok 4.6 (High)",
+        is_default: false,
+      },
+    ];
+
+    const catalog = parseModelCatalog(models);
+    const grok46 = catalog.byBaseId.get("grok-4.6")!;
+    const picked = pickDefaultVariantForBase(grok46);
+    expect(picked.id).toBe("grok-4.6[effort=high]");
+    expect(picked.fast).toBe(false);
+    expect(picked.effort).toBe("high");
+  });
 });

@@ -827,6 +827,7 @@ export function deriveChatRuntimeState(
           (rawToolName && isHiddenToolMessageWrapper(rawToolName)) ||
           ignoredToolCallKeys.has(key)
         ) {
+          toolCallsByKey.delete(key);
           ignoredToolCallKeys.add(key);
           break;
         }
@@ -1114,7 +1115,9 @@ export function deriveChatRuntimeState(
     streamingTextByTurn,
     finalTextByTurn,
     errorByTurn,
-    toolCalls: toolCallOrder.map((k) => toolCallsByKey.get(k)!),
+    toolCalls: toolCallOrder
+      .filter((k) => toolCallsByKey.has(k))
+      .map((k) => toolCallsByKey.get(k)!),
     approvals: approvalOrder.map((k) => approvalsByKey.get(k)!),
     checkpointsByTurn,
     activeTurn,

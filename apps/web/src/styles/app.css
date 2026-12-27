@@ -8532,14 +8532,19 @@ a {
   gap: 8px;
 }
 
-.chat-tool-card.is-failed {
-  border-color: var(--status-stopped);
-}
-
 .chat-tool-card.is-kind-reasoning {
   background: var(--bg-surface);
   border-color: var(--border-hairline);
   border-left: 2px solid var(--status-review);
+}
+
+.chat-tool-card.is-failed {
+  border-color: var(--status-stopped);
+}
+
+.chat-tool-card.is-kind-reasoning.is-failed {
+  border-color: var(--status-stopped);
+  border-left-color: var(--status-stopped);
 }
 
 .chat-reasoning-pill {
