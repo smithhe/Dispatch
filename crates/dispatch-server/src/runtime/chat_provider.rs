@@ -4794,7 +4794,44 @@ impl HarnessProvider for AcpChatProvider {
 
                 match set_base_res {
                     Ok(base_val) => {
+                        let advertised_option_ids: Option<std::collections::HashSet<String>> =
+                            base_val
+                                .get("configOptions")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|opt| {
+                                            let id = opt.get("id").and_then(Value::as_str)?.trim();
+                                            let cat = opt
+                                                .get("category")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("");
+                                            if id.is_empty()
+                                                || crate::hosts::is_reserved_model_param_key(id)
+                                                || cat.eq_ignore_ascii_case("mode")
+                                                || cat.eq_ignore_ascii_case("model")
+                                            {
+                                                return None;
+                                            }
+                                            Some(id.to_string())
+                                        })
+                                        .collect()
+                                });
                         for (param_id, param_value) in &params {
+                            if let Some(ref allowed_ids) = advertised_option_ids
+                                && !allowed_ids.contains(*param_id)
+                            {
+                                live.conn.terminate().await;
+                                return Err(ChatProviderError::Unavailable {
+                                    reason: format!(
+                                        "{} ACP rejected model `{}` (option `{}` is not advertised for this model)",
+                                        self.diagnostic_label,
+                                        sanitize_provider_text(requested, &secret_refs),
+                                        sanitize_provider_text(param_id, &secret_refs),
+                                    ),
+                                    retryable: false,
+                                });
+                            }
                             let set_param_id = live.next_rpc_id;
                             live.next_rpc_id += 1;
                             let set_param_msg = json!({
@@ -4875,8 +4912,14 @@ impl HarnessProvider for AcpChatProvider {
                             });
                         }
 
+                        let err_msg_lower = err_msg.to_ascii_lowercase();
+                        let config_option_unsupported = !live.supports_model_config_option
+                            && err_code == Some(-32602)
+                            && (err_msg_lower.contains("config")
+                                || err_msg_lower.contains("unknown option"));
                         let should_try_legacy_full = err_code == Some(-32601)
-                            || ((!params.is_empty() || !live.supports_model_config_option)
+                            || config_option_unsupported
+                            || (!params.is_empty()
                                 && is_acp_model_rejection_error(err_code, &err_msg));
 
                         if should_try_legacy_full {
@@ -4893,6 +4936,16 @@ impl HarnessProvider for AcpChatProvider {
                             });
                             if let Err(err) = live.conn.send_frame(set_model_msg).await {
                                 live.conn.terminate().await;
+                                if is_acp_model_rejection_error(err_code, &err_msg) {
+                                    return Err(classify_acp_set_model_error(
+                                        self.diagnostic_label,
+                                        requested,
+                                        resumed_session,
+                                        err_code,
+                                        &err_msg,
+                                        &secret_refs,
+                                    ));
+                                }
                                 return Err(err);
                             }
                             handshake_obs.observed_model = None;
@@ -4911,6 +4964,16 @@ impl HarnessProvider for AcpChatProvider {
                                 Ok(res) => res,
                                 Err(err) => {
                                     live.conn.terminate().await;
+                                    if is_acp_model_rejection_error(err_code, &err_msg) {
+                                        return Err(classify_acp_set_model_error(
+                                            self.diagnostic_label,
+                                            requested,
+                                            resumed_session,
+                                            err_code,
+                                            &err_msg,
+                                            &secret_refs,
+                                        ));
+                                    }
                                     return Err(err);
                                 }
                             };
@@ -6621,6 +6684,12 @@ impl HarnessProvider for CodexChatProvider {
             (cwd_matches && mcp_matches).then(|| tid.to_string())
         });
 
+        let prev_was_priority = req
+            .existing_handle
+            .as_ref()
+            .and_then(|v| v.get("service_tier").and_then(Value::as_str))
+            .is_some_and(|s| s.eq_ignore_ascii_case("priority"));
+
         let parsed_codex = parse_codex_model_request(req.model.as_deref());
         let executed_model = parsed_codex.configured_model.map(str::to_string);
 
@@ -6644,13 +6713,11 @@ impl HarnessProvider for CodexChatProvider {
             resume_params.insert("threadId".to_string(), json!(tid));
             resume_params.insert("sandbox".to_string(), json!(sandbox_mode));
             resume_params.insert("approvalPolicy".to_string(), json!(approval_policy));
-            let resume_service_tier = match parsed_codex.service_tier {
-                CodexServiceTierPreference::Priority => "priority",
-                CodexServiceTierPreference::Standard | CodexServiceTierPreference::Unset => {
-                    "default"
-                }
-            };
-            resume_params.insert("serviceTier".to_string(), json!(resume_service_tier));
+            if parsed_codex.service_tier == CodexServiceTierPreference::Priority {
+                resume_params.insert("serviceTier".to_string(), json!("priority"));
+            } else if prev_was_priority {
+                resume_params.insert("serviceTier".to_string(), Value::Null);
+            }
             if let Some(ref config_val) = thread_config {
                 resume_params.insert("config".to_string(), config_val.clone());
             }
@@ -6746,17 +6813,10 @@ impl HarnessProvider for CodexChatProvider {
         if let Some(effort) = parsed_codex.effort {
             turn_params.insert("effort".to_string(), json!(effort));
         }
-        match parsed_codex.service_tier {
-            CodexServiceTierPreference::Priority => {
-                turn_params.insert("serviceTier".to_string(), json!("priority"));
-            }
-            CodexServiceTierPreference::Standard => {
-                turn_params.insert("serviceTier".to_string(), json!("default"));
-            }
-            CodexServiceTierPreference::Unset if resumed_session => {
-                turn_params.insert("serviceTier".to_string(), json!("default"));
-            }
-            CodexServiceTierPreference::Unset => {}
+        if parsed_codex.service_tier == CodexServiceTierPreference::Priority {
+            turn_params.insert("serviceTier".to_string(), json!("priority"));
+        } else if resumed_session && prev_was_priority {
+            turn_params.insert("serviceTier".to_string(), Value::Null);
         }
         turn_params.insert(
             "input".to_string(),
@@ -7559,6 +7619,9 @@ impl HarnessProvider for CodexChatProvider {
                                 "thread_id": thread_id,
                                 "cwd": req.working_directory,
                                 "has_mcp": desired_has_mcp,
+                                "service_tier": (parsed_codex.service_tier
+                                    == CodexServiceTierPreference::Priority)
+                                    .then_some("priority"),
                             })),
                             final_text: (!resolved_text.trim().is_empty()).then_some(resolved_text),
                             model: final_model,
@@ -17456,6 +17519,71 @@ done
             ),
             "expected retryable=true for rate-limit error, got {t_err:?}"
         );
+
+        // 3. Aliased/unsupported keys and unadvertised options fail closed with retryable=false.
+        let unadvertised_transport = Arc::new(ScriptedAcpTransport::new());
+        let saw_unadvertised_opt = Arc::new(AtomicBool::new(false));
+        let saw_unadvertised_opt_c = Arc::clone(&saw_unadvertised_opt);
+        unadvertised_transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let saw_opt = Arc::clone(&saw_unadvertised_opt_c);
+            async move {
+                let init = rx.recv().await.expect("initialize");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await
+                .unwrap();
+                let snew = rx.recv().await.expect("session/new");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "cur_unadv_1" }
+                }))
+                .await
+                .unwrap();
+                let set_base = rx.recv().await.expect("set model");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": set_base["id"],
+                    "result": {
+                        "configOptions": [
+                            { "id": "mode", "category": "mode" },
+                            { "id": "model", "category": "model" },
+                            { "id": "effort", "category": "thought_level" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                if let Some(extra) = rx.recv().await
+                    && extra.get("method").and_then(Value::as_str)
+                        == Some("session/set_config_option")
+                {
+                    saw_opt.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+        let unadv_provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&unadvertised_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut u_req = sample_turn_request("t_cur_unadv", 1, ChatAutonomyMode::ApprovalRequired);
+        u_req.model = Some("grok-4.6[context=1m]".to_string());
+        let (ev_tx3, _ev_rx3) = mpsc::channel(16);
+        let u_err = unadv_provider
+            .run_turn(u_req, ev_tx3)
+            .await
+            .expect_err("unadvertised option must fail closed");
+        assert!(!saw_unadvertised_opt.load(Ordering::SeqCst));
+        assert!(matches!(
+            u_err,
+            ChatProviderError::Unavailable {
+                retryable: false,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
@@ -17466,7 +17594,7 @@ done
         let cap_c = Arc::clone(&captured);
 
         let server = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..4 {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                 while let Some(Ok(Message::Text(txt))) = ws.next().await {
@@ -17544,32 +17672,54 @@ done
         )
         .unwrap();
 
-        // Turn 1: fresh thread with fast=false omits `serviceTier` on `thread/start`.
+        // Turn 1: fresh thread with fast=false omits `serviceTier` on both `thread/start` and `turn/start`.
         let mut req1 = sample_turn_request("t_codex_std", 1, ChatAutonomyMode::ApprovalRequired);
         req1.model = Some("gpt-6.3-astra[effort=medium,fast=false]".to_string());
         let (ev_tx1, _ev_rx1) = mpsc::channel(16);
         let out1 = codex.run_turn(req1, ev_tx1).await.expect("turn 1 ok");
 
-        // Turn 2: resumed thread switching to plain model explicitly resets `serviceTier` to `"default"`.
+        // Turn 2: resumed thread elevates to priority (`fast=true`).
         let mut req2 = sample_turn_request("t_codex_std", 2, ChatAutonomyMode::ApprovalRequired);
-        req2.model = Some("gpt-6.3-astra".to_string());
+        req2.model = Some("gpt-6.3-astra[effort=high,fast=true]".to_string());
         req2.existing_handle = out1.new_handle;
         let (ev_tx2, _ev_rx2) = mpsc::channel(16);
-        codex.run_turn(req2, ev_tx2).await.expect("turn 2 ok");
+        let out2 = codex.run_turn(req2, ev_tx2).await.expect("turn 2 ok");
+
+        // Turn 3: resumed thread downgrading from priority to standard sends explicit `serviceTier: null`.
+        let mut req3 = sample_turn_request("t_codex_std", 3, ChatAutonomyMode::ApprovalRequired);
+        req3.model = Some("gpt-6.3-astra[effort=medium,fast=false]".to_string());
+        req3.existing_handle = out2.new_handle;
+        let (ev_tx3, _ev_rx3) = mpsc::channel(16);
+        let out3 = codex.run_turn(req3, ev_tx3).await.expect("turn 3 ok");
+
+        // Turn 4: resumed thread staying standard (plain model) omits `serviceTier`.
+        let mut req4 = sample_turn_request("t_codex_std", 4, ChatAutonomyMode::ApprovalRequired);
+        req4.model = Some("gpt-6.3-astra".to_string());
+        req4.existing_handle = out3.new_handle;
+        let (ev_tx4, _ev_rx4) = mpsc::channel(16);
+        codex.run_turn(req4, ev_tx4).await.expect("turn 4 ok");
         server.await.unwrap();
 
         let frames = captured.lock().unwrap();
-        assert_eq!(frames.len(), 4);
+        assert_eq!(frames.len(), 8);
         assert_eq!(frames[0].0, "thread/start");
-        assert!(
-            frames[0].1.get("serviceTier").is_none(),
-            "new standard thread must omit serviceTier"
-        );
+        assert!(frames[0].1.get("serviceTier").is_none());
         assert_eq!(frames[1].0, "turn/start");
-        assert_eq!(frames[1].1["serviceTier"], "default");
+        assert!(frames[1].1.get("serviceTier").is_none());
+
         assert_eq!(frames[2].0, "thread/resume");
-        assert_eq!(frames[2].1["serviceTier"], "default");
+        assert_eq!(frames[2].1["serviceTier"], "priority");
         assert_eq!(frames[3].0, "turn/start");
-        assert_eq!(frames[3].1["serviceTier"], "default");
+        assert_eq!(frames[3].1["serviceTier"], "priority");
+
+        assert_eq!(frames[4].0, "thread/resume");
+        assert_eq!(frames[4].1.get("serviceTier"), Some(&Value::Null));
+        assert_eq!(frames[5].0, "turn/start");
+        assert_eq!(frames[5].1.get("serviceTier"), Some(&Value::Null));
+
+        assert_eq!(frames[6].0, "thread/resume");
+        assert!(frames[6].1.get("serviceTier").is_none());
+        assert_eq!(frames[7].0, "turn/start");
+        assert!(frames[7].1.get("serviceTier").is_none());
     }
 }

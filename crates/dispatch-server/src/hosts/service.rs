@@ -2862,8 +2862,9 @@ impl HostService {
 
         let mut models = normalize_and_cap_models(discovery.models);
         if allowlist_active {
-            models =
-                crate::hosts::models::filter_discovered_models_by_policy(models, &allowed_models);
+            models = normalize_and_cap_models(
+                crate::hosts::models::filter_discovered_models_by_policy(models, &allowed_models),
+            );
         }
         let sanitized_error = discovery
             .error
