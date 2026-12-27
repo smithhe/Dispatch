@@ -166,7 +166,7 @@ pub fn is_supported_model_param_key(key: &str) -> bool {
     )
 }
 
-fn canonical_model_param_value(canonical_dim: &str, value: &str) -> String {
+pub fn canonical_model_param_value(canonical_dim: &str, value: &str) -> String {
     if canonical_dim == "fast" {
         let lower = value.to_ascii_lowercase();
         return match lower.as_str() {
@@ -3143,10 +3143,13 @@ fn normalize_and_cap_capability_options(
             break;
         }
         let opt_id = opt.id.trim();
-        if !is_valid_option_token(opt_id, MAX_OPTION_ID_LEN) {
+        if !is_valid_option_token(opt_id, MAX_OPTION_ID_LEN)
+            || is_reserved_model_param_key(opt_id)
+            || !is_supported_model_param_key(opt_id)
+        {
             continue;
         }
-        if !seen_opts.insert(opt_id.to_string()) {
+        if !seen_opts.insert(canonical_model_param_dimension(opt_id)) {
             continue;
         }
         let mut seen_vals = HashSet::new();
@@ -4516,6 +4519,64 @@ done
                 .iter()
                 .all(|m| m.display_name.chars().count() <= MAX_MODEL_DISPLAY_NAME_LEN)
         );
+
+        // `normalize_and_cap_models` must drop reserved/unsupported option IDs and deduplicate
+        // aliased option dimensions even for remote `dispatch-host` payloads.
+        let sanitized = normalize_and_cap_models(vec![AgentModelOption {
+            id: "remote-model".to_string(),
+            display_name: "Remote Model".to_string(),
+            description: None,
+            is_default: false,
+            options: vec![
+                AgentModelCapabilityOption {
+                    id: "mode".to_string(),
+                    name: "Mode".to_string(),
+                    category: None,
+                    default_value: None,
+                    values: vec![AgentModelOptionChoice {
+                        value: "agent".to_string(),
+                        label: "Agent".to_string(),
+                        description: None,
+                    }],
+                },
+                AgentModelCapabilityOption {
+                    id: "sandbox".to_string(),
+                    name: "Sandbox".to_string(),
+                    category: None,
+                    default_value: None,
+                    values: vec![AgentModelOptionChoice {
+                        value: "off".to_string(),
+                        label: "Off".to_string(),
+                        description: None,
+                    }],
+                },
+                AgentModelCapabilityOption {
+                    id: "reasoning_effort".to_string(),
+                    name: "Effort".to_string(),
+                    category: Some("thought_level".to_string()),
+                    default_value: Some("high".to_string()),
+                    values: vec![AgentModelOptionChoice {
+                        value: "high".to_string(),
+                        label: "High".to_string(),
+                        description: None,
+                    }],
+                },
+                AgentModelCapabilityOption {
+                    id: "effort".to_string(),
+                    name: "Duplicate Effort Alias".to_string(),
+                    category: Some("thought_level".to_string()),
+                    default_value: Some("low".to_string()),
+                    values: vec![AgentModelOptionChoice {
+                        value: "low".to_string(),
+                        label: "Low".to_string(),
+                        description: None,
+                    }],
+                },
+            ],
+        }]);
+        assert_eq!(sanitized.len(), 1);
+        assert_eq!(sanitized[0].options.len(), 1);
+        assert_eq!(sanitized[0].options[0].id, "reasoning_effort");
 
         // Optionless model targeted only by parameterized entry must be excluded.
         let optionless = filter_discovered_models_by_policy(
