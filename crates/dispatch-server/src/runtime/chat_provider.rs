@@ -4794,40 +4794,72 @@ impl HarnessProvider for AcpChatProvider {
 
                 match set_base_res {
                     Ok(base_val) => {
-                        let advertised_options_by_dim: Option<HashMap<String, String>> = base_val
-                            .get("configOptions")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                let mut by_dim = HashMap::new();
-                                for opt in arr {
-                                    let Some(id) = opt
-                                        .get("id")
-                                        .and_then(Value::as_str)
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                    else {
-                                        continue;
-                                    };
-                                    let cat =
-                                        opt.get("category").and_then(Value::as_str).unwrap_or("");
-                                    if crate::hosts::is_reserved_model_param_key(id)
-                                        || cat.eq_ignore_ascii_case("mode")
-                                        || cat.eq_ignore_ascii_case("model")
-                                    {
-                                        continue;
+                        let advertised_options: Option<Vec<(String, String, Vec<String>)>> =
+                            base_val
+                                .get("configOptions")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    let mut opts = Vec::new();
+                                    for opt in arr {
+                                        let Some(id) = opt
+                                            .get("id")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        else {
+                                            continue;
+                                        };
+                                        let cat = opt
+                                            .get("category")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        if crate::hosts::is_reserved_model_param_key(id)
+                                            || cat.eq_ignore_ascii_case("mode")
+                                            || cat.eq_ignore_ascii_case("model")
+                                        {
+                                            continue;
+                                        }
+                                        let choices: Vec<String> = opt
+                                            .get("options")
+                                            .or_else(|| opt.get("values"))
+                                            .and_then(Value::as_array)
+                                            .map(|items| {
+                                                items
+                                                    .iter()
+                                                    .filter_map(|item| {
+                                                        item.as_str()
+                                                            .or_else(|| {
+                                                                item.get("value")
+                                                                    .or_else(|| item.get("id"))
+                                                                    .and_then(Value::as_str)
+                                                            })
+                                                            .map(str::trim)
+                                                            .filter(|s| !s.is_empty())
+                                                            .map(str::to_string)
+                                                    })
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        opts.push((
+                                            id.to_string(),
+                                            crate::hosts::canonical_model_param_dimension(id),
+                                            choices,
+                                        ));
                                     }
-                                    by_dim
-                                        .entry(crate::hosts::canonical_model_param_dimension(id))
-                                        .or_insert_with(|| id.to_string());
-                                }
-                                by_dim
-                            });
+                                    opts
+                                });
                         for (param_id, param_value) in &params {
                             let param_dim = crate::hosts::canonical_model_param_dimension(param_id);
-                            let effective_config_id: &str = if let Some(ref by_dim) =
-                                advertised_options_by_dim
+                            let (effective_config_id, effective_value): (&str, &str) = if let Some(
+                                ref opts,
+                            ) =
+                                advertised_options
                             {
-                                let Some(advertised_id) = by_dim.get(&param_dim) else {
+                                let Some((advertised_id, _, choices)) = opts
+                                    .iter()
+                                    .find(|(id, _, _)| id == *param_id)
+                                    .or_else(|| opts.iter().find(|(_, dim, _)| *dim == param_dim))
+                                else {
                                     live.conn.terminate().await;
                                     return Err(ChatProviderError::Unavailable {
                                         reason: format!(
@@ -4839,9 +4871,29 @@ impl HarnessProvider for AcpChatProvider {
                                         retryable: false,
                                     });
                                 };
-                                advertised_id.as_str()
+                                let resolved_val = if choices.is_empty() {
+                                    *param_value
+                                } else {
+                                    let target_norm = crate::hosts::canonical_model_param_value(
+                                        &param_dim,
+                                        param_value,
+                                    );
+                                    choices
+                                        .iter()
+                                        .find(|c| c.as_str() == *param_value)
+                                        .or_else(|| {
+                                            choices.iter().find(|c| {
+                                                crate::hosts::canonical_model_param_value(
+                                                    &param_dim, c,
+                                                ) == target_norm
+                                            })
+                                        })
+                                        .map(String::as_str)
+                                        .unwrap_or(*param_value)
+                                };
+                                (advertised_id.as_str(), resolved_val)
                             } else {
-                                param_id
+                                (*param_id, *param_value)
                             };
                             let set_param_id = live.next_rpc_id;
                             live.next_rpc_id += 1;
@@ -4852,7 +4904,7 @@ impl HarnessProvider for AcpChatProvider {
                                 "params": {
                                     "sessionId": live.acp_session_id,
                                     "configId": effective_config_id,
-                                    "value": param_value,
+                                    "value": effective_value,
                                 }
                             });
                             if let Err(err) = live.conn.send_frame(set_param_msg).await {
@@ -4928,10 +4980,13 @@ impl HarnessProvider for AcpChatProvider {
                             && err_code == Some(-32602)
                             && (err_msg_lower.contains("config")
                                 || err_msg_lower.contains("unknown option"));
+                        let base_model_rejected = !config_option_unsupported
+                            && err_code != Some(-32601)
+                            && !params.is_empty()
+                            && is_acp_model_rejection_error(err_code, &err_msg);
                         let should_try_legacy_full = err_code == Some(-32601)
                             || config_option_unsupported
-                            || (!params.is_empty()
-                                && is_acp_model_rejection_error(err_code, &err_msg));
+                            || base_model_rejected;
 
                         if should_try_legacy_full {
                             let set_model_id = live.next_rpc_id;
@@ -4948,8 +5003,7 @@ impl HarnessProvider for AcpChatProvider {
                             if let Err(err) = live.conn.send_frame(set_model_msg).await {
                                 live.conn.terminate().await;
                                 if !matches!(err, ChatProviderError::Interrupted { .. })
-                                    && !config_option_unsupported
-                                    && is_acp_model_rejection_error(err_code, &err_msg)
+                                    && base_model_rejected
                                 {
                                     return Err(classify_acp_set_model_error(
                                         self.diagnostic_label,
@@ -4979,8 +5033,7 @@ impl HarnessProvider for AcpChatProvider {
                                 Err(err) => {
                                     live.conn.terminate().await;
                                     if !matches!(err, ChatProviderError::Interrupted { .. })
-                                        && !config_option_unsupported
-                                        && is_acp_model_rejection_error(err_code, &err_msg)
+                                        && base_model_rejected
                                     {
                                         return Err(classify_acp_set_model_error(
                                             self.diagnostic_label,
@@ -5013,10 +5066,7 @@ impl HarnessProvider for AcpChatProvider {
                                             reason: sanitize_provider_text(&sm_msg, &secret_refs),
                                         });
                                     }
-                                    if sm_code == Some(-32601)
-                                        && !params.is_empty()
-                                        && err_code != Some(-32601)
-                                    {
+                                    if sm_code == Some(-32601) && base_model_rejected {
                                         let set_full_cfg_id = live.next_rpc_id;
                                         live.next_rpc_id += 1;
                                         let set_full_cfg_msg = json!({
@@ -17593,12 +17643,14 @@ done
             }
         ));
 
-        // 4. Policy-accepted alias key (`effort=high`) resolves to advertised `configId` (`reasoning_effort`).
+        // 4. Policy-accepted alias keys AND values resolve to advertised `configId` and choice value:
+        //    - `effort=high,service_tier=priority` -> `reasoning_effort=high`, `fast=true`
+        //    - `fast=true` -> `service_tier=priority`
         let alias_transport = Arc::new(ScriptedAcpTransport::new());
-        let sent_config_id = Arc::new(StdMutex::new(Option::<String>::None));
-        let sent_config_id_c = Arc::clone(&sent_config_id);
+        let sent_pairs = Arc::new(StdMutex::new(Vec::<(String, String)>::new()));
+        let sent_pairs_c1 = Arc::clone(&sent_pairs);
         alias_transport.push_connection(move |_wd, mut rx, tx, _alive| {
-            let sent_id = Arc::clone(&sent_config_id_c);
+            let sent = Arc::clone(&sent_pairs_c1);
             async move {
                 let init = rx.recv().await.expect("initialize");
                 tx.send(json!({
@@ -17624,15 +17676,122 @@ done
                         "configOptions": [
                             { "id": "mode", "category": "mode" },
                             { "id": "model", "category": "model" },
-                            { "id": "reasoning_effort", "category": "thought_level" }
+                            {
+                                "id": "reasoning_effort",
+                                "category": "thought_level",
+                                "options": [{ "value": "high", "name": "High" }]
+                            },
+                            {
+                                "id": "fast",
+                                "category": "model_config",
+                                "options": [
+                                    { "value": "false", "name": "Off" },
+                                    { "value": "true", "name": "Fast" }
+                                ]
+                            }
                         ]
                     }
                 }))
                 .await
                 .unwrap();
-                let set_opt = rx.recv().await.expect("set reasoning_effort");
-                *sent_id.lock().unwrap() =
-                    set_opt["params"]["configId"].as_str().map(str::to_string);
+                for _ in 0..2 {
+                    let set_opt = rx.recv().await.expect("set option");
+                    sent.lock().unwrap().push((
+                        set_opt["params"]["configId"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                        set_opt["params"]["value"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                    ));
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": set_opt["id"],
+                        "result": {}
+                    }))
+                    .await
+                    .unwrap();
+                }
+                let prompt = rx.recv().await.expect("session/prompt");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "ok" }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+        let alias_provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&alias_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut a_req = sample_turn_request("t_cur_alias", 1, ChatAutonomyMode::ApprovalRequired);
+        a_req.model = Some("grok-4.7[effort=high,service_tier=priority]".to_string());
+        let (ev_tx4, _ev_rx4) = mpsc::channel(16);
+        alias_provider
+            .run_turn(a_req, ev_tx4)
+            .await
+            .expect("aliased param key & value resolve to advertised configId & choice");
+        assert_eq!(
+            *sent_pairs.lock().unwrap(),
+            vec![
+                ("reasoning_effort".to_string(), "high".to_string()),
+                ("fast".to_string(), "true".to_string()),
+            ]
+        );
+
+        let rev_transport = Arc::new(ScriptedAcpTransport::new());
+        let rev_pairs = Arc::new(StdMutex::new(Vec::<(String, String)>::new()));
+        let rev_pairs_c = Arc::clone(&rev_pairs);
+        rev_transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let sent = Arc::clone(&rev_pairs_c);
+            async move {
+                let init = rx.recv().await.expect("initialize");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await
+                .unwrap();
+                let snew = rx.recv().await.expect("session/new");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "cur_alias_2" }
+                }))
+                .await
+                .unwrap();
+                let set_base = rx.recv().await.expect("set model");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": set_base["id"],
+                    "result": {
+                        "configOptions": [
+                            {
+                                "id": "service_tier",
+                                "category": "model_config",
+                                "options": ["default", "priority"]
+                            }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let set_opt = rx.recv().await.expect("set service_tier");
+                sent.lock().unwrap().push((
+                    set_opt["params"]["configId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    set_opt["params"]["value"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                ));
                 tx.send(json!({
                     "jsonrpc": "2.0",
                     "id": set_opt["id"],
@@ -17650,20 +17809,20 @@ done
                 .unwrap();
             }
         });
-        let alias_provider = AcpChatProvider::cursor_local_with_transport(
+        let rev_provider = AcpChatProvider::cursor_local_with_transport(
             AcpHarnessConfig::default(),
-            Arc::clone(&alias_transport) as Arc<dyn AcpChatTransport>,
+            Arc::clone(&rev_transport) as Arc<dyn AcpChatTransport>,
         );
-        let mut a_req = sample_turn_request("t_cur_alias", 1, ChatAutonomyMode::ApprovalRequired);
-        a_req.model = Some("grok-4.7[effort=high]".to_string());
-        let (ev_tx4, _ev_rx4) = mpsc::channel(16);
-        alias_provider
-            .run_turn(a_req, ev_tx4)
+        let mut r_req = sample_turn_request("t_cur_rev", 1, ChatAutonomyMode::ApprovalRequired);
+        r_req.model = Some("grok-4.7[fast=true]".to_string());
+        let (ev_tx5, _ev_rx5) = mpsc::channel(16);
+        rev_provider
+            .run_turn(r_req, ev_tx5)
             .await
-            .expect("aliased param resolves to advertised configId");
+            .expect("reverse fast=true -> service_tier=priority resolves cleanly");
         assert_eq!(
-            sent_config_id.lock().unwrap().as_deref(),
-            Some("reasoning_effort")
+            *rev_pairs.lock().unwrap(),
+            vec![("service_tier".to_string(), "priority".to_string())]
         );
     }
 

@@ -3149,7 +3149,8 @@ fn normalize_and_cap_capability_options(
         {
             continue;
         }
-        if !seen_opts.insert(canonical_model_param_dimension(opt_id)) {
+        let opt_dim = canonical_model_param_dimension(opt_id);
+        if seen_opts.contains(&opt_dim) {
             continue;
         }
         let mut seen_vals = HashSet::new();
@@ -3187,6 +3188,7 @@ fn normalize_and_cap_capability_options(
         if values.is_empty() {
             continue;
         }
+        seen_opts.insert(opt_dim);
         let name_clean = strip_control_and_invisible_chars(opt.name.trim());
         let name = if name_clean.is_empty() {
             opt_id.to_string()
@@ -4577,6 +4579,37 @@ done
         assert_eq!(sanitized.len(), 1);
         assert_eq!(sanitized[0].options.len(), 1);
         assert_eq!(sanitized[0].options[0].id, "reasoning_effort");
+
+        // Empty-values option entry must NOT poison `seen_opts` and drop a later valid option for the same dimension.
+        let recovered = normalize_and_cap_models(vec![AgentModelOption {
+            id: "remote-empty-first".to_string(),
+            display_name: "Remote Empty First".to_string(),
+            description: None,
+            is_default: false,
+            options: vec![
+                AgentModelCapabilityOption {
+                    id: "effort".to_string(),
+                    name: "Empty Effort".to_string(),
+                    category: Some("thought_level".to_string()),
+                    default_value: None,
+                    values: Vec::new(),
+                },
+                AgentModelCapabilityOption {
+                    id: "reasoning_effort".to_string(),
+                    name: "Valid Effort".to_string(),
+                    category: Some("thought_level".to_string()),
+                    default_value: Some("high".to_string()),
+                    values: vec![AgentModelOptionChoice {
+                        value: "high".to_string(),
+                        label: "High".to_string(),
+                        description: None,
+                    }],
+                },
+            ],
+        }]);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].options.len(), 1);
+        assert_eq!(recovered[0].options[0].id, "reasoning_effort");
 
         // Optionless model targeted only by parameterized entry must be excluded.
         let optionless = filter_discovered_models_by_policy(
