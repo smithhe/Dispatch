@@ -914,11 +914,13 @@ pub async fn update_agent_config(
         .host_id
         .clone()
         .unwrap_or_else(dispatch_core::HostId::local);
-    let binding_changed = prev_binding
+    let runtime_changed = prev_binding
         .as_ref()
-        .is_some_and(|(prev_rt, prev_host, _)| {
-            *prev_rt != response.runtime || *prev_host != next_host_id
-        });
+        .is_some_and(|(prev_rt, _, _)| *prev_rt != response.runtime);
+    let host_changed = prev_binding
+        .as_ref()
+        .is_some_and(|(_, prev_host, _)| *prev_host != next_host_id);
+    let binding_changed = runtime_changed || host_changed;
     let host_or_status_changed = prev_binding.is_some_and(|(_, prev_host, prev_status)| {
         prev_host != next_host_id || prev_status != response.status.into()
     });
@@ -931,6 +933,19 @@ pub async fn update_agent_config(
     }
     drop(_agent_lock_guard);
     let org_id = response.org_id.clone();
+    if host_changed && !runtime_changed {
+        // Best-effort read-only auth probe on the newly assigned host's isolated home (identical
+        // to `POST /api/v1/agents/{agent_id}/auth/test`) so moving back to a host where this
+        // agent already has valid local CLI credentials restores `Connected` automatically
+        // without copying or sharing credentials across hosts or agents.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            state
+                .hosts
+                .test_agent_auth(&state.owner, Some(org_id.as_str()), &agent_id),
+        )
+        .await;
+    }
     if host_or_status_changed {
         state
             .chat_runtime

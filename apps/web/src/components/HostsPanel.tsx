@@ -304,28 +304,7 @@ function HostCard({ host, needsAuth, highlighted, onMutated }: HostCardProps) {
       ) : null}
 
       <footer className="host-card-footer">
-        {isLocal ? (
-          <>
-            <span className="pref-toggle-hint">Built-in control plane host</span>
-            {hasLimit ? (
-              <div className="provider-card-actions">
-                <button
-                  type="button"
-                  className="inbox-btn roster-btn-sm"
-                  disabled={concurrencyMutation.isPending}
-                  onClick={() => {
-                    setActionError(null);
-                    concurrencyMutation.mutate({
-                      clear_max_concurrent_runs: true,
-                    });
-                  }}
-                >
-                  Unlimited
-                </button>
-              </div>
-            ) : null}
-          </>
-        ) : renaming ? (
+        {renaming ? (
           <form className="host-rename-form" onSubmit={handleRenameSubmit}>
             <input
               type="text"
@@ -354,7 +333,7 @@ function HostCard({ host, needsAuth, highlighted, onMutated }: HostCardProps) {
               Cancel
             </button>
           </form>
-        ) : confirmUnlink ? (
+        ) : !isLocal && confirmUnlink ? (
           <div
             className="host-unlink-confirm"
             role="region"
@@ -398,16 +377,6 @@ function HostCard({ host, needsAuth, highlighted, onMutated }: HostCardProps) {
             >
               Rename
             </button>
-            <button
-              type="button"
-              className="inbox-btn roster-btn-sm"
-              onClick={() => {
-                setActionError(null);
-                setConfirmUnlink(true);
-              }}
-            >
-              Unlink / Revoke
-            </button>
             {hasLimit ? (
               <button
                 type="button"
@@ -421,6 +390,18 @@ function HostCard({ host, needsAuth, highlighted, onMutated }: HostCardProps) {
                 }}
               >
                 Unlimited
+              </button>
+            ) : null}
+            {!isLocal ? (
+              <button
+                type="button"
+                className="inbox-btn roster-btn-sm"
+                onClick={() => {
+                  setActionError(null);
+                  setConfirmUnlink(true);
+                }}
+              >
+                Unlink / Revoke
               </button>
             ) : null}
           </div>

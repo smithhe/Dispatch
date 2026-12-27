@@ -42,6 +42,7 @@ import {
   formatRuntimeLabel,
 } from "../lib/format";
 import { formatAgentRoleLabel } from "../lib/formatRole";
+import { formatModelDisplayLabel } from "../lib/modelOptions";
 import { useGlobalChatStream } from "../lib/globalChatStream";
 import type {
   AgentChatEventItem,
@@ -159,7 +160,7 @@ function formatAgentOptionLabel(agent: OwnerAgentDetail): string {
   const parts = [agent.name, formatAgentRoleLabel(agent.role)];
   const runtimeParts = [formatRuntimeLabel(agent.runtime)];
   if (agent.model) {
-    runtimeParts.push(agent.model);
+    runtimeParts.push(formatModelDisplayLabel(agent.model));
   }
   const suffix = agent.status === "disabled" ? " — disabled" : "";
   return `${parts.join(" · ")} (${runtimeParts.join(" · ")})${suffix}`;
@@ -548,7 +549,10 @@ function SubAgentInspector({
               )}
             </dd>
             <dt>{details.model ? "Model" : "Session model"}</dt>
-            <dd>{details.model ?? session.agent_model ?? "Harness default"}</dd>
+            <dd>
+              {formatModelDisplayLabel(details.model ?? session.agent_model) ||
+                "Harness default"}
+            </dd>
             <dt>Task</dt>
             <dd>
               {details.task ||
@@ -4323,7 +4327,7 @@ export function AgentChatPanel({
                         <>
                           <span>·</span>
                           <span className="mono-ref">
-                            {activeSession.agent_model}
+                            {formatModelDisplayLabel(activeSession.agent_model)}
                           </span>
                         </>
                       ) : null}
@@ -4746,7 +4750,9 @@ export function AgentChatPanel({
                                 </span>
                               ) : null}
                               {msg.model ? (
-                                <span className="ticket-id">{msg.model}</span>
+                                <span className="ticket-id">
+                                  {formatModelDisplayLabel(msg.model)}
+                                </span>
                               ) : null}
                               <span className="agent-chat-bubble-time">
                                 {formatRelativeTime(msg.created_at)}

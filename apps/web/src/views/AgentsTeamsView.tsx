@@ -23,6 +23,7 @@ import {
 } from "../lib/format";
 import { formatAgentRoleLabel } from "../lib/formatRole";
 import {
+  formatModelDisplayLabel,
   parseModelCatalog,
   pickDefaultVariantForBase,
   resolveSelectedModel,
@@ -1605,7 +1606,9 @@ export function AgentsTeamsView({
                             <div className="roster-prop-row">
                               <dt>Model</dt>
                               <dd className={!agent.model ? "is-muted" : ""}>
-                                {agent.model ?? "Default"}
+                                {agent.model
+                                  ? formatModelDisplayLabel(agent.model)
+                                  : "Default"}
                                 {agent.profile ? ` · ${agent.profile}` : ""}
                               </dd>
                             </div>
@@ -2112,7 +2115,7 @@ export function AgentsTeamsView({
           defaultAgentId={chatAgent.id}
           filterByDefaultAgent
           heading={`Chat with ${chatAgent.name}`}
-          subheading={`${formatAgentRoleLabel(chatAgent.role)} · ${formatRuntimeLabel(chatAgent.runtime)}${chatAgent.model ? ` · ${chatAgent.model}` : ""}`}
+          subheading={`${formatAgentRoleLabel(chatAgent.role)} · ${formatRuntimeLabel(chatAgent.runtime)}${chatAgent.model ? ` · ${formatModelDisplayLabel(chatAgent.model)}` : ""}`}
           onNavigateAgentSettings={(agentId) => {
             setChatAgentId(null);
             const target = agentsById.get(agentId);

@@ -43,7 +43,6 @@ export function agentAuthStatusPillClass(
     case "connected":
       return "pill pill-done";
     case "auth_required":
-      return "pill pill-blocked";
     case "host_offline":
     case "binary_missing":
     case "error":
@@ -77,7 +76,6 @@ export function providerStatusPillClass(
     case "connected":
       return "pill pill-done";
     case "auth_required":
-      return "pill pill-blocked";
     case "binary_missing":
     case "error":
       return "pill pill-stopped";

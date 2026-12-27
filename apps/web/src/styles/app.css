@@ -6921,7 +6921,8 @@ a {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 14px 20px;
+  padding: 16px 22px;
+  background: var(--chat-canvas);
   display: flex;
   flex-direction: column;
 }
@@ -6929,11 +6930,9 @@ a {
 .agent-chat-transcript-inner {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 18px;
   min-height: min-content;
   width: 100%;
-  max-width: 840px;
-  margin: 0 auto;
 }
 
 /* Collapsible per-turn tool work summary */
@@ -7084,18 +7083,20 @@ a {
 }
 
 .agent-chat-bubble.is-agent {
-  align-self: flex-start;
+  align-self: stretch;
   width: 100%;
-  max-width: min(100%, 76ch);
-  padding: 14px 18px;
+  max-width: 100%;
+  padding: 16px 20px;
   border-radius: 10px;
   background: var(--chat-agent-surface);
   border: 1px solid var(--chat-agent-border);
-  gap: 8px;
+  border-left: 3px solid var(--chat-agent-rail, var(--border-strong));
+  gap: 10px;
+  box-sizing: border-box;
 }
 
 .agent-chat-bubble.is-agent .md-root {
-  max-width: min(100%, 76ch);
+  max-width: 100%;
   gap: 12px;
 }
 
@@ -7160,16 +7161,17 @@ a {
 
 .agent-chat-bubble.is-agent .agent-chat-bubble-body {
   font-size: 13.75px;
-  line-height: 1.62;
+  line-height: 1.66;
   color: var(--chat-prose-text, var(--text-prose));
 }
 
 .agent-chat-bubble.is-agent .md-p {
-  line-height: 1.62;
+  line-height: 1.66;
 }
 
 .agent-chat-bubble.is-agent .md-root strong {
   color: var(--chat-prose-strong, var(--text-heading));
+  font-weight: 600;
 }
 
 .agent-chat-bubble.is-agent .md-h1,
@@ -7177,11 +7179,28 @@ a {
 .agent-chat-bubble.is-agent .md-h3,
 .agent-chat-bubble.is-agent .md-h4 {
   color: var(--chat-prose-heading, var(--text-heading));
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border-hairline);
+  margin-top: 4px;
 }
 
 .agent-chat-bubble.is-agent .md-list {
-  gap: 7px;
-  line-height: 1.62;
+  gap: 8px;
+  line-height: 1.66;
+}
+
+.agent-chat-bubble.is-agent .md-blockquote {
+  background: var(--bg-inset);
+  border-left: 3px solid var(--accent-primary-border);
+  padding: 8px 12px;
+  border-radius: 0 6px 6px 0;
+  color: var(--text-muted);
+}
+
+.agent-chat-bubble.is-agent .md-code-inline {
+  background: var(--bg-inset);
+  color: var(--accent-primary-text);
+  border: 1px solid var(--border-hairline);
 }
 
 .agent-chat-composer-wrap {
@@ -7983,6 +8002,89 @@ a {
 .policy-input {
   min-width: 0;
   flex: 1 1 220px;
+}
+
+.policy-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.policy-search {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.policy-model-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+}
+
+.policy-model-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.policy-model-item:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.policy-model-item.is-selected {
+  border-color: var(--accent-primary-border);
+  background: var(--accent-primary-surface);
+}
+
+.policy-model-item input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--accent-primary);
+}
+
+.policy-model-item-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.policy-model-item-name {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.policy-model-item-id {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.policy-custom-details {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.policy-custom-details summary {
+  cursor: pointer;
+  user-select: none;
+  margin-bottom: 8px;
 }
 
 .host-card.is-highlighted {

@@ -28,11 +28,13 @@
   --text-faint: #807d75;
 
   /* Calmer chat transcript reading surface & typography */
-  --chat-prose-text: #c2c6cf;
-  --chat-prose-strong: #dde2ec;
-  --chat-prose-heading: #e4e8f0;
-  --chat-agent-surface: #1b1a18;
-  --chat-agent-border: #2a2926;
+  --chat-canvas: #121211;
+  --chat-prose-text: #b4bcc9;
+  --chat-prose-strong: #d8dfe9;
+  --chat-prose-heading: #dce8f8;
+  --chat-agent-surface: #1a1917;
+  --chat-agent-border: #2b2a27;
+  --chat-agent-rail: rgba(124, 167, 220, 0.36);
 
   /* Restrained accent tokens */
   --accent-primary: #7ca7dc;
@@ -97,11 +99,13 @@
   --text-muted: #4b5563;
   --text-faint: #6b7280;
 
+  --chat-canvas: #eef1f6;
   --chat-prose-text: #334155;
   --chat-prose-strong: #1e293b;
   --chat-prose-heading: #0f172a;
-  --chat-agent-surface: #f3f5f8;
+  --chat-agent-surface: #ffffff;
   --chat-agent-border: #dfe4ec;
+  --chat-agent-rail: rgba(79, 70, 229, 0.32);
 
   --accent-primary: #4f46e5;
   --accent-spinner: #2563eb;

@@ -5794,7 +5794,12 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       expect(card.lastElementChild).toHaveClass("host-card-footer");
       expect(within(card).getByText("Available Harnesses")).toBeInTheDocument();
     }
-    expect(within(localCard).getByText("Built-in control plane host")).toBeInTheDocument();
+    expect(
+      within(localCard).queryByText("Built-in control plane host"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(localCard).getByRole("button", { name: "Rename" }),
+    ).toBeInTheDocument();
     const harnesses = within(remoteCard).getByRole("region", {
       name: "Available Harnesses on Worker Node A",
     });

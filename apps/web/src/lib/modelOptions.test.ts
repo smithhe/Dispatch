@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentModelOption } from "../types";
 import {
+  formatModelDisplayLabel,
   parseModelCatalog,
   pickDefaultVariantForBase,
   resolveSelectedModel,
@@ -571,5 +572,29 @@ describe("modelOptions", () => {
     const grok = catalog.byBaseId.get("grok-4.6");
     expect(grok).toBeDefined();
     expect(grok!.effortOptions).toHaveLength(2);
+  });
+
+  it("formats parameterized model IDs cleanly with effort after name and Fast only when enabled", () => {
+    expect(formatModelDisplayLabel("grok-4.6[effort=high,fast=false]")).toBe(
+      "grok-4.6 High",
+    );
+    expect(formatModelDisplayLabel("grok-4.6[effort=high,fast=true]")).toBe(
+      "grok-4.6 High · Fast",
+    );
+    expect(
+      formatModelDisplayLabel("gpt-6.3-astra[effort=xhigh,fast=false]"),
+    ).toBe("gpt-6.3-astra XHigh");
+    expect(
+      formatModelDisplayLabel(
+        "grok-4.7[context=500k,reasoning_effort=high,fast=false]",
+      ),
+    ).toBe("grok-4.7 High · 500k");
+    expect(
+      formatModelDisplayLabel(
+        "grok-4.7[context=500k,reasoning_effort=high,fast=true]",
+      ),
+    ).toBe("grok-4.7 High · 500k · Fast");
+    expect(formatModelDisplayLabel("gpt-6.3-astra")).toBe("gpt-6.3-astra");
+    expect(formatModelDisplayLabel(null)).toBe("");
   });
 });

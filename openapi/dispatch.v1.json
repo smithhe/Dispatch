@@ -8493,12 +8493,21 @@
             }
           },
           {
-            "description": "Optional organization identifier. Defaults to the primary organization when omitted.",
+            "description": "Optional organization ID override (defaults to the caller's default org).",
             "in": "query",
             "name": "org_id",
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "When `true`, returns the full live harness model catalog before applying any org-level\n`allowed_models` allowlist filter (used by the owner Settings → Models policy picker).",
+            "in": "query",
+            "name": "include_disallowed",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],

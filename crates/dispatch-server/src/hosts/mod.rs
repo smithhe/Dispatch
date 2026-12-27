@@ -1114,6 +1114,19 @@ pub async fn sign_out_agent_auth(
     Ok(no_store_json(StatusCode::OK, resp))
 }
 
+/// Query parameters for `GET /api/v1/agents/{agent_id}/models`.
+#[derive(Debug, Default, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct AgentModelsQuery {
+    /// Optional organization ID override (defaults to the caller's default org).
+    #[serde(default)]
+    pub org_id: Option<String>,
+    /// When `true`, returns the full live harness model catalog before applying any org-level
+    /// `allowed_models` allowlist filter (used by the owner Settings → Models policy picker).
+    #[serde(default)]
+    pub include_disallowed: bool,
+}
+
 /// `GET /api/v1/agents/{agent_id}/models` — discovers live available models for a single agent
 /// strictly from its assigned harness on its assigned host (`Local Host` or linked `dispatch-host`).
 #[utoipa::path(
@@ -1121,7 +1134,7 @@ pub async fn sign_out_agent_auth(
     path = "/api/v1/agents/{agent_id}/models",
     tag = "hosts",
     security(("owner_cookie" = []), ("owner_bearer" = [])),
-    params(("agent_id" = AgentId, Path, description = "Agent identifier"), OrgScopeQuery),
+    params(("agent_id" = AgentId, Path, description = "Agent identifier"), AgentModelsQuery),
     responses(
         (status = 200, description = "Live discovered models for the agent's harness", body = AgentModelsResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
@@ -1132,13 +1145,18 @@ pub async fn list_agent_models(
     State(state): State<AppState>,
     _owner: OwnerPrincipal,
     path: Result<Path<String>, PathRejection>,
-    query: Result<Query<OrgScopeQuery>, QueryRejection>,
+    query: Result<Query<AgentModelsQuery>, QueryRejection>,
 ) -> Result<Response, OwnerError> {
     let agent_id = parse_agent_id(path)?;
     let query = parse_query(query)?;
     let resp = state
         .hosts
-        .list_agent_models(&state.owner, query.org_id.as_deref(), &agent_id)
+        .list_agent_models(
+            &state.owner,
+            query.org_id.as_deref(),
+            &agent_id,
+            query.include_disallowed,
+        )
         .await?;
     Ok(no_store_json(StatusCode::OK, resp))
 }

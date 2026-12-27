@@ -5149,12 +5149,8 @@ impl OwnerBackend for PostgresOwnerBackend {
             None => None,
         };
 
+        let trimmed_name = input.name.as_deref().map(str::trim);
         if input.host_id.is_local() {
-            if input.name.is_some() {
-                return Err(OwnerError::BadRequest(
-                    "the built-in Local Host cannot be renamed",
-                ));
-            }
             let row = sqlx::query(
                 r#"
                 INSERT INTO linked_hosts (
@@ -5162,9 +5158,10 @@ impl OwnerBackend for PostgresOwnerBackend {
                     installed_runtimes_json, max_concurrent_runs,
                     created_at, updated_at
                 )
-                VALUES ($1, $2, 'Local Host', 'local', NULL, 'active', '{}'::jsonb, $3, NOW(), NOW())
+                VALUES ($1, $2, COALESCE($5, 'Local Host'), 'local', NULL, 'active', '{}'::jsonb, $3, NOW(), NOW())
                 ON CONFLICT (org_id, id) DO UPDATE
-                SET max_concurrent_runs = CASE
+                SET name = COALESCE($5, linked_hosts.name),
+                    max_concurrent_runs = CASE
                         WHEN $4 THEN $3
                         ELSE linked_hosts.max_concurrent_runs
                     END,
@@ -5180,6 +5177,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             .bind(input.org_id.as_str())
             .bind(next_limit_i32)
             .bind(update_limit)
+            .bind(trimmed_name)
             .fetch_one(self.repos.pool())
             .await
             .map_err(|e| map_db_err(map_write_error(e)))?;
@@ -5187,7 +5185,6 @@ impl OwnerBackend for PostgresOwnerBackend {
             return map_linked_host_row(&row).map(Some).map_err(map_db_err);
         }
 
-        let trimmed_name = input.name.as_deref().map(str::trim);
         let row = sqlx::query(
             r#"
             UPDATE linked_hosts

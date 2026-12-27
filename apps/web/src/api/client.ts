@@ -759,6 +759,7 @@ export interface DispatchApiClient {
     agentId: components["schemas"]["AgentId"],
     orgId?: string,
     signal?: AbortSignal,
+    options?: { includeDisallowed?: boolean },
   ): Promise<JsonResponse<"/api/v1/agents/{agent_id}/models", "get">>;
   getModelPolicy(
     orgId?: string,
@@ -2017,9 +2018,12 @@ export function createApiClient(
         },
       );
     },
-    async listAgentModels(agentId, orgId, signal) {
+    async listAgentModels(agentId, orgId, signal, options) {
       assertValidDomainId(agentId, "agentId");
-      const qs = buildQueryString({ org_id: orgId });
+      const qs = buildQueryString({
+        org_id: orgId,
+        include_disallowed: options?.includeDisallowed ? true : undefined,
+      });
       return requestJson(
         `/api/v1/agents/${encodeURIComponent(agentId)}/models${qs}`,
         {

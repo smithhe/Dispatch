@@ -4607,8 +4607,13 @@ export interface operations {
     list_agent_models: {
         parameters: {
             query?: {
-                /** @description Optional organization identifier. Defaults to the primary organization when omitted. */
+                /** @description Optional organization ID override (defaults to the caller's default org). */
                 org_id?: string;
+                /**
+                 * @description When `true`, returns the full live harness model catalog before applying any org-level
+                 *     `allowed_models` allowlist filter (used by the owner Settings → Models policy picker).
+                 */
+                include_disallowed?: boolean;
             };
             header?: never;
             path: {
