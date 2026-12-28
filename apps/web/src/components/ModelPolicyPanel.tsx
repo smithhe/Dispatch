@@ -53,6 +53,7 @@ function RuntimePolicy({
   runtime,
   saved,
   sourceAgent,
+  runtimeAgents,
   agentsLoading,
   agentsError,
 }: {
@@ -61,6 +62,7 @@ function RuntimePolicy({
   runtime: RuntimeKind;
   saved: string[];
   sourceAgent: OwnerAgentDetail | null;
+  runtimeAgents: OwnerAgentDetail[];
   agentsLoading: boolean;
   agentsError: unknown;
 }) {
@@ -153,10 +155,39 @@ function RuntimePolicy({
       }
       setDraft(null);
       setCustomInput("");
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["model-policy"] }),
-        queryClient.invalidateQueries({ queryKey: ["agent-models"] }),
-      ]);
+      const isRuntimeAgentModelsQuery = (query: { queryKey: readonly unknown[] }) =>
+        query.queryKey[0] === "agent-models" && query.queryKey[2] === runtime;
+      // Abort any in-flight agent-models requests for this runtime and drop stale
+      // cached lists immediately so Agent Settings never flashes pre-policy models.
+      await queryClient.cancelQueries({ predicate: isRuntimeAgentModelsQuery });
+      queryClient.removeQueries({ predicate: isRuntimeAgentModelsQuery });
+      await queryClient.invalidateQueries({ queryKey: ["model-policy"] });
+
+      // Warm the fresh server-filtered model catalog in the background for ready
+      // agents of this runtime so switching back to Agent Settings feels instant.
+      const effectiveOrgId = orgId ?? policy.org_id;
+      const readyAgents = runtimeAgents
+        .filter(
+          (a) =>
+            a.status === "active" &&
+            a.harness_auth_status === "connected" &&
+            a.host_status !== "offline",
+        )
+        .slice(0, 4);
+      for (const agent of readyAgents) {
+        void queryClient.prefetchQuery({
+          queryKey: [
+            "agent-models",
+            agent.id,
+            agent.runtime,
+            agent.host_id ?? "host_local",
+            agent.harness_auth_status ?? null,
+          ],
+          queryFn: ({ signal }) =>
+            api.listAgentModels(agent.id, effectiveOrgId, signal),
+          staleTime: 30_000,
+        });
+      }
     },
   });
 
@@ -444,6 +475,7 @@ export function ModelPolicyPanel({ orgId }: { orgId?: string }) {
             queryOrgId={orgId}
             runtime={runtime}
             sourceAgent={pickDiscoveryAgentForRuntime(allAgents, runtime)}
+            runtimeAgents={allAgents.filter((a) => a.runtime === runtime)}
             agentsLoading={agentsQuery.isPending}
             agentsError={agentsQuery.isError ? agentsQuery.error : null}
             saved={
