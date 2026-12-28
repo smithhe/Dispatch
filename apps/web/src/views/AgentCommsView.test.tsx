@@ -2849,6 +2849,44 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       expect(send).toBeEnabled();
     });
 
+    it("blocks a former name but not prose that ends in an ID", async () => {
+      const harness = createCommsMockHarness();
+      const detail = harness.getRoomDetail("room_active_1")!;
+      const names: Record<string, string> = {
+        agent_ceo: "Lead",
+        agent_qa_lead: "Principal Engineer",
+      };
+      harness.setRoomDetail("room_active_1", {
+        ...detail,
+        participants: detail.participants
+          .filter((p) => p.agent_id in names)
+          .map((p) => ({ ...p, agent_name: names[p.agent_id]! })),
+      });
+      const { user, input, client } = await openRoom(harness);
+      const send = screen.getByRole("button", { name: "Send" });
+      fireEvent.change(input, {
+        target: { value: "@Lead Engineer (agent_qa_lead) status?" },
+      });
+      expect(
+        screen.getByText(/Use @Principal Engineer \(agent_qa_lead\)/),
+      ).toBeVisible();
+      expect(send).toBeDisabled();
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(client.postCommsRoomMessage).not.toHaveBeenCalled();
+
+      const content = "@everyone please ask Bob (agent_x)";
+      fireEvent.change(input, { target: { value: content } });
+      expect(send).toBeEnabled();
+      await user.click(send);
+      await waitFor(() =>
+        expect(client.postCommsRoomMessage).toHaveBeenCalledWith(
+          "room_active_1",
+          { content, mentioned_agent_ids: [] },
+          { orgId: "org_demo" },
+        ),
+      );
+    });
+
     it("qualifies a name that would merge with the text after it", async () => {
       const harness = createCommsMockHarness();
       const detail = harness.getRoomDetail("room_active_1")!;

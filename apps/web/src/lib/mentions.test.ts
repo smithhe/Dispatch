@@ -140,7 +140,78 @@ describe("qualified mentions", () => {
     expect(stale("@Old Name (agent_qa) go")).toBe(
       "@Old Name (agent_qa) does not match that agent’s name. Use @QA Lead (agent_qa)",
     );
-    expect(stale("@Old Name (agent_gone) go")).not.toBeNull();
+  });
+
+  describe("when a shorter name is also active", () => {
+    const principal = { ...leadEng, agent_name: "Principal Engineer" };
+    const removed = { agent_id: "agent_removed", agent_name: "Lead Engineer" };
+
+    it("reports the former name of a renamed agent", () => {
+      const draft = "@Lead Engineer (agent_eng) status?";
+      expect(stale(draft, [lead, principal], [])).toBe(
+        "@Lead Engineer (agent_eng) does not match that agent’s name. Use @Principal Engineer (agent_eng)",
+      );
+      expect(findMentions(draft, [lead, principal])).toEqual([
+        {
+          start: 0,
+          end: 26,
+          agentIds: [],
+          staleQualifier: "agent_eng",
+          unknownName: true,
+        },
+      ]);
+      // Also when the new name is the end of the old one.
+      expect(
+        stale(draft, [lead, { ...leadEng, agent_name: "Engineer" }], []),
+      ).not.toBeNull();
+    });
+
+    it.each([
+      ["known", [removed]],
+      ["known by a new name", [{ ...removed, agent_name: "Principal" }]],
+      ["unknown", []],
+    ])("reports a removed agent who is %s", (_, known) => {
+      expect(
+        stale("@Lead Engineer (agent_removed) status?", [lead], known),
+      ).toBe(
+        "@Lead Engineer (agent_removed) is not one of this room’s active participants. Remove the mention or choose another agent",
+      );
+    });
+
+    it("allows two extra words, in any case or spacing", () => {
+      for (const draft of [
+        "@Lead Platform Engineer (agent_removed) go",
+        "@lead  engineer(AGENT_REMOVED) go",
+      ]) {
+        expect(stale(draft, [lead], [])).not.toBeNull();
+      }
+    });
+  });
+
+  it("does not mistake prose before an ID for a name", () => {
+    const bob = { agent_id: "agent_x", agent_name: "Bob" };
+    for (const draft of [
+      "@everyone please ask Bob (agent_x)",
+      "@everyone ask Bob (agent_x)",
+    ]) {
+      for (const people of [room, [...room, bob]]) {
+        expect(findMentions(draft, people)).toEqual([]);
+        expect(mentionProblem(draft, people)).toBeNull();
+        expect(mentionProblem(draft, people, [bob])).toBeNull();
+      }
+    }
+    for (const draft of [
+      "@Lead please ask Bob (agent_x)",
+      "@Lead, ask Bob (agent_x)",
+      "@agent_lead ask Bob (agent_x)",
+    ]) {
+      expect(extractMentionedAgentIds(draft, room, [bob])).toEqual([
+        "agent_lead",
+      ]);
+      expect(mentionProblem(draft, room, [bob])).toBeNull();
+    }
+    // Neither the name nor the ID belongs to anyone.
+    expect(mentionProblem("@Old Name (agent_gone) go", room)).toBeNull();
   });
 
   it("reports a stale mention alongside valid ones", () => {

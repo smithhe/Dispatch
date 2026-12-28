@@ -21,7 +21,10 @@ export interface MentionMatch {
   agentIds: string[];
   /** The ID in `@Name (agent_id)` when no participant has both that name and that ID. */
   staleQualifier?: string;
-  /** Set when nobody known has the name, so where it starts is all that is certain. */
+  /**
+   * Set when the text before a stale qualifier is nobody's current name. It may still be
+   * prose, so where the mention starts is all that is certain.
+   */
   unknownName?: true;
 }
 
@@ -86,8 +89,25 @@ function matchFoldedAt(draft: string, from: number, folded: string): number {
 
 const QUALIFIER = /[^\S\n]*\([^\S\n]*([^\s()]+)[^\S\n]*\)/y;
 const GENERATED_ID = /^agent[_-]/i;
-/** A name nobody known has, up to its qualifier. Punctuation ends the search. */
-const UNKNOWN_NAME = /[^\s@()[\]{},;:!?][^\n@()[\]{},;:!?]{0,79}?(?=[^\S\n]*\()/y;
+const WORD = String.raw`[^\s@()[\]{},;:!?]+`;
+const GAP = String.raw`[^\S\n]`;
+/** The rest of `@Lead Engineer (agent_id)` after `@Lead`. Anything longer is prose. */
+const EXTRA_WORDS = new RegExp(`(?:${GAP}+${WORD}){1,2}(?=${GAP}*\\()`, "y");
+/** A former name of up to three words, before its qualifier. */
+const FORMER_NAME = new RegExp(
+  `${WORD}(?:${GAP}+${WORD}){0,2}(?=${GAP}*\\()`,
+  "y",
+);
+
+/** Index just past a match of the sticky `pattern` at `from`, or -1. */
+function matchPatternAt(pattern: RegExp, draft: string, from: number): number {
+  pattern.lastIndex = from;
+  return pattern.test(draft) ? pattern.lastIndex : -1;
+}
+
+function endsMention(draft: string, end: number): boolean {
+  return end === draft.length || AFTER_MENTION.test(draft.charAt(end));
+}
 
 /** Finds the mention, if any, whose name starts at `nameStart`. */
 function createMentionMatcher(
@@ -114,6 +134,7 @@ function createMentionMatcher(
   const bareTokens = [...byText]
     .map(([text, ids]) => ({ text, agentIds: [...ids] }))
     .sort((a, b) => b.text.length - a.text.length);
+  const activeIds = new Set(participants.map((p) => fold(p.agent_id)));
 
   /** The `(agent_id)` at `from`. Other parenthesized text is just prose. */
   function qualifierAt(draft: string, from: number) {
@@ -121,6 +142,34 @@ function createMentionMatcher(
     const id = QUALIFIER.exec(draft)?.[1];
     if (!id || !(GENERATED_ID.test(id) || knownIds.has(fold(id)))) return null;
     return { id, end: QUALIFIER.lastIndex };
+  }
+
+  /**
+   * The qualifier of `@Former Name (agent_id)`, for an agent since renamed or removed.
+   * Prose can look the same, as in `@everyone ask Bob (agent_bob)`, so this only accepts
+   * a few words, and only when they start with a participant's name or the ID is known.
+   */
+  function formerNameQualifierAt(
+    draft: string,
+    nameStart: number,
+    activeNameEnd: number | null,
+  ) {
+    if (activeNameEnd !== null) {
+      // Reading this as prose would mention the shorter name, maybe the wrong agent.
+      const nameEnd = matchPatternAt(EXTRA_WORDS, draft, activeNameEnd);
+      return nameEnd === -1 ? null : qualifierAt(draft, nameEnd);
+    }
+
+    const nameEnd = matchPatternAt(FORMER_NAME, draft, nameStart);
+    const qualifier = nameEnd === -1 ? null : qualifierAt(draft, nameEnd);
+    if (!qualifier || !knownIds.has(fold(qualifier.id))) return null;
+    const written = fold(draft.slice(nameStart, nameEnd));
+    const endsWithOwnName = everyone.some(
+      (p) =>
+        fold(p.agent_id) === fold(qualifier.id) &&
+        written.endsWith(` ${mentionNameKey(p.agent_name)}`),
+    );
+    return endsWithOwnName ? null : qualifier;
   }
 
   return (
@@ -142,20 +191,22 @@ function createMentionMatcher(
         : { end, agentIds: [], staleQualifier: id };
     }
 
-    for (const { text, agentIds } of bareTokens) {
-      const end = matchFoldedAt(draft, nameStart, text);
-      if (
-        end !== -1 &&
-        (end === draft.length || AFTER_MENTION.test(draft.charAt(end)))
-      ) {
-        return { end, agentIds };
-      }
-    }
+    const bare = bareTokens
+      .map(({ text, agentIds }) => ({
+        text,
+        agentIds,
+        end: matchFoldedAt(draft, nameStart, text),
+      }))
+      .find(({ end }) => end !== -1 && endsMention(draft, end));
 
-    // `@Old Name (agent_id)`, for an agent since renamed or deleted.
-    UNKNOWN_NAME.lastIndex = nameStart;
-    if (UNKNOWN_NAME.test(draft)) {
-      const qualifier = qualifierAt(draft, UNKNOWN_NAME.lastIndex);
+    // Before any bare name, or `@Lead Engineer (agent_id)` would mention "Lead". A bare
+    // ID is exact, so the words after it are never part of a name.
+    if (!bare || !activeIds.has(bare.text)) {
+      const qualifier = formerNameQualifierAt(
+        draft,
+        nameStart,
+        bare?.end ?? null,
+      );
       if (qualifier) {
         return {
           end: qualifier.end,
@@ -165,7 +216,7 @@ function createMentionMatcher(
         };
       }
     }
-    return null;
+    return bare ? { end: bare.end, agentIds: bare.agentIds } : null;
   };
 }
 
@@ -173,7 +224,7 @@ function createMentionMatcher(
  * Every `@name`, `@agent_id`, or `@Name (agent_id)` in the draft, in order.
  *
  * `knownAgents` are agents who cannot be mentioned, such as removed participants. Their
- * names only help recognize a stale `@Name (agent_id)`.
+ * names and IDs only help recognize a stale `@Name (agent_id)`.
  */
 export function findMentions(
   draft: string,
