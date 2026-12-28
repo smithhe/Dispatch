@@ -1478,7 +1478,7 @@ export function ProductsView() {
           defaultPinned
           isScopeArchived={chatProduct.status === "archived"}
           onNavigateAgentSettings={(agentId) =>
-            void navigate({ to: "/agents", search: { agentId } })
+            void navigate({ to: "/agents", search: { configure: agentId } })
           }
           onNavigateHosts={() =>
             void navigate({ to: "/settings", search: { tab: "hosts" } })

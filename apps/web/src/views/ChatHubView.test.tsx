@@ -975,7 +975,8 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     expect(
       within(hubSidebar).getAllByText("Input needed").length,
     ).toBeGreaterThanOrEqual(2);
-    expect(within(hubSidebar).getByText("Done")).toBeInTheDocument();
+    // Settled idle threads stay clean without a noisy "Done" badge.
+    expect(within(hubSidebar).queryByText("Done")).not.toBeInTheDocument();
     expect(within(hubSidebar).getAllByText("now").length).toBeGreaterThan(0);
 
     // No separate "Needs Attention" section group in default All view; attention threads stay in Pinned/Active with warm-amber highlight.
@@ -1000,7 +1001,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     // Snoozed threads live in a minimized collapsible footer at the bottom in `All` view (collapsed by default).
     const snoozedFooter = within(hubSidebar).getByLabelText("Snoozed threads");
     const snoozedToggle = within(snoozedFooter).getByRole("button", {
-      name: /Snoozed/i,
+      name: /^Snoozed\b/i,
     });
     expect(snoozedToggle).toHaveAttribute("aria-expanded", "false");
     expect(
@@ -1021,11 +1022,11 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       within(hubSidebar).queryByText("Follow up next week"),
     ).not.toBeInTheDocument();
 
-    // Blue spinning in-progress icon replaces elapsed time & "Done" while a session turn is running.
+    // Blue spinning in-progress icon replaces elapsed time while a session turn is running.
     const archRowBtn = within(hubSidebar)
       .getByText("Architecture Notes")
       .closest("button")!;
-    expect(within(archRowBtn).getByText("Done")).toBeInTheDocument();
+    expect(within(archRowBtn).queryByText("Done")).not.toBeInTheDocument();
     expect(within(archRowBtn).getByText("now")).toBeInTheDocument();
     expect(
       within(archRowBtn).queryByLabelText("In progress"),
@@ -1082,7 +1083,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     });
     expect(within(archRowBtn).getByLabelText("In progress")).toBeInTheDocument();
 
-    // Completing turn 2 clears the spinner and restores "Done" + elapsed time.
+    // Completing turn 2 clears the spinner and restores elapsed time (no "Done" badge).
     act(() => {
       mock.emitGlobalEvent({
         org_id: "org_demo",
@@ -1103,7 +1104,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
         within(archRowBtn).queryByLabelText("In progress"),
       ).not.toBeInTheDocument();
     });
-    expect(within(archRowBtn).getByText("Done")).toBeInTheDocument();
+    expect(within(archRowBtn).queryByText("Done")).not.toBeInTheDocument();
     expect(within(archRowBtn).getByText("now")).toBeInTheDocument();
 
     // Open compact Filter popover next to search input.
@@ -1111,7 +1112,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       name: "Filter threads",
     });
     await user.click(filterToggle);
-    const filterPopover = within(hubSidebar).getByRole("dialog", {
+    let filterPopover = within(hubSidebar).getByRole("dialog", {
       name: "Thread filters",
     });
 
@@ -1153,25 +1154,114 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       within(hubSidebar).queryByLabelText("Snoozed threads"),
     ).not.toBeInTheDocument();
 
-    await user.click(
-      within(filterPopover).getByRole("tab", { name: /Archived/i }),
-    );
+    // Archived is NOT hidden inside the filter popover; it lives in a dedicated collapsible
+    // footer at the bottom of the thread list.
     expect(
-      await within(hubSidebar).findByText("Old Sprint Retro"),
-    ).toBeInTheDocument();
+      within(filterPopover).queryByRole("tab", { name: /Archived/i }),
+    ).not.toBeInTheDocument();
 
     await user.click(within(filterPopover).getByRole("tab", { name: /All/i }));
 
-    // Search input filtering on compact toolbar row.
-    const searchInput = within(hubSidebar).getByLabelText("Search threads");
-    await user.type(searchInput, "Architecture");
+    const archivedFooter = within(hubSidebar).getByLabelText(
+      "Archived threads",
+    );
+    await user.click(
+      within(archivedFooter).getByRole("button", { name: /^Archived\b/i }),
+    );
     expect(
-      within(hubSidebar).getByText("Architecture Notes"),
+      await within(archivedFooter).findByText("Old Sprint Retro"),
     ).toBeInTheDocument();
+    // Collapse back so focus & search assertions stay scoped cleanly.
+    await user.click(
+      within(archivedFooter).getByRole("button", { name: /^Archived\b/i }),
+    );
+
+    // Inline Focus button on Archived footer focuses exclusively on Archived threads
+    // and exposes a Show all button to return to All view.
+    await user.click(
+      within(archivedFooter).getByRole("button", {
+        name: "Focus Archived threads",
+      }),
+    );
+    expect(history.location.search).toContain("bucket=archived");
+    expect(
+      within(hubSidebar).queryByLabelText("Archived threads"),
+    ).not.toBeInTheDocument();
+    expect(
+      await within(hubSidebar).findByText("Old Sprint Retro"),
+    ).toBeInTheDocument();
+    // Even when a focused bucket becomes empty, the Show all button stays available.
+    const searchInput = within(hubSidebar).getByLabelText("Search threads");
+    await user.type(searchInput, "NoSuchThreadXYZ");
+    expect(
+      within(hubSidebar).getByText("No threads match this filter."),
+    ).toBeInTheDocument();
+    expect(
+      within(hubSidebar).getByRole("button", { name: "Show all threads" }),
+    ).toBeInTheDocument();
+    await user.clear(searchInput);
+    await user.click(
+      within(hubSidebar).getByRole("button", { name: "Show all threads" }),
+    );
+    expect(
+      within(hubSidebar).getByLabelText("Archived threads"),
+    ).toBeInTheDocument();
+
+    // Inline Focus button on Active section preserves unpinned attention/unread threads.
+    await user.click(
+      within(hubSidebar).getByRole("button", { name: "Focus Active threads" }),
+    );
+    expect(history.location.search).toContain("bucket=active");
+    expect(
+      within(hubSidebar).getByText("CLI Docs Polish"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(hubSidebar).getByRole("button", { name: "Show all threads" }),
+    );
+
+    // Inline Focus button on Pinned section focuses strictly on Pinned threads.
+    await user.click(
+      within(hubSidebar).getByRole("button", { name: "Focus Pinned threads" }),
+    );
+    expect(history.location.search).toContain("bucket=pinned");
+    await user.click(
+      within(hubSidebar).getByRole("button", { name: "Show all threads" }),
+    );
+
+    // Search input filtering on compact toolbar row highlights active matches
+    // and auto-expands the capped Archived footer when archived threads match.
+    await user.type(searchInput, "Architecture");
+    const archTitle = within(hubSidebar).getByTitle("Architecture Notes");
+    expect(archTitle).toBeInTheDocument();
+    expect(archTitle.querySelector("mark.chat-hub-search-mark")).toHaveTextContent(
+      "Architecture",
+    );
+    expect(archTitle.closest(".chat-hub-row")).toHaveClass("is-search-match");
     expect(
       within(hubSidebar).queryByText("Live Build & Review"),
     ).not.toBeInTheDocument();
+
     await user.clear(searchInput);
+    await user.type(searchInput, "Old Sprint");
+    const matchedArchivedFooter = within(hubSidebar).getByLabelText(
+      "Archived threads",
+    );
+    expect(matchedArchivedFooter).toHaveClass("chat-hub-archived-footer");
+    const archivedTitle =
+      within(matchedArchivedFooter).getByTitle("Old Sprint Retro");
+    expect(archivedTitle).toBeInTheDocument();
+    expect(archivedTitle.closest(".chat-hub-row")).toHaveClass(
+      "is-archived",
+      "is-search-match",
+    );
+    await user.clear(searchInput);
+
+    // Re-open filter popover (clicking the Archived footer outside dismissed it)
+    // before testing entity filters inside the popover.
+    await user.click(filterToggle);
+    filterPopover = within(hubSidebar).getByRole("dialog", {
+      name: "Thread filters",
+    });
 
     // Filter by Agent -> Product -> Project -> Ticket -> Clear filters inside popover.
     await user.selectOptions(
@@ -1337,23 +1427,19 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       );
     });
 
-    // Archive & Restore (via Filter popover -> Archived tab)
-    await user.click(
-      within(hubSidebar).getByRole("button", { name: "Filter threads" }),
+    // Expand Archived footer down below & Unarchive
+    const archivedFooter2 = within(hubSidebar).getByLabelText(
+      "Archived threads",
     );
-    const filterDialog2 = within(hubSidebar).getByRole("dialog", {
-      name: "Thread filters",
-    });
     await user.click(
-      within(filterDialog2).getByRole("tab", { name: /Archived/i }),
+      within(archivedFooter2).getByRole("button", { name: /^Archived\b/i }),
     );
-    await user.keyboard("{Escape}");
     await user.click(
-      within(hubSidebar).getByRole("button", {
+      within(archivedFooter2).getByRole("button", {
         name: "Thread actions for Old Sprint Retro",
       }),
     );
-    await user.click(screen.getByRole("menuitem", { name: "Restore" }));
+    await user.click(screen.getByRole("menuitem", { name: "Unarchive" }));
     await waitFor(() => {
       expect(mock.client.updateChatSession).toHaveBeenCalledWith(
         "chat_archived_5",
@@ -1434,6 +1520,13 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
           autonomy_override: "plan_read_only",
         }),
       );
+    });
+
+    // Newly created chat automatically focuses the composer textarea so the user
+    // can begin typing immediately.
+    const composer = await screen.findByLabelText("Message Codex Builder");
+    await waitFor(() => {
+      expect(composer).toHaveFocus();
     });
   });
 
@@ -1949,6 +2042,31 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("directs a missing CLI to the affected agent on its assigned host", async () => {
+    const mock = createChatHubMockClient();
+    const roster = await mock.client.listAgentsAndTeams();
+    vi.mocked(mock.client.listAgentsAndTeams).mockResolvedValue({
+      ...roster,
+      agents: roster.agents.map((agent) => ({
+        ...agent,
+        host_name: "Worker Node",
+        harness_auth_status: "binary_missing",
+      })),
+    });
+    const history = createMemoryHistory({
+      initialEntries: ["/chat?session=chat_attn_1"],
+    });
+    render(<App apiClient={mock.client} history={history} />);
+    const notice = await screen.findByText(/Harness CLI not found/);
+    expect(notice).toHaveTextContent("Codex on Worker Node");
+    await userEvent.click(
+      screen.getByRole("button", { name: "Open Agent Settings" }),
+    );
+    await waitFor(() =>
+      expect(history.location.search).toContain("configure=agent_codex"),
+    );
+  });
+
   it("keeps Input needed active on pending approvals until resolved, supports slash palette /compact & skills, context ring, sub-agents strip, and isolates out-of-window historical events", async () => {
     const user = userEvent.setup();
     const mock = createChatHubMockClient();
@@ -2102,7 +2220,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     ).toBeInTheDocument();
 
     // 4. Collapsible sub-agents strip shows 1 running sub-agent, expands on click,
-    //    and clicking the sub-agent row opens/collapses its inline detail inspector!
+    //    and clicking the sub-agent row opens its inspector dialog.
     const subAgentsBtn = within(mainPane).getByRole("button", {
       name: /Sub-agents \(1\)/i,
     });
@@ -2112,18 +2230,23 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     const saRowBtn = within(mainPane).getByRole("button", {
       name: /Codebase Researcher/i,
     });
-    expect(saRowBtn).toHaveAttribute("aria-expanded", "false");
+    expect(saRowBtn).toHaveAttribute("aria-haspopup", "dialog");
     await user.click(saRowBtn);
-    expect(saRowBtn).toHaveAttribute("aria-expanded", "true");
-    const saDetailRegion = within(mainPane).getByRole("region", {
-      name: "Details for sub-agent Codebase Researcher",
+    const inspector = screen.getByRole("dialog", {
+      name: "Codebase Researcher",
     });
-    expect(within(saDetailRegion).getByText("sa_explorer")).toBeInTheDocument();
-    expect(
-      within(saDetailRegion).getByText("Inspecting chat engine"),
-    ).toBeInTheDocument();
-    await user.click(saRowBtn);
-    expect(saRowBtn).toHaveAttribute("aria-expanded", "false");
+    for (const text of [
+      "sa_explorer",
+      "Inspecting chat engine",
+      "Session model",
+      "gpt-5-codex",
+      "Codex",
+      "Awaiting output…",
+    ]) {
+      expect(within(inspector).getByText(text)).toBeInTheDocument();
+    }
+    await user.keyboard("{Escape}");
+    expect(inspector).not.toBeInTheDocument();
 
     // 4b. Live sub_agent_updated SSE event after markChatSessionRead is NOT suppressed
     //     by session-summary latest_event_seq patches (telemetry watermark stays decoupled).
@@ -2151,6 +2274,38 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     expect(
       within(mainPane).getByRole("button", { name: /Security Auditor/i }),
     ).toBeInTheDocument();
+
+    await user.click(
+      within(mainPane).getByRole("button", { name: /Security Auditor/ }),
+    );
+    const liveInspector = screen.getByRole("dialog", {
+      name: "Security Auditor",
+    });
+    act(() => {
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 6,
+        turn_id: "turn_old_pending_approval",
+        event_type: "sub_agent_updated",
+        payload: {
+          sub_agent_id: "sa_live_2",
+          role: "Security Auditor",
+          status: "completed",
+          summary: "Headers verified",
+        },
+        created_at: mock.nowIso,
+      });
+    });
+    expect(
+      await within(liveInspector).findByText("Headers verified"),
+    ).toBeInTheDocument();
+    expect(
+      within(liveInspector).getByText("Checking CSRF headers"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(liveInspector).getByRole("button", { name: "Close" }),
+    );
 
     // 5. Approving the pending card + receiving turn_completed & org SSE approval_resolved
     //    clears Input needed immediately and settles the turn to idle!
@@ -2275,5 +2430,153 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
         { orgId: undefined },
       );
     });
+  });
+
+  it("hides userMessage/agentMessage tool wrappers and surfaces Command, File Edit, and Reasoning cards cleanly", async () => {
+    const user = userEvent.setup();
+    const mock = createChatHubMockClient();
+
+    const history = createMemoryHistory({
+      initialEntries: ["/chat?session=chat_attn_1"],
+    });
+    render(<App apiClient={mock.client} history={history} />);
+
+    const mainPane = await screen.findByLabelText("Active chat thread");
+    const transcript = await within(mainPane).findByRole("log", {
+      name: /Transcript for/i,
+    });
+
+    // Emit ONLY hidden message wrappers for a turn -> no empty work-group strip should appear.
+    act(() => {
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 20,
+        turn_id: "turn_wrappers_only",
+        event_type: "tool_call_started",
+        payload: {
+          event_type: "tool_call_started",
+          call_id: "wrap_u1",
+          tool_name: "userMessage",
+          summary: "Hello",
+        },
+        created_at: mock.nowIso,
+      });
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 21,
+        turn_id: "turn_wrappers_only",
+        event_type: "tool_call_completed",
+        payload: {
+          event_type: "tool_call_completed",
+          call_id: "wrap_a1",
+          tool_name: "agentMessage",
+          succeeded: true,
+          summary: "Done",
+        },
+        created_at: mock.nowIso,
+      });
+    });
+
+    expect(
+      within(transcript).queryByRole("button", { name: /Worked|Working/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(transcript).queryByTestId("tool-card-wrap_u1"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(transcript).queryByTestId("tool-card-wrap_a1"),
+    ).not.toBeInTheDocument();
+
+    // Emit a mix of hidden message wrappers + real tools (commandExecution, fileChange) + reasoning.
+    act(() => {
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 22,
+        turn_id: "turn_real_work",
+        event_type: "tool_call_completed",
+        payload: {
+          event_type: "tool_call_completed",
+          call_id: "wrap_ignored",
+          tool_name: "userMessage",
+          succeeded: true,
+        },
+        created_at: mock.nowIso,
+      });
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 23,
+        turn_id: "turn_real_work",
+        event_type: "tool_call_completed",
+        payload: {
+          event_type: "tool_call_completed",
+          call_id: "reason_1",
+          tool_name: "reasoning",
+          succeeded: true,
+          summary: "Analyzing API contract before updating handler",
+        },
+        created_at: mock.nowIso,
+      });
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 24,
+        turn_id: "turn_real_work",
+        event_type: "tool_call_completed",
+        payload: {
+          event_type: "tool_call_completed",
+          call_id: "cmd_1",
+          tool_name: "commandExecution",
+          succeeded: true,
+          summary: "pnpm test",
+        },
+        created_at: mock.nowIso,
+      });
+      mock.emitSessionEvent("chat_attn_1", {
+        org_id: "org_demo",
+        session_id: "chat_attn_1",
+        seq: 25,
+        turn_id: "turn_real_work",
+        event_type: "tool_call_completed",
+        payload: {
+          event_type: "tool_call_completed",
+          call_id: "edit_1",
+          tool_name: "fileChange",
+          succeeded: true,
+          summary: "src/app.ts (+4 -1)",
+        },
+        created_at: mock.nowIso,
+      });
+    });
+
+    // Work group header accurately counts 2 tool calls and 1 reasoning (excluding userMessage).
+    const summaryBtn = await within(transcript).findByRole("button", {
+      name: /Worked · 2 tool calls · 1 reasoning/i,
+    });
+    await user.click(summaryBtn);
+
+    expect(
+      within(transcript).queryByTestId("tool-card-wrap_ignored"),
+    ).not.toBeInTheDocument();
+
+    const reasonCard = within(transcript).getByTestId("tool-card-reason_1");
+    expect(within(reasonCard).getByText("Reasoning")).toBeInTheDocument();
+    await user.click(
+      within(reasonCard).getByRole("button", { name: "Details" }),
+    );
+    expect(
+      within(reasonCard).getByText(
+        "Analyzing API contract before updating handler",
+      ),
+    ).toBeInTheDocument();
+
+    const cmdCard = within(transcript).getByTestId("tool-card-cmd_1");
+    expect(within(cmdCard).getByText("Command")).toBeInTheDocument();
+
+    const editCard = within(transcript).getByTestId("tool-card-edit_1");
+    expect(within(editCard).getByText("File Edit")).toBeInTheDocument();
   });
 });

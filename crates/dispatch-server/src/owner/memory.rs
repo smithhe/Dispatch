@@ -1011,8 +1011,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             && let Some(policy) = guard
                 .org_runtime_model_policies
                 .get(&(agent.org_id().clone(), agent.runtime()))
-            && !policy.allowed_models.is_empty()
-            && !policy.allowed_models.iter().any(|allowed| allowed == m)
+            && !crate::hosts::model_allowed_by_policy(m, &policy.allowed_models)
         {
             return Err(OwnerError::BadRequest(
                 "selected model is not permitted by organization model policy",
@@ -1169,7 +1168,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
                     ));
                 }
                 None => {}
-                Some(m) if !policy.allowed_models.iter().any(|allowed| allowed == m) => {
+                Some(m) if !crate::hosts::model_allowed_by_policy(m, &policy.allowed_models) => {
                     return Err(OwnerError::BadRequest(
                         "selected model is not permitted by organization model policy",
                     ));
@@ -3385,11 +3384,6 @@ impl OwnerBackend for InMemoryOwnerBackend {
             if !guard.organizations.contains_key(&input.org_id) {
                 return Ok(None);
             }
-            if input.name.is_some() {
-                return Err(OwnerError::BadRequest(
-                    "the built-in Local Host cannot be renamed",
-                ));
-            }
             let now = Utc::now();
             let entry = guard
                 .linked_hosts
@@ -3411,6 +3405,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
                     created_at: now,
                     updated_at: now,
                 });
+            if let Some(ref name) = input.name {
+                entry.name = name.trim().to_string();
+            }
             if let Some(limit) = input.max_concurrent_runs {
                 entry.max_concurrent_runs = limit;
             }

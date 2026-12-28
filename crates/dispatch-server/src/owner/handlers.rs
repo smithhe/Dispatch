@@ -914,11 +914,13 @@ pub async fn update_agent_config(
         .host_id
         .clone()
         .unwrap_or_else(dispatch_core::HostId::local);
-    let binding_changed = prev_binding
+    let runtime_changed = prev_binding
         .as_ref()
-        .is_some_and(|(prev_rt, prev_host, _)| {
-            *prev_rt != response.runtime || *prev_host != next_host_id
-        });
+        .is_some_and(|(prev_rt, _, _)| *prev_rt != response.runtime);
+    let host_changed = prev_binding
+        .as_ref()
+        .is_some_and(|(_, prev_host, _)| *prev_host != next_host_id);
+    let binding_changed = runtime_changed || host_changed;
     let host_or_status_changed = prev_binding.is_some_and(|(_, prev_host, prev_status)| {
         prev_host != next_host_id || prev_status != response.status.into()
     });
@@ -931,6 +933,27 @@ pub async fn update_agent_config(
     }
     drop(_agent_lock_guard);
     let org_id = response.org_id.clone();
+    if host_changed && !runtime_changed {
+        // Best-effort read-only auth probe on the newly assigned host's isolated home (identical
+        // to `POST /api/v1/agents/{agent_id}/auth/test`) so moving back to a host where this
+        // agent already has valid local CLI credentials restores `Connected` automatically
+        // without copying or sharing credentials across hosts or agents.
+        // Spawn onto a background task and wait up to 5s via oneshot without aborting on timeout
+        // so slower remote probes still finish persisting `Connected` (stale writes are already
+        // guarded inside `test_agent_auth` via `mutation_epoch` / `probe_epoch`).
+        let hosts = state.hosts.clone();
+        let owner = state.owner.clone();
+        let probe_org = org_id.as_str().to_string();
+        let probe_agent = agent_id.clone();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = hosts
+                .test_agent_auth(&owner, Some(probe_org.as_str()), &probe_agent)
+                .await;
+            let _ = done_tx.send(());
+        });
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), done_rx).await;
+    }
     if host_or_status_changed {
         state
             .chat_runtime

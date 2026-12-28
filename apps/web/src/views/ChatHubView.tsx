@@ -20,6 +20,7 @@ import {
   formatProviderStatusLabel,
   providerStatusPillClass,
 } from "../lib/agentAuth";
+import { formatAgentRoleLabel } from "../lib/formatRole";
 import {
   allowedAutonomyStepDownOptions,
   classifySessionBucket,
@@ -65,7 +66,6 @@ const BUCKET_OPTIONS: readonly {
   { id: "pinned", label: "Pinned" },
   { id: "active", label: "Active" },
   { id: "snoozed", label: "Snoozed" },
-  { id: "archived", label: "Archived" },
 ];
 
 const GROUP_SECTIONS: readonly {
@@ -79,7 +79,7 @@ const GROUP_SECTIONS: readonly {
   { id: "archived", label: "Archived" },
 ];
 
-type RowStatusTone = "attention" | "unread" | "done" | "muted" | "error";
+type RowStatusTone = "attention" | "unread" | "muted" | "error";
 
 function getRowStatusIndicator(
   session: AgentChatSessionSummary,
@@ -145,13 +145,6 @@ function getRowStatusIndicator(
   ) {
     return { label: "Stopped", tone: "muted" };
   }
-  if (
-    latestTurnStatus === "completed" ||
-    liveEvent?.kind === "turn_completed" ||
-    (!latestTurnStatus && session.message_count > 0)
-  ) {
-    return { label: "Done", tone: "done" };
-  }
   return null;
 }
 
@@ -160,6 +153,25 @@ interface PortalMenuPosition {
   top?: number;
   bottom?: number;
   maxHeight: number;
+}
+
+function renderHighlightedText(text: string, query: string) {
+  const trimmed = query.trim();
+  if (!trimmed) return text;
+  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const regex = new RegExp(`(${escaped})`, "ig");
+  const parts = text.split(regex);
+  if (parts.length <= 1) return text;
+  const lower = trimmed.toLowerCase();
+  return parts.map((part, idx) =>
+    part.toLowerCase() === lower ? (
+      <mark key={idx} className="chat-hub-search-mark">
+        {part}
+      </mark>
+    ) : (
+      part
+    ),
+  );
 }
 
 function computePortalMenuPosition(triggerRect: DOMRect): PortalMenuPosition {
@@ -200,6 +212,13 @@ export function ChatHubView({
     useGlobalChatStream();
   const snoozedFooterListId = useId();
   const [snoozedFooterOpen, setSnoozedFooterOpen] = useState(false);
+  const archivedFooterListId = useId();
+  const [archivedFooterOpen, setArchivedFooterOpen] = useState(false);
+  const [archivedSearchDismissed, setArchivedSearchDismissed] = useState(false);
+  const [focusComposerRequest, setFocusComposerRequest] = useState<{
+    sessionId: string;
+    seq: number;
+  } | null>(null);
 
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
     initialSearch.session ?? null,
@@ -285,6 +304,7 @@ export function ChatHubView({
   >("");
   const [newChatError, setNewChatError] = useState<string | null>(null);
   const newChatTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const newChatDialogRef = useRef<HTMLFormElement | null>(null);
   const modalAgentSelectRef = useRef<HTMLSelectElement | null>(null);
 
   function closeNewChatModal() {
@@ -528,6 +548,7 @@ export function ChatHubView({
           s.title,
           s.agent_name,
           s.agent_role,
+          formatAgentRoleLabel(s.agent_role),
           s.product_name ?? "",
           s.repository ?? "",
           s.last_message_preview ?? "",
@@ -567,13 +588,14 @@ export function ChatHubView({
         } else {
           if (b === "attention") {
             counts.attention += 1;
-          } else if (b === "active") {
-            counts.active += 1;
           }
           // Explicit Pinned tab includes all active non-snoozed pinned threads,
-          // even when they also need attention or have unread messages.
+          // and Active includes all active non-snoozed unpinned threads (matching
+          // the Pinned / Active sections in All view, even when needing attention).
           if (session.pinned) {
             counts.pinned += 1;
+          } else {
+            counts.active += 1;
           }
         }
       }
@@ -587,6 +609,11 @@ export function ChatHubView({
         (s) => classifySessionBucket(s, nowMs) === "snoozed",
       ),
     [entityFilteredSessions, nowMs],
+  );
+
+  const archivedSessions = useMemo(
+    () => entityFilteredSessions.filter((s) => s.status === "archived"),
+    [entityFilteredSessions],
   );
 
   const mainAllSessions = useMemo(
@@ -605,6 +632,12 @@ export function ChatHubView({
       return entityFilteredSessions.filter(
         (s) =>
           s.status === "active" && !isSessionSnoozed(s, nowMs) && s.pinned,
+      );
+    }
+    if (bucket === "active") {
+      return entityFilteredSessions.filter(
+        (s) =>
+          s.status === "active" && !isSessionSnoozed(s, nowMs) && !s.pinned,
       );
     }
     return entityFilteredSessions.filter(
@@ -658,6 +691,10 @@ export function ChatHubView({
     }
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented) return;
+      const hasBlockingModal = Array.from(
+        document.querySelectorAll('[role="dialog"][aria-modal="true"]'),
+      ).some((el) => el !== newChatDialogRef.current);
+      if (hasBlockingModal) return;
       event.preventDefault();
       if (newChatOpen) {
         closeNewChatModal();
@@ -812,6 +849,10 @@ export function ChatHubView({
       setNewChatError(null);
       setExplicitSelection(true);
       setSelectedSessionId(created.session.id);
+      setFocusComposerRequest((prev) => ({
+        sessionId: created.session.id,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
       syncUrlSearch({ session: created.session.id });
     },
     onError: (err) => {
@@ -1021,10 +1062,13 @@ export function ChatHubView({
     const menuOpen = openMenuSessionId === session.id;
     const isRenaming = renamingSessionId === session.id;
 
+    const trimmedSearch = searchQuery.trim();
+    const isSearchMatch = trimmedSearch.length > 0;
+
     return (
       <div
         key={session.id}
-        className={`chat-hub-row${isSelected ? " is-active" : ""}${session.status === "archived" ? " is-archived" : ""}${needsAttention ? " is-attention" : ""}`}
+        className={`chat-hub-row${isSelected ? " is-active" : ""}${session.status === "archived" ? " is-archived" : ""}${needsAttention ? " is-attention" : ""}${isSearchMatch ? " is-search-match" : ""}`}
       >
         {isRenaming ? (
           <form
@@ -1086,7 +1130,9 @@ export function ChatHubView({
                     </svg>
                   </span>
                 ) : null}
-                <span className="chat-hub-row-title">{session.title}</span>
+                <span className="chat-hub-row-title" title={session.title}>
+                  {renderHighlightedText(session.title, trimmedSearch)}
+                </span>
                 {isRunning ? (
                   <span
                     className="chat-hub-row-spinner"
@@ -1122,7 +1168,9 @@ export function ChatHubView({
                 ) : null}
               </div>
               <div className="chat-hub-row-line2">
-                <span className="chat-hub-row-agent">{session.agent_name}</span>
+                <span className="chat-hub-row-agent" title={session.agent_name}>
+                  {renderHighlightedText(session.agent_name, trimmedSearch)}
+                </span>
                 {statusIndicator ? (
                   <span
                     className={`chat-hub-row-status is-${statusIndicator.tone}`}
@@ -1207,7 +1255,10 @@ export function ChatHubView({
                 aria-label="Search threads"
                 placeholder="Search threads..."
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setArchivedSearchDismissed(false);
+                }}
               />
               <button
                 ref={filterToggleRef}
@@ -1287,6 +1338,7 @@ export function ChatHubView({
                         setProjectFilter("");
                         setTicketFilter("");
                         setSearchQuery("");
+                        setArchivedSearchDismissed(false);
                         syncUrlSearch({
                           bucket: "all",
                           agentId: undefined,
@@ -1421,9 +1473,41 @@ export function ChatHubView({
                   : "Unable to load chat threads."}
               </div>
             ) : visibleSessions.length === 0 ? (
-              <div className="agent-chat-rail-empty">
-                No threads match this filter.
-              </div>
+              bucket !== "all" ? (
+                <section
+                  className="chat-hub-group"
+                  aria-label={
+                    GROUP_SECTIONS.find((g) => g.id === bucket)?.label ?? bucket
+                  }
+                >
+                  <div className="chat-hub-group-head is-focused">
+                    <h2 className="chat-hub-group-label">
+                      <span>
+                        {GROUP_SECTIONS.find((g) => g.id === bucket)?.label ??
+                          bucket}
+                      </span>
+                      <span className="chat-hub-group-count">0</span>
+                    </h2>
+                    <button
+                      type="button"
+                      className="chat-hub-focus-btn is-active"
+                      aria-label="Show all threads"
+                      onClick={() => handleBucketChange("all")}
+                    >
+                      Show all
+                    </button>
+                  </div>
+                  <div className="agent-chat-rail-empty">
+                    No threads match this filter.
+                  </div>
+                </section>
+              ) : (
+                <div className="agent-chat-rail-empty">
+                  {archivedSessions.length > 0
+                    ? "No active threads. Expand Archived below to view archived chats."
+                    : "No threads match this filter."}
+                </div>
+              )
             ) : bucket === "all" ? (
               mainAllSessions.length === 0 ? (
                 <div className="agent-chat-rail-empty">
@@ -1435,19 +1519,43 @@ export function ChatHubView({
                 <>
                   {pinnedMainSessions.length > 0 ? (
                     <section className="chat-hub-group" aria-label="Pinned">
-                      <h2 className="chat-hub-group-label">
-                        <span>Pinned</span>
-                        <span>{pinnedMainSessions.length}</span>
-                      </h2>
+                      <div className="chat-hub-group-head">
+                        <h2 className="chat-hub-group-label">
+                          <span>Pinned</span>
+                          <span className="chat-hub-group-count">
+                            {pinnedMainSessions.length}
+                          </span>
+                        </h2>
+                        <button
+                          type="button"
+                          className="chat-hub-focus-btn"
+                          aria-label="Focus Pinned threads"
+                          onClick={() => handleBucketChange("pinned")}
+                        >
+                          Focus
+                        </button>
+                      </div>
                       {pinnedMainSessions.map(renderSessionRow)}
                     </section>
                   ) : null}
                   {activeMainSessions.length > 0 ? (
                     <section className="chat-hub-group" aria-label="Active">
-                      <h2 className="chat-hub-group-label">
-                        <span>Active</span>
-                        <span>{activeMainSessions.length}</span>
-                      </h2>
+                      <div className="chat-hub-group-head">
+                        <h2 className="chat-hub-group-label">
+                          <span>Active</span>
+                          <span className="chat-hub-group-count">
+                            {activeMainSessions.length}
+                          </span>
+                        </h2>
+                        <button
+                          type="button"
+                          className="chat-hub-focus-btn"
+                          aria-label="Focus Active threads"
+                          onClick={() => handleBucketChange("active")}
+                        >
+                          Focus
+                        </button>
+                      </div>
                       {activeMainSessions.map(renderSessionRow)}
                     </section>
                   ) : null}
@@ -1460,13 +1568,25 @@ export function ChatHubView({
                   GROUP_SECTIONS.find((g) => g.id === bucket)?.label ?? bucket
                 }
               >
-                <h2 className="chat-hub-group-label">
-                  <span>
-                    {GROUP_SECTIONS.find((g) => g.id === bucket)?.label ??
-                      bucket}
-                  </span>
-                  <span>{visibleSessions.length}</span>
-                </h2>
+                <div className="chat-hub-group-head is-focused">
+                  <h2 className="chat-hub-group-label">
+                    <span>
+                      {GROUP_SECTIONS.find((g) => g.id === bucket)?.label ??
+                        bucket}
+                    </span>
+                    <span className="chat-hub-group-count">
+                      {visibleSessions.length}
+                    </span>
+                  </h2>
+                  <button
+                    type="button"
+                    className="chat-hub-focus-btn is-active"
+                    aria-label="Show all threads"
+                    onClick={() => handleBucketChange("all")}
+                  >
+                    Show all
+                  </button>
+                </div>
                 {visibleSessions.map(renderSessionRow)}
               </section>
             )}
@@ -1478,36 +1598,46 @@ export function ChatHubView({
               className={`chat-hub-snoozed-footer${snoozedFooterOpen ? " is-open" : ""}`}
               aria-label="Snoozed threads"
             >
-              <button
-                type="button"
-                className="chat-hub-snoozed-toggle"
-                aria-expanded={snoozedFooterOpen}
-                aria-controls={snoozedFooterListId}
-                onClick={() => setSnoozedFooterOpen((open) => !open)}
-              >
-                <span className="chat-hub-snoozed-toggle-left">
-                  <svg
-                    className={`chat-hub-snoozed-chevron${snoozedFooterOpen ? " is-open" : ""}`}
-                    width="12"
-                    height="12"
-                    viewBox="0 0 16 16"
-                    fill="none"
-                    aria-hidden="true"
-                  >
-                    <path
-                      d="M6 4.25 10.25 8 6 11.75"
-                      stroke="currentColor"
-                      strokeWidth="1.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                  <span>Snoozed</span>
-                </span>
-                <span className="chat-hub-snoozed-count">
-                  {snoozedSessions.length}
-                </span>
-              </button>
+              <div className="chat-hub-snoozed-head">
+                <button
+                  type="button"
+                  className="chat-hub-snoozed-toggle"
+                  aria-expanded={snoozedFooterOpen}
+                  aria-controls={snoozedFooterListId}
+                  onClick={() => setSnoozedFooterOpen((open) => !open)}
+                >
+                  <span className="chat-hub-snoozed-toggle-left">
+                    <svg
+                      className={`chat-hub-snoozed-chevron${snoozedFooterOpen ? " is-open" : ""}`}
+                      width="12"
+                      height="12"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M6 4.25 10.25 8 6 11.75"
+                        stroke="currentColor"
+                        strokeWidth="1.5"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                    <span>Snoozed</span>
+                    <span className="chat-hub-snoozed-count">
+                      {snoozedSessions.length}
+                    </span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="chat-hub-focus-btn"
+                  aria-label="Focus Snoozed threads"
+                  onClick={() => handleBucketChange("snoozed")}
+                >
+                  Focus
+                </button>
+              </div>
               {snoozedFooterOpen ? (
                 <div
                   id={snoozedFooterListId}
@@ -1518,6 +1648,83 @@ export function ChatHubView({
               ) : null}
             </div>
           ) : null}
+
+          {/* Minimized collapsible Archived footer — always visible whenever archived threads exist */}
+          {(() => {
+            const hasActiveSearch = searchQuery.trim().length > 0;
+            const isArchivedDrawerOpen =
+              archivedFooterOpen ||
+              (hasActiveSearch && !archivedSearchDismissed);
+            if (bucket === "archived" || archivedSessions.length === 0) {
+              return null;
+            }
+            return (
+              <div
+                className={`chat-hub-snoozed-footer chat-hub-archived-footer${isArchivedDrawerOpen ? " is-open" : ""}${hasActiveSearch ? " is-search-active" : ""}`}
+                aria-label="Archived threads"
+              >
+                <div className="chat-hub-snoozed-head">
+                  <button
+                    type="button"
+                    className="chat-hub-snoozed-toggle"
+                    aria-expanded={isArchivedDrawerOpen}
+                    aria-controls={archivedFooterListId}
+                    onClick={() => {
+                      if (hasActiveSearch) {
+                        if (isArchivedDrawerOpen) {
+                          setArchivedFooterOpen(false);
+                          setArchivedSearchDismissed(true);
+                        } else {
+                          setArchivedSearchDismissed(false);
+                        }
+                      } else {
+                        setArchivedFooterOpen((open) => !open);
+                      }
+                    }}
+                  >
+                    <span className="chat-hub-snoozed-toggle-left">
+                      <svg
+                        className={`chat-hub-snoozed-chevron${isArchivedDrawerOpen ? " is-open" : ""}`}
+                        width="12"
+                        height="12"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M6 4.25 10.25 8 6 11.75"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                      <span>Archived</span>
+                      <span className="chat-hub-snoozed-count">
+                        {archivedSessions.length}
+                      </span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="chat-hub-focus-btn"
+                    aria-label="Focus Archived threads"
+                    onClick={() => handleBucketChange("archived")}
+                  >
+                    Focus
+                  </button>
+                </div>
+                {isArchivedDrawerOpen ? (
+                  <div
+                    id={archivedFooterListId}
+                    className="chat-hub-snoozed-list"
+                  >
+                    {archivedSessions.map(renderSessionRow)}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })()}
         </aside>
 
         {/* Right Live Thread Panel */}
@@ -1526,11 +1733,12 @@ export function ChatHubView({
             variant="embedded"
             hideSessionRail
             controlledSessionId={selectedSessionId}
+            focusComposerRequest={focusComposerRequest}
             autoMarkRead={explicitSelection}
             onSessionSelect={handleSelectSession}
             onOpenNewChat={openNewChatModal}
             onNavigateAgentSettings={(agentId) =>
-              void navigate({ to: "/agents", search: { agentId } })
+              void navigate({ to: "/agents", search: { configure: agentId } })
             }
             onNavigateHosts={() =>
               void navigate({ to: "/settings", search: { tab: "hosts" } })
@@ -1695,7 +1903,7 @@ export function ChatHubView({
                   })
                 }
               >
-                {openMenuSession.status === "archived" ? "Restore" : "Archive"}
+                {openMenuSession.status === "archived" ? "Unarchive" : "Archive"}
               </button>
             </div>,
             document.body,
@@ -1714,6 +1922,7 @@ export function ChatHubView({
           }}
         >
           <form
+            ref={newChatDialogRef}
             className="modal-dialog"
             role="dialog"
             aria-modal="true"
@@ -1762,7 +1971,7 @@ export function ChatHubView({
                           : "";
                       return (
                         <option key={agent.id} value={agent.id}>
-                          {agent.name} · {agent.role} (
+                          {agent.name} · {formatAgentRoleLabel(agent.role)} (
                           {formatRuntimeLabel(agent.runtime)} ·{" "}
                           {agent.host_name ?? "Local Host"}
                           {statusText})
@@ -1823,7 +2032,7 @@ export function ChatHubView({
                               setNewChatOpen(false);
                               void navigate({
                                 to: "/agents",
-                                search: { agentId: selectedModalAgent.id },
+                                search: { configure: selectedModalAgent.id },
                               });
                             }}
                           >
@@ -1856,7 +2065,7 @@ export function ChatHubView({
                             setNewChatOpen(false);
                             void navigate({
                               to: "/agents",
-                              search: { agentId: selectedModalAgent.id },
+                              search: { configure: selectedModalAgent.id },
                             });
                           }}
                         >

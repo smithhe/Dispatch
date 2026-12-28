@@ -3,12 +3,19 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
+import { ModalLayer } from "../components/ModalLayer";
+import { SensitiveText } from "../components/SensitiveText";
 import { AgentChatPanel } from "../components/AgentChatPanel";
 import { AgentHarnessAuthCard } from "../components/AgentHarnessAuthCard";
 import {
   agentAuthStatusPillClass,
   formatAgentAuthStatusLabel,
 } from "../lib/agentAuth";
+import {
+  agentModelsPrefixKey,
+  agentModelsQueryKey,
+  LOCAL_HOST_ID,
+} from "../lib/agentModelsQuery";
 import {
   formatAutonomyModeLabel,
   getSupportedAutonomyModes,
@@ -20,6 +27,14 @@ import {
   formatRelativeTime,
   formatRuntimeLabel,
 } from "../lib/format";
+import { formatAgentRoleLabel } from "../lib/formatRole";
+import {
+  formatModelDisplayLabel,
+  parseModelCatalog,
+  pickDefaultVariantForBase,
+  resolveSelectedModel,
+  resolveVariantForCapabilityChange,
+} from "../lib/modelOptions";
 import { useWorkspacePreferences } from "../lib/preferences";
 import {
   ALL_RUNTIMES,
@@ -28,11 +43,8 @@ import {
   type HostItem,
   type OwnerAgentDetail,
   type OwnerAgentStatus,
-  type RotateAgentTokenResponse,
   type RuntimeKind,
 } from "../types";
-
-const LOCAL_HOST_ID = "host_local";
 
 function isRuntimeInstalledOnHost(
   host: HostItem | undefined,
@@ -82,21 +94,6 @@ function formatAvailabilityLabel(status: OwnerAgentStatus): string {
   }
 }
 
-function formatRoleLabel(role: string): string {
-  const trimmed = role.trim();
-  if (!trimmed) return "Agent";
-  if (trimmed.toLowerCase() === "qa") return "QA";
-  return trimmed
-    .split(/[-_\s]+/)
-    .filter(Boolean)
-    .map((part) =>
-      part.toLowerCase() === "qa"
-        ? "QA"
-        : part.charAt(0).toUpperCase() + part.slice(1),
-    )
-    .join(" ");
-}
-
 function formatElapsedCompact(startedAt?: string | null): string | null {
   if (!startedAt) return null;
   const ts = Date.parse(startedAt);
@@ -136,7 +133,7 @@ export function AgentsTeamsView({
   const hosts = hostsQuery.data?.hosts ?? [];
   const hostsById = new Map(hosts.map((h) => [h.id, h]));
 
-  // Inline runtime config editor state
+  // Agent settings dialog state
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
   const editingAgent =
     editingAgentId && agentsQuery.data
@@ -144,13 +141,7 @@ export function AgentsTeamsView({
       : null;
 
   const agentModelsQuery = useQuery({
-    queryKey: [
-      "agent-models",
-      editingAgent?.id ?? null,
-      editingAgent?.runtime ?? null,
-      editingAgent?.host_id ?? LOCAL_HOST_ID,
-      editingAgent?.harness_auth_status ?? null,
-    ],
+    queryKey: agentModelsQueryKey(editingAgent),
     queryFn: ({ signal }) =>
       api.listAgentModels(editingAgent!.id, agentsQuery.data?.org_id, signal),
     enabled: Boolean(editingAgent),
@@ -170,20 +161,6 @@ export function AgentsTeamsView({
   const [editError, setEditError] = useState<string | null>(null);
   const editingAgentIdRef = useRef<string | null>(null);
   const editingSessionRef = useRef(0);
-
-  // Rotate Worker Token one-time secret modal state (explicitly cleared on close & unmount!)
-  const [rotateTarget, setRotateTarget] = useState<OwnerAgentDetail | null>(
-    null,
-  );
-  const [rotateLabel, setRotateLabel] = useState<string>("");
-  const [rotateTtlHours, setRotateTtlHours] = useState<string>("24");
-  const [rotatedToken, setRotatedToken] =
-    useState<RotateAgentTokenResponse | null>(null);
-  const [copied, setCopied] = useState(false);
-  const [clipboardError, setClipboardError] = useState<string | null>(null);
-  const [rotateError, setRotateError] = useState<string | null>(null);
-  const rotateSessionRef = useRef(0);
-  const rotateTargetAgentIdRef = useRef<string | null>(null);
 
   // Interactive agent chat drawer state (tracked by agent ID so live roster refreshes stay current)
   const [chatAgentId, setChatAgentId] = useState<string | null>(null);
@@ -205,32 +182,6 @@ export function AgentsTeamsView({
   const hireSessionRef = useRef(0);
   const autoOpenedAgentRef = useRef<string | null>(null);
 
-  function openRotateModal(agent: OwnerAgentDetail) {
-    rotateSessionRef.current += 1;
-    rotateTargetAgentIdRef.current = agent.id;
-    rotateTokenMutation.reset();
-    setRotateTarget(agent);
-    setRotatedToken(null);
-    setRotateError(null);
-    setClipboardError(null);
-    setRotateLabel("");
-    setRotateTtlHours("24");
-    setCopied(false);
-  }
-
-  function closeRotateModal() {
-    rotateSessionRef.current += 1;
-    rotateTargetAgentIdRef.current = null;
-    rotateTokenMutation.reset();
-    setRotateTarget(null);
-    setRotatedToken(null);
-    setRotateLabel("");
-    setRotateTtlHours("24");
-    setRotateError(null);
-    setClipboardError(null);
-    setCopied(false);
-  }
-
   function closeHireModal() {
     hireSessionRef.current += 1;
     setHireModalOpen(false);
@@ -246,6 +197,7 @@ export function AgentsTeamsView({
   }
 
   function startEditing(agent: OwnerAgentDetail) {
+    updateAgentMutation.reset();
     editingSessionRef.current += 1;
     editingAgentIdRef.current = agent.id;
     setEditingAgentId(agent.id);
@@ -285,6 +237,8 @@ export function AgentsTeamsView({
     editingAgentIdRef.current = null;
     setEditingAgentId(null);
     setEditError(null);
+    if (initialAgentId)
+      void navigate({ to: "/agents", search: {}, replace: true });
   }
 
   const updateAgentMutation = useMutation({
@@ -319,14 +273,12 @@ export function AgentsTeamsView({
         editingSessionRef.current === variables.sessionId &&
         editingAgentIdRef.current === variables.agent.id
       ) {
-        editingAgentIdRef.current = null;
-        setEditingAgentId(null);
-        setEditError(null);
+        cancelEditing();
       }
       void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
       void queryClient.invalidateQueries({ queryKey: ["hosts"] });
       void queryClient.invalidateQueries({ queryKey: ["agent-auth"] });
-      void queryClient.invalidateQueries({ queryKey: ["agent-models"] });
+      void queryClient.invalidateQueries({ queryKey: agentModelsPrefixKey() });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       void queryClient.invalidateQueries({ queryKey: ["chat-session-detail"] });
@@ -346,78 +298,27 @@ export function AgentsTeamsView({
     },
   });
 
-  const rotateTokenMutation = useMutation({
-    gcTime: 0,
-    mutationFn: (payload: {
-      agent: OwnerAgentDetail;
-      sessionId: number;
-      label?: string;
-      ttlSecs: number;
-    }) =>
-      api.rotateAgentToken(payload.agent.id, {
-        label: payload.label,
-        ttl_secs: payload.ttlSecs,
-      }),
-    onSuccess: (res, variables) => {
-      void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
-      if (
-        rotateSessionRef.current !== variables.sessionId ||
-        rotateTargetAgentIdRef.current !== variables.agent.id
-      ) {
-        return;
-      }
-      setRotateError(null);
-      setClipboardError(null);
-      setRotatedToken(res);
-      setCopied(false);
-    },
-    onError: (err, variables) => {
-      if (
-        rotateSessionRef.current !== variables.sessionId ||
-        rotateTargetAgentIdRef.current !== variables.agent.id
-      ) {
-        return;
-      }
-      setRotateError(
-        err instanceof ApiError
-          ? err.message
-          : "Unable to rotate worker token.",
-      );
-    },
-  });
-
-  const rotateResetRef = useRef(rotateTokenMutation.reset);
-  rotateResetRef.current = rotateTokenMutation.reset;
-
-  // Ensure any raw rotated bearer token and in-flight modal session are scrubbed on unmount.
+  // Invalidate in-flight modal sessions on unmount.
   useEffect(() => {
     return () => {
-      rotateSessionRef.current += 1;
-      rotateTargetAgentIdRef.current = null;
       editingSessionRef.current += 1;
       editingAgentIdRef.current = null;
       hireSessionRef.current += 1;
-      rotateResetRef.current();
     };
   }, []);
 
-  // Allow Escape key to dismiss active modals cleanly (clearing one-time token secrets).
   useEffect(() => {
-    if (!rotateTarget && !hireModalOpen) return;
+    if (!hireModalOpen) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented) {
         return;
       }
       event.preventDefault();
-      if (rotateTarget) {
-        closeRotateModal();
-      } else if (hireModalOpen) {
-        closeHireModal();
-      }
+      closeHireModal();
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [rotateTarget, hireModalOpen]);
+  }, [hireModalOpen]);
 
   const hireMutation = useMutation({
     mutationFn: (payload: {
@@ -466,29 +367,6 @@ export function AgentsTeamsView({
     },
   });
 
-  function handleRotateSubmit(event: FormEvent) {
-    event.preventDefault();
-    if (!rotateTarget || rotateTokenMutation.isPending) return;
-    setRotateError(null);
-    const trimmedTtl = rotateTtlHours.trim();
-    const hours = Number(trimmedTtl);
-    if (
-      !trimmedTtl ||
-      !Number.isFinite(hours) ||
-      hours < 1 ||
-      hours > 720
-    ) {
-      setRotateError("TTL must be a number between 1 and 720 hours.");
-      return;
-    }
-    rotateTokenMutation.mutate({
-      agent: rotateTarget,
-      sessionId: rotateSessionRef.current,
-      label: rotateLabel.trim() || undefined,
-      ttlSecs: Math.round(hours * 3600),
-    });
-  }
-
   function handleHireSubmit(event: FormEvent) {
     event.preventDefault();
     if (hireMutation.isPending) return;
@@ -522,30 +400,18 @@ export function AgentsTeamsView({
     });
   }
 
-  async function handleCopyToken() {
-    if (!rotatedToken) return;
-    setClipboardError(null);
-    try {
-      await navigator.clipboard.writeText(rotatedToken.bearer_token);
-      setCopied(true);
-    } catch {
-      setCopied(false);
-      setClipboardError(
-        "Unable to copy automatically. Select and copy the token from the field above.",
-      );
-    }
-  }
-
   const data = agentsQuery.data;
   const agents = data?.agents ?? [];
   const teams = data?.teams ?? [];
   const agentsById = new Map(agents.map((a) => [a.id, a]));
 
-  // Auto-open Agent Settings when navigated via `/agents?agentId=<id>` (e.g. from Chat Hub).
+  // Open a deep link once, without overwriting drafts on roster refresh.
   useEffect(() => {
-    if (!initialAgentId || autoOpenedAgentRef.current === initialAgentId) {
+    if (!initialAgentId) {
+      autoOpenedAgentRef.current = null;
       return;
     }
+    if (autoOpenedAgentRef.current === initialAgentId) return;
     const target = agents.find((a) => a.id === initialAgentId);
     if (target) {
       autoOpenedAgentRef.current = initialAgentId;
@@ -558,6 +424,710 @@ export function AgentsTeamsView({
   const holdCount = agents.filter(
     (a) => a.active_execution?.outcome === "unknown_hold",
   ).length;
+
+  function renderAgentSettings(agent: OwnerAgentDetail) {
+    return (
+      <ModalLayer
+        key={agent.id}
+        labelledBy="agent-settings-title"
+        onDismiss={cancelEditing}
+      >
+        <div className="modal-dialog modal-dialog-wide">
+          <div className="modal-head">
+            <h2 id="agent-settings-title" className="modal-title">
+              Agent Settings — {agent.name}
+            </h2>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={cancelEditing}
+            >
+              Close
+            </button>
+          </div>
+          <div className="modal-body">
+            <div className="form-row-2">
+              <div className="form-field">
+                <label htmlFor={`name-${agent.id}`}>Name</label>
+                <input
+                  id={`name-${agent.id}`}
+                  className="field-input inbox-field-control"
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  placeholder="Agent display name"
+                />
+              </div>
+              <div className="form-field">
+                <div className="roster-label-row">
+                  <label htmlFor={`role-${agent.id}`}>Role</label>
+                  <button
+                    type="button"
+                    className="roster-inline-link"
+                    onClick={() => void navigate({ to: "/settings" })}
+                  >
+                    Edit list
+                  </button>
+                </div>
+                <select
+                  id={`role-${agent.id}`}
+                  className="field-select inbox-field-control"
+                  value={editRole}
+                  onChange={(e) => setEditRole(e.target.value)}
+                >
+                  {(prefs.agentRoles.includes(editRole)
+                    ? prefs.agentRoles
+                    : [
+                        editRole,
+                        ...prefs.agentRoles.filter(
+                          (r) => r.toLowerCase() !== editRole.toLowerCase(),
+                        ),
+                      ]
+                  ).map((roleOption) => (
+                    <option key={roleOption} value={roleOption}>
+                      {formatAgentRoleLabel(roleOption)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="form-row-2">
+              <div className="form-field">
+                <label htmlFor={`rt-${agent.id}`}>Harness</label>
+                <select
+                  id={`rt-${agent.id}`}
+                  className="field-select inbox-field-control"
+                  value={agent.active_execution ? agent.runtime : editRuntime}
+                  disabled={Boolean(agent.active_execution)}
+                  onChange={(e) => {
+                    const nextRuntime = e.target.value as RuntimeKind;
+                    setEditRuntime(nextRuntime);
+                    if (
+                      editChatAutonomyMode === "auto_approve" &&
+                      !supportsAutoApproveForRuntime(nextRuntime)
+                    ) {
+                      setEditChatAutonomyMode("approval_required");
+                    }
+                  }}
+                >
+                  {ALL_RUNTIMES.map((rt) => (
+                    <option key={rt} value={rt}>
+                      {formatRuntimeLabel(rt)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="form-field">
+                <label htmlFor={`avail-${agent.id}`}>Availability</label>
+                <select
+                  id={`avail-${agent.id}`}
+                  className="field-select inbox-field-control"
+                  value={editAvailability}
+                  onChange={(e) =>
+                    setEditAvailability(e.target.value as OwnerAgentStatus)
+                  }
+                >
+                  <option value="active">Active</option>
+                  <option value="paused">Paused</option>
+                  <option value="disabled">Disabled</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="form-row-2">
+              {teams.length > 0 ? (
+                <div className="form-field">
+                  <label htmlFor={`team-${agent.id}`}>Team</label>
+                  <select
+                    id={`team-${agent.id}`}
+                    className="field-select inbox-field-control"
+                    value={editTeamId}
+                    disabled={Boolean(agent.active_execution)}
+                    onChange={(e) => setEditTeamId(e.target.value)}
+                  >
+                    {teams.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name} ({t.key})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : null}
+              <div className="form-field">
+                <div className="roster-label-row">
+                  <label htmlFor={`host-${agent.id}`}>Assigned Host</label>
+                  <button
+                    type="button"
+                    className="roster-inline-link"
+                    onClick={() =>
+                      void navigate({
+                        to: "/settings",
+                        search: { tab: "hosts" },
+                      })
+                    }
+                  >
+                    Manage hosts
+                  </button>
+                </div>
+                <select
+                  id={`host-${agent.id}`}
+                  className="field-select inbox-field-control"
+                  value={
+                    agent.active_execution
+                      ? (agent.host_id ?? LOCAL_HOST_ID)
+                      : editHostId || LOCAL_HOST_ID
+                  }
+                  disabled={Boolean(agent.active_execution)}
+                  onChange={(e) => setEditHostId(e.target.value)}
+                >
+                  {(() => {
+                    const effectiveHostId = agent.active_execution
+                      ? (agent.host_id ?? LOCAL_HOST_ID)
+                      : editHostId || LOCAL_HOST_ID;
+                    return effectiveHostId &&
+                      effectiveHostId !== LOCAL_HOST_ID &&
+                      !hostsById.has(effectiveHostId) ? (
+                      <option value={effectiveHostId}>
+                        {agent.host_name ?? effectiveHostId} (Offline / Revoked)
+                      </option>
+                    ) : null;
+                  })()}
+                  {hosts.length > 0 ? (
+                    hosts.map((h) => (
+                      <option key={h.id} value={h.id}>
+                        {h.name} (
+                        {h.connection_status === "online"
+                          ? "Online"
+                          : "Offline"}
+                        )
+                      </option>
+                    ))
+                  ) : (
+                    <option value={LOCAL_HOST_ID}>Local Host (Online)</option>
+                  )}
+                </select>
+              </div>
+            </div>
+
+            {agent.active_execution ? (
+              <p className="roster-lock-hint">
+                Team, Harness, and Assigned Host are locked while an execution
+                is active or on hold. Name, availability, and model can still be
+                updated.
+              </p>
+            ) : null}
+
+            <AgentHarnessAuthCard
+              agent={agent}
+              onNavigateHosts={() =>
+                void navigate({
+                  to: "/settings",
+                  search: { tab: "hosts" },
+                })
+              }
+            />
+
+            <div className="form-field">
+              {(() => {
+                const liveModels = agentModelsQuery.data?.models ?? [];
+                const modelCatalog = parseModelCatalog(liveModels);
+                const persistedModel = (agent.model ?? "").trim();
+                const trimmedCurrent = editModel.trim();
+                const selectedEntry = trimmedCurrent
+                  ? resolveSelectedModel(modelCatalog, trimmedCurrent)
+                  : null;
+                const selectedBase = selectedEntry?.base ?? null;
+                const selectedVariant = selectedEntry?.variant ?? null;
+                const hasPersistedSynthetic =
+                  persistedModel.length > 0 &&
+                  !resolveSelectedModel(modelCatalog, persistedModel);
+                const hasDraftSynthetic =
+                  trimmedCurrent.length > 0 &&
+                  trimmedCurrent !== persistedModel &&
+                  !resolveSelectedModel(modelCatalog, trimmedCurrent);
+                const hasSyntheticCurrent =
+                  hasPersistedSynthetic || hasDraftSynthetic;
+                const syntheticValueFor = (rawId: string) =>
+                  modelCatalog.byBaseId.has(rawId)
+                    ? `__synthetic__:${rawId}`
+                    : rawId;
+                const modelSelectValue = selectedBase
+                  ? selectedBase.baseId
+                  : trimmedCurrent
+                    ? syntheticValueFor(trimmedCurrent)
+                    : "";
+                const pendingRuntimeChange =
+                  !agent.active_execution && editRuntime !== agent.runtime;
+                const savedHostId = agent.host_id ?? LOCAL_HOST_ID;
+                const draftHostId = editHostId.trim() || LOCAL_HOST_ID;
+                const pendingHostChange =
+                  !agent.active_execution &&
+                  !pendingRuntimeChange &&
+                  draftHostId !== savedHostId;
+                const allowlistActive = Boolean(
+                  agentModelsQuery.data?.allowlist_active,
+                );
+                const modelStatus = agentModelsQuery.data?.status;
+                const blockedStatus =
+                  persistedModel.length === 0 &&
+                  liveModels.length === 0 &&
+                  !hasSyntheticCurrent &&
+                  (modelStatus === "auth_required" ||
+                    modelStatus === "host_offline" ||
+                    modelStatus === "binary_missing" ||
+                    modelStatus === "error")
+                    ? modelStatus
+                    : null;
+                const blockedPlaceholder =
+                  blockedStatus === "auth_required"
+                    ? "Sign in to load available models…"
+                    : blockedStatus === "host_offline"
+                      ? "Host offline — reconnect to load models…"
+                      : blockedStatus === "binary_missing"
+                        ? "Harness CLI not found on host…"
+                        : blockedStatus === "error"
+                          ? "Unable to load models — click Refresh…"
+                          : null;
+                const targetHostLabel =
+                  agentModelsQuery.data?.host_name ??
+                  agent.host_name ??
+                  "Local Host";
+                const modelPickerDisabled =
+                  pendingRuntimeChange ||
+                  Boolean(blockedStatus) ||
+                  (agentModelsQuery.isLoading &&
+                    !agentModelsQuery.data &&
+                    !trimmedCurrent &&
+                    persistedModel.length === 0);
+                const supportsEffort = Boolean(
+                  selectedBase &&
+                    selectedVariant &&
+                    selectedBase.effortOptions.length > 0,
+                );
+                const supportsContext = Boolean(
+                  selectedBase &&
+                    selectedVariant &&
+                    selectedBase.contextOptions.length > 0,
+                );
+                const supportsFast = Boolean(
+                  selectedBase &&
+                    selectedVariant &&
+                    selectedBase.fastOptions.length > 0,
+                );
+                const extraDimensions =
+                  selectedBase && selectedVariant
+                    ? selectedBase.extraDimensions
+                    : [];
+                return (
+                  <>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: "8px",
+                      }}
+                    >
+                      <label htmlFor={`model-${agent.id}`}>Model</label>
+                      <button
+                        type="button"
+                        className="inbox-btn roster-btn-sm"
+                        disabled={
+                          agentModelsQuery.isFetching || pendingRuntimeChange
+                        }
+                        onClick={() => void agentModelsQuery.refetch()}
+                      >
+                        {agentModelsQuery.isFetching
+                          ? "Refreshing…"
+                          : "Refresh"}
+                      </button>
+                    </div>
+                    <select
+                      id={`model-${agent.id}`}
+                      className="field-select inbox-field-control"
+                      value={modelSelectValue}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        if (!nextVal) {
+                          setEditModel("");
+                          return;
+                        }
+                        if (nextVal.startsWith("__synthetic__:")) {
+                          setEditModel(nextVal.slice("__synthetic__:".length));
+                          return;
+                        }
+                        const targetBase = modelCatalog.byBaseId.get(nextVal);
+                        if (targetBase) {
+                          if (selectedBase?.baseId === targetBase.baseId) {
+                            return;
+                          }
+                          setEditModel(pickDefaultVariantForBase(targetBase).id);
+                          return;
+                        }
+                        setEditModel(nextVal);
+                      }}
+                      disabled={modelPickerDisabled}
+                    >
+                      {blockedPlaceholder ? (
+                        <option value="">{blockedPlaceholder}</option>
+                      ) : allowlistActive ? (
+                        !trimmedCurrent ? (
+                          <option value="" disabled>
+                            Select an allowed model…
+                          </option>
+                        ) : null
+                      ) : (
+                        <option value="">Default (harness default)</option>
+                      )}
+                      {hasPersistedSynthetic ? (
+                        <option value={syntheticValueFor(persistedModel)}>
+                          {persistedModel} (Current)
+                        </option>
+                      ) : null}
+                      {hasDraftSynthetic ? (
+                        <option value={syntheticValueFor(trimmedCurrent)}>
+                          {editModel} (Current)
+                        </option>
+                      ) : null}
+                      {modelCatalog.baseModels.map((base) => (
+                        <option key={base.baseId} value={base.baseId}>
+                          {base.displayName}
+                          {base.isDefault ? " (default)" : ""}
+                        </option>
+                      ))}
+                    </select>
+
+                    <div
+                      className="model-capabilities-grid"
+                      aria-label="Model capabilities"
+                    >
+                      <div className="model-capability-field">
+                        <label htmlFor={`model-effort-${agent.id}`}>
+                          Effort Level
+                        </label>
+                        <select
+                          id={`model-effort-${agent.id}`}
+                          className="field-select inbox-field-control"
+                          value={
+                            supportsEffort
+                              ? (selectedVariant!.effort ?? "")
+                              : ""
+                          }
+                          disabled={modelPickerDisabled || !supportsEffort}
+                          onChange={(e) => {
+                            if (!selectedBase || !selectedVariant) return;
+                            const resolved = resolveVariantForCapabilityChange(
+                              selectedBase,
+                              selectedVariant,
+                              { kind: "effort", value: e.target.value },
+                            );
+                            setEditModel(resolved.id);
+                          }}
+                        >
+                          {supportsEffort ? (
+                            selectedBase!.effortOptions.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))
+                          ) : (
+                            <option value="">Not supported</option>
+                          )}
+                        </select>
+                      </div>
+
+                      <div className="model-capability-field">
+                        <label htmlFor={`model-context-${agent.id}`}>
+                          Context Window
+                        </label>
+                        <select
+                          id={`model-context-${agent.id}`}
+                          className="field-select inbox-field-control"
+                          value={
+                            supportsContext
+                              ? (selectedVariant!.context ?? "")
+                              : ""
+                          }
+                          disabled={modelPickerDisabled || !supportsContext}
+                          onChange={(e) => {
+                            if (!selectedBase || !selectedVariant) return;
+                            const resolved = resolveVariantForCapabilityChange(
+                              selectedBase,
+                              selectedVariant,
+                              { kind: "context", value: e.target.value },
+                            );
+                            setEditModel(resolved.id);
+                          }}
+                        >
+                          {supportsContext ? (
+                            selectedBase!.contextOptions.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))
+                          ) : (
+                            <option value="">Default</option>
+                          )}
+                        </select>
+                      </div>
+
+                      <div className="model-capability-field">
+                        <label htmlFor={`model-fast-${agent.id}`}>
+                          Fast Mode
+                        </label>
+                        <select
+                          id={`model-fast-${agent.id}`}
+                          className="field-select inbox-field-control"
+                          value={
+                            supportsFast
+                              ? String(Boolean(selectedVariant!.fast))
+                              : ""
+                          }
+                          disabled={modelPickerDisabled || !supportsFast}
+                          onChange={(e) => {
+                            if (!selectedBase || !selectedVariant) return;
+                            const resolved = resolveVariantForCapabilityChange(
+                              selectedBase,
+                              selectedVariant,
+                              {
+                                kind: "fast",
+                                value: e.target.value as "true" | "false",
+                              },
+                            );
+                            setEditModel(resolved.id);
+                          }}
+                        >
+                          {supportsFast ? (
+                            selectedBase!.fastOptions.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))
+                          ) : (
+                            <option value="">Not supported</option>
+                          )}
+                        </select>
+                      </div>
+
+                      {extraDimensions.map((dim) => (
+                        <div
+                          key={dim.key}
+                          className="model-capability-field"
+                        >
+                          <label htmlFor={`model-extra-${dim.key}-${agent.id}`}>
+                            {dim.label}
+                          </label>
+                          <select
+                            id={`model-extra-${dim.key}-${agent.id}`}
+                            className="field-select inbox-field-control"
+                            value={selectedVariant!.extras[dim.key] ?? ""}
+                            disabled={modelPickerDisabled}
+                            onChange={(e) => {
+                              if (!selectedBase || !selectedVariant) return;
+                              const resolved =
+                                resolveVariantForCapabilityChange(
+                                  selectedBase,
+                                  selectedVariant,
+                                  {
+                                    kind: "extra",
+                                    key: dim.key,
+                                    value: e.target.value,
+                                  },
+                                );
+                              setEditModel(resolved.id);
+                            }}
+                          >
+                            {dim.options.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      ))}
+                    </div>
+
+                    {pendingRuntimeChange ? (
+                      <span className="chat-hub-field-hint">
+                        Save Harness changes first to discover models for the
+                        new harness.
+                      </span>
+                    ) : agentModelsQuery.isLoading ? (
+                      <span className="chat-hub-field-hint">
+                        Loading models from {targetHostLabel}…
+                      </span>
+                    ) : agentModelsQuery.isError ? (
+                      <span className="chat-hub-field-hint">
+                        Unable to load live models from {targetHostLabel}. Click
+                        Refresh to retry.
+                      </span>
+                    ) : agentModelsQuery.data?.status === "auth_required" ? (
+                      <span className="chat-hub-field-hint">
+                        Sign in to this agent&apos;s harness above to load
+                        available models.
+                      </span>
+                    ) : agentModelsQuery.data?.status === "host_offline" ? (
+                      <span className="chat-hub-field-hint">
+                        Host {targetHostLabel} is offline. Reconnect
+                        dispatch-host to load live models.
+                      </span>
+                    ) : agentModelsQuery.data?.status === "binary_missing" ? (
+                      <span className="chat-hub-field-hint">
+                        Install the harness CLI on {targetHostLabel} to discover
+                        available models.
+                      </span>
+                    ) : agentModelsQuery.data?.status === "error" ? (
+                      <span className="chat-hub-field-hint">
+                        {agentModelsQuery.data.error ??
+                          `Unable to discover models on ${targetHostLabel}.`}
+                      </span>
+                    ) : agentModelsQuery.data?.allowlist_active ? (
+                      <span className="chat-hub-field-hint">
+                        Filtered by organization model policy (
+                        {liveModels.length} allowed).
+                      </span>
+                    ) : null}
+                    {pendingHostChange ? (
+                      <span className="chat-hub-field-hint">
+                        Listed models reflect {targetHostLabel} until you save
+                        the host change.
+                      </span>
+                    ) : null}
+                  </>
+                );
+              })()}
+            </div>
+
+            {(() => {
+              const effectiveRuntime: RuntimeKind = agent.active_execution
+                ? agent.runtime
+                : editRuntime;
+              const effectiveAutonomyMode: ChatAutonomyMode =
+                editChatAutonomyMode === "auto_approve" &&
+                !supportsAutoApproveForRuntime(effectiveRuntime)
+                  ? "approval_required"
+                  : editChatAutonomyMode;
+              return (
+                <div className="form-field">
+                  <label htmlFor={`autonomy-${agent.id}`}>
+                    Chat Autonomy Mode
+                  </label>
+                  <select
+                    id={`autonomy-${agent.id}`}
+                    className="field-select inbox-field-control"
+                    value={effectiveAutonomyMode}
+                    onChange={(e) =>
+                      setEditChatAutonomyMode(
+                        e.target.value as ChatAutonomyMode,
+                      )
+                    }
+                  >
+                    {getSupportedAutonomyModes(effectiveRuntime).map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="chat-hub-field-hint">
+                    Product safety policies and Review-vs-Trust settings always
+                    cap an agent&apos;s effective authority.
+                  </span>
+                </div>
+              );
+            })()}
+
+            {editError ? (
+              <div className="form-error" role="alert">
+                {editError}
+              </div>
+            ) : null}
+          </div>
+          <div className="modal-footer">
+            <button
+              type="button"
+              className="inbox-btn inbox-btn-primary roster-btn-sm"
+              disabled={updateAgentMutation.isPending}
+              onClick={() => {
+                const trimmedName = editName.trim();
+                if (!trimmedName) {
+                  setEditError("Agent name cannot be empty.");
+                  return;
+                }
+                const trimmedRole = editRole.trim();
+                setEditError(null);
+                const hasActiveExec = Boolean(agent.active_execution);
+                const trimmedHost = editHostId.trim();
+                const prevEffectiveHost = agent.host_id ?? LOCAL_HOST_ID;
+                const nextEffectiveHost = trimmedHost || LOCAL_HOST_ID;
+                const hostChanged = nextEffectiveHost !== prevEffectiveHost;
+                const runtimeChanged = editRuntime !== agent.runtime;
+                const willSwitchRuntime = !hasActiveExec && runtimeChanged;
+                const effectiveRuntime: RuntimeKind = hasActiveExec
+                  ? agent.runtime
+                  : editRuntime;
+                const effectiveAutonomyMode: ChatAutonomyMode =
+                  editChatAutonomyMode === "auto_approve" &&
+                  !supportsAutoApproveForRuntime(effectiveRuntime)
+                    ? "approval_required"
+                    : editChatAutonomyMode;
+                const prevModel = (agent.model ?? "").trim();
+                const trimmedModel = editModel.trim();
+                const modelChanged = trimmedModel !== prevModel;
+                updateAgentMutation.mutate({
+                  agent,
+                  sessionId: editingSessionRef.current,
+                  name: trimmedName !== agent.name ? trimmedName : undefined,
+                  role:
+                    trimmedRole && trimmedRole !== agent.role.trim()
+                      ? trimmedRole
+                      : undefined,
+                  team_id:
+                    !hasActiveExec && editTeamId && editTeamId !== agent.team_id
+                      ? editTeamId
+                      : undefined,
+                  runtime_kind:
+                    !hasActiveExec && runtimeChanged ? editRuntime : undefined,
+                  host_id:
+                    !hasActiveExec && hostChanged && trimmedHost.length > 0
+                      ? trimmedHost
+                      : undefined,
+                  clear_host_id:
+                    !hasActiveExec &&
+                    hostChanged &&
+                    trimmedHost.length === 0 &&
+                    Boolean(agent.host_id),
+                  availability: editAvailability,
+                  chat_autonomy_mode: effectiveAutonomyMode,
+                  model:
+                    !willSwitchRuntime && modelChanged && trimmedModel.length > 0
+                      ? trimmedModel
+                      : undefined,
+                  clear_model: willSwitchRuntime
+                    ? prevModel.length > 0
+                      ? true
+                      : undefined
+                    : modelChanged &&
+                        trimmedModel.length === 0 &&
+                        prevModel.length > 0
+                      ? true
+                      : undefined,
+                });
+              }}
+            >
+              Save Config
+            </button>
+            <button
+              type="button"
+              className="inbox-btn roster-btn-sm"
+              onClick={cancelEditing}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      </ModalLayer>
+    );
+  }
 
   return (
     <div className="agents-page">
@@ -751,7 +1321,6 @@ export function AgentsTeamsView({
                         ? agentsById.get(agent.reports_to)
                         : undefined;
                       const activeTokens = agent.tokens.filter((t) => t.active);
-                      const isEditing = editingAgentId === agent.id;
                       const isHold =
                         agent.active_execution?.outcome === "unknown_hold";
                       const elapsed = formatElapsedCompact(
@@ -791,7 +1360,7 @@ export function AgentsTeamsView({
                                   {agent.name}
                                 </div>
                                 <div className="roster-role">
-                                  {formatRoleLabel(agent.role)}
+                                  {formatAgentRoleLabel(agent.role)}
                                 </div>
                               </div>
                             </div>
@@ -803,24 +1372,8 @@ export function AgentsTeamsView({
                                 <button
                                   type="button"
                                   className={`${agentAuthStatusPillClass(agent.harness_auth_status)} roster-provider-pill-btn`}
-                                  title={
-                                    agent.harness_auth_status === "host_offline"
-                                      ? `${agent.host_name ?? "Assigned host"} is offline — open Settings → Hosts`
-                                      : `${formatRuntimeLabel(agent.runtime)} on ${agent.host_name ?? "Local Host"}: ${formatAgentAuthStatusLabel(agent.harness_auth_status)}`
-                                  }
-                                  onClick={() => {
-                                    if (
-                                      agent.harness_auth_status ===
-                                      "host_offline"
-                                    ) {
-                                      void navigate({
-                                        to: "/settings",
-                                        search: { tab: "hosts" },
-                                      });
-                                    } else {
-                                      startEditing(agent);
-                                    }
-                                  }}
+                                  title={`Configure ${formatRuntimeLabel(agent.runtime)} on ${agent.host_name ?? "Local Host"}`}
+                                  onClick={() => startEditing(agent)}
                                 >
                                   {formatAgentAuthStatusLabel(
                                     agent.harness_auth_status,
@@ -915,7 +1468,9 @@ export function AgentsTeamsView({
                             <div className="roster-prop-row">
                               <dt>Model</dt>
                               <dd className={!agent.model ? "is-muted" : ""}>
-                                {agent.model ?? "Default"}
+                                {agent.model
+                                  ? formatModelDisplayLabel(agent.model)
+                                  : "Default"}
                                 {agent.profile ? ` · ${agent.profile}` : ""}
                               </dd>
                             </div>
@@ -938,8 +1493,11 @@ export function AgentsTeamsView({
                             {agent.harness_account_hint ? (
                               <div className="roster-prop-row">
                                 <dt>Account</dt>
-                                <dd title={agent.harness_account_hint}>
-                                  {agent.harness_account_hint}
+                                <dd>
+                                  <SensitiveText
+                                    value={agent.harness_account_hint}
+                                    label={`${agent.name} account`}
+                                  />
                                 </dd>
                               </div>
                             ) : null}
@@ -984,604 +1542,22 @@ export function AgentsTeamsView({
                             ) : null}
                           </dl>
 
-                          {isEditing ? (
-                            <div className="inline-editor">
-                              <div className="form-row-2">
-                                <div className="form-field">
-                                  <label htmlFor={`name-${agent.id}`}>
-                                    Name
-                                  </label>
-                                  <input
-                                    id={`name-${agent.id}`}
-                                    className="field-input inbox-field-control"
-                                    value={editName}
-                                    onChange={(e) =>
-                                      setEditName(e.target.value)
-                                    }
-                                    placeholder="Agent display name"
-                                  />
-                                </div>
-                                <div className="form-field">
-                                  <div className="roster-label-row">
-                                    <label htmlFor={`role-${agent.id}`}>
-                                      Role
-                                    </label>
-                                    <button
-                                      type="button"
-                                      className="roster-inline-link"
-                                      onClick={() =>
-                                        void navigate({ to: "/settings" })
-                                      }
-                                    >
-                                      Edit list
-                                    </button>
-                                  </div>
-                                  <select
-                                    id={`role-${agent.id}`}
-                                    className="field-select inbox-field-control"
-                                    value={editRole}
-                                    onChange={(e) =>
-                                      setEditRole(e.target.value)
-                                    }
-                                  >
-                                    {(prefs.agentRoles.includes(editRole)
-                                      ? prefs.agentRoles
-                                      : [editRole, ...prefs.agentRoles]
-                                    ).map((roleOption) => (
-                                      <option
-                                        key={roleOption}
-                                        value={roleOption}
-                                      >
-                                        {roleOption}
-                                      </option>
-                                    ))}
-                                  </select>
-                                </div>
-                              </div>
-
-                              <div className="form-row-2">
-                                <div className="form-field">
-                                  <label htmlFor={`rt-${agent.id}`}>
-                                    Harness
-                                  </label>
-                                  <select
-                                    id={`rt-${agent.id}`}
-                                    className="field-select inbox-field-control"
-                                    value={
-                                      agent.active_execution
-                                        ? agent.runtime
-                                        : editRuntime
-                                    }
-                                    disabled={Boolean(agent.active_execution)}
-                                    onChange={(e) => {
-                                      const nextRuntime = e.target
-                                        .value as RuntimeKind;
-                                      setEditRuntime(nextRuntime);
-                                      if (
-                                        editChatAutonomyMode ===
-                                          "auto_approve" &&
-                                        !supportsAutoApproveForRuntime(
-                                          nextRuntime,
-                                        )
-                                      ) {
-                                        setEditChatAutonomyMode(
-                                          "approval_required",
-                                        );
-                                      }
-                                    }}
-                                  >
-                                    {ALL_RUNTIMES.map((rt) => (
-                                      <option key={rt} value={rt}>
-                                        {formatRuntimeLabel(rt)}
-                                      </option>
-                                    ))}
-                                  </select>
-                                </div>
-                                <div className="form-field">
-                                  <label htmlFor={`avail-${agent.id}`}>
-                                    Availability
-                                  </label>
-                                  <select
-                                    id={`avail-${agent.id}`}
-                                    className="field-select inbox-field-control"
-                                    value={editAvailability}
-                                    onChange={(e) =>
-                                      setEditAvailability(
-                                        e.target.value as OwnerAgentStatus,
-                                      )
-                                    }
-                                  >
-                                    <option value="active">Active</option>
-                                    <option value="paused">Paused</option>
-                                    <option value="disabled">Disabled</option>
-                                  </select>
-                                </div>
-                              </div>
-
-                              <div className="form-row-2">
-                                {teams.length > 0 ? (
-                                  <div className="form-field">
-                                    <label htmlFor={`team-${agent.id}`}>
-                                      Team
-                                    </label>
-                                    <select
-                                      id={`team-${agent.id}`}
-                                      className="field-select inbox-field-control"
-                                      value={editTeamId}
-                                      disabled={Boolean(agent.active_execution)}
-                                      onChange={(e) =>
-                                        setEditTeamId(e.target.value)
-                                      }
-                                    >
-                                      {teams.map((t) => (
-                                        <option key={t.id} value={t.id}>
-                                          {t.name} ({t.key})
-                                        </option>
-                                      ))}
-                                    </select>
-                                  </div>
-                                ) : null}
-                                <div className="form-field">
-                                  <div className="roster-label-row">
-                                    <label htmlFor={`host-${agent.id}`}>
-                                      Assigned Host
-                                    </label>
-                                    <button
-                                      type="button"
-                                      className="roster-inline-link"
-                                      onClick={() =>
-                                        void navigate({
-                                          to: "/settings",
-                                          search: { tab: "hosts" },
-                                        })
-                                      }
-                                    >
-                                      Manage hosts
-                                    </button>
-                                  </div>
-                                  <select
-                                    id={`host-${agent.id}`}
-                                    className="field-select inbox-field-control"
-                                    value={
-                                      agent.active_execution
-                                        ? (agent.host_id ?? LOCAL_HOST_ID)
-                                        : editHostId || LOCAL_HOST_ID
-                                    }
-                                    disabled={Boolean(agent.active_execution)}
-                                    onChange={(e) =>
-                                      setEditHostId(e.target.value)
-                                    }
-                                  >
-                                    {(() => {
-                                      const effectiveHostId =
-                                        agent.active_execution
-                                          ? (agent.host_id ?? LOCAL_HOST_ID)
-                                          : editHostId || LOCAL_HOST_ID;
-                                      return effectiveHostId &&
-                                        effectiveHostId !== LOCAL_HOST_ID &&
-                                        !hostsById.has(effectiveHostId) ? (
-                                        <option value={effectiveHostId}>
-                                          {agent.host_name ?? effectiveHostId}{" "}
-                                          (Offline / Revoked)
-                                        </option>
-                                      ) : null;
-                                    })()}
-                                    {hosts.length > 0 ? (
-                                      hosts.map((h) => (
-                                        <option key={h.id} value={h.id}>
-                                          {h.name} (
-                                          {h.connection_status === "online"
-                                            ? "Online"
-                                            : "Offline"}
-                                          )
-                                        </option>
-                                      ))
-                                    ) : (
-                                      <option value={LOCAL_HOST_ID}>
-                                        Local Host (Online)
-                                      </option>
-                                    )}
-                                  </select>
-                                </div>
-                              </div>
-
-                              {agent.active_execution ? (
-                                <p className="roster-lock-hint">
-                                  Team, Harness, and Assigned Host are locked
-                                  while an execution is active or on hold. Name,
-                                  availability, and model can still be updated.
-                                </p>
-                              ) : null}
-
-                              <AgentHarnessAuthCard
-                                agent={agent}
-                                onNavigateHosts={() =>
-                                  void navigate({
-                                    to: "/settings",
-                                    search: { tab: "hosts" },
-                                  })
-                                }
-                              />
-
-                              <div className="form-field">
-                                {(() => {
-                                  const liveModels =
-                                    agentModelsQuery.data?.models ?? [];
-                                  const persistedModel = (
-                                    agent.model ?? ""
-                                  ).trim();
-                                  const trimmedCurrent = editModel.trim();
-                                  const hasPersistedSynthetic =
-                                    persistedModel.length > 0 &&
-                                    !liveModels.some(
-                                      (m) => m.id === persistedModel,
-                                    );
-                                  const hasDraftSynthetic =
-                                    trimmedCurrent.length > 0 &&
-                                    trimmedCurrent !== persistedModel &&
-                                    !liveModels.some(
-                                      (m) => m.id === trimmedCurrent,
-                                    );
-                                  const hasSyntheticCurrent =
-                                    hasPersistedSynthetic || hasDraftSynthetic;
-                                  const pendingRuntimeChange =
-                                    !agent.active_execution &&
-                                    editRuntime !== agent.runtime;
-                                  const pendingTargetChange =
-                                    pendingRuntimeChange ||
-                                    (!agent.active_execution &&
-                                      (editHostId.trim() || LOCAL_HOST_ID) !==
-                                        (agent.host_id ?? LOCAL_HOST_ID));
-                                  const allowlistActive = Boolean(
-                                    agentModelsQuery.data?.allowlist_active,
-                                  );
-                                  const modelStatus =
-                                    agentModelsQuery.data?.status;
-                                  const blockedStatus =
-                                    persistedModel.length === 0 &&
-                                    liveModels.length === 0 &&
-                                    !hasSyntheticCurrent &&
-                                    (modelStatus === "auth_required" ||
-                                      modelStatus === "host_offline" ||
-                                      modelStatus === "binary_missing" ||
-                                      modelStatus === "error")
-                                      ? modelStatus
-                                      : null;
-                                  const blockedPlaceholder =
-                                    blockedStatus === "auth_required"
-                                      ? "Sign in to load available models…"
-                                      : blockedStatus === "host_offline"
-                                        ? "Host offline — reconnect to load models…"
-                                        : blockedStatus === "binary_missing"
-                                          ? "Harness CLI not found on host…"
-                                          : blockedStatus === "error"
-                                            ? "Unable to load models — click Refresh…"
-                                            : null;
-                                  const targetHostLabel =
-                                    agentModelsQuery.data?.host_name ??
-                                    agent.host_name ??
-                                    "Local Host";
-                                  return (
-                                    <>
-                                      <div
-                                        style={{
-                                          display: "flex",
-                                          alignItems: "center",
-                                          justifyContent: "space-between",
-                                          gap: "8px",
-                                        }}
-                                      >
-                                        <label htmlFor={`model-${agent.id}`}>
-                                          Model
-                                        </label>
-                                        <button
-                                          type="button"
-                                          className="inbox-btn roster-btn-sm"
-                                          disabled={
-                                            agentModelsQuery.isFetching ||
-                                            pendingRuntimeChange
-                                          }
-                                          onClick={() =>
-                                            void agentModelsQuery.refetch()
-                                          }
-                                        >
-                                          {agentModelsQuery.isFetching
-                                            ? "Refreshing…"
-                                            : "Refresh"}
-                                        </button>
-                                      </div>
-                                      <select
-                                        id={`model-${agent.id}`}
-                                        className="field-select inbox-field-control"
-                                        value={editModel}
-                                        onChange={(e) =>
-                                          setEditModel(e.target.value)
-                                        }
-                                        disabled={
-                                          pendingRuntimeChange ||
-                                          Boolean(blockedStatus) ||
-                                          (agentModelsQuery.isLoading &&
-                                            !agentModelsQuery.data &&
-                                            !trimmedCurrent &&
-                                            persistedModel.length === 0)
-                                        }
-                                      >
-                                        {blockedPlaceholder ? (
-                                          <option value="">
-                                            {blockedPlaceholder}
-                                          </option>
-                                        ) : allowlistActive ? (
-                                          !trimmedCurrent ? (
-                                            <option value="" disabled>
-                                              Select an allowed model…
-                                            </option>
-                                          ) : null
-                                        ) : (
-                                          <option value="">
-                                            Default (harness default)
-                                          </option>
-                                        )}
-                                        {hasPersistedSynthetic ? (
-                                          <option value={persistedModel}>
-                                            {persistedModel} (Current)
-                                          </option>
-                                        ) : null}
-                                        {hasDraftSynthetic ? (
-                                          <option value={editModel}>
-                                            {editModel} (Current)
-                                          </option>
-                                        ) : null}
-                                        {liveModels.map((model) => (
-                                          <option
-                                            key={model.id}
-                                            value={model.id}
-                                          >
-                                            {model.display_name}
-                                            {model.is_default
-                                              ? " (default)"
-                                              : ""}
-                                          </option>
-                                        ))}
-                                      </select>
-                                      {pendingTargetChange ? (
-                                        <span className="chat-hub-field-hint">
-                                          Save Harness or Assigned Host changes
-                                          first to discover models for the new
-                                          target.
-                                        </span>
-                                      ) : agentModelsQuery.isLoading ? (
-                                        <span className="chat-hub-field-hint">
-                                          Loading models from {targetHostLabel}…
-                                        </span>
-                                      ) : agentModelsQuery.isError ? (
-                                        <span className="chat-hub-field-hint">
-                                          Unable to load live models from{" "}
-                                          {targetHostLabel}. Click Refresh to
-                                          retry.
-                                        </span>
-                                      ) : agentModelsQuery.data?.status ===
-                                        "auth_required" ? (
-                                        <span className="chat-hub-field-hint">
-                                          Sign in to this agent&apos;s harness
-                                          above to load available models.
-                                        </span>
-                                      ) : agentModelsQuery.data?.status ===
-                                        "host_offline" ? (
-                                        <span className="chat-hub-field-hint">
-                                          Host {targetHostLabel} is offline.
-                                          Reconnect dispatch-host to load live
-                                          models.
-                                        </span>
-                                      ) : agentModelsQuery.data?.status ===
-                                        "binary_missing" ? (
-                                        <span className="chat-hub-field-hint">
-                                          Install the harness CLI on{" "}
-                                          {targetHostLabel} to discover
-                                          available models.
-                                        </span>
-                                      ) : agentModelsQuery.data?.status ===
-                                        "error" ? (
-                                        <span className="chat-hub-field-hint">
-                                          {agentModelsQuery.data.error ??
-                                            `Unable to discover models on ${targetHostLabel}.`}
-                                        </span>
-                                      ) : agentModelsQuery.data
-                                          ?.allowlist_active ? (
-                                        <span className="chat-hub-field-hint">
-                                          Filtered by organization model policy
-                                          ({liveModels.length} allowed).
-                                        </span>
-                                      ) : null}
-                                    </>
-                                  );
-                                })()}
-                              </div>
-
-                              {(() => {
-                                const effectiveRuntime: RuntimeKind =
-                                  agent.active_execution
-                                    ? agent.runtime
-                                    : editRuntime;
-                                const effectiveAutonomyMode: ChatAutonomyMode =
-                                  editChatAutonomyMode === "auto_approve" &&
-                                  !supportsAutoApproveForRuntime(
-                                    effectiveRuntime,
-                                  )
-                                    ? "approval_required"
-                                    : editChatAutonomyMode;
-                                return (
-                                  <div className="form-field">
-                                    <label htmlFor={`autonomy-${agent.id}`}>
-                                      Chat Autonomy Mode
-                                    </label>
-                                    <select
-                                      id={`autonomy-${agent.id}`}
-                                      className="field-select inbox-field-control"
-                                      value={effectiveAutonomyMode}
-                                      onChange={(e) =>
-                                        setEditChatAutonomyMode(
-                                          e.target.value as ChatAutonomyMode,
-                                        )
-                                      }
-                                    >
-                                      {getSupportedAutonomyModes(
-                                        effectiveRuntime,
-                                      ).map((opt) => (
-                                        <option
-                                          key={opt.value}
-                                          value={opt.value}
-                                        >
-                                          {opt.label}
-                                        </option>
-                                      ))}
-                                    </select>
-                                    <span className="chat-hub-field-hint">
-                                      Product safety policies and
-                                      Review-vs-Trust settings always cap an
-                                      agent&apos;s effective authority.
-                                    </span>
-                                  </div>
-                                );
-                              })()}
-
-                              {editError ? (
-                                <div className="form-error" role="alert">
-                                  {editError}
-                                </div>
-                              ) : null}
-
-                              <div className="roster-editor-actions">
-                                <button
-                                  type="button"
-                                  className="inbox-btn inbox-btn-primary roster-btn-sm"
-                                  disabled={updateAgentMutation.isPending}
-                                  onClick={() => {
-                                    const trimmedName = editName.trim();
-                                    if (!trimmedName) {
-                                      setEditError("Agent name cannot be empty.");
-                                      return;
-                                    }
-                                    const trimmedRole = editRole.trim();
-                                    setEditError(null);
-                                    const hasActiveExec = Boolean(
-                                      agent.active_execution,
-                                    );
-                                    const trimmedHost = editHostId.trim();
-                                    const prevEffectiveHost =
-                                      agent.host_id ?? LOCAL_HOST_ID;
-                                    const nextEffectiveHost =
-                                      trimmedHost || LOCAL_HOST_ID;
-                                    const hostChanged =
-                                      nextEffectiveHost !== prevEffectiveHost;
-                                    const runtimeChanged =
-                                      editRuntime !== agent.runtime;
-                                    const willSwitchRuntime =
-                                      !hasActiveExec && runtimeChanged;
-                                    const effectiveRuntime: RuntimeKind =
-                                      hasActiveExec
-                                        ? agent.runtime
-                                        : editRuntime;
-                                    const effectiveAutonomyMode: ChatAutonomyMode =
-                                      editChatAutonomyMode === "auto_approve" &&
-                                      !supportsAutoApproveForRuntime(
-                                        effectiveRuntime,
-                                      )
-                                        ? "approval_required"
-                                        : editChatAutonomyMode;
-                                    const prevModel = (
-                                      agent.model ?? ""
-                                    ).trim();
-                                    const trimmedModel = editModel.trim();
-                                    const modelChanged =
-                                      trimmedModel !== prevModel;
-                                    updateAgentMutation.mutate({
-                                      agent,
-                                      sessionId: editingSessionRef.current,
-                                      name:
-                                        trimmedName !== agent.name
-                                          ? trimmedName
-                                          : undefined,
-                                      role:
-                                        trimmedRole &&
-                                        trimmedRole !== agent.role.trim()
-                                          ? trimmedRole
-                                          : undefined,
-                                      team_id:
-                                        !hasActiveExec &&
-                                        editTeamId &&
-                                        editTeamId !== agent.team_id
-                                          ? editTeamId
-                                          : undefined,
-                                      runtime_kind: willSwitchRuntime
-                                        ? editRuntime
-                                        : undefined,
-                                      host_id:
-                                        !hasActiveExec &&
-                                        hostChanged &&
-                                        trimmedHost.length > 0
-                                          ? trimmedHost
-                                          : undefined,
-                                      clear_host_id:
-                                        !hasActiveExec &&
-                                        hostChanged &&
-                                        trimmedHost.length === 0 &&
-                                        Boolean(agent.host_id),
-                                      availability: editAvailability,
-                                      chat_autonomy_mode: effectiveAutonomyMode,
-                                      model:
-                                        !willSwitchRuntime &&
-                                        modelChanged &&
-                                        trimmedModel.length > 0
-                                          ? trimmedModel
-                                          : undefined,
-                                      clear_model: willSwitchRuntime
-                                        ? prevModel.length > 0
-                                          ? true
-                                          : undefined
-                                        : modelChanged &&
-                                            trimmedModel.length === 0 &&
-                                            prevModel.length > 0
-                                          ? true
-                                          : undefined,
-                                    });
-                                  }}
-                                >
-                                  Save Config
-                                </button>
-                                <button
-                                  type="button"
-                                  className="inbox-btn roster-btn-sm"
-                                  onClick={cancelEditing}
-                                >
-                                  Close Settings
-                                </button>
-                              </div>
-                            </div>
-                          ) : (
-                            <div className="roster-card-footer">
-                              <button
-                                type="button"
-                                className="roster-action-btn roster-action-chat"
-                                onClick={() => setChatAgentId(agent.id)}
-                              >
-                                Chat
-                              </button>
-                              <button
-                                type="button"
-                                className="roster-action-btn"
-                                onClick={() => startEditing(agent)}
-                              >
-                                Agent Settings
-                              </button>
-                              <button
-                                type="button"
-                                className="roster-action-btn roster-action-token"
-                                onClick={() => openRotateModal(agent)}
-                              >
-                                Rotate Worker Token
-                              </button>
-                            </div>
-                          )}
+                          <div className="roster-card-footer">
+                            <button
+                              type="button"
+                              className="roster-action-btn roster-action-chat"
+                              onClick={() => setChatAgentId(agent.id)}
+                            >
+                              Chat
+                            </button>
+                            <button
+                              type="button"
+                              className="roster-action-btn"
+                              onClick={() => startEditing(agent)}
+                            >
+                              Configure
+                            </button>
+                          </div>
                         </article>
                       );
                     })}
@@ -1593,135 +1569,7 @@ export function AgentsTeamsView({
         </div>
       ) : null}
 
-      {/* Rotate Worker Token Modal (one-time copyable secret cleared on close!) */}
-      {rotateTarget ? (
-        <div className="modal-backdrop" role="presentation">
-          <div
-            className="modal-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="rotate-token-title"
-          >
-            <div className="modal-head">
-              <h2 id="rotate-token-title" className="modal-title">
-                Rotate Worker Token — {rotateTarget.name}
-              </h2>
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost"
-                onClick={closeRotateModal}
-              >
-                Close
-              </button>
-            </div>
-            {rotatedToken ? (
-              <>
-                <div className="modal-body">
-                  <div className="offline-banner" role="alert">
-                    <span>
-                      <strong>Copy this token now.</strong> For security, it is
-                      shown once and cleared immediately when you close this
-                      dialog. ({rotatedToken.revoked_count} prior token(s)
-                      revoked.)
-                    </span>
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="rotated-bearer-token">
-                      One-time Worker Bearer Token
-                    </label>
-                    <input
-                      id="rotated-bearer-token"
-                      className="field-input mono-ref"
-                      readOnly
-                      value={rotatedToken.bearer_token}
-                    />
-                  </div>
-                  <div className="goal-meta">
-                    Token ID: {rotatedToken.token_id} · Expires:{" "}
-                    {new Date(rotatedToken.expires_at).toLocaleString()}
-                  </div>
-                  {clipboardError ? (
-                    <div className="form-error" role="alert">
-                      {clipboardError}
-                    </div>
-                  ) : null}
-                </div>
-                <div className="modal-footer">
-                  <button
-                    type="button"
-                    className="inbox-btn inbox-btn-primary"
-                    onClick={() => void handleCopyToken()}
-                  >
-                    {copied ? "Copied!" : "Copy Token"}
-                  </button>
-                  <button
-                    type="button"
-                    className="inbox-btn"
-                    onClick={closeRotateModal}
-                  >
-                    Done
-                  </button>
-                </div>
-              </>
-            ) : (
-              <form noValidate onSubmit={handleRotateSubmit}>
-                <div className="modal-body">
-                  <p className="view-subtitle">
-                    Rotating revokes all currently active worker tokens for{" "}
-                    <strong>{rotateTarget.name}</strong> and issues a single
-                    fresh short-lived bearer token.
-                  </p>
-                  <div className="form-field">
-                    <label htmlFor="rotate-token-label">
-                      Token label (optional)
-                    </label>
-                    <input
-                      id="rotate-token-label"
-                      className="field-input inbox-field-control"
-                      value={rotateLabel}
-                      onChange={(e) => setRotateLabel(e.target.value)}
-                      placeholder="e.g. primary-runner"
-                    />
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="rotate-token-ttl">TTL (hours)</label>
-                    <input
-                      id="rotate-token-ttl"
-                      className="field-input inbox-field-control"
-                      type="number"
-                      min={1}
-                      max={720}
-                      value={rotateTtlHours}
-                      onChange={(e) => setRotateTtlHours(e.target.value)}
-                    />
-                  </div>
-                  {rotateError ? (
-                    <div className="form-error" role="alert">
-                      {rotateError}
-                    </div>
-                  ) : null}
-                </div>
-                <div className="modal-footer">
-                  <button
-                    type="button"
-                    className="inbox-btn"
-                    onClick={closeRotateModal}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    className="inbox-btn inbox-btn-warning"
-                    disabled={rotateTokenMutation.isPending}
-                  >
-                    Confirm Rotate
-                  </button>
-                </div>
-              </form>
-            )}
-          </div>
-        </div>
-      ) : null}
+      {editingAgent && renderAgentSettings(editingAgent)}
 
       {/* Dedicated Hire Agent Modal */}
       {hireModalOpen ? (
@@ -1775,7 +1623,7 @@ export function AgentsTeamsView({
                       : ["Engineer"]
                     ).map((roleOption) => (
                       <option key={roleOption} value={roleOption}>
-                        {roleOption}
+                        {formatAgentRoleLabel(roleOption)}
                       </option>
                     ))}
                   </select>
@@ -1998,7 +1846,7 @@ export function AgentsTeamsView({
           defaultAgentId={chatAgent.id}
           filterByDefaultAgent
           heading={`Chat with ${chatAgent.name}`}
-          subheading={`${formatRoleLabel(chatAgent.role)} · ${formatRuntimeLabel(chatAgent.runtime)}${chatAgent.model ? ` · ${chatAgent.model}` : ""}`}
+          subheading={`${formatAgentRoleLabel(chatAgent.role)} · ${formatRuntimeLabel(chatAgent.runtime)}${chatAgent.model ? ` · ${formatModelDisplayLabel(chatAgent.model)}` : ""}`}
           onNavigateAgentSettings={(agentId) => {
             setChatAgentId(null);
             const target = agentsById.get(agentId);

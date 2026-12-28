@@ -478,12 +478,110 @@ export function isTerminalTurnStatus(status: DerivedTurnStatus | undefined): boo
   );
 }
 
+export type ChatToolCallKind = "reasoning" | "command" | "file_edit" | "tool";
+
+const HIDDEN_TOOL_MESSAGE_WRAPPERS = new Set([
+  "usermessage",
+  "agentmessage",
+  "assistantmessage",
+]);
+
+const REASONING_TOOL_NAMES = new Set([
+  "reasoning",
+  "thinking",
+  "thought",
+  "reasoningitem",
+  "thinkingblock",
+  "agentreasoning",
+]);
+
+const COMMAND_TOOL_NAMES = new Set([
+  "commandexecution",
+  "execcommand",
+  "runcommand",
+  "runshell",
+  "shell",
+  "bash",
+  "terminal",
+  "executecommand",
+  "localcommand",
+]);
+
+const FILE_EDIT_TOOL_NAMES = new Set([
+  "filechange",
+  "applypatch",
+  "editfile",
+  "writefile",
+  "createfile",
+  "deletefile",
+  "patchfile",
+  "multiedit",
+  "strreplace",
+  "replacefilecontent",
+]);
+
+const HUMANIZED_TOOL_LABELS: Record<string, string> = {
+  mcptoolcall: "MCP Tool",
+  websearch: "Web Search",
+  webfetch: "Web Fetch",
+  fetchurl: "Web Fetch",
+  readfile: "Read File",
+  viewfile: "Read File",
+  listfiles: "List Files",
+  listdir: "List Files",
+  findbyname: "List Files",
+  glob: "List Files",
+  grep: "Search",
+  grepsearch: "Search",
+  searchfiles: "Search",
+  codesearch: "Search",
+};
+
+function normalizeToolNameKey(toolName: string): string {
+  return toolName.trim().toLowerCase().replace(/[\s_-]+/g, "");
+}
+
+/**
+ * Returns true for internal harness message wrapper events (`userMessage`,
+ * `agentMessage`, `assistantMessage`, etc.) that should never appear as tool cards.
+ */
+export function isHiddenToolMessageWrapper(toolName: string): boolean {
+  return HIDDEN_TOOL_MESSAGE_WRAPPERS.has(normalizeToolNameKey(toolName));
+}
+
+/**
+ * Classifies a real tool/reasoning event into a semantic kind and clean display label.
+ */
+export function classifyToolCall(toolName: string): {
+  kind: ChatToolCallKind;
+  displayName: string;
+} {
+  const trimmed = toolName.trim();
+  const normalized = normalizeToolNameKey(trimmed);
+  if (REASONING_TOOL_NAMES.has(normalized)) {
+    return { kind: "reasoning", displayName: "Reasoning" };
+  }
+  if (COMMAND_TOOL_NAMES.has(normalized)) {
+    return { kind: "command", displayName: "Command" };
+  }
+  if (FILE_EDIT_TOOL_NAMES.has(normalized)) {
+    return { kind: "file_edit", displayName: "File Edit" };
+  }
+  const knownLabel = HUMANIZED_TOOL_LABELS[normalized];
+  if (knownLabel) {
+    return { kind: "tool", displayName: knownLabel };
+  }
+  return { kind: "tool", displayName: trimmed || "Tool" };
+}
+
 export interface ChatToolCallCardState {
   key: string;
   callId: string;
   turnId?: string;
   seq: number;
   toolName: string;
+  kind: ChatToolCallKind;
+  displayName: string;
   status: "running" | "succeeded" | "failed";
   startedSummary?: string;
   completedSummary?: string;
@@ -542,6 +640,11 @@ function asString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
+function asTrimmedString(value: unknown): string | undefined {
+  const trimmed = asString(value)?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
 function asBool(value: unknown): boolean | undefined {
   return typeof value === "boolean" ? value : undefined;
 }
@@ -550,6 +653,43 @@ function asFiniteNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value)
     ? value
     : undefined;
+}
+
+// Session snapshots keep only the latest summary. Recover earlier task and
+// result text from the selected sub-agent's ordered event history when available.
+export function subAgentDetails(
+  agent: ChatSubAgentItem,
+  events: AgentChatEventItem[],
+) {
+  const targetId = agent.id.trim();
+  let runtime: string | undefined;
+  let model: string | undefined;
+  let prompt: string | undefined;
+  let task: string | undefined;
+  let output: string | undefined;
+  for (const event of events) {
+    if (event.event_type !== "sub_agent_updated") continue;
+    const payload = asRecord(event.payload);
+    if (asTrimmedString(payload.sub_agent_id) !== targetId) continue;
+    runtime = asTrimmedString(payload.runtime_kind) ?? runtime;
+    model = asTrimmedString(payload.model) ?? model;
+    prompt = asTrimmedString(payload.prompt) ?? prompt;
+    const summary = asTrimmedString(payload.summary);
+    const rawStatus = asTrimmedString(payload.status) ?? "running";
+    const status: ChatSubAgentStatus =
+      rawStatus === "completed"
+        ? "completed"
+        : rawStatus === "failed"
+          ? "failed"
+          : "running";
+    if (status === "running" && summary) task ??= summary;
+    const terminal = status === "completed" || status === "failed";
+    output =
+      asTrimmedString(payload.output) ??
+      (terminal ? summary : undefined) ??
+      output;
+  }
+  return { runtime, model, task: prompt ?? task, output };
 }
 
 export function deriveChatRuntimeState(
@@ -596,6 +736,7 @@ export function deriveChatRuntimeState(
 
   const toolCallsByKey = new Map<string, ChatToolCallCardState>();
   const toolCallOrder: string[] = [];
+  const ignoredToolCallKeys = new Set<string>();
   const approvalsByKey = new Map<string, ChatApprovalCardState>();
   const approvalOrder: string[] = [];
 
@@ -654,8 +795,13 @@ export function deriveChatRuntimeState(
       case "tool_call_started": {
         const callId = asString(payload.call_id) ?? `call_${ev.seq}`;
         const toolName = asString(payload.tool_name) ?? "tool";
-        const summary = asString(payload.summary);
         const key = `${turnId ?? "session"}:${callId}`;
+        if (isHiddenToolMessageWrapper(toolName)) {
+          ignoredToolCallKeys.add(key);
+          break;
+        }
+        const summary = asString(payload.summary);
+        const { kind: toolKind, displayName } = classifyToolCall(toolName);
         if (!toolCallsByKey.has(key)) {
           toolCallOrder.push(key);
         }
@@ -665,6 +811,8 @@ export function deriveChatRuntimeState(
           turnId,
           seq: ev.seq,
           toolName,
+          kind: toolKind,
+          displayName,
           status: "running",
           startedSummary: summary,
           createdAt: ev.created_at,
@@ -673,11 +821,21 @@ export function deriveChatRuntimeState(
       }
       case "tool_call_completed": {
         const callId = asString(payload.call_id) ?? `call_${ev.seq}`;
-        const toolName = asString(payload.tool_name) ?? "tool";
+        const rawToolName = asString(payload.tool_name);
+        const key = `${turnId ?? "session"}:${callId}`;
+        if (
+          (rawToolName && isHiddenToolMessageWrapper(rawToolName)) ||
+          ignoredToolCallKeys.has(key)
+        ) {
+          toolCallsByKey.delete(key);
+          ignoredToolCallKeys.add(key);
+          break;
+        }
+        const existing = toolCallsByKey.get(key);
+        const toolName = rawToolName || existing?.toolName || "tool";
+        const { kind: toolKind, displayName } = classifyToolCall(toolName);
         const succeeded = asBool(payload.succeeded) ?? true;
         const summary = asString(payload.summary);
-        const key = `${turnId ?? "session"}:${callId}`;
-        const existing = toolCallsByKey.get(key);
         if (!existing) {
           toolCallOrder.push(key);
           toolCallsByKey.set(key, {
@@ -686,6 +844,8 @@ export function deriveChatRuntimeState(
             turnId,
             seq: ev.seq,
             toolName,
+            kind: toolKind,
+            displayName,
             status: succeeded ? "succeeded" : "failed",
             completedSummary: summary,
             createdAt: ev.created_at,
@@ -694,7 +854,9 @@ export function deriveChatRuntimeState(
         } else {
           toolCallsByKey.set(key, {
             ...existing,
-            toolName: toolName || existing.toolName,
+            toolName,
+            kind: toolKind,
+            displayName,
             status: succeeded ? "succeeded" : "failed",
             completedSummary: summary ?? existing.completedSummary,
             completedAt: ev.created_at,
@@ -953,7 +1115,9 @@ export function deriveChatRuntimeState(
     streamingTextByTurn,
     finalTextByTurn,
     errorByTurn,
-    toolCalls: toolCallOrder.map((k) => toolCallsByKey.get(k)!),
+    toolCalls: toolCallOrder
+      .filter((k) => toolCallsByKey.has(k))
+      .map((k) => toolCallsByKey.get(k)!),
     approvals: approvalOrder.map((k) => approvalsByKey.get(k)!),
     checkpointsByTurn,
     activeTurn,

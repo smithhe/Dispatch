@@ -622,6 +622,39 @@ pub enum HostRpcResult {
     },
 }
 
+/// Selectable value for a per-model capability option (e.g. effort level, context window, fast mode).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentModelOptionChoice {
+    /// Canonical value sent to the harness (e.g. `high`, `500k`, `true`).
+    pub value: String,
+    /// Human-friendly display label (e.g. `High`, `500K`, `Fast`).
+    pub label: String,
+    /// Optional short description for this choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub description: Option<String>,
+}
+
+/// Structured per-model capability option reported by live harness discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentModelCapabilityOption {
+    /// Exact harness option identifier (e.g. `effort`, `reasoning_effort`, `context`, `fast`).
+    pub id: String,
+    /// Human-friendly option name (e.g. `Effort`, `Context`, `Fast Mode`).
+    pub name: String,
+    /// Optional semantic category reported by the harness (e.g. `thought_level`, `fast_mode`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub category: Option<String>,
+    /// Optional default choice value for this option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub default_value: Option<String>,
+    /// Selectable choices for this capability option.
+    #[serde(default)]
+    pub values: Vec<AgentModelOptionChoice>,
+}
+
 /// Structured model option returned by live per-agent harness model discovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct AgentModelOption {
@@ -636,6 +669,9 @@ pub struct AgentModelOption {
     /// Whether this model is marked as the harness default or current model.
     #[serde(default)]
     pub is_default: bool,
+    /// Structured per-model capability options (effort, context window, fast mode, etc.).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<AgentModelCapabilityOption>,
 }
 
 /// Live model discovery status for an agent's single harness on its assigned host.

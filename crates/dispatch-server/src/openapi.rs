@@ -24,12 +24,12 @@ use crate::auth::handlers::{
 use crate::auth::{CSRF_HEADER_NAME, ErrorResponse, SESSION_COOKIE_NAME, SessionKind};
 use crate::db::{BoardLayoutMode, SavedViewFilters};
 use crate::hosts::{
-    AgentAuthStatusResponse, AgentHarnessAuthItem, AgentHarnessAuthStatus, AgentModelOption,
-    AgentModelsResponse, AgentModelsStatus, CreateHostPairingTokenRequest,
-    CreateHostPairingTokenResponse, HostConnectionStatus, HostItem, HostKind, HostsListResponse,
-    InstalledRuntimesSummary, LinkHostRequest, LinkHostResponse, ModelPolicyResponse,
-    OrgRuntimeModelPolicyItem, UnlinkHostResponse, UpdateAgentHarnessAuthRequest,
-    UpdateHostRequest, UpdateModelPolicyRequest,
+    AgentAuthStatusResponse, AgentHarnessAuthItem, AgentHarnessAuthStatus,
+    AgentModelCapabilityOption, AgentModelOption, AgentModelOptionChoice, AgentModelsResponse,
+    AgentModelsStatus, CreateHostPairingTokenRequest, CreateHostPairingTokenResponse,
+    HostConnectionStatus, HostItem, HostKind, HostsListResponse, InstalledRuntimesSummary,
+    LinkHostRequest, LinkHostResponse, ModelPolicyResponse, OrgRuntimeModelPolicyItem,
+    UnlinkHostResponse, UpdateAgentHarnessAuthRequest, UpdateHostRequest, UpdateModelPolicyRequest,
 };
 use crate::owner::providers::{
     ProviderAuthStatusResponse, RuntimeProviderCapabilities, RuntimeProviderItem,
@@ -434,6 +434,8 @@ use crate::{HealthResponse, MetaResponse};
             AgentHarnessAuthItem,
             UpdateAgentHarnessAuthRequest,
             AgentAuthStatusResponse,
+            AgentModelOptionChoice,
+            AgentModelCapabilityOption,
             AgentModelOption,
             AgentModelsStatus,
             AgentModelsResponse,
@@ -823,6 +825,11 @@ mod tests {
             "AgentHarnessAuthItem",
             "UpdateAgentHarnessAuthRequest",
             "AgentAuthStatusResponse",
+            "AgentModelOptionChoice",
+            "AgentModelCapabilityOption",
+            "AgentModelOption",
+            "AgentModelsStatus",
+            "AgentModelsResponse",
         ] {
             assert!(
                 schemas.contains_key(expected_schema),

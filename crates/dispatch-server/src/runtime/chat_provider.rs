@@ -3258,14 +3258,29 @@ type LiveAcpSessionPool = Arc<StdMutex<HashMap<(OrgId, ChatSessionId), LiveAcpSe
 
 /// Honest ACP `clientCapabilities`: Dispatch returns `-32601` for client-side `fs/*` and
 /// `terminal/*` RPCs and enforces autonomy via `cwd`, `mcpServers`, and `session/request_permission`.
-fn build_acp_chat_client_capabilities() -> Value {
-    json!({
-        "fs": {
-            "readTextFile": false,
-            "writeTextFile": false,
-        },
-        "terminal": false,
-    })
+/// For Cursor ACP, advertises `_meta.parameterizedModelPicker = true` so base model selection and
+/// per-option `session/set_config_option` calls are supported.
+fn build_acp_chat_client_capabilities(runtime_kind: RuntimeKind) -> Value {
+    if runtime_kind == RuntimeKind::CursorCloud {
+        json!({
+            "fs": {
+                "readTextFile": false,
+                "writeTextFile": false,
+            },
+            "terminal": false,
+            "_meta": {
+                "parameterizedModelPicker": true,
+            },
+        })
+    } else {
+        json!({
+            "fs": {
+                "readTextFile": false,
+                "writeTextFile": false,
+            },
+            "terminal": false,
+        })
+    }
 }
 
 fn build_acp_chat_mcp_servers(mcp_bin: &str, bridge: Option<&McpBridgeConfig>) -> Value {
@@ -4504,7 +4519,7 @@ impl HarnessProvider for AcpChatProvider {
                             "name": "dispatch-server",
                             "version": env!("CARGO_PKG_VERSION"),
                         },
-                        "clientCapabilities": build_acp_chat_client_capabilities(),
+                        "clientCapabilities": build_acp_chat_client_capabilities(self.runtime_kind),
                     }
                 });
                 if let Err(err) = conn.send_frame(init_msg).await {
@@ -4706,9 +4721,16 @@ impl HarnessProvider for AcpChatProvider {
             }
         };
 
-        // 2b. Apply requested model via `session/set_model` (falling back to
-        //     `session/set_config_option` if supported or `-32601`). Fail closed if rejected so
-        //     Dispatch NEVER silently runs `auto` while reporting the requested model.
+        // 2b. Apply requested model.
+        //     - For Cursor ACP (`parameterizedModelPicker: true`), parse `(base_id, params)`,
+        //       first call `session/set_config_option(configId: "model", value: base_id)`, and then
+        //       apply each `(param_id, param_value)` via `session/set_config_option` (fail-closed
+        //       if any parameter is rejected). If the base call fails with `-32601` or a model
+        //       rejection on a legacy Cursor CLI when params are present, fall back once to full
+        //       `session/set_model(requested)` / `session/set_config_option(model, requested)`.
+        //     - For other ACP harnesses (e.g. Antigravity), call `session/set_model` with fallback
+        //       to `session/set_config_option`. Fail closed if rejected so Dispatch NEVER silently
+        //       runs `auto` while reporting the requested model.
         let requested_model = req
             .model
             .as_deref()
@@ -4717,135 +4739,571 @@ impl HarnessProvider for AcpChatProvider {
         if let Some(requested) = requested_model
             && live.active_model.as_deref() != Some(requested)
         {
-            let set_model_id = live.next_rpc_id;
-            live.next_rpc_id += 1;
-            let set_model_msg = json!({
-                "jsonrpc": "2.0",
-                "id": set_model_id,
-                "method": "session/set_model",
-                "params": {
-                    "sessionId": live.acp_session_id,
-                    "modelId": requested,
-                }
-            });
-            if let Err(err) = live.conn.send_frame(set_model_msg).await {
-                live.conn.terminate().await;
-                return Err(err);
-            }
             let set_model_deadline =
                 (tokio::time::Instant::now() + config.handshake_timeout).min(deadline);
-            // Clear any pre-switch model observed during `session/new` / `session/load` while
-            // preserving `observed_usage`, so a stale pre-switch update cannot shadow a `{}` switch.
-            handshake_obs.observed_model = None;
-            let set_model_res = match read_acp_handshake_response_raw(
-                live.conn.as_mut(),
-                self.diagnostic_label,
-                set_model_id,
-                "session/set_model",
-                set_model_deadline,
-                &mut cancel_rx,
-                &secret_refs,
-                Some(&mut handshake_obs),
-            )
-            .await
-            {
-                Ok(res) => res,
-                Err(err) => {
+
+            if self.runtime_kind == RuntimeKind::CursorCloud {
+                if let Err(msg) = crate::hosts::validate_parameterized_model_params(requested) {
+                    live.conn.terminate().await;
+                    return Err(ChatProviderError::Unavailable {
+                        reason: format!(
+                            "{} ACP rejected model `{}`: {}",
+                            self.diagnostic_label,
+                            sanitize_provider_text(requested, &secret_refs),
+                            msg
+                        ),
+                        retryable: false,
+                    });
+                }
+                let (base_id, params) = crate::hosts::parse_parameterized_model_id(requested);
+                let set_base_id = live.next_rpc_id;
+                live.next_rpc_id += 1;
+                let set_base_msg = json!({
+                    "jsonrpc": "2.0",
+                    "id": set_base_id,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": live.acp_session_id,
+                        "configId": "model",
+                        "value": base_id,
+                    }
+                });
+                if let Err(err) = live.conn.send_frame(set_base_msg).await {
                     live.conn.terminate().await;
                     return Err(err);
                 }
-            };
-            match set_model_res {
-                Ok(ok_val) => {
-                    let (reported, _) = extract_acp_session_model_info(&ok_val);
-                    live.active_model = reported
-                        .map(|m| sanitize_provider_text(&m, &secret_refs))
-                        .or_else(|| handshake_obs.observed_model.clone())
-                        .or_else(|| Some(sanitize_provider_text(requested, &secret_refs)));
-                }
-                Err((err_code, err_msg)) => {
-                    if resumed_session && is_acp_set_model_session_expired_error(err_code, &err_msg)
-                    {
+                handshake_obs.observed_model = None;
+                let set_base_res = match read_acp_handshake_response_raw(
+                    live.conn.as_mut(),
+                    self.diagnostic_label,
+                    set_base_id,
+                    "session/set_config_option",
+                    set_model_deadline,
+                    &mut cancel_rx,
+                    &secret_refs,
+                    Some(&mut handshake_obs),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(err) => {
                         live.conn.terminate().await;
-                        return Err(ChatProviderError::HandleExpired {
-                            reason: sanitize_provider_text(&err_msg, &secret_refs),
-                        });
+                        return Err(err);
                     }
-                    if live.supports_model_config_option || err_code == Some(-32601) {
-                        let set_cfg_id = live.next_rpc_id;
-                        live.next_rpc_id += 1;
-                        let set_cfg_msg = json!({
-                            "jsonrpc": "2.0",
-                            "id": set_cfg_id,
-                            "method": "session/set_config_option",
-                            "params": {
-                                "sessionId": live.acp_session_id,
-                                "configId": "model",
-                                "value": requested,
-                            }
-                        });
-                        if let Err(err) = live.conn.send_frame(set_cfg_msg).await {
-                            live.conn.terminate().await;
-                            return Err(err);
-                        }
-                        handshake_obs.observed_model = None;
-                        let set_cfg_res = match read_acp_handshake_response_raw(
-                            live.conn.as_mut(),
-                            self.diagnostic_label,
-                            set_cfg_id,
-                            "session/set_config_option",
-                            set_model_deadline,
-                            &mut cancel_rx,
-                            &secret_refs,
-                            Some(&mut handshake_obs),
-                        )
-                        .await
-                        {
-                            Ok(res) => res,
-                            Err(err) => {
+                };
+
+                match set_base_res {
+                    Ok(base_val) => {
+                        let advertised_options: Option<Vec<(String, String, Vec<String>)>> =
+                            base_val
+                                .get("configOptions")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    let mut opts = Vec::new();
+                                    for opt in arr {
+                                        let Some(id) = opt
+                                            .get("id")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        else {
+                                            continue;
+                                        };
+                                        let cat = opt
+                                            .get("category")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        if crate::hosts::is_reserved_model_param_key(id)
+                                            || cat.eq_ignore_ascii_case("mode")
+                                            || cat.eq_ignore_ascii_case("model")
+                                        {
+                                            continue;
+                                        }
+                                        let choices: Vec<String> = opt
+                                            .get("options")
+                                            .or_else(|| opt.get("values"))
+                                            .and_then(Value::as_array)
+                                            .map(|items| {
+                                                items
+                                                    .iter()
+                                                    .filter_map(|item| {
+                                                        item.as_str()
+                                                            .or_else(|| {
+                                                                item.get("value")
+                                                                    .or_else(|| item.get("id"))
+                                                                    .and_then(Value::as_str)
+                                                            })
+                                                            .map(str::trim)
+                                                            .filter(|s| !s.is_empty())
+                                                            .map(str::to_string)
+                                                    })
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        opts.push((
+                                            id.to_string(),
+                                            crate::hosts::canonical_model_param_dimension(id),
+                                            choices,
+                                        ));
+                                    }
+                                    opts
+                                });
+                        for (param_id, param_value) in &params {
+                            let param_dim = crate::hosts::canonical_model_param_dimension(param_id);
+                            let (effective_config_id, effective_value): (&str, &str) = if let Some(
+                                ref opts,
+                            ) =
+                                advertised_options
+                            {
+                                let Some((advertised_id, _, choices)) = opts
+                                    .iter()
+                                    .find(|(id, _, _)| id == *param_id)
+                                    .or_else(|| opts.iter().find(|(_, dim, _)| *dim == param_dim))
+                                else {
+                                    live.conn.terminate().await;
+                                    return Err(ChatProviderError::Unavailable {
+                                        reason: format!(
+                                            "{} ACP rejected model `{}` (option `{}` is not advertised for this model)",
+                                            self.diagnostic_label,
+                                            sanitize_provider_text(requested, &secret_refs),
+                                            sanitize_provider_text(param_id, &secret_refs),
+                                        ),
+                                        retryable: false,
+                                    });
+                                };
+                                let resolved_val = if choices.is_empty() {
+                                    *param_value
+                                } else {
+                                    let target_norm = crate::hosts::canonical_model_param_value(
+                                        &param_dim,
+                                        param_value,
+                                    );
+                                    choices
+                                        .iter()
+                                        .find(|c| c.as_str() == *param_value)
+                                        .or_else(|| {
+                                            choices.iter().find(|c| {
+                                                crate::hosts::canonical_model_param_value(
+                                                    &param_dim, c,
+                                                ) == target_norm
+                                            })
+                                        })
+                                        .map(String::as_str)
+                                        .unwrap_or(*param_value)
+                                };
+                                (advertised_id.as_str(), resolved_val)
+                            } else {
+                                (*param_id, *param_value)
+                            };
+                            let set_param_id = live.next_rpc_id;
+                            live.next_rpc_id += 1;
+                            let set_param_msg = json!({
+                                "jsonrpc": "2.0",
+                                "id": set_param_id,
+                                "method": "session/set_config_option",
+                                "params": {
+                                    "sessionId": live.acp_session_id,
+                                    "configId": effective_config_id,
+                                    "value": effective_value,
+                                }
+                            });
+                            if let Err(err) = live.conn.send_frame(set_param_msg).await {
                                 live.conn.terminate().await;
                                 return Err(err);
                             }
-                        };
-                        match set_cfg_res {
-                            Ok(cfg_val) => {
-                                let (cfg_model, _) =
-                                    extract_acp_model_from_config_options(&cfg_val);
-                                live.active_model = cfg_model
-                                    .map(|m| sanitize_provider_text(&m, &secret_refs))
-                                    .or_else(|| handshake_obs.observed_model.clone())
-                                    .or_else(|| {
-                                        Some(sanitize_provider_text(requested, &secret_refs))
-                                    });
-                            }
-                            Err((cfg_code, cfg_err_msg)) => {
-                                let (final_code, final_msg) =
-                                    if cfg_code == Some(-32601) && err_code != Some(-32601) {
-                                        (err_code, err_msg)
-                                    } else {
-                                        (cfg_code, cfg_err_msg)
-                                    };
+                            let set_param_res = match read_acp_handshake_response_raw(
+                                live.conn.as_mut(),
+                                self.diagnostic_label,
+                                set_param_id,
+                                "session/set_config_option",
+                                set_model_deadline,
+                                &mut cancel_rx,
+                                &secret_refs,
+                                Some(&mut handshake_obs),
+                            )
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(err) => {
+                                    live.conn.terminate().await;
+                                    return Err(err);
+                                }
+                            };
+                            if let Err((p_code, p_msg)) = set_param_res {
                                 live.conn.terminate().await;
-                                return Err(classify_acp_set_model_error(
-                                    self.diagnostic_label,
-                                    requested,
-                                    resumed_session,
-                                    final_code,
-                                    &final_msg,
-                                    &secret_refs,
-                                ));
+                                if resumed_session
+                                    && is_acp_set_model_session_expired_error(p_code, &p_msg)
+                                {
+                                    return Err(ChatProviderError::HandleExpired {
+                                        reason: sanitize_provider_text(&p_msg, &secret_refs),
+                                    });
+                                }
+                                let is_rejection = is_acp_model_rejection_error(p_code, &p_msg);
+                                let clean_param_msg = sanitize_provider_text(&p_msg, &secret_refs);
+                                return Err(ChatProviderError::Unavailable {
+                                    reason: format!(
+                                        "{} ACP rejected model `{}` (option `{}={}` failed: {})",
+                                        self.diagnostic_label,
+                                        sanitize_provider_text(requested, &secret_refs),
+                                        sanitize_provider_text(param_id, &secret_refs),
+                                        sanitize_provider_text(param_value, &secret_refs),
+                                        clean_param_msg,
+                                    ),
+                                    retryable: !is_rejection,
+                                });
                             }
                         }
-                    } else {
+
+                        if !params.is_empty() {
+                            live.active_model =
+                                Some(sanitize_provider_text(requested, &secret_refs));
+                        } else {
+                            let (cfg_model, _) = extract_acp_model_from_config_options(&base_val);
+                            live.active_model = cfg_model
+                                .map(|m| sanitize_provider_text(&m, &secret_refs))
+                                .or_else(|| handshake_obs.observed_model.clone())
+                                .or_else(|| Some(sanitize_provider_text(requested, &secret_refs)));
+                        }
+                    }
+                    Err((err_code, err_msg)) => {
+                        if resumed_session
+                            && is_acp_set_model_session_expired_error(err_code, &err_msg)
+                        {
+                            live.conn.terminate().await;
+                            return Err(ChatProviderError::HandleExpired {
+                                reason: sanitize_provider_text(&err_msg, &secret_refs),
+                            });
+                        }
+
+                        let err_msg_lower = err_msg.to_ascii_lowercase();
+                        let config_option_unsupported = !live.supports_model_config_option
+                            && err_code == Some(-32602)
+                            && (err_msg_lower.contains("config")
+                                || err_msg_lower.contains("unknown option"));
+                        let base_model_rejected = !config_option_unsupported
+                            && err_code != Some(-32601)
+                            && !params.is_empty()
+                            && is_acp_model_rejection_error(err_code, &err_msg);
+                        let should_try_legacy_full = err_code == Some(-32601)
+                            || config_option_unsupported
+                            || base_model_rejected;
+
+                        if should_try_legacy_full {
+                            let set_model_id = live.next_rpc_id;
+                            live.next_rpc_id += 1;
+                            let set_model_msg = json!({
+                                "jsonrpc": "2.0",
+                                "id": set_model_id,
+                                "method": "session/set_model",
+                                "params": {
+                                    "sessionId": live.acp_session_id,
+                                    "modelId": requested,
+                                }
+                            });
+                            if let Err(err) = live.conn.send_frame(set_model_msg).await {
+                                live.conn.terminate().await;
+                                if !matches!(err, ChatProviderError::Interrupted { .. })
+                                    && base_model_rejected
+                                {
+                                    return Err(classify_acp_set_model_error(
+                                        self.diagnostic_label,
+                                        requested,
+                                        resumed_session,
+                                        err_code,
+                                        &err_msg,
+                                        &secret_refs,
+                                    ));
+                                }
+                                return Err(err);
+                            }
+                            handshake_obs.observed_model = None;
+                            let set_model_res = match read_acp_handshake_response_raw(
+                                live.conn.as_mut(),
+                                self.diagnostic_label,
+                                set_model_id,
+                                "session/set_model",
+                                set_model_deadline,
+                                &mut cancel_rx,
+                                &secret_refs,
+                                Some(&mut handshake_obs),
+                            )
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(err) => {
+                                    live.conn.terminate().await;
+                                    if !matches!(err, ChatProviderError::Interrupted { .. })
+                                        && base_model_rejected
+                                    {
+                                        return Err(classify_acp_set_model_error(
+                                            self.diagnostic_label,
+                                            requested,
+                                            resumed_session,
+                                            err_code,
+                                            &err_msg,
+                                            &secret_refs,
+                                        ));
+                                    }
+                                    return Err(err);
+                                }
+                            };
+                            match set_model_res {
+                                Ok(ok_val) => {
+                                    let (reported, _) = extract_acp_session_model_info(&ok_val);
+                                    live.active_model = reported
+                                        .map(|m| sanitize_provider_text(&m, &secret_refs))
+                                        .or_else(|| handshake_obs.observed_model.clone())
+                                        .or_else(|| {
+                                            Some(sanitize_provider_text(requested, &secret_refs))
+                                        });
+                                }
+                                Err((sm_code, sm_msg)) => {
+                                    if resumed_session
+                                        && is_acp_set_model_session_expired_error(sm_code, &sm_msg)
+                                    {
+                                        live.conn.terminate().await;
+                                        return Err(ChatProviderError::HandleExpired {
+                                            reason: sanitize_provider_text(&sm_msg, &secret_refs),
+                                        });
+                                    }
+                                    if sm_code == Some(-32601) && base_model_rejected {
+                                        let set_full_cfg_id = live.next_rpc_id;
+                                        live.next_rpc_id += 1;
+                                        let set_full_cfg_msg = json!({
+                                            "jsonrpc": "2.0",
+                                            "id": set_full_cfg_id,
+                                            "method": "session/set_config_option",
+                                            "params": {
+                                                "sessionId": live.acp_session_id,
+                                                "configId": "model",
+                                                "value": requested,
+                                            }
+                                        });
+                                        if let Err(err) =
+                                            live.conn.send_frame(set_full_cfg_msg).await
+                                        {
+                                            live.conn.terminate().await;
+                                            return Err(err);
+                                        }
+                                        handshake_obs.observed_model = None;
+                                        let set_full_cfg_res =
+                                            match read_acp_handshake_response_raw(
+                                                live.conn.as_mut(),
+                                                self.diagnostic_label,
+                                                set_full_cfg_id,
+                                                "session/set_config_option",
+                                                set_model_deadline,
+                                                &mut cancel_rx,
+                                                &secret_refs,
+                                                Some(&mut handshake_obs),
+                                            )
+                                            .await
+                                            {
+                                                Ok(res) => res,
+                                                Err(err) => {
+                                                    live.conn.terminate().await;
+                                                    return Err(err);
+                                                }
+                                            };
+                                        match set_full_cfg_res {
+                                            Ok(cfg_val) => {
+                                                let (cfg_model, _) =
+                                                    extract_acp_model_from_config_options(&cfg_val);
+                                                live.active_model = cfg_model
+                                                    .map(|m| {
+                                                        sanitize_provider_text(&m, &secret_refs)
+                                                    })
+                                                    .or_else(|| {
+                                                        handshake_obs.observed_model.clone()
+                                                    })
+                                                    .or_else(|| {
+                                                        Some(sanitize_provider_text(
+                                                            requested,
+                                                            &secret_refs,
+                                                        ))
+                                                    });
+                                            }
+                                            Err((fc_code, fc_msg)) => {
+                                                let (final_code, final_msg) =
+                                                    if fc_code == Some(-32601) {
+                                                        (err_code, err_msg)
+                                                    } else {
+                                                        (fc_code, fc_msg)
+                                                    };
+                                                live.conn.terminate().await;
+                                                return Err(classify_acp_set_model_error(
+                                                    self.diagnostic_label,
+                                                    requested,
+                                                    resumed_session,
+                                                    final_code,
+                                                    &final_msg,
+                                                    &secret_refs,
+                                                ));
+                                            }
+                                        }
+                                    } else {
+                                        let (final_code, final_msg) = if sm_code == Some(-32601)
+                                            && err_code != Some(-32601)
+                                        {
+                                            (err_code, err_msg)
+                                        } else {
+                                            (sm_code, sm_msg)
+                                        };
+                                        live.conn.terminate().await;
+                                        return Err(classify_acp_set_model_error(
+                                            self.diagnostic_label,
+                                            requested,
+                                            resumed_session,
+                                            final_code,
+                                            &final_msg,
+                                            &secret_refs,
+                                        ));
+                                    }
+                                }
+                            }
+                        } else {
+                            live.conn.terminate().await;
+                            return Err(classify_acp_set_model_error(
+                                self.diagnostic_label,
+                                requested,
+                                resumed_session,
+                                err_code,
+                                &err_msg,
+                                &secret_refs,
+                            ));
+                        }
+                    }
+                }
+            } else {
+                let set_model_id = live.next_rpc_id;
+                live.next_rpc_id += 1;
+                let set_model_msg = json!({
+                    "jsonrpc": "2.0",
+                    "id": set_model_id,
+                    "method": "session/set_model",
+                    "params": {
+                        "sessionId": live.acp_session_id,
+                        "modelId": requested,
+                    }
+                });
+                if let Err(err) = live.conn.send_frame(set_model_msg).await {
+                    live.conn.terminate().await;
+                    return Err(err);
+                }
+                // Clear any pre-switch model observed during `session/new` / `session/load` while
+                // preserving `observed_usage`, so a stale pre-switch update cannot shadow a `{}` switch.
+                handshake_obs.observed_model = None;
+                let set_model_res = match read_acp_handshake_response_raw(
+                    live.conn.as_mut(),
+                    self.diagnostic_label,
+                    set_model_id,
+                    "session/set_model",
+                    set_model_deadline,
+                    &mut cancel_rx,
+                    &secret_refs,
+                    Some(&mut handshake_obs),
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(err) => {
                         live.conn.terminate().await;
-                        return Err(classify_acp_set_model_error(
-                            self.diagnostic_label,
-                            requested,
-                            resumed_session,
-                            err_code,
-                            &err_msg,
-                            &secret_refs,
-                        ));
+                        return Err(err);
+                    }
+                };
+                match set_model_res {
+                    Ok(ok_val) => {
+                        let (reported, _) = extract_acp_session_model_info(&ok_val);
+                        live.active_model = reported
+                            .map(|m| sanitize_provider_text(&m, &secret_refs))
+                            .or_else(|| handshake_obs.observed_model.clone())
+                            .or_else(|| Some(sanitize_provider_text(requested, &secret_refs)));
+                    }
+                    Err((err_code, err_msg)) => {
+                        if resumed_session
+                            && is_acp_set_model_session_expired_error(err_code, &err_msg)
+                        {
+                            live.conn.terminate().await;
+                            return Err(ChatProviderError::HandleExpired {
+                                reason: sanitize_provider_text(&err_msg, &secret_refs),
+                            });
+                        }
+                        if live.supports_model_config_option || err_code == Some(-32601) {
+                            let set_cfg_id = live.next_rpc_id;
+                            live.next_rpc_id += 1;
+                            let set_cfg_msg = json!({
+                                "jsonrpc": "2.0",
+                                "id": set_cfg_id,
+                                "method": "session/set_config_option",
+                                "params": {
+                                    "sessionId": live.acp_session_id,
+                                    "configId": "model",
+                                    "value": requested,
+                                }
+                            });
+                            if let Err(err) = live.conn.send_frame(set_cfg_msg).await {
+                                live.conn.terminate().await;
+                                return Err(err);
+                            }
+                            handshake_obs.observed_model = None;
+                            let set_cfg_res = match read_acp_handshake_response_raw(
+                                live.conn.as_mut(),
+                                self.diagnostic_label,
+                                set_cfg_id,
+                                "session/set_config_option",
+                                set_model_deadline,
+                                &mut cancel_rx,
+                                &secret_refs,
+                                Some(&mut handshake_obs),
+                            )
+                            .await
+                            {
+                                Ok(res) => res,
+                                Err(err) => {
+                                    live.conn.terminate().await;
+                                    return Err(err);
+                                }
+                            };
+                            match set_cfg_res {
+                                Ok(cfg_val) => {
+                                    let (cfg_model, _) =
+                                        extract_acp_model_from_config_options(&cfg_val);
+                                    live.active_model = cfg_model
+                                        .map(|m| sanitize_provider_text(&m, &secret_refs))
+                                        .or_else(|| handshake_obs.observed_model.clone())
+                                        .or_else(|| {
+                                            Some(sanitize_provider_text(requested, &secret_refs))
+                                        });
+                                }
+                                Err((cfg_code, cfg_err_msg)) => {
+                                    let (final_code, final_msg) =
+                                        if cfg_code == Some(-32601) && err_code != Some(-32601) {
+                                            (err_code, err_msg)
+                                        } else {
+                                            (cfg_code, cfg_err_msg)
+                                        };
+                                    live.conn.terminate().await;
+                                    return Err(classify_acp_set_model_error(
+                                        self.diagnostic_label,
+                                        requested,
+                                        resumed_session,
+                                        final_code,
+                                        &final_msg,
+                                        &secret_refs,
+                                    ));
+                                }
+                            }
+                        } else {
+                            live.conn.terminate().await;
+                            return Err(classify_acp_set_model_error(
+                                self.diagnostic_label,
+                                requested,
+                                resumed_session,
+                                err_code,
+                                &err_msg,
+                                &secret_refs,
+                            ));
+                        }
                     }
                 }
             }
@@ -5728,8 +6186,19 @@ impl HarnessProvider for AcpChatProvider {
                 {
                     if let Some(updated_model) = extract_acp_update_model(update) {
                         let clean = sanitize_provider_text(&updated_model, &secret_refs);
-                        actual_model = Some(clean.clone());
-                        live.active_model = Some(clean);
+                        let keep_existing_parameterized = live
+                            .active_model
+                            .as_deref()
+                            .map(|active| {
+                                let (active_base, active_params) =
+                                    crate::hosts::parse_parameterized_model_id(active);
+                                !active_params.is_empty() && active_base == clean
+                            })
+                            .unwrap_or(false);
+                        if !keep_existing_parameterized {
+                            actual_model = Some(clean.clone());
+                            live.active_model = Some(clean);
+                        }
                     }
                     if let Some(updated_mode) = extract_acp_update_mode(update) {
                         live.active_mode =
@@ -6019,6 +6488,82 @@ fn codex_autonomy_params(
 
 /// First-class Codex `app-server` v2 WebSocket chat provider supporting streaming, session resume
 /// (`thread/resume`), scoped stdio MCP bridge config, mid-turn `turn/steer`, and `turn/interrupt`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum CodexServiceTierPreference {
+    #[default]
+    Unset,
+    Standard,
+    Priority,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedCodexModelRequest<'a> {
+    configured_model: Option<&'a str>,
+    base_model: Option<&'a str>,
+    effort: Option<&'a str>,
+    service_tier: CodexServiceTierPreference,
+    model_context_window: Option<u64>,
+}
+
+fn parse_context_window_param(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(n) = trimmed.parse::<u64>() {
+        return (n > 0).then_some(n);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (num_str, multiplier) = if let Some(prefix) = lower.strip_suffix('k') {
+        (prefix, 1_000.0_f64)
+    } else {
+        let prefix = lower.strip_suffix('m')?;
+        (prefix, 1_000_000.0_f64)
+    };
+    let num: f64 = num_str.parse().ok()?;
+    if !num.is_finite() || num <= 0.0 {
+        return None;
+    }
+    let scaled = (num * multiplier).round();
+    if !scaled.is_finite() || scaled <= 0.0 || scaled > (u64::MAX as f64) {
+        return None;
+    }
+    Some(scaled as u64)
+}
+
+fn parse_codex_model_request(raw: Option<&str>) -> ParsedCodexModelRequest<'_> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ParsedCodexModelRequest::default();
+    };
+    let (base_id, params) = crate::hosts::parse_parameterized_model_id(trimmed);
+    let mut out = ParsedCodexModelRequest {
+        configured_model: Some(trimmed),
+        base_model: Some(base_id),
+        ..Default::default()
+    };
+    for (k, v) in params {
+        let dim = crate::hosts::canonical_model_param_dimension(k);
+        match dim.as_str() {
+            "effort" => {
+                out.effort = Some(v);
+            }
+            "fast" => {
+                let norm = crate::hosts::canonical_model_param_value("fast", v);
+                if norm == "true" {
+                    out.service_tier = CodexServiceTierPreference::Priority;
+                } else if norm == "false" {
+                    out.service_tier = CodexServiceTierPreference::Standard;
+                }
+            }
+            "context" => {
+                out.model_context_window = parse_context_window_param(v);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 pub struct CodexChatProvider {
     config: Option<CodexAdapterConfig>,
     models: Vec<String>,
@@ -6199,17 +6744,39 @@ impl HarnessProvider for CodexChatProvider {
             (cwd_matches && mcp_matches).then(|| tid.to_string())
         });
 
+        let parsed_codex = parse_codex_model_request(req.model.as_deref());
+        let executed_model = parsed_codex.configured_model.map(str::to_string);
+
         let mcp_config = req
             .mcp_bridge
             .as_ref()
             .map(|bridge| build_codex_mcp_config(&cfg, bridge));
+        let thread_config = {
+            let mut merged = match mcp_config {
+                Some(Value::Object(map)) => map,
+                _ => serde_json::Map::new(),
+            };
+            if let Some(ctx_tokens) = parsed_codex.model_context_window {
+                merged.insert("model_context_window".to_string(), json!(ctx_tokens));
+            }
+            (!merged.is_empty()).then_some(Value::Object(merged))
+        };
 
         let (thread_id, resumed_session) = if let Some(tid) = existing_thread_id {
             let mut resume_params = serde_json::Map::new();
             resume_params.insert("threadId".to_string(), json!(tid));
             resume_params.insert("sandbox".to_string(), json!(sandbox_mode));
             resume_params.insert("approvalPolicy".to_string(), json!(approval_policy));
-            if let Some(ref config_val) = mcp_config {
+            // Always explicitly clear `serviceTier` to `null` on resumed non-priority turns so
+            // an earlier priority turn (including an interrupted/failed one whose handle was not
+            // updated, or a legacy handle without `service_tier` metadata) can never leave
+            // priority billing sticky on the resumed Codex thread.
+            if parsed_codex.service_tier == CodexServiceTierPreference::Priority {
+                resume_params.insert("serviceTier".to_string(), json!("priority"));
+            } else {
+                resume_params.insert("serviceTier".to_string(), Value::Null);
+            }
+            if let Some(ref config_val) = thread_config {
                 resume_params.insert("config".to_string(), config_val.clone());
             }
             let resume_req = json!({
@@ -6243,10 +6810,13 @@ impl HarnessProvider for CodexChatProvider {
             if let Some(ref cwd) = req.working_directory {
                 start_params.insert("cwd".to_string(), json!(cwd));
             }
-            if let Some(ref model) = req.model {
-                start_params.insert("model".to_string(), json!(model));
+            if let Some(base_model) = parsed_codex.base_model {
+                start_params.insert("model".to_string(), json!(base_model));
             }
-            if let Some(ref config_val) = mcp_config {
+            if parsed_codex.service_tier == CodexServiceTierPreference::Priority {
+                start_params.insert("serviceTier".to_string(), json!("priority"));
+            }
+            if let Some(ref config_val) = thread_config {
                 start_params.insert("config".to_string(), config_val.clone());
             }
             let start_req = json!({
@@ -6275,7 +6845,7 @@ impl HarnessProvider for CodexChatProvider {
         let _ = event_tx
             .send(ChatTurnEvent::TurnStarted {
                 runtime_kind: RuntimeKind::Codex,
-                model: req.model.clone(),
+                model: executed_model.clone(),
                 resumed_session,
             })
             .await;
@@ -6292,15 +6862,29 @@ impl HarnessProvider for CodexChatProvider {
             key,
         };
 
+        let mut turn_params = serde_json::Map::new();
+        turn_params.insert("threadId".to_string(), json!(thread_id));
+        turn_params.insert("approvalPolicy".to_string(), json!(approval_policy));
+        if let Some(base_model) = parsed_codex.base_model {
+            turn_params.insert("model".to_string(), json!(base_model));
+        }
+        if let Some(effort) = parsed_codex.effort {
+            turn_params.insert("effort".to_string(), json!(effort));
+        }
+        if parsed_codex.service_tier == CodexServiceTierPreference::Priority {
+            turn_params.insert("serviceTier".to_string(), json!("priority"));
+        } else if resumed_session {
+            turn_params.insert("serviceTier".to_string(), Value::Null);
+        }
+        turn_params.insert(
+            "input".to_string(),
+            json!([{ "type": "text", "text": build_harness_prompt(&req) }]),
+        );
         let turn_start = json!({
             "jsonrpc": "2.0",
             "id": 3,
             "method": "turn/start",
-            "params": {
-                "threadId": thread_id,
-                "approvalPolicy": approval_policy,
-                "input": [{ "type": "text", "text": build_harness_prompt(&req) }],
-            }
+            "params": Value::Object(turn_params),
         });
         send_codex_json(&mut ws, &turn_start, cfg.request_timeout, &secret_refs).await?;
 
@@ -6312,7 +6896,7 @@ impl HarnessProvider for CodexChatProvider {
         let mut accumulated = String::new();
         let mut buffered_ws_frames: VecDeque<String> = VecDeque::new();
         let mut buffered_ws_bytes: usize = 0;
-        let mut final_model = req.model.clone();
+        let mut final_model = executed_model;
         let mut interrupted_reason: Option<String> = None;
         let deadline = tokio::time::Instant::now() + req.timeout;
         let approval_timeout = req.approval_timeout.unwrap_or(req.timeout);
@@ -7093,6 +7677,9 @@ impl HarnessProvider for CodexChatProvider {
                                 "thread_id": thread_id,
                                 "cwd": req.working_directory,
                                 "has_mcp": desired_has_mcp,
+                                "service_tier": (parsed_codex.service_tier
+                                    == CodexServiceTierPreference::Priority)
+                                    .then_some("priority"),
                             })),
                             final_text: (!resolved_text.trim().is_empty()).then_some(resolved_text),
                             model: final_model,
@@ -14870,16 +15457,40 @@ done
             .await
             .unwrap();
 
-            let set_model = rx.recv().await.expect("session/set_model");
-            assert_eq!(set_model["method"], "session/set_model");
-            assert_eq!(set_model["params"]["sessionId"], "cur_sess_1");
-            assert_eq!(
-                set_model["params"]["modelId"],
-                "grok-4.6[effort=high,fast=true]"
-            );
+            let set_base = rx.recv().await.expect("session/set_config_option(model)");
+            assert_eq!(set_base["method"], "session/set_config_option");
+            assert_eq!(set_base["params"]["sessionId"], "cur_sess_1");
+            assert_eq!(set_base["params"]["configId"], "model");
+            assert_eq!(set_base["params"]["value"], "grok-4.6");
             tx.send(json!({
                 "jsonrpc": "2.0",
-                "id": set_model["id"],
+                "id": set_base["id"],
+                "result": {}
+            }))
+            .await
+            .unwrap();
+
+            let set_effort = rx.recv().await.expect("session/set_config_option(effort)");
+            assert_eq!(set_effort["method"], "session/set_config_option");
+            assert_eq!(set_effort["params"]["sessionId"], "cur_sess_1");
+            assert_eq!(set_effort["params"]["configId"], "effort");
+            assert_eq!(set_effort["params"]["value"], "high");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_effort["id"],
+                "result": {}
+            }))
+            .await
+            .unwrap();
+
+            let set_fast = rx.recv().await.expect("session/set_config_option(fast)");
+            assert_eq!(set_fast["method"], "session/set_config_option");
+            assert_eq!(set_fast["params"]["sessionId"], "cur_sess_1");
+            assert_eq!(set_fast["params"]["configId"], "fast");
+            assert_eq!(set_fast["params"]["value"], "true");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_fast["id"],
                 "result": {}
             }))
             .await
@@ -15046,8 +15657,10 @@ done
                 .await
                 .unwrap();
 
-                let set_model = rx.recv().await.expect("session/set_model");
-                assert_eq!(set_model["method"], "session/set_model");
+                let set_model = rx.recv().await.expect("session/set_config_option");
+                assert_eq!(set_model["method"], "session/set_config_option");
+                assert_eq!(set_model["params"]["configId"], "model");
+                assert_eq!(set_model["params"]["value"], "cursor-grok-4.6-high");
                 tx.send(json!({
                     "jsonrpc": "2.0",
                     "id": set_model["id"],
@@ -15285,15 +15898,37 @@ done
             .await
             .unwrap();
 
-            let set_model = rx.recv().await.expect("session/set_model");
-            assert_eq!(set_model["method"], "session/set_model");
-            assert_eq!(
-                set_model["params"]["modelId"],
-                "grok-4.6[effort=high,fast=true]"
-            );
+            let set_base = rx.recv().await.expect("session/set_config_option(model)");
+            assert_eq!(set_base["method"], "session/set_config_option");
+            assert_eq!(set_base["params"]["configId"], "model");
+            assert_eq!(set_base["params"]["value"], "grok-4.6");
             tx.send(json!({
                 "jsonrpc": "2.0",
-                "id": set_model["id"],
+                "id": set_base["id"],
+                "result": {}
+            }))
+            .await
+            .unwrap();
+
+            let set_effort = rx.recv().await.expect("session/set_config_option(effort)");
+            assert_eq!(set_effort["method"], "session/set_config_option");
+            assert_eq!(set_effort["params"]["configId"], "effort");
+            assert_eq!(set_effort["params"]["value"], "high");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_effort["id"],
+                "result": {}
+            }))
+            .await
+            .unwrap();
+
+            let set_fast = rx.recv().await.expect("session/set_config_option(fast)");
+            assert_eq!(set_fast["method"], "session/set_config_option");
+            assert_eq!(set_fast["params"]["configId"], "fast");
+            assert_eq!(set_fast["params"]["value"], "true");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_fast["id"],
                 "result": {}
             }))
             .await
@@ -15380,8 +16015,10 @@ done
             .await
             .unwrap();
 
-            let set_model = rx.recv().await.expect("session/set_model");
-            assert_eq!(set_model["method"], "session/set_model");
+            let set_model = rx.recv().await.expect("session/set_config_option");
+            assert_eq!(set_model["method"], "session/set_config_option");
+            assert_eq!(set_model["params"]["configId"], "model");
+            assert_eq!(set_model["params"]["value"], "grok-4.6");
             tx.send(json!({
                 "jsonrpc": "2.0",
                 "id": set_model["id"],
@@ -16506,5 +17143,825 @@ done
             }
         }
         assert_eq!(declined_ro_count, 2);
+    }
+
+    #[tokio::test]
+    async fn acp_cursor_parameterized_model_picker_applies_options_and_fails_closed_on_param_rejection()
+     {
+        // 1. Happy path: advertises parameterizedModelPicker=true, sets base model then context/effort/fast.
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            assert_eq!(
+                init["params"]["clientCapabilities"]["_meta"]["parameterizedModelPicker"],
+                json!(true)
+            );
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }))
+            .await
+            .unwrap();
+
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": { "sessionId": "cur_param_1" }
+            }))
+            .await
+            .unwrap();
+
+            for (expected_cfg, expected_val) in [
+                ("model", "grok-4.7"),
+                ("context", "500k"),
+                ("reasoning_effort", "xhigh"),
+                ("fast", "false"),
+            ] {
+                let frame = rx.recv().await.expect("session/set_config_option");
+                assert_eq!(frame["method"], "session/set_config_option");
+                assert_eq!(frame["params"]["configId"], expected_cfg);
+                assert_eq!(frame["params"]["value"], expected_val);
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": frame["id"],
+                    "result": {}
+                }))
+                .await
+                .unwrap();
+            }
+
+            let prompt = rx.recv().await.expect("session/prompt");
+            assert_eq!(prompt["method"], "session/prompt");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "Configured ok" }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_cur_param_ok", 1, ChatAutonomyMode::ApprovalRequired);
+        req.model = Some("grok-4.7[context=500k,reasoning_effort=xhigh,fast=false]".to_string());
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let out = provider
+            .run_turn(req, ev_tx)
+            .await
+            .expect("parameterized cursor turn must succeed");
+        assert_eq!(
+            out.model.as_deref(),
+            Some("grok-4.7[context=500k,reasoning_effort=xhigh,fast=false]")
+        );
+
+        // 2. Legacy Cursor CLI fallback: rejecting base model triggers single fallback to full session/set_model
+        //    and skips per-param set_config_option calls.
+        let legacy_transport = Arc::new(ScriptedAcpTransport::new());
+        legacy_transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }))
+            .await
+            .unwrap();
+
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": { "sessionId": "cur_legacy_1" }
+            }))
+            .await
+            .unwrap();
+
+            let set_base = rx.recv().await.expect("session/set_config_option(base)");
+            assert_eq!(set_base["method"], "session/set_config_option");
+            assert_eq!(set_base["params"]["value"], "grok-4.6");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_base["id"],
+                "error": { "code": -32602, "message": "Invalid model value" }
+            }))
+            .await
+            .unwrap();
+
+            let fallback = rx.recv().await.expect("session/set_model(full)");
+            assert_eq!(fallback["method"], "session/set_model");
+            assert_eq!(
+                fallback["params"]["modelId"],
+                "grok-4.6[effort=high,fast=false]"
+            );
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": fallback["id"],
+                "result": {}
+            }))
+            .await
+            .unwrap();
+
+            let prompt = rx.recv().await.expect("session/prompt");
+            assert_eq!(prompt["method"], "session/prompt");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "Legacy ok" }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let legacy_provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&legacy_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut legacy_req =
+            sample_turn_request("t_cur_legacy_fb", 1, ChatAutonomyMode::ApprovalRequired);
+        legacy_req.model = Some("grok-4.6[effort=high,fast=false]".to_string());
+        let (ev_tx2, _ev_rx2) = mpsc::channel(16);
+        let legacy_out = legacy_provider
+            .run_turn(legacy_req, ev_tx2)
+            .await
+            .expect("legacy full-variant fallback must succeed");
+        assert_eq!(
+            legacy_out.model.as_deref(),
+            Some("grok-4.6[effort=high,fast=false]")
+        );
+
+        // 3. Fail-closed when Cursor rejects a capability parameter option.
+        let rej_transport = Arc::new(ScriptedAcpTransport::new());
+        let saw_prompt = Arc::new(AtomicBool::new(false));
+        let saw_prompt_c = Arc::clone(&saw_prompt);
+        rej_transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let saw_prompt_inner = Arc::clone(&saw_prompt_c);
+            async move {
+                let init = rx.recv().await.expect("initialize");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await
+                .unwrap();
+
+                let snew = rx.recv().await.expect("session/new");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "cur_param_rej" }
+                }))
+                .await
+                .unwrap();
+
+                let set_base = rx.recv().await.expect("session/set_config_option(model)");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": set_base["id"],
+                    "result": {}
+                }))
+                .await
+                .unwrap();
+
+                let set_opt = rx.recv().await.expect("session/set_config_option(effort)");
+                assert_eq!(set_opt["params"]["configId"], "effort");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": set_opt["id"],
+                    "error": { "code": -32602, "message": "Unsupported effort level" }
+                }))
+                .await
+                .unwrap();
+
+                if let Some(extra) = rx.recv().await
+                    && extra.get("method").and_then(Value::as_str) == Some("session/prompt")
+                {
+                    saw_prompt_inner.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let rej_provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&rej_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut rej_req =
+            sample_turn_request("t_cur_param_rej", 1, ChatAutonomyMode::ApprovalRequired);
+        rej_req.model = Some("grok-4.6[effort=invalid]".to_string());
+        let (ev_tx3, _ev_rx3) = mpsc::channel(16);
+        let err = rej_provider
+            .run_turn(rej_req, ev_tx3)
+            .await
+            .expect_err("rejected capability parameter must fail closed");
+        assert!(
+            !saw_prompt.load(Ordering::SeqCst),
+            "session/prompt must not run when a capability option is rejected"
+        );
+        assert!(matches!(
+            err,
+            ChatProviderError::Unavailable {
+                retryable: false,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn codex_chat_provider_passes_base_model_effort_service_tier_and_context_window() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_thread_start = Arc::new(StdMutex::new(Option::<Value>::None));
+        let captured_turn_start = Arc::new(StdMutex::new(Option::<Value>::None));
+        let ts_c = Arc::clone(&captured_thread_start);
+        let tu_c = Arc::clone(&captured_turn_start);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/start") => {
+                        *ts_c.lock().unwrap() = Some(val["params"].clone());
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "thread": { "id": "thr_param" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        *tu_c.lock().unwrap() = Some(val["params"].clone());
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "turn": { "id": "rt_param" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": {
+                                    "turn": { "id": "rt_param", "status": "completed" },
+                                    "text": "Codex parameterized ok"
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let codex = CodexChatProvider::new(
+            CodexAdapterConfig::new(format!("ws://127.0.0.1:{}", addr.port()))
+                .with_enforce_public_ws_ip(false),
+        )
+        .unwrap();
+        let mut req = sample_turn_request("t_codex_param", 1, ChatAutonomyMode::ApprovalRequired);
+        req.model = Some("gpt-6.3-astra[effort=xhigh,fast=true,context=256k]".to_string());
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let out = codex
+            .run_turn(req, ev_tx)
+            .await
+            .expect("codex parameterized turn succeeds");
+        server.await.unwrap();
+
+        let thread_params = captured_thread_start.lock().unwrap().clone().unwrap();
+        assert_eq!(thread_params["model"], "gpt-6.3-astra");
+        assert_eq!(thread_params["serviceTier"], "priority");
+        assert_eq!(thread_params["config"]["model_context_window"], 256_000);
+
+        let turn_params = captured_turn_start.lock().unwrap().clone().unwrap();
+        assert_eq!(turn_params["model"], "gpt-6.3-astra");
+        assert_eq!(turn_params["effort"], "xhigh");
+        assert_eq!(turn_params["serviceTier"], "priority");
+
+        assert_eq!(
+            out.model.as_deref(),
+            Some("gpt-6.3-astra[effort=xhigh,fast=true,context=256k]")
+        );
+    }
+
+    #[tokio::test]
+    async fn cursor_acp_rejects_reserved_param_keys_and_preserves_transient_retryability() {
+        // 1. Reserved `model` / `mode` bracket params fail closed before sending `session/set_config_option`.
+        let reserved_transport = Arc::new(ScriptedAcpTransport::new());
+        let saw_set_config = Arc::new(AtomicBool::new(false));
+        let saw_set_config_c = Arc::clone(&saw_set_config);
+        reserved_transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let saw_cfg = Arc::clone(&saw_set_config_c);
+            async move {
+                let init = rx.recv().await.expect("initialize");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await
+                .unwrap();
+                let snew = rx.recv().await.expect("session/new");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "cur_res_1" }
+                }))
+                .await
+                .unwrap();
+                if let Some(extra) = rx.recv().await
+                    && extra.get("method").and_then(Value::as_str)
+                        == Some("session/set_config_option")
+                {
+                    saw_cfg.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&reserved_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_cur_res", 1, ChatAutonomyMode::ApprovalRequired);
+        req.model = Some("grok-4.6[model=forbidden]".to_string());
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let err = provider
+            .run_turn(req, ev_tx)
+            .await
+            .expect_err("reserved param key must fail closed");
+        assert!(!saw_set_config.load(Ordering::SeqCst));
+        assert!(matches!(
+            err,
+            ChatProviderError::Unavailable {
+                retryable: false,
+                ..
+            }
+        ));
+
+        // 2. Transient `-32000 rate limit exceeded` on per-parameter option stays retryable.
+        let transient_transport = Arc::new(ScriptedAcpTransport::new());
+        transient_transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }))
+            .await
+            .unwrap();
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": { "sessionId": "cur_tr_1" }
+            }))
+            .await
+            .unwrap();
+            let set_base = rx.recv().await.expect("set model");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_base["id"],
+                "result": {}
+            }))
+            .await
+            .unwrap();
+            let set_opt = rx.recv().await.expect("set fast");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": set_opt["id"],
+                "error": { "code": -32000, "message": "rate limit exceeded" }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let transient_provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transient_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut t_req = sample_turn_request("t_cur_tr", 1, ChatAutonomyMode::ApprovalRequired);
+        t_req.model = Some("grok-4.6[fast=false]".to_string());
+        let (ev_tx2, _ev_rx2) = mpsc::channel(16);
+        let t_err = transient_provider
+            .run_turn(t_req, ev_tx2)
+            .await
+            .expect_err("transient rate-limit error fails turn");
+        assert!(
+            matches!(
+                t_err,
+                ChatProviderError::Unavailable {
+                    retryable: true,
+                    ..
+                }
+            ),
+            "expected retryable=true for rate-limit error, got {t_err:?}"
+        );
+
+        // 3. Aliased/unsupported keys and unadvertised options fail closed with retryable=false.
+        let unadvertised_transport = Arc::new(ScriptedAcpTransport::new());
+        let saw_unadvertised_opt = Arc::new(AtomicBool::new(false));
+        let saw_unadvertised_opt_c = Arc::clone(&saw_unadvertised_opt);
+        unadvertised_transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let saw_opt = Arc::clone(&saw_unadvertised_opt_c);
+            async move {
+                let init = rx.recv().await.expect("initialize");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await
+                .unwrap();
+                let snew = rx.recv().await.expect("session/new");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "cur_unadv_1" }
+                }))
+                .await
+                .unwrap();
+                let set_base = rx.recv().await.expect("set model");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": set_base["id"],
+                    "result": {
+                        "configOptions": [
+                            { "id": "mode", "category": "mode" },
+                            { "id": "model", "category": "model" },
+                            { "id": "effort", "category": "thought_level" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                if let Some(extra) = rx.recv().await
+                    && extra.get("method").and_then(Value::as_str)
+                        == Some("session/set_config_option")
+                {
+                    saw_opt.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+        let unadv_provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&unadvertised_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut u_req = sample_turn_request("t_cur_unadv", 1, ChatAutonomyMode::ApprovalRequired);
+        u_req.model = Some("grok-4.6[context=1m]".to_string());
+        let (ev_tx3, _ev_rx3) = mpsc::channel(16);
+        let u_err = unadv_provider
+            .run_turn(u_req, ev_tx3)
+            .await
+            .expect_err("unadvertised option must fail closed");
+        assert!(!saw_unadvertised_opt.load(Ordering::SeqCst));
+        assert!(matches!(
+            u_err,
+            ChatProviderError::Unavailable {
+                retryable: false,
+                ..
+            }
+        ));
+
+        // 4. Policy-accepted alias keys AND values resolve to advertised `configId` and choice value:
+        //    - `effort=high,service_tier=priority` -> `reasoning_effort=high`, `fast=true`
+        //    - `fast=true` -> `service_tier=priority`
+        let alias_transport = Arc::new(ScriptedAcpTransport::new());
+        let sent_pairs = Arc::new(StdMutex::new(Vec::<(String, String)>::new()));
+        let sent_pairs_c1 = Arc::clone(&sent_pairs);
+        alias_transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let sent = Arc::clone(&sent_pairs_c1);
+            async move {
+                let init = rx.recv().await.expect("initialize");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await
+                .unwrap();
+                let snew = rx.recv().await.expect("session/new");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "cur_alias_1" }
+                }))
+                .await
+                .unwrap();
+                let set_base = rx.recv().await.expect("set model");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": set_base["id"],
+                    "result": {
+                        "configOptions": [
+                            { "id": "mode", "category": "mode" },
+                            { "id": "model", "category": "model" },
+                            {
+                                "id": "reasoning_effort",
+                                "category": "thought_level",
+                                "options": [{ "value": "high", "name": "High" }]
+                            },
+                            {
+                                "id": "fast",
+                                "category": "model_config",
+                                "options": [
+                                    { "value": "false", "name": "Off" },
+                                    { "value": "true", "name": "Fast" }
+                                ]
+                            }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                for _ in 0..2 {
+                    let set_opt = rx.recv().await.expect("set option");
+                    sent.lock().unwrap().push((
+                        set_opt["params"]["configId"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                        set_opt["params"]["value"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                    ));
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": set_opt["id"],
+                        "result": {}
+                    }))
+                    .await
+                    .unwrap();
+                }
+                let prompt = rx.recv().await.expect("session/prompt");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "ok" }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+        let alias_provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&alias_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut a_req = sample_turn_request("t_cur_alias", 1, ChatAutonomyMode::ApprovalRequired);
+        a_req.model = Some("grok-4.7[effort=high,service_tier=priority]".to_string());
+        let (ev_tx4, _ev_rx4) = mpsc::channel(16);
+        alias_provider
+            .run_turn(a_req, ev_tx4)
+            .await
+            .expect("aliased param key & value resolve to advertised configId & choice");
+        assert_eq!(
+            *sent_pairs.lock().unwrap(),
+            vec![
+                ("reasoning_effort".to_string(), "high".to_string()),
+                ("fast".to_string(), "true".to_string()),
+            ]
+        );
+
+        let rev_transport = Arc::new(ScriptedAcpTransport::new());
+        let rev_pairs = Arc::new(StdMutex::new(Vec::<(String, String)>::new()));
+        let rev_pairs_c = Arc::clone(&rev_pairs);
+        rev_transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let sent = Arc::clone(&rev_pairs_c);
+            async move {
+                let init = rx.recv().await.expect("initialize");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await
+                .unwrap();
+                let snew = rx.recv().await.expect("session/new");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "cur_alias_2" }
+                }))
+                .await
+                .unwrap();
+                let set_base = rx.recv().await.expect("set model");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": set_base["id"],
+                    "result": {
+                        "configOptions": [
+                            {
+                                "id": "service_tier",
+                                "category": "model_config",
+                                "options": ["default", "priority"]
+                            }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let set_opt = rx.recv().await.expect("set service_tier");
+                sent.lock().unwrap().push((
+                    set_opt["params"]["configId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    set_opt["params"]["value"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                ));
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": set_opt["id"],
+                    "result": {}
+                }))
+                .await
+                .unwrap();
+                let prompt = rx.recv().await.expect("session/prompt");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "ok" }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+        let rev_provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&rev_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut r_req = sample_turn_request("t_cur_rev", 1, ChatAutonomyMode::ApprovalRequired);
+        r_req.model = Some("grok-4.7[fast=true]".to_string());
+        let (ev_tx5, _ev_rx5) = mpsc::channel(16);
+        rev_provider
+            .run_turn(r_req, ev_tx5)
+            .await
+            .expect("reverse fast=true -> service_tier=priority resolves cleanly");
+        assert_eq!(
+            *rev_pairs.lock().unwrap(),
+            vec![("service_tier".to_string(), "priority".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_service_tier_omits_on_new_standard_thread_and_resets_on_resume() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(StdMutex::new(Vec::<(String, Value)>::new()));
+        let cap_c = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let val: Value = serde_json::from_str(&txt).unwrap();
+                    match val.get("method").and_then(Value::as_str) {
+                        Some("initialize") => {
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        Some("thread/start") => {
+                            cap_c
+                                .lock()
+                                .unwrap()
+                                .push(("thread/start".to_string(), val["params"].clone()));
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "thread": { "id": "thr_tier" } } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        Some("thread/resume") => {
+                            cap_c
+                                .lock()
+                                .unwrap()
+                                .push(("thread/resume".to_string(), val["params"].clone()));
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "thread": { "id": "thr_tier" } } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        Some("turn/start") => {
+                            cap_c
+                                .lock()
+                                .unwrap()
+                                .push(("turn/start".to_string(), val["params"].clone()));
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": val["id"], "result": { "turn": { "id": "rt_tier" } } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "turn/completed",
+                                    "params": { "turn": { "id": "rt_tier", "status": "completed" }, "text": "ok" }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let codex = CodexChatProvider::new(
+            CodexAdapterConfig::new(format!("ws://127.0.0.1:{}", addr.port()))
+                .with_enforce_public_ws_ip(false),
+        )
+        .unwrap();
+
+        // Turn 1: fresh thread with fast=false omits `serviceTier` on both `thread/start` and `turn/start`.
+        let mut req1 = sample_turn_request("t_codex_std", 1, ChatAutonomyMode::ApprovalRequired);
+        req1.model = Some("gpt-6.3-astra[effort=medium,fast=false]".to_string());
+        let (ev_tx1, _ev_rx1) = mpsc::channel(16);
+        let out1 = codex.run_turn(req1, ev_tx1).await.expect("turn 1 ok");
+
+        // Turn 2: resumed thread elevates to priority (`fast=true`), then fails/interrupts before
+        // persisting `new_handle` — so Turn 3 still receives Turn 1's standard handle.
+        let mut req2 = sample_turn_request("t_codex_std", 2, ChatAutonomyMode::ApprovalRequired);
+        req2.model = Some("gpt-6.3-astra[effort=high,fast=true]".to_string());
+        req2.existing_handle = out1.new_handle.clone();
+        let (ev_tx2, _ev_rx2) = mpsc::channel(16);
+        let out2 = codex.run_turn(req2, ev_tx2).await.expect("turn 2 ok");
+
+        // Turn 3: resumed thread with stale standard handle (simulating Turn 2 interruption)
+        // switching to `fast=false` MUST still send explicit `serviceTier: null`.
+        let mut req3 = sample_turn_request("t_codex_std", 3, ChatAutonomyMode::ApprovalRequired);
+        req3.model = Some("gpt-6.3-astra[effort=medium,fast=false]".to_string());
+        req3.existing_handle = out1.new_handle;
+        let (ev_tx3, _ev_rx3) = mpsc::channel(16);
+        let _out3 = codex.run_turn(req3, ev_tx3).await.expect("turn 3 ok");
+
+        // Turn 4: resumed thread with plain model (and priority handle) also sends explicit `serviceTier: null`.
+        let mut req4 = sample_turn_request("t_codex_std", 4, ChatAutonomyMode::ApprovalRequired);
+        req4.model = Some("gpt-6.3-astra".to_string());
+        req4.existing_handle = out2.new_handle;
+        let (ev_tx4, _ev_rx4) = mpsc::channel(16);
+        codex.run_turn(req4, ev_tx4).await.expect("turn 4 ok");
+        server.await.unwrap();
+
+        let frames = captured.lock().unwrap();
+        assert_eq!(frames.len(), 8);
+        assert_eq!(frames[0].0, "thread/start");
+        assert!(frames[0].1.get("serviceTier").is_none());
+        assert_eq!(frames[1].0, "turn/start");
+        assert!(frames[1].1.get("serviceTier").is_none());
+
+        assert_eq!(frames[2].0, "thread/resume");
+        assert_eq!(frames[2].1["serviceTier"], "priority");
+        assert_eq!(frames[3].0, "turn/start");
+        assert_eq!(frames[3].1["serviceTier"], "priority");
+
+        assert_eq!(frames[4].0, "thread/resume");
+        assert_eq!(frames[4].1.get("serviceTier"), Some(&Value::Null));
+        assert_eq!(frames[5].0, "turn/start");
+        assert_eq!(frames[5].1.get("serviceTier"), Some(&Value::Null));
+
+        assert_eq!(frames[6].0, "thread/resume");
+        assert_eq!(frames[6].1.get("serviceTier"), Some(&Value::Null));
+        assert_eq!(frames[7].0, "turn/start");
+        assert_eq!(frames[7].1.get("serviceTier"), Some(&Value::Null));
     }
 }

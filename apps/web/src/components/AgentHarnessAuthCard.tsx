@@ -13,6 +13,7 @@ import {
   formatAgentAuthStatusLabel,
   isSafeHttpsUrl,
 } from "../lib/agentAuth";
+import { agentModelsPrefixKey } from "../lib/agentModelsQuery";
 import { formatRelativeTime } from "../lib/format";
 import type {
   AgentHarnessAuthItem,
@@ -20,6 +21,9 @@ import type {
   ProviderAuthSessionSnapshot,
   RuntimeKind,
 } from "../types";
+
+import { ModalLayer } from "./ModalLayer";
+import { SensitiveText } from "./SensitiveText";
 
 export { agentAuthStatusPillClass, formatAgentAuthStatusLabel };
 
@@ -133,12 +137,15 @@ function AgentBrowserAuthModal({
     },
   });
 
+  const cancelInFlightRef = useRef(false);
+
   const cancelMutation = useMutation({
     mutationFn: () =>
       api.cancelAgentAuth(agent.id, {
         sessionId: sessionRef.current?.session_id,
       }),
     onSettled: () => {
+      cancelInFlightRef.current = false;
       onCancelOrCloseRef.current();
     },
   });
@@ -148,26 +155,16 @@ function AgentBrowserAuthModal({
   const triggerCancel = cancelMutation.mutate;
 
   const handleCloseAction = useCallback(() => {
-    if (cancelPending) return;
+    if (cancelPending || cancelInFlightRef.current) return;
     if (isStarting) {
       onCancelOrCloseRef.current();
     } else if (isAuthSessionActive(session)) {
+      cancelInFlightRef.current = true;
       triggerCancel();
     } else {
       onCancelOrCloseRef.current();
     }
   }, [cancelPending, triggerCancel, isStarting, session]);
-
-  useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        handleCloseAction();
-      }
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleCloseAction]);
 
   useEffect(() => {
     if (!isAuthSessionActive(session)) return;
@@ -304,13 +301,8 @@ function AgentBrowserAuthModal({
       session?.status === "awaiting_browser");
 
   return (
-    <div className="modal-backdrop" role="presentation">
-      <div
-        className="modal-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="agent-auth-modal-title"
-      >
+    <ModalLayer labelledBy="agent-auth-modal-title" onDismiss={handleCloseAction}>
+      <div className="modal-dialog">
         <div className="modal-head">
           <h2 id="agent-auth-modal-title" className="modal-title">
             Sign in to {authItem.display_name} — {agent.name}
@@ -509,7 +501,7 @@ function AgentBrowserAuthModal({
           )}
         </div>
       </div>
-    </div>
+    </ModalLayer>
   );
 }
 
@@ -589,7 +581,7 @@ export function AgentHarnessAuthCard({
   const refreshAll = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ["agent-auth", agent.id] });
     void queryClient.invalidateQueries({
-      queryKey: ["agent-models", agent.id],
+      queryKey: agentModelsPrefixKey(agent.id),
     });
     void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
   }, [agent.id, queryClient]);
@@ -830,9 +822,11 @@ export function AgentHarnessAuthCard({
 
       <div className="provider-meta-row">
         {authItem.account_hint ? (
-          <span className="provider-account-hint" title={authItem.account_hint}>
-            {authItem.account_hint}
-          </span>
+          <SensitiveText
+            value={authItem.account_hint}
+            label="account"
+            className="provider-account-hint"
+          />
         ) : null}
         {authItem.last_verified_at ? (
           <span className="provider-verified-meta">

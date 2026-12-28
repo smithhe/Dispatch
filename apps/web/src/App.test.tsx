@@ -30,12 +30,15 @@ import type {
   OwnerTicketDetailResponse,
   OwnerTicketSummary,
   ProviderAuthSessionSnapshot,
-  RotateAgentTokenResponse,
   RuntimeKind,
   RuntimeProviderItem,
   SavedViewItem,
   WorkspaceAiChatResponse,
 } from "./types";
+
+function agentSettings() {
+  return within(screen.getByRole("dialog", { name: /^Agent Settings —/ }));
+}
 
 function createMockClient() {
   const now = "2026-12-13T18:00:00Z";
@@ -1441,26 +1444,30 @@ function createMockClient() {
         };
       },
     ),
-    createAgent: vi.fn<DispatchApiClient["createAgent"]>(async (body) => ({
-      id: "agent_created",
-      org_id: body.org_id ?? "org_acme",
-      team_id: body.team_id,
-      team_name: "Core Engineering",
-      name: body.name,
-      role: body.role,
-      runtime: body.runtime_kind,
-      host_id: body.host_id ?? undefined,
-      reports_to: body.reports_to ?? undefined,
-      direct_report_ids: [],
-      status: "active",
-      chat_autonomy_mode: body.chat_autonomy_mode ?? "approval_required",
-      presence: "idle",
-      model: body.model ?? undefined,
-      profile: body.profile ?? undefined,
-      credential_grants: [],
-      execution_permissions: [],
-      tokens: [],
-    })),
+    createAgent: vi.fn<DispatchApiClient["createAgent"]>(async (body) => {
+      const agent: AgentsTeamsResponse["agents"][number] = {
+        id: "agent_created",
+        org_id: body.org_id ?? "org_acme",
+        team_id: body.team_id,
+        team_name: "Core Engineering",
+        name: body.name,
+        role: body.role,
+        runtime: body.runtime_kind,
+        host_id: body.host_id ?? undefined,
+        reports_to: body.reports_to ?? undefined,
+        direct_report_ids: [],
+        status: "active",
+        chat_autonomy_mode: body.chat_autonomy_mode ?? "approval_required",
+        presence: "idle",
+        model: body.model ?? undefined,
+        profile: body.profile ?? undefined,
+        credential_grants: [],
+        execution_permissions: [],
+        tokens: [],
+      };
+      agentsState = { ...agentsState, agents: [...agentsState.agents, agent] };
+      return agent;
+    }),
     listChatProviders: vi.fn<DispatchApiClient["listChatProviders"]>(
       async () => ({ providers: [] }),
     ),
@@ -2947,21 +2954,21 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       name: "Agent Antigravity Planner",
     });
     await user.click(
-      within(plannerCard).getByRole("button", { name: "Agent Settings" }),
+      within(plannerCard).getByRole("button", { name: "Configure" }),
     );
-    const nameInput = within(plannerCard).getByLabelText("Name");
+    const nameInput = agentSettings().getByLabelText("Name");
     await user.clear(nameInput);
     await user.type(nameInput, "Codex Planner");
     await user.selectOptions(
-      within(plannerCard).getByLabelText("Role"),
+      agentSettings().getByLabelText("Role"),
       "Engineer",
     );
     await user.selectOptions(
-      within(plannerCard).getByLabelText("Harness"),
+      agentSettings().getByLabelText("Harness"),
       "codex",
     );
     await user.click(
-      within(plannerCard).getByRole("button", { name: "Save Config" }),
+      agentSettings().getByRole("button", { name: "Save Config" }),
     );
 
     await waitFor(() => {
@@ -2975,28 +2982,12 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       );
     });
 
-    // Rotate worker token -> displays one-time secret, then scrubs from DOM when closed
+    // Agent cards must not expose manual Worker Token rotation controls
     const codexCard = screen.getByRole("article", {
       name: "Agent Codex Builder",
     });
-    await user.click(
-      within(codexCard).getByRole("button", { name: "Rotate Worker Token" }),
-    );
-    const rotateDialog = await screen.findByRole("dialog");
-    await user.click(
-      within(rotateDialog).getByRole("button", { name: "Confirm Rotate" }),
-    );
-    const tokenInput = await within(rotateDialog).findByLabelText(
-      "One-time Worker Bearer Token",
-    );
-    expect(tokenInput).toHaveValue("dsp_wrk_onetime_secret_token_xyz");
-
-    await user.click(within(rotateDialog).getByRole("button", { name: "Done" }));
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    });
     expect(
-      screen.queryByDisplayValue("dsp_wrk_onetime_secret_token_xyz"),
+      within(codexCard).queryByRole("button", { name: "Rotate Worker Token" }),
     ).not.toBeInTheDocument();
 
     // Hire a new agent directly via POST /api/v1/agents
@@ -3643,67 +3634,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(await screen.findByText("Project is completed")).toBeInTheDocument();
     projectsRender.unmount();
 
-    // 2. AgentsTeamsView: Rotate Token form TTL validation, Escape dismissal, and cross-agent
-    //    stale response isolation.
-    const agentsHistory = createMemoryHistory({ initialEntries: ["/agents"] });
-    const agentsRender = render(
-      <App apiClient={client} history={agentsHistory} />,
-    );
-    const rotateButtons = await screen.findAllByRole("button", {
-      name: "Rotate Worker Token",
-    });
-    await user.click(rotateButtons[0]!);
-    const rotateDialog = await screen.findByRole("dialog");
-    const ttlInput = within(rotateDialog).getByLabelText("TTL (hours)");
-    await user.clear(ttlInput);
-    await user.type(ttlInput, "999");
-    await user.click(
-      within(rotateDialog).getByRole("button", { name: "Confirm Rotate" }),
-    );
-    expect(
-      await within(rotateDialog).findByText(
-        "TTL must be a number between 1 and 720 hours.",
-      ),
-    ).toBeInTheDocument();
-    expect(client.rotateAgentToken).not.toHaveBeenCalled();
-
-    // Valid rotate stays in flight while user presses Escape -> stale token must NEVER appear
-    let resolveRotate!: (val: RotateAgentTokenResponse) => void;
-    vi.mocked(client.rotateAgentToken).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveRotate = resolve;
-        }),
-    );
-    await user.clear(ttlInput);
-    await user.type(ttlInput, "24");
-    await user.click(
-      within(rotateDialog).getByRole("button", { name: "Confirm Rotate" }),
-    );
-    await waitFor(() => {
-      expect(client.rotateAgentToken).toHaveBeenCalledTimes(1);
-    });
-    await user.keyboard("{Escape}");
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    });
-    resolveRotate({
-      org_id: "org_demo",
-      agent_id: "agent_codex",
-      token_id: "wtok_stale",
-      token_type: "Bearer",
-      bearer_token: "dsp_wrk_stale_must_not_render",
-      created_at: "2026-12-13T18:00:00Z",
-      expires_at: "2026-12-14T18:00:00Z",
-      revoked_count: 1,
-    });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(
-      screen.queryByDisplayValue("dsp_wrk_stale_must_not_render"),
-    ).not.toBeInTheDocument();
-    agentsRender.unmount();
-
-    // 3. AiDrawer: unconfigured status, API error restores draft without orphan user message,
+    // 2. AiDrawer: unconfigured status, API error restores draft without orphan user message,
     //    and Clear discards stale in-flight replies.
     vi.mocked(client.sendAiChat)
       .mockResolvedValueOnce({
@@ -5606,6 +5537,152 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     });
   });
 
+  it("shows an empty harness list when a host reports no installations", async () => {
+    const { client } = createMockClient();
+    const data = await client.listHosts();
+    data.hosts[0]!.installed_runtimes = {
+      codex: false,
+      antigravity: false,
+      cursor_cloud: false,
+    };
+    vi.mocked(client.listHosts).mockResolvedValue(data);
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({
+          initialEntries: ["/settings?tab=hosts"],
+        })}
+      />,
+    );
+    const local = await screen.findByRole("region", {
+      name: "Available Harnesses on Local Host",
+    });
+    expect(
+      within(local).getByText("No harnesses detected on this host"),
+    ).toBeInTheDocument();
+    expect(within(local).queryByText("Codex")).not.toBeInTheDocument();
+    await userEvent.click(
+      await screen.findByRole("link", {
+        name: "Configure Antigravity Planner",
+      }),
+    );
+    expect(
+      await screen.findByRole("dialog", {
+        name: "Agent Settings — Antigravity Planner",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("dismisses deep-linked settings, discards drafts, and hides worker token controls", async () => {
+    const { client } = createMockClient();
+    const user = userEvent.setup();
+    const history = createMemoryHistory({
+      initialEntries: ["/agents?configure=agent_cursor"],
+    });
+    render(<App apiClient={client} history={history} />);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Agent Settings — CursorCloud Reviewer",
+    });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    await user.clear(agentSettings().getByLabelText("Name"));
+    await user.keyboard("{Escape}");
+    expect(dialog).not.toBeInTheDocument();
+    await waitFor(() => expect(history.location.search).toBe(""));
+    const card = screen.getByLabelText("Agent CursorCloud Reviewer");
+    const configure = within(card).getByRole("button", { name: "Configure" });
+    await user.click(configure);
+    expect(agentSettings().getByLabelText("Name")).toHaveValue(
+      "CursorCloud Reviewer",
+    );
+    expect(
+      agentSettings().queryByRole("button", { name: "Rotate Worker Token" }),
+    ).not.toBeInTheDocument();
+    await user.click(agentSettings().getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.click(configure);
+    await user.click(screen.getByRole("dialog"));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(client.updateAgentConfig).not.toHaveBeenCalled();
+  });
+
+  it("loads, edits and resets a harness policy without losing another harness draft", async () => {
+    const { client } = createMockClient();
+    const user = userEvent.setup();
+    const history = createMemoryHistory({ initialEntries: ["/settings"] });
+    const policy = await client.getModelPolicy();
+    policy.policies[0]!.allowed_models = ["original"];
+    vi.mocked(client.getModelPolicy).mockImplementation(async () =>
+      structuredClone(policy),
+    );
+    vi.mocked(client.updateModelPolicy).mockImplementation(async (body) => {
+      policy.policies.find(
+        (item) => item.runtime_kind === body.runtime_kind,
+      )!.allowed_models = body.allowed_models;
+      return structuredClone(policy);
+    });
+    render(<App apiClient={client} history={history} />);
+    await user.click(await screen.findByRole("tab", { name: "Models" }));
+    const codex = within(
+      await screen.findByRole("region", { name: "Codex model policy" }),
+    );
+    expect(history.location.search).toContain("tab=models");
+    expect(codex.getByText("Restricted · 1 allowed")).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Cursor model IDs"), "draft{Enter}");
+    await user.click(codex.getByRole("button", { name: "Remove original" }));
+    const input = codex.getByLabelText("Codex model IDs");
+    await user.type(input, " one, two  one {Enter}");
+    await user.type(input, "two,three");
+    await user.click(codex.getByRole("button", { name: "Add" }));
+    vi.mocked(client.updateModelPolicy).mockRejectedValueOnce(
+      new TypeError("offline"),
+    );
+    await user.click(codex.getByRole("button", { name: "Save Policy" }));
+    expect(await codex.findByRole("alert")).toHaveTextContent(
+      "Check your connection",
+    );
+    await user.click(codex.getByRole("button", { name: "Save Policy" }));
+    expect(await codex.findByText("Policy saved.")).toBeInTheDocument();
+    expect(client.updateModelPolicy).toHaveBeenLastCalledWith(
+      { runtime_kind: "codex", allowed_models: ["one", "two", "three"] },
+      { orgId: "org_demo" },
+    );
+    expect(codex.getByText("Restricted · 3 allowed")).toBeInTheDocument();
+    await user.click(
+      codex.getByRole("button", { name: "Reset to Unrestricted" }),
+    );
+    expect(
+      await codex.findByText("Unrestricted — all models allowed"),
+    ).toBeInTheDocument();
+    expect(client.updateModelPolicy).toHaveBeenLastCalledWith(
+      { runtime_kind: "codex", allowed_models: [] },
+      { orgId: "org_demo" },
+    );
+    expect(
+      screen.getByRole("button", { name: "Remove draft" }),
+    ).toBeInTheDocument();
+  });
+
+  it("recovers from an unauthorized Models tab request", async () => {
+    const { client } = createMockClient();
+    vi.mocked(client.getModelPolicy).mockRejectedValueOnce(
+      new ApiError(401, "unauthorized", "Expired"),
+    );
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({
+          initialEntries: ["/settings?tab=models"],
+        })}
+      />,
+    );
+    const error = await screen.findByRole("alert");
+    expect(error).toHaveTextContent("Sign in again");
+    await userEvent.click(within(error).getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByLabelText("Antigravity model IDs"),
+    ).toBeInTheDocument();
+  });
+
   it("renders Settings -> Hosts with Local Host, Linked Remote Hosts, pairing modal, rename, and unlink", async () => {
     const user = userEvent.setup();
     const { client } = createMockClient();
@@ -5627,6 +5704,24 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     const remoteCard = await screen.findByLabelText("Host Worker Node A");
     expect(within(remoteCard).getByText("Linked Remote")).toBeInTheDocument();
     expect(within(remoteCard).getByText("Online")).toBeInTheDocument();
+
+    for (const card of [localCard, remoteCard]) {
+      expect(card).toHaveClass("host-card");
+      expect(card.lastElementChild).toHaveClass("host-card-footer");
+      expect(within(card).getByText("Available Harnesses")).toBeInTheDocument();
+    }
+    expect(
+      within(localCard).queryByText("Built-in control plane host"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(localCard).getByRole("button", { name: "Rename" }),
+    ).toBeInTheDocument();
+    const harnesses = within(remoteCard).getByRole("region", {
+      name: "Available Harnesses on Worker Node A",
+    });
+    expect(within(harnesses).getByText("Codex")).toBeInTheDocument();
+    expect(within(harnesses).getByText("Antigravity")).toBeInTheDocument();
+    expect(within(harnesses).queryByText("Cursor")).not.toBeInTheDocument();
 
     // Open + Link Remote Host modal -> generates one-time dispatch-host link command.
     await user.click(
@@ -5687,6 +5782,31 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     });
     expect(
       await within(localCard).findByText("Limit: 1 concurrent"),
+    ).toBeInTheDocument();
+
+    // Unlimited button is rendered in the host card footer row (not inside .host-concurrency-controls)
+    // on both Local Host and linked remote hosts.
+    const localFooter = localCard.querySelector("footer.host-card-footer")!;
+    expect(localFooter).not.toBeNull();
+    expect(
+      within(localFooter as HTMLElement).getByRole("button", {
+        name: "Unlimited",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      localCard.querySelector(".host-concurrency-controls button[type='button']"),
+    ).toBeNull();
+    const remoteFooter = remoteCard.querySelector("footer.host-card-footer")!;
+    expect(remoteFooter).not.toBeNull();
+    expect(
+      within(remoteFooter as HTMLElement).getByRole("button", {
+        name: "Unlimited",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(remoteFooter as HTMLElement).getByRole("button", {
+        name: "Rename",
+      }),
     ).toBeInTheDocument();
 
     // Failed Unlimited PATCH must preserve the input draft instead of blanking it out.
@@ -5758,7 +5878,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
 
     // Clicking the per-agent auth status pill opens Agent Settings with single-harness auth panel!
     await user.click(authPill);
-    const authPanel = await within(agyAgentCard).findByLabelText(
+    const authPanel = await agentSettings().findByLabelText(
       "Single-Harness Authentication for Antigravity Planner",
     );
     expect(
@@ -5845,6 +5965,8 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     );
     expect(client.signOutAgentAuth).toHaveBeenCalledWith("agent_antigravity");
 
+    await user.click(agentSettings().getByRole("button", { name: "Cancel" }));
+
     // Hire Agent modal lets operator pick Host + 1 Harness and opens Agent Settings right after hiring.
     await user.click(screen.getByRole("button", { name: /^Hire Agent$/i }));
     const hireDialog = await screen.findByRole("dialog", { name: "Hire Agent" });
@@ -5882,11 +6004,11 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     });
   });
 
-  it("supports inline Team reassignment, empty/error Hire guards, autonomy editing, and Settings tab sync", async () => {
+  it("supports Team reassignment, empty/error Hire guards, autonomy editing, and Settings tab sync", async () => {
     const user = userEvent.setup();
     const { client } = createMockClient();
 
-    // Verify inline Team reassignment via agent's own Agent Settings panel calls
+    // Verify Team reassignment via agent's own Agent Settings panel calls
     // updateAgentConfig with team_id.
     const baseAgents = await client.listAgentsAndTeams();
     vi.mocked(client.listAgentsAndTeams).mockResolvedValue({
@@ -5912,14 +6034,14 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       "Agent Antigravity Planner",
     );
     await user.click(
-      within(agyCardAfter).getByRole("button", { name: "Agent Settings" }),
+      within(agyCardAfter).getByRole("button", { name: "Configure" }),
     );
     await user.selectOptions(
-      within(agyCardAfter).getByLabelText("Team"),
+      agentSettings().getByLabelText("Team"),
       "team_platform",
     );
     await user.click(
-      within(agyCardAfter).getByRole("button", { name: "Save Config" }),
+      agentSettings().getByRole("button", { name: "Save Config" }),
     );
     await waitFor(() => {
       expect(client.updateAgentConfig).toHaveBeenCalledWith(
@@ -5957,7 +6079,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     ).toBeDisabled();
     emptyRender.unmount();
 
-    // Verify per-agent chat_autonomy_mode in both Hire modal and inline Agent Settings panel.
+    // Verify per-agent chat_autonomy_mode in both Hire modal and Agent Settings dialog.
     const { client: autonomyClient } = createMockClient();
     const autonomyRender = render(
       <App
@@ -5969,14 +6091,14 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       "Agent Codex Builder",
     );
     await user.click(
-      within(codexAgentCard).getByRole("button", { name: "Agent Settings" }),
+      within(codexAgentCard).getByRole("button", { name: "Configure" }),
     );
-    const editAutonomySelect = within(codexAgentCard).getByLabelText(
+    const editAutonomySelect = agentSettings().getByLabelText(
       "Chat Autonomy Mode",
     );
     await user.selectOptions(editAutonomySelect, "plan_read_only");
     await user.click(
-      within(codexAgentCard).getByRole("button", { name: "Save Config" }),
+      agentSettings().getByRole("button", { name: "Save Config" }),
     );
     await waitFor(() => {
       expect(autonomyClient.updateAgentConfig).toHaveBeenCalledWith(
@@ -6053,22 +6175,29 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       "Agent Codex Builder",
     );
     await user.click(
-      within(codexCard).getByRole("button", { name: "Agent Settings" }),
+      within(codexCard).getByRole("button", { name: "Configure" }),
     );
-    const hostSelect = within(codexCard).getByLabelText("Assigned Host");
+    const hostSelect = agentSettings().getByLabelText("Assigned Host");
     expect(
       within(hostSelect).getByRole("option", {
         name: /Retired Box \(Offline \/ Revoked\)/i,
       }),
     ).toBeInTheDocument();
     await user.selectOptions(hostSelect, "host_local");
+    expect(agentSettings().getByLabelText("Model")).not.toBeDisabled();
+    expect(
+      agentSettings().getByRole("button", { name: /Refresh/ }),
+    ).not.toBeDisabled();
     await user.click(
-      within(codexCard).getByRole("button", { name: "Save Config" }),
+      agentSettings().getByRole("button", { name: "Save Config" }),
     );
     await waitFor(() => {
       expect(client.updateAgentConfig).toHaveBeenCalledWith(
         "agent_codex",
-        expect.objectContaining({ host_id: "host_local" }),
+        expect.objectContaining({
+          host_id: "host_local",
+          clear_model: undefined,
+        }),
       );
     });
     agentsView.unmount();
@@ -6094,16 +6223,16 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
         })}
       />,
     );
-    const oauthCodexCard = await within(oauthRender.container).findByLabelText(
-      "Agent Codex Builder",
-    );
+    const oauthCodexCard = await within(oauthRender.container).findByRole("dialog", {
+      name: "Agent Settings — Codex Builder",
+    });
     const authPanel = await within(oauthCodexCard).findByLabelText(
       "Single-Harness Authentication for Codex Builder",
     );
     await user.click(
       within(authPanel).getByRole("button", { name: /Sign In with Browser/i }),
     );
-    const modal = await screen.findByRole("dialog");
+    const modal = await screen.findByRole("dialog", { name: /Sign in to Codex/ });
     expect(
       within(modal).getByText(/blocked it for security/i),
     ).toBeInTheDocument();
@@ -6116,7 +6245,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     oauthRender.unmount();
 
     // 3. Chat Hub renders distinct `host_offline` banner (links to Settings -> Hosts) vs
-    // unauthenticated banner (links to Agent Settings `/agents?agentId=...`).
+    // unauthenticated banner (links to Agent Settings `/agents?configure=...`).
     const { client: hubClient } = createMockClient();
     const hubRoster = await hubClient.listAgentsAndTeams();
     vi.mocked(hubClient.listAgentsAndTeams).mockResolvedValue({
@@ -6157,7 +6286,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     });
     hubRender.unmount();
 
-    // 4. Unauthenticated agent on an online host renders Agent Settings banner linking to `/agents?agentId=...`.
+    // 4. Unauthenticated agent on an online host renders Agent Settings banner linking to `/agents?configure=...`.
     const { client: unauthHubClient } = createMockClient();
     const unauthRoster = await unauthHubClient.listAgentsAndTeams();
     vi.mocked(unauthHubClient.listAgentsAndTeams).mockResolvedValue({
@@ -6188,8 +6317,11 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     );
     await waitFor(() => {
       expect(unauthHubHistory.location.pathname).toBe("/agents");
-      expect(unauthHubHistory.location.search).toContain("agentId=agent_codex");
+      expect(unauthHubHistory.location.search).toContain("configure=agent_codex");
     });
+    expect(await screen.findByRole("dialog", {
+      name: "Agent Settings — Codex Builder",
+    })).toBeInTheDocument();
     unauthHubRender.unmount();
   });
 
@@ -6278,16 +6410,19 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       );
     });
 
+    await screen.findByRole("dialog", { name: /Agent Settings — Full Access Bot/ });
+    await user.click(agentSettings().getByRole("button", { name: "Cancel" }));
+
     // Open Agent Settings for an idle agent (`CursorCloud Reviewer`): Profile input is hidden,
     // Auto-Approve is absent on Cursor Cloud, appears when switching Harness to Codex, steps
     // down when switching to Antigravity, and Full Access saves cleanly.
     const agentCard = await screen.findByLabelText("Agent CursorCloud Reviewer");
     await user.click(
-      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+      within(agentCard).getByRole("button", { name: "Configure" }),
     );
-    expect(within(agentCard).queryByLabelText("Profile")).not.toBeInTheDocument();
-    const editHarness = within(agentCard).getByLabelText("Harness");
-    const editAutonomy = within(agentCard).getByLabelText(
+    expect(agentSettings().queryByLabelText("Profile")).not.toBeInTheDocument();
+    const editHarness = agentSettings().getByLabelText("Harness");
+    const editAutonomy = agentSettings().getByLabelText(
       "Chat Autonomy Mode",
     ) as HTMLSelectElement;
     expect(
@@ -6305,7 +6440,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(editAutonomy.value).toBe("approval_required");
     await user.selectOptions(editAutonomy, "full_access");
     await user.click(
-      within(agentCard).getByRole("button", { name: "Save Config" }),
+      agentSettings().getByRole("button", { name: "Save Config" }),
     );
     await waitFor(() => {
       expect(client.updateAgentConfig).toHaveBeenCalledWith(
@@ -6364,10 +6499,10 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
 
     const agentCard = await screen.findByLabelText("Agent CursorCloud Reviewer");
     await user.click(
-      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+      within(agentCard).getByRole("button", { name: "Configure" }),
     );
 
-    const modelSelect = (await within(agentCard).findByLabelText(
+    const modelSelect = (await agentSettings().findByLabelText(
       "Model",
     )) as HTMLSelectElement;
 
@@ -6389,7 +6524,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       }),
     ).not.toBeInTheDocument();
     expect(
-      within(agentCard).getByText(/Filtered by organization model policy/i),
+      agentSettings().getByText(/Filtered by organization model policy/i),
     ).toBeInTheDocument();
 
     // Selecting a live model and clicking Save Config persists the chosen model ID.
@@ -6400,7 +6535,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     const callsBeforeRefresh = vi.mocked(client.listAgentModels).mock.calls
       .length;
     await user.click(
-      within(agentCard).getByRole("button", { name: "Refresh" }),
+      agentSettings().getByRole("button", { name: "Refresh" }),
     );
     await waitFor(() => {
       expect(vi.mocked(client.listAgentModels).mock.calls.length).toBeGreaterThan(
@@ -6409,7 +6544,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     });
 
     await user.click(
-      within(agentCard).getByRole("button", { name: "Save Config" }),
+      agentSettings().getByRole("button", { name: "Save Config" }),
     );
     await waitFor(() => {
       expect(client.updateAgentConfig).toHaveBeenCalledWith(
@@ -6425,14 +6560,14 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     // omits BOTH `model` and `clear_model` from PATCH /api/v1/agents/{id}.
     vi.mocked(client.updateAgentConfig).mockClear();
     await user.click(
-      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+      within(agentCard).getByRole("button", { name: "Configure" }),
     );
     await user.selectOptions(
-      within(agentCard).getByLabelText("Availability"),
+      agentSettings().getByLabelText("Availability"),
       "paused",
     );
     await user.click(
-      within(agentCard).getByRole("button", { name: "Save Config" }),
+      agentSettings().getByRole("button", { name: "Save Config" }),
     );
     await waitFor(() => {
       expect(client.updateAgentConfig).toHaveBeenCalledTimes(1);
@@ -6447,14 +6582,17 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     // enabled and retains the `(Current)` option until saved.
     const codexCard = await screen.findByLabelText("Agent Codex Builder");
     await user.click(
-      within(codexCard).getByRole("button", { name: "Agent Settings" }),
+      within(codexCard).getByRole("button", { name: "Configure" }),
     );
     expect(
-      await within(codexCard).findByText(/Host Worker 1 is offline/i),
+      await agentSettings().findByText(/Host Worker 1 is offline/i),
     ).toBeInTheDocument();
-    const codexModelSelect = within(codexCard).getByLabelText(
+    const codexModelSelect = agentSettings().getByLabelText(
       "Model",
     ) as HTMLSelectElement;
+    expect(agentSettings().getByLabelText("Harness")).toBeDisabled();
+    expect(agentSettings().getByLabelText("Team")).toBeDisabled();
+    expect(agentSettings().getByLabelText("Assigned Host")).toBeDisabled();
     expect(codexModelSelect).not.toBeDisabled();
     await user.selectOptions(codexModelSelect, "");
     expect(codexModelSelect).not.toBeDisabled();
@@ -6464,29 +6602,31 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       }),
     ).toBeInTheDocument();
 
+    await user.click(agentSettings().getByRole("button", { name: "Cancel" }));
+
     // Switching Harness on an idle agent with a pinned model (`agent_cursor`, pinned to `gpt-5`)
     // disables Model select & Refresh while pending, and Save Config omits `model` and sends `clear_model: true`.
     await user.click(
-      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+      within(agentCard).getByRole("button", { name: "Configure" }),
     );
-    const modelSelectBeforeSwitch = within(agentCard).getByLabelText(
+    const modelSelectBeforeSwitch = agentSettings().getByLabelText(
       "Model",
     ) as HTMLSelectElement;
-    const refreshBtnBeforeSwitch = within(agentCard).getByRole("button", {
+    const refreshBtnBeforeSwitch = agentSettings().getByRole("button", {
       name: "Refresh",
     });
     expect(modelSelectBeforeSwitch).not.toBeDisabled();
     expect(refreshBtnBeforeSwitch).not.toBeDisabled();
 
     await user.selectOptions(
-      within(agentCard).getByLabelText("Harness"),
+      agentSettings().getByLabelText("Harness"),
       "antigravity",
     );
     expect(modelSelectBeforeSwitch).toBeDisabled();
     expect(refreshBtnBeforeSwitch).toBeDisabled();
 
     await user.click(
-      within(agentCard).getByRole("button", { name: "Save Config" }),
+      agentSettings().getByRole("button", { name: "Save Config" }),
     );
     await waitFor(() => {
       expect(client.updateAgentConfig).toHaveBeenCalledWith(
@@ -6513,9 +6653,9 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       allowlist_active: false,
     });
     await user.click(
-      within(agentCard).getByRole("button", { name: "Agent Settings" }),
+      within(agentCard).getByRole("button", { name: "Configure" }),
     );
-    const blockedModelSelect = (await within(agentCard).findByLabelText(
+    const blockedModelSelect = (await agentSettings().findByLabelText(
       "Model",
     )) as HTMLSelectElement;
     await waitFor(() => {
@@ -6527,9 +6667,751 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       ).toBeInTheDocument();
     });
     expect(
-      within(agentCard).getByText(
+      agentSettings().getByText(
         /Sign in to this agent's harness above to load available models/i,
       ),
     ).toBeInTheDocument();
+  });
+
+  it("preserves pinned model on host-only reassignment while resetting model on harness switch", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    vi.mocked(client.listAgentModels).mockResolvedValue({
+      agent_id: "agent_cursor",
+      runtime_kind: "cursor_cloud",
+      host_id: "host_local",
+      host_name: "Local Host",
+      host_status: "online",
+      status: "ok",
+      models: [
+        {
+          id: "claude-4-sonnet",
+          display_name: "Claude 4 Sonnet",
+          is_default: true,
+        },
+        {
+          id: "gpt-5",
+          display_name: "GPT-5",
+          is_default: false,
+        },
+      ],
+      allowlist_active: true,
+      current_model: "gpt-5",
+    });
+
+    // Pin a model on agent_cursor first.
+    await client.updateAgentConfig("agent_cursor", {
+      availability: "active",
+      model: "gpt-5",
+    });
+    vi.mocked(client.updateAgentConfig).mockClear();
+
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/agents"] })}
+      />,
+    );
+
+    const agentCard = await screen.findByLabelText("Agent CursorCloud Reviewer");
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Configure" }),
+    );
+
+    const modelSelect = (await agentSettings().findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+    const refreshBtn = agentSettings().getByRole("button", { name: "Refresh" });
+    await waitFor(() => {
+      expect(modelSelect.value).toBe("gpt-5");
+      expect(modelSelect).not.toBeDisabled();
+    });
+
+    // Changing only the Assigned Host keeps Model select & Refresh enabled, shows the host-catalog hint,
+    // and does NOT send clear_model: true.
+    await user.selectOptions(
+      agentSettings().getByLabelText("Assigned Host"),
+      "host_remote_1",
+    );
+    expect(modelSelect).not.toBeDisabled();
+    expect(refreshBtn).not.toBeDisabled();
+    expect(
+      agentSettings().getByText(
+        /Listed models reflect Local Host until you save the host change/i,
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(
+      agentSettings().getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledTimes(1);
+    });
+    const hostOnlyPayload = vi.mocked(client.updateAgentConfig).mock.calls[0]?.[1];
+    expect(hostOnlyPayload?.host_id).toBe("host_remote_1");
+    expect(hostOnlyPayload?.runtime_kind).toBeUndefined();
+    expect(hostOnlyPayload?.clear_model).toBeUndefined();
+
+    // Changing Harness disables Model select & Refresh and sends clear_model: true.
+    vi.mocked(client.updateAgentConfig).mockClear();
+    await user.click(
+      within(agentCard).getByRole("button", { name: "Configure" }),
+    );
+    const modelSelectForHarness = (await agentSettings().findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+    const refreshBtnForHarness = agentSettings().getByRole("button", {
+      name: "Refresh",
+    });
+    await user.selectOptions(
+      agentSettings().getByLabelText("Harness"),
+      "codex",
+    );
+    expect(modelSelectForHarness).toBeDisabled();
+    expect(refreshBtnForHarness).toBeDisabled();
+
+    await user.click(
+      agentSettings().getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_cursor",
+        expect.objectContaining({
+          runtime_kind: "codex",
+          model: undefined,
+          clear_model: true,
+        }),
+      );
+    });
+  });
+
+  it("guards Escape dismissal against duplicate cancelAgentAuth requests and closes only SubAgentInspector inside drawer chat", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    // 1. Browser OAuth modal: Escape + synchronous cancel triggers cancelAgentAuth at most once.
+    let resolveCancel!: (v: ProviderAuthSessionSnapshot) => void;
+    vi.mocked(client.cancelAgentAuth).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveCancel = resolve;
+        }),
+    );
+
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/agents"] })}
+      />,
+    );
+
+    const agyCard = await screen.findByLabelText("Agent Antigravity Planner");
+    await user.click(
+      within(agyCard).getByRole("button", { name: "Auth Required" }),
+    );
+    const authPanel = await agentSettings().findByLabelText(
+      "Single-Harness Authentication for Antigravity Planner",
+    );
+    await user.click(
+      within(authPanel).getByRole("button", { name: "Sign In with Browser" }),
+    );
+    const oauthDialog = await screen.findByRole("dialog", {
+      name: "Sign in to Antigravity — Antigravity Planner",
+    });
+    await within(oauthDialog).findByRole("link", { name: "Open in Browser" });
+
+    fireEvent.keyDown(oauthDialog, { key: "Escape" });
+    fireEvent(oauthDialog, new Event("cancel", { cancelable: true }));
+    await waitFor(() => {
+      expect(client.cancelAgentAuth).toHaveBeenCalledTimes(1);
+    });
+    await Promise.resolve();
+    expect(client.cancelAgentAuth).toHaveBeenCalledTimes(1);
+
+    resolveCancel({
+      session_id: "pauth_agent_antigravity_1",
+      runtime_kind: "antigravity",
+      status: "cancelled",
+      needs_code_input: false,
+      started_at: "2026-12-20T12:00:00Z",
+      updated_at: "2026-12-20T12:00:01Z",
+      expires_at: "2026-12-20T12:10:00Z",
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", {
+          name: "Sign in to Antigravity — Antigravity Planner",
+        }),
+      ).not.toBeInTheDocument();
+    });
+    await user.click(agentSettings().getByRole("button", { name: "Close" }));
+
+    // 2. Chat drawer + SubAgentInspector: Escape closes only SubAgentInspector, keeping the chat drawer open.
+    const originalGetSession = client.getChatSession;
+    client.getChatSession = vi.fn(async (sessionId, orgIdArg, signal) => {
+      const res = await originalGetSession(sessionId, orgIdArg, signal);
+      return {
+        ...res,
+        sub_agents: [
+          {
+            id: "sa_drawer_1",
+            role: "Drawer Inspector Helper",
+            status: "completed" as const,
+            summary: "Reviewed diff safely",
+            started_at: "2026-12-20T12:00:00Z",
+            completed_at: "2026-12-20T12:00:12Z",
+          },
+        ],
+      };
+    });
+
+    const codexCard = await screen.findByRole("article", {
+      name: "Agent Codex Builder",
+    });
+    await user.click(within(codexCard).getByRole("button", { name: "Chat" }));
+
+    const drawer = await screen.findByRole("dialog", {
+      name: "Chat with Codex Builder",
+    });
+    const subAgentsToggle = await within(drawer).findByRole("button", {
+      name: /Sub-agents \(1\)/i,
+    });
+    await user.click(subAgentsToggle);
+    await user.click(
+      within(drawer).getByRole("button", {
+        name: /Drawer Inspector Helper/i,
+      }),
+    );
+
+    const inspector = await screen.findByRole("dialog", {
+      name: "Drawer Inspector Helper",
+    });
+    expect(inspector).toBeInTheDocument();
+
+    // Pressing Escape while SubAgentInspector is open closes only SubAgentInspector.
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Drawer Inspector Helper" }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole("dialog", { name: "Chat with Codex Builder" }),
+    ).toBeInTheDocument();
+
+    // Reopen SubAgentInspector and move focus to document.body to confirm window Escape
+    // handler in drawer mode still defers to the open modal dialog.
+    await user.click(
+      within(drawer).getByRole("button", {
+        name: /Drawer Inspector Helper/i,
+      }),
+    );
+    await screen.findByRole("dialog", { name: "Drawer Inspector Helper" });
+    (document.activeElement as HTMLElement | null)?.blur();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Drawer Inspector Helper" }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole("dialog", { name: "Chat with Codex Builder" }),
+    ).toBeInTheDocument();
+
+    // Subsequent Escape with no modal over the drawer closes the chat drawer itself.
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Chat with Codex Builder" }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it("renders structured model capability dropdowns for Cursor, Antigravity, and Codex models and formats CEO role in ALL CAPS", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    // Give agent_cursor a lowercase `ceo` role and a persisted fast=true model to verify both
+    // ALL CAPS role display and faithful fast=true preservation on open.
+    const baseListAgentsAndTeams = client.listAgentsAndTeams;
+    client.listAgentsAndTeams = vi.fn(async (orgId, signal) => {
+      const res = await baseListAgentsAndTeams(orgId, signal);
+      return {
+        ...res,
+        agents: res.agents.map((a) =>
+          a.id === "agent_cursor"
+            ? { ...a, role: "ceo", model: "grok-4.6[effort=high,fast=true]" }
+            : a,
+        ),
+      };
+    });
+
+    vi.mocked(client.listAgentModels).mockImplementation(async (agentId) => {
+      if (agentId === "agent_cursor") {
+        return {
+          agent_id: agentId,
+          runtime_kind: "cursor_cloud",
+          host_id: "host_local",
+          host_name: "Local Host",
+          host_status: "online",
+          status: "ok",
+          models: [
+            {
+              id: "grok-4.6[effort=high,fast=true]",
+              display_name: "Grok 4.6 (High, Fast)",
+              is_default: true,
+            },
+            {
+              id: "grok-4.6[effort=high]",
+              display_name: "Grok 4.6 (High)",
+              is_default: false,
+            },
+            {
+              id: "grok-4.7[context=500k,fast=true,reasoning_effort=high]",
+              display_name: "Grok 4.7 (500k, High, Fast)",
+              is_default: false,
+            },
+            {
+              id: "grok-4.7[context=500k,reasoning_effort=high]",
+              display_name: "Grok 4.7 (500k, High)",
+              is_default: false,
+            },
+            {
+              id: "grok-4.7[context=1m,reasoning_effort=medium]",
+              display_name: "Grok 4.7 (1M, Medium)",
+              is_default: false,
+            },
+            {
+              id: "auto-smart[optimize_for=balanced]",
+              display_name: "Auto Smart [optimize_for=balanced]",
+              is_default: false,
+            },
+            {
+              id: "auto-smart[optimize_for=speed]",
+              display_name: "Auto Smart [optimize_for=speed]",
+              is_default: false,
+            },
+          ],
+          allowlist_active: false,
+          current_model: "grok-4.6[effort=high,fast=true]",
+        };
+      }
+      if (agentId === "agent_antigravity") {
+        return {
+          agent_id: agentId,
+          runtime_kind: "antigravity",
+          host_id: "host_local",
+          host_name: "Local Host",
+          host_status: "online",
+          status: "ok",
+          models: [
+            { id: "gemini-4-neon-low", display_name: "Gemini 4 Neon (Low)" },
+            {
+              id: "gemini-4-neon-medium",
+              display_name: "Gemini 4 Neon (Medium)",
+            },
+            {
+              id: "gemini-4-neon-high",
+              display_name: "Gemini 4 Neon (High)",
+              is_default: true,
+            },
+            {
+              id: "gemini-4-neon-xhigh",
+              display_name: "Gemini 4 Neon (XHigh)",
+            },
+          ],
+          allowlist_active: false,
+        };
+      }
+      return {
+        agent_id: agentId,
+        runtime_kind: "codex",
+        host_id: "host_local",
+        host_name: "Local Host",
+        host_status: "online",
+        status: "ok",
+        models: [
+          {
+            id: "gpt-6.3-astra",
+            display_name: "GPT-6.3 Astra",
+            is_default: true,
+          },
+        ],
+        allowlist_active: false,
+      };
+    });
+
+    const history = createMemoryHistory({ initialEntries: ["/agents"] });
+    render(<App apiClient={client} history={history} />);
+
+    // 1. CEO role renders in ALL CAPS on the roster card while keeping stored value intact.
+    const cursorCard = await screen.findByLabelText("Agent CursorCloud Reviewer");
+    expect(within(cursorCard).getByText("CEO")).toBeInTheDocument();
+
+    await user.click(
+      within(cursorCard).getByRole("button", { name: "Configure" }),
+    );
+    const roleSelect = agentSettings().getByLabelText(
+      "Role",
+    ) as HTMLSelectElement;
+    expect(roleSelect.value).toBe("ceo");
+    expect(
+      within(roleSelect).getByRole("option", { name: "CEO" }),
+    ).toBeInTheDocument();
+
+    // 2. Persisted fast=true Cursor Grok model reflects Fast Mode = On when opened.
+    const modelSelect = (await agentSettings().findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+    const effortSelect = agentSettings().getByLabelText(
+      "Effort Level",
+    ) as HTMLSelectElement;
+    const contextSelect = agentSettings().getByLabelText(
+      "Context Window",
+    ) as HTMLSelectElement;
+    const fastSelect = agentSettings().getByLabelText(
+      "Fast Mode",
+    ) as HTMLSelectElement;
+
+    await waitFor(() => {
+      expect(modelSelect.value).toBe("grok-4.6");
+      expect(effortSelect.value).toBe("high");
+      expect(fastSelect.value).toBe("true");
+    });
+    expect(contextSelect).toBeDisabled();
+
+    // 3. Switching to Grok 4.7 defaults Fast Mode to Off (false) rather than fast=true!
+    await user.selectOptions(modelSelect, "grok-4.7");
+    expect(fastSelect).not.toBeDisabled();
+    expect(fastSelect.value).toBe("false");
+    expect(contextSelect).not.toBeDisabled();
+    expect(contextSelect.value).toBe("1m");
+    expect(effortSelect.value).toBe("medium");
+
+    // Changing Context Window to 500k and toggling Fast Mode On resolves to the exact variant ID.
+    await user.selectOptions(contextSelect, "500k");
+    expect(effortSelect.value).toBe("high");
+    expect(fastSelect.value).toBe("false");
+    await user.selectOptions(fastSelect, "true");
+    expect(fastSelect.value).toBe("true");
+
+    // Switching to auto-smart exposes the extra "Optimize For" dropdown.
+    await user.selectOptions(modelSelect, "auto-smart");
+    const optimizeSelect = agentSettings().getByLabelText(
+      "Optimize For",
+    ) as HTMLSelectElement;
+    expect(optimizeSelect.value).toBe("balanced");
+    await user.selectOptions(optimizeSelect, "speed");
+
+    // Switch back to Grok 4.7 -> defaults Fast Mode to Off -> toggle On -> Save Config.
+    await user.selectOptions(modelSelect, "grok-4.7");
+    expect(fastSelect.value).toBe("false");
+    await user.selectOptions(contextSelect, "500k");
+    await user.selectOptions(fastSelect, "true");
+    await user.click(
+      agentSettings().getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_cursor",
+        expect.objectContaining({
+          model: "grok-4.7[context=500k,fast=true,reasoning_effort=high]",
+        }),
+      );
+    });
+
+    // 4. Antigravity effort-suffixed models group into one base model with Effort Level enabled
+    // and Context Window + Fast Mode disabled.
+    vi.mocked(client.updateAgentConfig).mockClear();
+    const agCard = await screen.findByLabelText("Agent Antigravity Planner");
+    await user.click(within(agCard).getByRole("button", { name: "Configure" }));
+    const agModelSelect = (await agentSettings().findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(
+        within(agModelSelect).getByRole("option", {
+          name: "Gemini 4 Neon (default)",
+        }),
+      ).toBeInTheDocument();
+    });
+    await user.selectOptions(agModelSelect, "gemini-4-neon");
+    const agEffort = agentSettings().getByLabelText(
+      "Effort Level",
+    ) as HTMLSelectElement;
+    expect(agEffort).not.toBeDisabled();
+    expect(agEffort.value).toBe("high");
+    expect(agentSettings().getByLabelText("Context Window")).toBeDisabled();
+    expect(agentSettings().getByLabelText("Fast Mode")).toBeDisabled();
+    await user.selectOptions(agEffort, "xhigh");
+    await user.click(
+      agentSettings().getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_antigravity",
+        expect.objectContaining({ model: "gemini-4-neon-xhigh" }),
+      );
+    });
+
+    // 5. Codex flat model keeps all 3 capability dropdowns disabled, and Role dropdown
+    // deduplicates case-only mismatches ("engineer" vs "Engineer").
+    const codexCard = await screen.findByLabelText("Agent Codex Builder");
+    await user.click(
+      within(codexCard).getByRole("button", { name: "Configure" }),
+    );
+    const codexRoleSelect = agentSettings().getByLabelText(
+      "Role",
+    ) as HTMLSelectElement;
+    const engineerRoleOptions = within(codexRoleSelect).getAllByRole("option", {
+      name: "Engineer",
+    });
+    expect(engineerRoleOptions).toHaveLength(1);
+    const codexModelSelect = (await agentSettings().findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(
+        within(codexModelSelect).getByRole("option", {
+          name: "GPT-6.3 Astra (default)",
+        }),
+      ).toBeInTheDocument();
+    });
+    await user.selectOptions(codexModelSelect, "gpt-6.3-astra");
+    expect(agentSettings().getByLabelText("Effort Level")).toBeDisabled();
+    expect(agentSettings().getByLabelText("Context Window")).toBeDisabled();
+    expect(agentSettings().getByLabelText("Fast Mode")).toBeDisabled();
+  });
+
+  it("renders backend-discovered model.options for Cursor and Codex and serializes parameterized model IDs on save", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+
+    const baseListAgentsAndTeams = client.listAgentsAndTeams;
+    client.listAgentsAndTeams = vi.fn(async (orgId, signal) => {
+      const res = await baseListAgentsAndTeams(orgId, signal);
+      return {
+        ...res,
+        agents: res.agents.map((a) => {
+          if (a.id === "agent_cursor") {
+            return { ...a, model: "grok-4.6[effort=high,fast=true]" };
+          }
+          if (a.id === "agent_codex") {
+            return { ...a, model: "gpt-6.3-astra" };
+          }
+          return a;
+        }),
+      };
+    });
+
+    vi.mocked(client.listAgentModels).mockImplementation(async (agentId) => {
+      if (agentId === "agent_cursor") {
+        return {
+          agent_id: agentId,
+          runtime_kind: "cursor_cloud",
+          host_id: "host_local",
+          host_name: "Local Host",
+          host_status: "online",
+          status: "ok",
+          models: [
+            {
+              id: "grok-4.6",
+              display_name: "Grok 4.6",
+              is_default: false,
+              options: [
+                {
+                  id: "effort",
+                  name: "Effort",
+                  category: "thought_level",
+                  default_value: "medium",
+                  values: [
+                    { value: "low", label: "Low" },
+                    { value: "medium", label: "Medium" },
+                    { value: "high", label: "High" },
+                    { value: "xhigh", label: "Extra High" },
+                  ],
+                },
+                {
+                  id: "fast",
+                  name: "Fast",
+                  category: "model_config",
+                  default_value: "true",
+                  values: [
+                    { value: "false", label: "Off" },
+                    { value: "true", label: "Fast" },
+                  ],
+                },
+              ],
+            },
+            {
+              id: "grok-4.7",
+              display_name: "Grok 4.7",
+              is_default: false,
+              options: [
+                {
+                  id: "context",
+                  name: "Context",
+                  category: "model_config",
+                  default_value: "256k",
+                  values: [
+                    { value: "256k", label: "256K" },
+                    { value: "500k", label: "500K" },
+                  ],
+                },
+                {
+                  id: "reasoning_effort",
+                  name: "Effort",
+                  category: "thought_level",
+                  default_value: "high",
+                  values: [
+                    { value: "low", label: "Low" },
+                    { value: "high", label: "High" },
+                    { value: "xhigh", label: "Extra High" },
+                  ],
+                },
+                {
+                  id: "fast",
+                  name: "Fast",
+                  category: "model_config",
+                  default_value: "true",
+                  values: [
+                    { value: "false", label: "Off" },
+                    { value: "true", label: "Fast" },
+                  ],
+                },
+              ],
+            },
+          ],
+          allowlist_active: false,
+          current_model: "grok-4.6[effort=high,fast=true]",
+        };
+      }
+      return {
+        agent_id: agentId,
+        runtime_kind: "codex",
+        host_id: "host_local",
+        host_name: "Local Host",
+        host_status: "online",
+        status: "ok",
+        models: [
+          {
+            id: "gpt-6.3-astra",
+            display_name: "GPT-6.3 Astra",
+            is_default: true,
+            options: [
+              {
+                id: "effort",
+                name: "Effort",
+                category: "thought_level",
+                default_value: "medium",
+                values: [
+                  { value: "low", label: "Low" },
+                  { value: "medium", label: "Medium" },
+                  { value: "high", label: "High" },
+                  { value: "xhigh", label: "Extra High" },
+                ],
+              },
+              {
+                id: "fast",
+                name: "Fast Mode",
+                category: "fast_mode",
+                default_value: "false",
+                values: [
+                  { value: "false", label: "Off" },
+                  { value: "true", label: "Fast" },
+                ],
+              },
+            ],
+          },
+        ],
+        allowlist_active: false,
+        current_model: "gpt-6.3-astra",
+      };
+    });
+
+    const history = createMemoryHistory({ initialEntries: ["/agents"] });
+    render(<App apiClient={client} history={history} />);
+
+    // 1. Cursor agent hydrates persisted grok-4.6[effort=high,fast=true] faithfully on open.
+    const cursorCard = await screen.findByLabelText("Agent CursorCloud Reviewer");
+    await user.click(
+      within(cursorCard).getByRole("button", { name: "Configure" }),
+    );
+    const modelSelect = (await agentSettings().findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+    const effortSelect = agentSettings().getByLabelText(
+      "Effort Level",
+    ) as HTMLSelectElement;
+    const contextSelect = agentSettings().getByLabelText(
+      "Context Window",
+    ) as HTMLSelectElement;
+    const fastSelect = agentSettings().getByLabelText(
+      "Fast Mode",
+    ) as HTMLSelectElement;
+
+    await waitFor(() => {
+      expect(modelSelect.value).toBe("grok-4.6");
+      expect(effortSelect.value).toBe("high");
+      expect(fastSelect.value).toBe("true");
+    });
+
+    // Switching to Grok 4.7 forces Fast Mode to Off even though backend default_value is "true".
+    await user.selectOptions(modelSelect, "grok-4.7");
+    expect(contextSelect.value).toBe("256k");
+    expect(effortSelect.value).toBe("high");
+    expect(fastSelect.value).toBe("false");
+    await user.selectOptions(contextSelect, "500k");
+    await user.selectOptions(effortSelect, "xhigh");
+    await user.click(
+      agentSettings().getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_cursor",
+        expect.objectContaining({
+          model: "grok-4.7[context=500k,reasoning_effort=xhigh,fast=false]",
+        }),
+      );
+    });
+
+    // 2. Codex agent hydrates plain "gpt-6.3-astra" and saves effort + fast params cleanly.
+    vi.mocked(client.updateAgentConfig).mockClear();
+    const codexCard = await screen.findByLabelText("Agent Codex Builder");
+    await user.click(
+      within(codexCard).getByRole("button", { name: "Configure" }),
+    );
+    const codexModelSelect = (await agentSettings().findByLabelText(
+      "Model",
+    )) as HTMLSelectElement;
+    const codexEffort = agentSettings().getByLabelText(
+      "Effort Level",
+    ) as HTMLSelectElement;
+    const codexFast = agentSettings().getByLabelText(
+      "Fast Mode",
+    ) as HTMLSelectElement;
+
+    await waitFor(() => {
+      expect(codexModelSelect.value).toBe("gpt-6.3-astra");
+      expect(codexEffort.value).toBe("medium");
+      expect(codexFast.value).toBe("false");
+    });
+    expect(agentSettings().getByLabelText("Context Window")).toBeDisabled();
+
+    await user.selectOptions(codexEffort, "xhigh");
+    await user.selectOptions(codexFast, "true");
+    await user.click(
+      agentSettings().getByRole("button", { name: "Save Config" }),
+    );
+    await waitFor(() => {
+      expect(client.updateAgentConfig).toHaveBeenCalledWith(
+        "agent_codex",
+        expect.objectContaining({
+          model: "gpt-6.3-astra[effort=xhigh,fast=true]",
+        }),
+      );
+    });
   });
 });

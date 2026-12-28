@@ -8568,18 +8568,27 @@ async fn postgres_migration_0014_linked_hosts_and_agent_auth_roundtrip() {
             .and_then(|h| h.max_concurrent_runs),
         Some(1)
     );
-    let rename_local_err = backend
+    let renamed_local = backend
         .update_linked_host(&dispatch_server::owner::backend::UpdateLinkedHostInput {
             org_id: org_id.clone(),
             host_id: HostId::local(),
-            name: Some("Nope".to_string()),
+            name: Some("Primary Server".to_string()),
             max_concurrent_runs: None,
         })
-        .await;
-    assert!(matches!(
-        rename_local_err,
-        Err(dispatch_server::owner::OwnerError::BadRequest(_))
-    ));
+        .await
+        .unwrap()
+        .expect("host_local renamed for org A");
+    assert_eq!(renamed_local.name, "Primary Server");
+    assert_eq!(renamed_local.max_concurrent_runs, Some(1));
+    assert_eq!(
+        backend
+            .get_linked_host(&org_b, &HostId::local())
+            .await
+            .unwrap()
+            .map(|h| h.name),
+        Some("Local Host".to_string()),
+        "renaming host_local for org A must not affect org B"
+    );
     let check_zero_err = sqlx::query(
         "UPDATE linked_hosts SET max_concurrent_runs = 0 WHERE org_id = $1 AND id = $2",
     )

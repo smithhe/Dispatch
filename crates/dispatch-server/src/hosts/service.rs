@@ -579,10 +579,15 @@ impl HostService {
             *agent_counts.entry(eff_host).or_default() += 1;
         }
 
+        let mut local_name: Option<String> = None;
         let mut local_max_concurrent_runs: Option<u32> = None;
         let mut remote_hosts = Vec::with_capacity(persisted_hosts.len());
         for rec in persisted_hosts {
             if rec.id.is_local() || rec.kind == "local" {
+                let trimmed = rec.name.trim();
+                if !trimmed.is_empty() {
+                    local_name = Some(trimmed.to_string());
+                }
                 local_max_concurrent_runs = rec.max_concurrent_runs;
             } else {
                 remote_hosts.push(rec);
@@ -596,7 +601,7 @@ impl HostService {
         hosts.push(HostItem {
             id: local_id.clone(),
             org_id: org_id.clone(),
-            name: "Local Host".to_string(),
+            name: local_name.unwrap_or_else(|| "Local Host".to_string()),
             kind: HostKind::Local,
             connection_status: HostConnectionStatus::Online,
             hostname: detect_machine_hostname(),
@@ -876,11 +881,6 @@ impl HostService {
         }
         let validated_name = match req.name {
             Some(raw) => {
-                if host_id.is_local() {
-                    return Err(OwnerError::BadRequest(
-                        "the built-in Local Host cannot be renamed",
-                    ));
-                }
                 let trimmed = raw.trim();
                 if trimmed.is_empty()
                     || trimmed.len() > MAX_HOST_NAME_LEN
@@ -976,11 +976,18 @@ impl HostService {
         };
         let host_id = effective_agent_host_id(&agent);
         if host_id.is_local() {
+            let linked = owner.backend().get_linked_host(&org_id, &host_id).await?;
+            let host_name = linked
+                .as_ref()
+                .map(|h| h.name.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Local Host")
+                .to_string();
             return Ok((
                 org_id,
                 agent,
                 host_id,
-                "Local Host".to_string(),
+                host_name,
                 HostKind::Local,
                 HostConnectionStatus::Online,
             ));
@@ -2702,6 +2709,7 @@ impl HostService {
         owner: &OwnerService,
         requested_org_id: Option<&str>,
         agent_id: &AgentId,
+        include_disallowed: bool,
     ) -> Result<AgentModelsResponse, OwnerError> {
         let (org_id, agent, host_id, host_name, host_kind, mut host_status) = self
             .resolve_agent_and_host(owner, requested_org_id, agent_id)
@@ -2861,8 +2869,10 @@ impl HostService {
         };
 
         let mut models = normalize_and_cap_models(discovery.models);
-        if allowlist_active {
-            models.retain(|m| allowed_models.iter().any(|allowed| allowed == &m.id));
+        if allowlist_active && !include_disallowed {
+            models = normalize_and_cap_models(
+                crate::hosts::models::filter_discovered_models_by_policy(models, &allowed_models),
+            );
         }
         let sanitized_error = discovery
             .error
@@ -2946,6 +2956,9 @@ impl HostService {
                     "allowed_models entries must be non-empty model IDs without whitespace or control characters",
                 ));
             }
+            if let Err(msg) = super::models::validate_parameterized_model_params(trimmed) {
+                return Err(OwnerError::BadRequest(msg));
+            }
             if seen.insert(trimmed.to_string()) {
                 cleaned.push(trimmed.to_string());
             }
@@ -2997,8 +3010,14 @@ impl HostService {
         for agent in agents {
             let host_id = effective_agent_host_id(agent);
             let (host_name, host_kind, host_status, cli_installed) = if host_id.is_local() {
+                let local_name = hosts_by_id
+                    .get(&host_id)
+                    .map(|h| h.name.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Local Host")
+                    .to_string();
                 (
-                    "Local Host".to_string(),
+                    local_name,
                     HostKind::Local,
                     HostConnectionStatus::Online,
                     local_runtimes.is_installed(agent.runtime()),
@@ -3613,18 +3632,21 @@ mod tests {
                                                 display_name: "Claude\n4\tSonnet".to_string(),
                                                 description: Some("Primary\x07desc".to_string()),
                                                 is_default: true,
+                                                options: Vec::new(),
                                             },
                                             AgentModelOption {
                                                 id: "claude-4-sonnet".to_string(),
                                                 display_name: "Duplicate".to_string(),
                                                 description: None,
                                                 is_default: false,
+                                                options: Vec::new(),
                                             },
                                             AgentModelOption {
                                                 id: "bad id with spaces".to_string(),
                                                 display_name: "Invalid".to_string(),
                                                 description: None,
                                                 is_default: false,
+                                                options: Vec::new(),
                                             },
                                         ],
                                         error: Some(format!(
@@ -3640,7 +3662,7 @@ mod tests {
         });
 
         let resp = hosts
-            .list_agent_models(&owner, Some(org_id.as_str()), &created.id)
+            .list_agent_models(&owner, Some(org_id.as_str()), &created.id, false)
             .await
             .unwrap();
         let _ = responder.await;
@@ -3759,7 +3781,7 @@ mod tests {
                 clear_max_concurrent_runs: Some(true),
             },
             UpdateHostRequest {
-                name: Some("Cannot Rename Local".to_string()),
+                name: Some("   ".to_string()),
                 max_concurrent_runs: None,
                 clear_max_concurrent_runs: None,
             },
@@ -3773,22 +3795,23 @@ mod tests {
             );
         }
 
-        // Setting and clearing `max_concurrent_runs` on `host_local` persists without duplicating
-        // Local Host in `list_hosts`.
-        let local_set = hosts
+        // Renaming and setting/clearing `max_concurrent_runs` on `host_local` persists without
+        // duplicating Local Host in `list_hosts`.
+        let local_renamed = hosts
             .update_host(
                 &owner,
                 Some(org_id.as_str()),
                 &HostId::local(),
                 UpdateHostRequest {
-                    name: None,
+                    name: Some("Primary Server".to_string()),
                     max_concurrent_runs: Some(2),
                     clear_max_concurrent_runs: None,
                 },
             )
             .await
             .unwrap();
-        assert_eq!(local_set.max_concurrent_runs, Some(2));
+        assert_eq!(local_renamed.name, "Primary Server");
+        assert_eq!(local_renamed.max_concurrent_runs, Some(2));
         let listed = hosts
             .list_hosts(&owner, Some(org_id.as_str()))
             .await
@@ -3798,6 +3821,7 @@ mod tests {
             1,
             "persisting host_local must not duplicate Local Host in list_hosts"
         );
+        assert_eq!(listed.hosts[0].name, "Primary Server");
         assert_eq!(listed.hosts[0].max_concurrent_runs, Some(2));
 
         let local_cleared = hosts

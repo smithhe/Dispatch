@@ -30,6 +30,7 @@ import {
   isTerminalTurnStatus,
   mergeSessionSummary,
   parseCustomSnoozeIso,
+  subAgentDetails,
   type ChatApprovalCardState,
   type ChatToolCallCardState,
   type DerivedTurnStatus,
@@ -40,6 +41,8 @@ import {
   formatRelativeTime,
   formatRuntimeLabel,
 } from "../lib/format";
+import { formatAgentRoleLabel } from "../lib/formatRole";
+import { formatModelDisplayLabel } from "../lib/modelOptions";
 import { useGlobalChatStream } from "../lib/globalChatStream";
 import type {
   AgentChatEventItem,
@@ -51,6 +54,7 @@ import type {
   ChatContextUsage,
   ChatEventsListResponse,
   ChatScopeKind,
+  ChatSubAgentItem,
   ChatSessionListResponse,
   ChatSkillsCatalogResponse,
   ChatTurnListResponse,
@@ -60,6 +64,7 @@ import {
   formatAgentAuthStatusLabel,
   formatProviderStatusLabel,
 } from "../lib/agentAuth";
+import { ModalLayer } from "./ModalLayer";
 import { SafeMarkdown } from "./SafeMarkdown";
 
 const INITIAL_CHAT_HISTORY_PAGE_SIZE = 30;
@@ -94,11 +99,13 @@ export interface AgentChatPanelProps {
   controlledSessionId?: string | null;
   /** Callback invoked when the active session changes. */
   onSessionSelect?: (sessionId: string | null) => void;
+  /** Optional request to focus the chat composer once the target session is mounted. */
+  focusComposerRequest?: { sessionId: string; seq: number } | null;
   /** Optional override to open an external New Chat dialog (e.g. from ChatHubView). */
   onOpenNewChat?: () => void;
   /** Optional callback to navigate to `/settings?tab=providers` via router (legacy fallback). */
   onNavigateProviders?: () => void;
-  /** Optional callback to navigate directly to an agent's Settings panel (`/agents?agentId=...`). */
+  /** Optional callback to navigate directly to an agent's Settings panel (`/agents?configure=...`). */
   onNavigateAgentSettings?: (agentId: string) => void;
   /** Optional callback to navigate to `Settings → Hosts` (`/settings?tab=hosts`). */
   onNavigateHosts?: () => void;
@@ -152,10 +159,10 @@ function formatScopeLabel(
 }
 
 function formatAgentOptionLabel(agent: OwnerAgentDetail): string {
-  const parts = [agent.name, agent.role];
+  const parts = [agent.name, formatAgentRoleLabel(agent.role)];
   const runtimeParts = [formatRuntimeLabel(agent.runtime)];
   if (agent.model) {
-    runtimeParts.push(agent.model);
+    runtimeParts.push(formatModelDisplayLabel(agent.model));
   }
   const suffix = agent.status === "disabled" ? " — disabled" : "";
   return `${parts.join(" · ")} (${runtimeParts.join(" · ")})${suffix}`;
@@ -260,29 +267,55 @@ function ToolCallCard({ card }: { card: ChatToolCallCardState }) {
   const [expanded, setExpanded] = useState(false);
   const hasDetails = Boolean(card.startedSummary || card.completedSummary);
   const preview = truncatePreview(card.completedSummary ?? card.startedSummary);
+  const isReasoning = card.kind === "reasoning";
 
   return (
     <div
-      className={`chat-tool-card is-${card.status}`}
+      className={`chat-tool-card is-${card.status} is-kind-${card.kind}`}
       data-testid={`tool-card-${card.callId}`}
     >
       <div className="chat-tool-card-head">
-        <span
-          className={`pill ${
-            card.status === "running"
-              ? "pill-running"
-              : card.status === "succeeded"
-                ? "pill-done"
-                : "pill-stopped"
-          }`}
-        >
-          {card.status === "running"
-            ? "Running"
-            : card.status === "succeeded"
-              ? "Tool Done"
-              : "Tool Failed"}
-        </span>
-        <code className="chat-tool-name">{card.toolName}</code>
+        {isReasoning ? (
+          <span
+            className={`pill ${
+              card.status === "running"
+                ? "pill-running"
+                : card.status === "failed"
+                  ? "pill-stopped"
+                  : "chat-reasoning-pill"
+            }`}
+          >
+            {card.status === "running"
+              ? "Thinking"
+              : card.status === "failed"
+                ? "Reasoning Failed"
+                : "Reasoning"}
+          </span>
+        ) : (
+          <>
+            <span
+              className={`pill ${
+                card.status === "running"
+                  ? "pill-running"
+                  : card.status === "succeeded"
+                    ? "pill-done"
+                    : "pill-stopped"
+              }`}
+            >
+              {card.status === "running"
+                ? "Running"
+                : card.status === "succeeded"
+                  ? "Done"
+                  : "Failed"}
+            </span>
+            <span
+              className={`chat-tool-name${card.displayName === card.toolName ? " is-mono" : ""}`}
+              title={card.toolName}
+            >
+              {card.displayName}
+            </span>
+          </>
+        )}
         {preview && !expanded ? (
           <span className="chat-tool-preview">{preview}</span>
         ) : null}
@@ -301,15 +334,31 @@ function ToolCallCard({ card }: { card: ChatToolCallCardState }) {
         <div className="chat-tool-body">
           {card.startedSummary ? (
             <div className="chat-tool-section">
-              <span className="chat-tool-section-label">Input / Summary</span>
-              <pre className="chat-tool-pre">{card.startedSummary}</pre>
+              <span className="chat-tool-section-label">
+                {isReasoning ? "Reasoning" : "Input / Summary"}
+              </span>
+              <pre
+                className={`chat-tool-pre${isReasoning ? " is-reasoning" : ""}`}
+              >
+                {card.startedSummary}
+              </pre>
             </div>
           ) : null}
           {card.completedSummary &&
           card.completedSummary !== card.startedSummary ? (
             <div className="chat-tool-section">
-              <span className="chat-tool-section-label">Output</span>
-              <pre className="chat-tool-pre">{card.completedSummary}</pre>
+              <span className="chat-tool-section-label">
+                {isReasoning
+                  ? card.startedSummary
+                    ? "Summary"
+                    : "Reasoning"
+                  : "Output"}
+              </span>
+              <pre
+                className={`chat-tool-pre${isReasoning ? " is-reasoning" : ""}`}
+              >
+                {card.completedSummary}
+              </pre>
             </div>
           ) : null}
         </div>
@@ -448,11 +497,96 @@ function UnifiedDiffViewer({ diff }: { diff: string }) {
   );
 }
 
+function SubAgentInspector({
+  agent,
+  session,
+  events,
+  onClose,
+}: {
+  agent: ChatSubAgentItem;
+  session: AgentChatSessionSummary;
+  events: AgentChatEventItem[];
+  onClose: () => void;
+}) {
+  const details = subAgentDetails(agent, events);
+  const elapsed = formatTurnWorkDuration(agent.started_at, agent.completed_at);
+  const summary =
+    agent.summary !== details.task && agent.summary !== details.output
+      ? agent.summary
+      : undefined;
+  return (
+    <ModalLayer labelledBy="subagent-title" onDismiss={onClose}>
+      <div className="modal-dialog modal-dialog-wide">
+        <div className="modal-head">
+          <h2 className="modal-title" id="subagent-title">
+            {formatAgentRoleLabel(agent.role)}
+          </h2>
+          <button
+            className="btn btn-sm btn-ghost"
+            type="button"
+            onClick={onClose}
+          >
+            Close
+          </button>
+        </div>
+        <div className="modal-body chat-subagent-detail">
+          <div className="chat-subagent-detail-meta">
+            <span
+              className={`pill ${agent.status === "completed" ? "pill-done" : agent.status === "failed" ? "pill-stopped" : "pill-running"}`}
+            >
+              {agent.status}
+            </span>
+            <code className="mono-ref">{agent.id}</code>
+            <span>Started {formatRelativeTime(agent.started_at)}</span>
+            {agent.completed_at && (
+              <span>Completed {formatRelativeTime(agent.completed_at)}</span>
+            )}
+            {elapsed && <span>Elapsed {elapsed}</span>}
+          </div>
+          <dl className="subagent-fields">
+            <dt>{details.runtime ? "Harness" : "Session harness"}</dt>
+            <dd>
+              {formatRuntimeLabel(
+                details.runtime ?? session.agent_runtime_kind,
+              )}
+            </dd>
+            <dt>{details.model ? "Model" : "Session model"}</dt>
+            <dd>
+              {formatModelDisplayLabel(details.model ?? session.agent_model) ||
+                "Harness default"}
+            </dd>
+            <dt>Task</dt>
+            <dd>
+              {details.task ||
+                (agent.status === "running" && summary) ||
+                "No task reported."}
+            </dd>
+            {summary && (details.task || agent.status !== "running") && (
+              <>
+                <dt>Latest summary</dt>
+                <dd>{summary}</dd>
+              </>
+            )}
+            <dt>Output</dt>
+            <dd>
+              {details.output ||
+                (agent.status === "running"
+                  ? "Awaiting output…"
+                  : "No separate output reported.")}
+            </dd>
+          </dl>
+        </div>
+      </div>
+    </ModalLayer>
+  );
+}
+
 export function AgentChatPanel({
   variant = "drawer",
   hideSessionRail = false,
   controlledSessionId,
   onSessionSelect,
+  focusComposerRequest = null,
   onOpenNewChat,
   onNavigateProviders,
   onNavigateAgentSettings,
@@ -497,6 +631,11 @@ export function AgentChatPanel({
 
   // + New Chat inline creator state
   const [creatingNew, setCreatingNew] = useState(false);
+  const [internalFocusRequest, setInternalFocusRequest] = useState<{
+    sessionId: string;
+    seq: number;
+  } | null>(null);
+  const lastFocusedComposerKeyRef = useRef<string | null>(null);
   const [newAgentId, setNewAgentId] = useState<string>(defaultAgentId ?? "");
   const [newTitle, setNewTitle] = useState("");
   const [newPinned, setNewPinned] = useState(defaultPinned);
@@ -613,6 +752,7 @@ export function AgentChatPanel({
   );
   const [actionError, setActionError] = useState<string | null>(null);
   const snoozeWrapRef = useRef<HTMLDivElement | null>(null);
+  const drawerRef = useRef<HTMLElement | null>(null);
 
   // Composer, slash command palette, compaction notice & sub-agent strip state
   const [messageDraft, setMessageDraft] = useState("");
@@ -626,9 +766,7 @@ export function AgentChatPanel({
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [compactNotice, setCompactNotice] = useState<string | null>(null);
   const [subAgentsExpanded, setSubAgentsExpanded] = useState(false);
-  const [expandedSubAgentIds, setExpandedSubAgentIds] = useState<
-    Record<string, boolean>
-  >({});
+  const [inspectedId, setInspectedId] = useState<string | null>(null);
   // Per-session monotonic telemetry snapshots stamped ONLY by full `getChatSession` fetches
   // (and independent context-usage updates on `compactSessionMutation`), preserved across
   // session switches so cached revisits within `staleTime` retain their fold watermark.
@@ -847,7 +985,7 @@ export function AgentChatPanel({
     setSlashDismissedDraft(null);
     setSlashActiveIndex(0);
     setSubAgentsExpanded(false);
-    setExpandedSubAgentIds({});
+    setInspectedId(null);
     setExpandedWorkGroups({});
   }
 
@@ -1707,6 +1845,7 @@ export function AgentChatPanel({
     [turns, mergedEvents, initialTelemetry],
   );
 
+  const inspectedAgent = runtimeState.subAgents.find((agent) => agent.id === inspectedId);
   const isTranscriptReady = Boolean(
     activeSession &&
       !detailQuery.isLoading &&
@@ -1792,10 +1931,10 @@ export function AgentChatPanel({
       if (event.key !== "Escape" || event.defaultPrevented) {
         return;
       }
-      if (
-        variant === "embedded" &&
-        document.querySelector('[role="dialog"][aria-modal="true"]')
-      ) {
+      const hasBlockingModal = Array.from(
+        document.querySelectorAll('[role="dialog"][aria-modal="true"]'),
+      ).some((el) => el !== drawerRef.current);
+      if (hasBlockingModal) {
         return;
       }
       if (activeDiffTurnId) {
@@ -1968,6 +2107,10 @@ export function AgentChatPanel({
       setNewAutonomyOverride("");
       resetSessionTransientState();
       setActiveSessionId(created.session.id);
+      setInternalFocusRequest((prev) => ({
+        sessionId: created.session.id,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
     },
     onError: (err, variables) => {
       if (interactionEpochRef.current !== variables.epoch) {
@@ -2882,6 +3025,40 @@ export function AgentChatPanel({
     }
   }, [activeSessionId, messageDraft]);
 
+  // Focus the composer input immediately when a newly created chat opens.
+  const pendingComposerFocusKey =
+    focusComposerRequest &&
+    activeSessionId === focusComposerRequest.sessionId
+      ? `ext:${focusComposerRequest.seq}:${focusComposerRequest.sessionId}`
+      : internalFocusRequest &&
+          activeSessionId === internalFocusRequest.sessionId
+        ? `int:${internalFocusRequest.seq}:${internalFocusRequest.sessionId}`
+        : null;
+
+  useEffect(() => {
+    if (
+      !pendingComposerFocusKey ||
+      lastFocusedComposerKeyRef.current === pendingComposerFocusKey
+    ) {
+      return;
+    }
+    const el = composerTextareaRef.current;
+    if (!el || el.disabled) {
+      return;
+    }
+    lastFocusedComposerKeyRef.current = pendingComposerFocusKey;
+    el.focus();
+    const rafId = window.requestAnimationFrame(() => {
+      if (
+        composerTextareaRef.current &&
+        !composerTextareaRef.current.disabled
+      ) {
+        composerTextareaRef.current.focus();
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [pendingComposerFocusKey, composerDisabled, activeSession?.id]);
+
   // Slash command & skills palette computation.
   const slashTriggerMatch = useMemo(() => {
     if (composerDisabled) return null;
@@ -3550,10 +3727,21 @@ export function AgentChatPanel({
     const durationLabel = !isGroupActive
       ? formatTurnWorkDuration(turn?.started_at, turn?.completed_at)
       : null;
-    const countLabel = `${tools.length} tool ${tools.length === 1 ? "call" : "calls"}`;
+    const reasoningItems = tools.filter((tc) => tc.kind === "reasoning");
+    const realToolItems = tools.filter((tc) => tc.kind !== "reasoning");
+    const countParts: string[] = [];
+    if (realToolItems.length > 0) {
+      countParts.push(
+        `${realToolItems.length} tool ${realToolItems.length === 1 ? "call" : "calls"}`,
+      );
+    }
+    if (reasoningItems.length > 0) {
+      countParts.push(`${reasoningItems.length} reasoning`);
+    }
+    const countLabel = countParts.join(" · ");
     const isExpanded = Boolean(expandedWorkGroups[groupKey]);
     const summaryText = isGroupActive
-      ? `Working · ${countLabel}${runningTool ? ` · ${runningTool.toolName}` : ""}`
+      ? `Working · ${countLabel}${runningTool ? ` · ${runningTool.displayName}` : ""}`
       : `Worked${durationLabel ? ` for ${durationLabel}` : ""} · ${countLabel}`;
 
     return (
@@ -3902,8 +4090,9 @@ export function AgentChatPanel({
                       <div className="provider-readiness-callout" role="status">
                         <span>
                           <strong>{selectedNewAgent.name}</strong> (
-                          {formatRuntimeLabel(selectedNewAgent.runtime)}) is{" "}
-                          {formatAgentAuthStatusLabel(agentAuth).toLowerCase()}.
+                          {formatRuntimeLabel(selectedNewAgent.runtime)} on{" "}
+                          {selectedNewAgent.host_name ?? selectedNewAgent.host_id ?? "Local Host"}) ·{" "}
+                          {formatAgentAuthStatusLabel(agentAuth)}
                         </span>
                         {onNavigateAgentSettings ? (
                           <button
@@ -3917,7 +4106,7 @@ export function AgentChatPanel({
                           </button>
                         ) : (
                           <a
-                            href={`/agents?agentId=${encodeURIComponent(selectedNewAgent.id)}`}
+                            href={`/agents?configure=${encodeURIComponent(selectedNewAgent.id)}`}
                             className="roster-inline-link"
                           >
                             Open Agent Settings
@@ -3957,7 +4146,7 @@ export function AgentChatPanel({
                         </button>
                       ) : (
                         <a
-                          href={`/agents?agentId=${encodeURIComponent(selectedNewAgent.id)}`}
+                          href={`/agents?configure=${encodeURIComponent(selectedNewAgent.id)}`}
                           className="roster-inline-link"
                         >
                           Open Agent Settings
@@ -4173,7 +4362,9 @@ export function AgentChatPanel({
                     <div className="agent-chat-session-bar-sub">
                       <span>{activeSession.agent_name}</span>
                       <span>·</span>
-                      <span>{activeSession.agent_role}</span>
+                      <span>
+                        {formatAgentRoleLabel(activeSession.agent_role)}
+                      </span>
                       <span>·</span>
                       <span>
                         {formatRuntimeLabel(activeSession.agent_runtime_kind)}
@@ -4182,7 +4373,7 @@ export function AgentChatPanel({
                         <>
                           <span>·</span>
                           <span className="mono-ref">
-                            {activeSession.agent_model}
+                            {formatModelDisplayLabel(activeSession.agent_model)}
                           </span>
                         </>
                       ) : null}
@@ -4409,11 +4600,14 @@ export function AgentChatPanel({
                   role="status"
                 >
                   <span>
-                    <strong>{activeSession.agent_name}</strong> (
+                    <strong>{activeSession.agent_name}</strong> ·{" "}
                     {formatRuntimeLabel(activeSession.agent_runtime_kind)} on{" "}
-                    {activeSessionAgent?.host_name ?? "Local Host"}) is{" "}
-                    {disconnectedProviderStatusText}. Sign in inside Agent
-                    Settings to run live chat turns.
+                    {activeSessionAgent?.host_name ?? activeSessionAgent?.host_id ?? "Local Host"}.{" "}
+                    {activeAgentAuthStatus === "binary_missing"
+                      ? "Harness CLI not found. Install it on this host or change the assigned host."
+                      : activeAgentAuthStatus === "auth_required"
+                        ? "Sign in to this harness to run live chat turns."
+                        : `Harness status: ${disconnectedProviderStatusText}. Check Agent Settings to run live chat turns.`}
                   </span>
                   {onNavigateAgentSettings ? (
                     <button
@@ -4435,7 +4629,7 @@ export function AgentChatPanel({
                     </button>
                   ) : (
                     <a
-                      href={`/agents?agentId=${encodeURIComponent(activeSession.agent_id)}`}
+                      href={`/agents?configure=${encodeURIComponent(activeSession.agent_id)}`}
                       className="roster-inline-link"
                     >
                       Open Agent Settings
@@ -4602,7 +4796,9 @@ export function AgentChatPanel({
                                 </span>
                               ) : null}
                               {msg.model ? (
-                                <span className="ticket-id">{msg.model}</span>
+                                <span className="ticket-id">
+                                  {formatModelDisplayLabel(msg.model)}
+                                </span>
                               ) : null}
                               <span className="agent-chat-bubble-time">
                                 {formatRelativeTime(msg.created_at)}
@@ -5070,13 +5266,7 @@ export function AgentChatPanel({
                     {subAgentsExpanded ? (
                       <ul className="chat-subagents-list">
                         {runtimeState.subAgents.map((sa) => {
-                          const isDetailOpen = Boolean(
-                            expandedSubAgentIds[sa.id],
-                          );
-                          const elapsedLabel = formatTurnWorkDuration(
-                            sa.started_at,
-                            sa.completed_at,
-                          );
+                          const isDetailOpen = inspectedId === sa.id;
                           return (
                             <li
                               key={sa.id}
@@ -5085,13 +5275,8 @@ export function AgentChatPanel({
                               <button
                                 type="button"
                                 className="chat-subagent-row-btn"
-                                aria-expanded={isDetailOpen}
-                                onClick={() =>
-                                  setExpandedSubAgentIds((prev) => ({
-                                    ...prev,
-                                    [sa.id]: !prev[sa.id],
-                                  }))
-                                }
+                                aria-haspopup="dialog"
+                                onClick={() => setInspectedId(sa.id)}
                               >
                                 <span
                                   className={`chat-subagent-status-icon is-${sa.status}`}
@@ -5109,7 +5294,7 @@ export function AgentChatPanel({
                                   )}
                                 </span>
                                 <span className="chat-subagent-role">
-                                  {sa.role}
+                                  {formatAgentRoleLabel(sa.role)}
                                 </span>
                                 {sa.summary ? (
                                   <span className="chat-subagent-summary">
@@ -5119,52 +5304,8 @@ export function AgentChatPanel({
                                 <span className="chat-subagent-status-label">
                                   {sa.status}
                                 </span>
-                                <span
-                                  className={`chat-work-summary-chevron${isDetailOpen ? " is-open" : ""}`}
-                                  aria-hidden="true"
-                                >
-                                  ▸
-                                </span>
+                                <span className="roster-inline-link">Inspect</span>
                               </button>
-                              {isDetailOpen ? (
-                                <div
-                                  className="chat-subagent-detail"
-                                  role="region"
-                                  aria-label={`Details for sub-agent ${sa.role}`}
-                                >
-                                  <div className="chat-subagent-detail-meta">
-                                    <span
-                                      className={`pill ${
-                                        sa.status === "completed"
-                                          ? "pill-done"
-                                          : sa.status === "failed"
-                                            ? "pill-stopped"
-                                            : "pill-running"
-                                      }`}
-                                    >
-                                      {sa.status}
-                                    </span>
-                                    <code className="mono-ref">{sa.id}</code>
-                                    <span>
-                                      Started{" "}
-                                      {formatRelativeTime(sa.started_at)}
-                                    </span>
-                                    {sa.completed_at ? (
-                                      <span>
-                                        · Completed{" "}
-                                        {formatRelativeTime(sa.completed_at)}
-                                      </span>
-                                    ) : null}
-                                    {elapsedLabel ? (
-                                      <span>· Elapsed {elapsedLabel}</span>
-                                    ) : null}
-                                  </div>
-                                  <p className="chat-subagent-detail-summary">
-                                    {sa.summary ??
-                                      "No summary reported yet."}
-                                  </p>
-                                </div>
-                              ) : null}
                             </li>
                           );
                         })}
@@ -5173,6 +5314,15 @@ export function AgentChatPanel({
                   </div>
                 );
               })() : null}
+
+              {inspectedAgent && (
+                <SubAgentInspector
+                  agent={inspectedAgent}
+                  session={activeSession}
+                  events={mergedEvents}
+                  onClose={() => setInspectedId(null)}
+                />
+              )}
 
               {/* Composer */}
               <div
@@ -5522,6 +5672,7 @@ export function AgentChatPanel({
       }}
     >
       <aside
+        ref={drawerRef}
         className="agent-chat-drawer"
         role="dialog"
         aria-modal="true"
