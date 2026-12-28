@@ -75,6 +75,7 @@ export type CreateAgentRequest = components["schemas"]["CreateAgentRequest"];
 export type AgentWorkerTokenMetadata =
   components["schemas"]["AgentWorkerTokenMetadata"];
 export type OwnerTeamItem = components["schemas"]["OwnerTeamItem"];
+export type UpdateTeamRequest = components["schemas"]["UpdateTeamRequest"];
 export type OwnerAgentDetail = components["schemas"]["OwnerAgentDetail"];
 export type AgentsTeamsResponse = components["schemas"]["AgentsTeamsResponse"];
 export type UpdateAgentConfigRequest =
@@ -250,6 +251,37 @@ export type ModelPolicyResponse = components["schemas"]["ModelPolicyResponse"];
 export type UpdateModelPolicyRequest =
   components["schemas"]["UpdateModelPolicyRequest"];
 
+export type CommsRoomKind = components["schemas"]["CommsRoomKind"];
+export type CommsRoomStatus = components["schemas"]["CommsRoomStatus"];
+export type CommsMessageSenderKind =
+  components["schemas"]["CommsMessageSenderKind"];
+export type CommsTurnStatus = components["schemas"]["CommsTurnStatus"];
+export type CommsParticipantSummary =
+  components["schemas"]["CommsParticipantSummary"];
+export type CommsParticipantItem =
+  components["schemas"]["CommsParticipantItem"];
+export type CommsRoomSummary = components["schemas"]["CommsRoomSummary"];
+export type CommsRoomListResponse =
+  components["schemas"]["CommsRoomListResponse"];
+export type CommsMessageItem = components["schemas"]["CommsMessageItem"];
+export type CommsTurnItem = components["schemas"]["CommsTurnItem"];
+export type CommsEventItem = components["schemas"]["CommsEventItem"];
+export type CommsRoomDetailResponse =
+  components["schemas"]["CommsRoomDetailResponse"];
+export type CreateCommsRoomRequest =
+  components["schemas"]["CreateCommsRoomRequest"];
+export type PostCommsMessageRequest =
+  components["schemas"]["PostCommsMessageRequest"];
+export type PostCommsMessageResponse =
+  components["schemas"]["PostCommsMessageResponse"];
+export type PauseCommsRoomRequest =
+  components["schemas"]["PauseCommsRoomRequest"];
+export type InviteCommsParticipantRequest =
+  components["schemas"]["InviteCommsParticipantRequest"];
+export type CommsRoomActionResponse =
+  components["schemas"]["CommsRoomActionResponse"];
+export type CommsStreamEvent = components["schemas"]["CommsStreamEvent"];
+
 export const ALL_ACTION_TYPES: readonly ActionType[] = [
   "read_repo",
   "create_branch",
@@ -289,6 +321,7 @@ export type NavSection =
   | "dashboard"
   | "board"
   | "chat"
+  | "comms"
   | "inbox"
   | "agents"
   | "routines"

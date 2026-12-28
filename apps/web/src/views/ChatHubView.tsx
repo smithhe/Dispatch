@@ -1743,6 +1743,9 @@ export function ChatHubView({
             onNavigateHosts={() =>
               void navigate({ to: "/settings", search: { tab: "hosts" } })
             }
+            onOpenCommsRoom={(roomId) =>
+              void navigate({ to: "/comms", search: { room: roomId } })
+            }
           />
         </section>
       </div>

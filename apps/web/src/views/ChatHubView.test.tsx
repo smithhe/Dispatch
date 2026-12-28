@@ -841,6 +841,11 @@ function createChatHubMockClient() {
       opts.onStateChange?.("open");
       return { close };
     }),
+    listCommsRooms: vi.fn(async () => ({
+      org_id: "org_demo",
+      rooms: [],
+    })),
+    openCommsEventsStream: vi.fn(() => ({ close: vi.fn() })),
     getSettings: vi.fn(async () => ({
       org_id: "org_demo",
       org_name: "Demo Org",

@@ -129,6 +129,24 @@ export interface GlobalChatStreamOptions {
   onStateChange?: (state: ChatStreamState) => void;
 }
 
+export interface CommsRoomListParams {
+  org_id?: string;
+  status?: components["schemas"]["CommsRoomStatus"];
+  limit?: number;
+}
+
+export interface CommsEventsStreamOptions {
+  orgId?: string;
+  signal?: AbortSignal;
+  initialRetryMs?: number;
+  maxRetryMs?: number;
+  maxRetries?: number;
+  onEvent: (event: components["schemas"]["CommsStreamEvent"]) => void;
+  onOpen?: () => void;
+  onError?: (error: unknown) => void;
+  onStateChange?: (state: ChatStreamState) => void;
+}
+
 export interface ParsedSseFrame {
   event?: string;
   id?: string;
@@ -571,6 +589,11 @@ export interface DispatchApiClient {
     body: JsonRequestBody<"/api/v1/agents/{agent_id}", "patch">,
     options?: MutationRequestOptions & { orgId?: string },
   ): Promise<JsonResponse<"/api/v1/agents/{agent_id}", "patch">>;
+  updateTeam(
+    teamId: components["schemas"]["TeamId"],
+    body: JsonRequestBody<"/api/v1/teams/{team_id}", "patch">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<JsonResponse<"/api/v1/teams/{team_id}", "patch">>;
   rotateAgentToken(
     agentId: components["schemas"]["AgentId"],
     body?: JsonRequestBody<"/api/v1/agents/{agent_id}/tokens/rotate", "post">,
@@ -914,6 +937,59 @@ export interface DispatchApiClient {
   ): ChatStreamSubscription;
   openGlobalChatStream(
     options: GlobalChatStreamOptions,
+  ): ChatStreamSubscription;
+
+  // Multi-Agent Comms Rooms
+  listCommsRooms(
+    orgIdOrParams?: string | CommsRoomListParams,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/comms/rooms", "get">>;
+  createCommsRoom(
+    body: JsonRequestBody<"/api/v1/comms/rooms", "post">,
+    options?: MutationRequestOptions,
+  ): Promise<JsonResponse<"/api/v1/comms/rooms", "post", 201>>;
+  getCommsRoomDetail(
+    roomId: components["schemas"]["RoomId"],
+    orgId?: string,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<"/api/v1/comms/rooms/{room_id}", "get">>;
+  postCommsRoomMessage(
+    roomId: components["schemas"]["RoomId"],
+    body: JsonRequestBody<"/api/v1/comms/rooms/{room_id}/messages", "post">,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<
+    JsonResponse<"/api/v1/comms/rooms/{room_id}/messages", "post", 201>
+  >;
+  pauseCommsRoom(
+    roomId: components["schemas"]["RoomId"],
+    orgIdOrOptions?:
+      | string
+      | (MutationRequestOptions & {
+          orgId?: string;
+          body?: components["schemas"]["PauseCommsRoomRequest"];
+        }),
+  ): Promise<JsonResponse<"/api/v1/comms/rooms/{room_id}/pause", "post">>;
+  continueCommsRoom(
+    roomId: components["schemas"]["RoomId"],
+    orgIdOrOptions?: string | (MutationRequestOptions & { orgId?: string }),
+  ): Promise<JsonResponse<"/api/v1/comms/rooms/{room_id}/continue", "post">>;
+  closeCommsRoom(
+    roomId: components["schemas"]["RoomId"],
+    orgIdOrOptions?: string | (MutationRequestOptions & { orgId?: string }),
+  ): Promise<JsonResponse<"/api/v1/comms/rooms/{room_id}/close", "post">>;
+  inviteCommsRoomParticipant(
+    roomId: components["schemas"]["RoomId"],
+    body: JsonRequestBody<
+      "/api/v1/comms/rooms/{room_id}/participants",
+      "post"
+    >,
+    options?: MutationRequestOptions & { orgId?: string },
+  ): Promise<
+    JsonResponse<"/api/v1/comms/rooms/{room_id}/participants", "post", 201>
+  >;
+  commsEventsStreamUrl(orgId?: string): string;
+  openCommsEventsStream(
+    options: CommsEventsStreamOptions,
   ): ChatStreamSubscription;
 }
 
@@ -2408,6 +2484,159 @@ export function createApiClient(
         buildUrl: () => {
           const qs = buildQueryString({ org_id: streamOpts.orgId });
           return `${baseUrl}/api/v1/chat/stream${qs}`;
+        },
+        signal: streamOpts.signal,
+        initialRetryMs: streamOpts.initialRetryMs,
+        maxRetryMs: streamOpts.maxRetryMs,
+        maxRetries: streamOpts.maxRetries,
+        onOpen: streamOpts.onOpen,
+        onError: streamOpts.onError,
+        onStateChange: streamOpts.onStateChange,
+        onFrame: (payload) => {
+          streamOpts.onEvent(payload);
+        },
+      });
+    },
+    async updateTeam(teamId, body, opts) {
+      assertValidDomainId(teamId, "teamId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(`/api/v1/teams/${encodeURIComponent(teamId)}${qs}`, {
+        method: "PATCH",
+        auth: "owner",
+        body,
+        csrfToken: opts?.csrfToken,
+        signal: opts?.signal,
+      });
+    },
+    listCommsRooms(orgIdOrParams, signal) {
+      const params: CommsRoomListParams =
+        typeof orgIdOrParams === "object" && orgIdOrParams !== null
+          ? orgIdOrParams
+          : { org_id: orgIdOrParams };
+      const qs = buildQueryString({
+        org_id: params.org_id,
+        status: params.status,
+        limit:
+          typeof params.limit === "number" && Number.isFinite(params.limit)
+            ? Math.floor(params.limit)
+            : undefined,
+      });
+      return requestJson(`/api/v1/comms/rooms${qs}`, {
+        method: "GET",
+        auth: "owner",
+        signal,
+      });
+    },
+    createCommsRoom(body, opts) {
+      return requestJson("/api/v1/comms/rooms", {
+        method: "POST",
+        auth: "owner",
+        body,
+        csrfToken: opts?.csrfToken,
+        signal: opts?.signal,
+      });
+    },
+    async getCommsRoomDetail(roomId, orgId, signal) {
+      assertValidDomainId(roomId, "roomId");
+      const qs = buildQueryString({ org_id: orgId });
+      return requestJson(
+        `/api/v1/comms/rooms/${encodeURIComponent(roomId)}${qs}`,
+        {
+          method: "GET",
+          auth: "owner",
+          signal,
+        },
+      );
+    },
+    async postCommsRoomMessage(roomId, body, opts) {
+      assertValidDomainId(roomId, "roomId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/comms/rooms/${encodeURIComponent(roomId)}/messages${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    async pauseCommsRoom(roomId, orgIdOrOptions) {
+      assertValidDomainId(roomId, "roomId");
+      const opts =
+        typeof orgIdOrOptions === "object" && orgIdOrOptions !== null
+          ? orgIdOrOptions
+          : { orgId: orgIdOrOptions };
+      const qs = buildQueryString({ org_id: opts.orgId });
+      return requestJson(
+        `/api/v1/comms/rooms/${encodeURIComponent(roomId)}/pause${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          body: opts.body ?? {},
+          csrfToken: opts.csrfToken,
+          signal: opts.signal,
+        },
+      );
+    },
+    async continueCommsRoom(roomId, orgIdOrOptions) {
+      assertValidDomainId(roomId, "roomId");
+      const opts =
+        typeof orgIdOrOptions === "object" && orgIdOrOptions !== null
+          ? orgIdOrOptions
+          : { orgId: orgIdOrOptions };
+      const qs = buildQueryString({ org_id: opts.orgId });
+      return requestJson(
+        `/api/v1/comms/rooms/${encodeURIComponent(roomId)}/continue${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          csrfToken: opts.csrfToken,
+          signal: opts.signal,
+        },
+      );
+    },
+    async closeCommsRoom(roomId, orgIdOrOptions) {
+      assertValidDomainId(roomId, "roomId");
+      const opts =
+        typeof orgIdOrOptions === "object" && orgIdOrOptions !== null
+          ? orgIdOrOptions
+          : { orgId: orgIdOrOptions };
+      const qs = buildQueryString({ org_id: opts.orgId });
+      return requestJson(
+        `/api/v1/comms/rooms/${encodeURIComponent(roomId)}/close${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          csrfToken: opts.csrfToken,
+          signal: opts.signal,
+        },
+      );
+    },
+    async inviteCommsRoomParticipant(roomId, body, opts) {
+      assertValidDomainId(roomId, "roomId");
+      const qs = buildQueryString({ org_id: opts?.orgId });
+      return requestJson(
+        `/api/v1/comms/rooms/${encodeURIComponent(roomId)}/participants${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          body,
+          csrfToken: opts?.csrfToken,
+          signal: opts?.signal,
+        },
+      );
+    },
+    commsEventsStreamUrl(orgId) {
+      const qs = buildQueryString({ org_id: orgId });
+      return `${baseUrl}/api/v1/comms/events/stream${qs}`;
+    },
+    openCommsEventsStream(streamOpts) {
+      return openSseStream<components["schemas"]["CommsStreamEvent"]>({
+        buildUrl: () => {
+          const qs = buildQueryString({ org_id: streamOpts.orgId });
+          return `${baseUrl}/api/v1/comms/events/stream${qs}`;
         },
         signal: streamOpts.signal,
         initialRetryMs: streamOpts.initialRetryMs,

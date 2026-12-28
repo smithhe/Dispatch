@@ -1032,12 +1032,32 @@ function createMockClient() {
           profile: body.clear_profile
             ? undefined
             : (body.profile ?? existing.profile),
+          reports_to: body.clear_reports_to
+            ? undefined
+            : (body.reports_to ?? existing.reports_to),
         };
         agentsState = {
           ...agentsState,
           agents: agentsState.agents.map((a) =>
             a.id === agentId ? updated : a,
           ),
+        };
+        return updated;
+      },
+    ),
+    updateTeam: vi.fn<DispatchApiClient["updateTeam"]>(
+      async (teamId, body) => {
+        const existing = agentsState.teams.find((t) => t.id === teamId)!;
+        const updated = {
+          ...existing,
+          name: body.name ?? existing.name,
+          lead_agent_id: body.clear_lead_agent_id
+            ? undefined
+            : (body.lead_agent_id ?? existing.lead_agent_id),
+        };
+        agentsState = {
+          ...agentsState,
+          teams: agentsState.teams.map((t) => (t.id === teamId ? updated : t)),
         };
         return updated;
       },
@@ -2076,6 +2096,177 @@ function createMockClient() {
       }),
     ),
     openGlobalChatStream: vi.fn<DispatchApiClient["openGlobalChatStream"]>(
+      () => ({ close: vi.fn() }),
+    ),
+    listCommsRooms: vi.fn<DispatchApiClient["listCommsRooms"]>(async () => ({
+      org_id: "org_demo",
+      rooms: [],
+    })),
+    createCommsRoom: vi.fn<DispatchApiClient["createCommsRoom"]>(
+      async (body) => ({
+        room: {
+          id: "room_created_1",
+          org_id: body.org_id ?? "org_demo",
+          title: body.title,
+          topic: body.topic ?? "",
+          kind: "intra_team",
+          status: "active",
+          created_by_owner: true,
+          turn_count: 0,
+          turn_limit: body.turn_limit ?? 20,
+          participants: [],
+          message_count: 0,
+          active_turn_count: 0,
+          created_at: now,
+          updated_at: now,
+        },
+        participants: [],
+        messages: [],
+        turns: [],
+        events: [],
+      }),
+    ),
+    getCommsRoomDetail: vi.fn<DispatchApiClient["getCommsRoomDetail"]>(
+      async (roomId) => ({
+        room: {
+          id: roomId,
+          org_id: "org_demo",
+          title: "Room",
+          topic: "",
+          kind: "intra_team",
+          status: "active",
+          created_by_owner: true,
+          turn_count: 0,
+          turn_limit: 20,
+          participants: [],
+          message_count: 0,
+          active_turn_count: 0,
+          created_at: now,
+          updated_at: now,
+        },
+        participants: [],
+        messages: [],
+        turns: [],
+        events: [],
+      }),
+    ),
+    postCommsRoomMessage: vi.fn<DispatchApiClient["postCommsRoomMessage"]>(
+      async (roomId, body) => ({
+        room: {
+          id: roomId,
+          org_id: "org_demo",
+          title: "Room",
+          topic: "",
+          kind: "intra_team",
+          status: "active",
+          created_by_owner: true,
+          turn_count: 0,
+          turn_limit: 20,
+          participants: [],
+          message_count: 1,
+          active_turn_count: 0,
+          created_at: now,
+          updated_at: now,
+        },
+        message: {
+          id: "rmsg_1",
+          room_id: roomId,
+          seq: 1,
+          sender_kind: "owner",
+          sender_name: "Owner",
+          content: body.content,
+          mentioned_agent_ids: body.mentioned_agent_ids ?? [],
+          created_at: now,
+        },
+        enqueued_turns: [],
+        auto_paused: false,
+      }),
+    ),
+    pauseCommsRoom: vi.fn<DispatchApiClient["pauseCommsRoom"]>(
+      async (roomId) => ({
+        room: {
+          id: roomId,
+          org_id: "org_demo",
+          title: "Room",
+          topic: "",
+          kind: "intra_team",
+          status: "paused",
+          created_by_owner: true,
+          turn_count: 0,
+          turn_limit: 20,
+          participants: [],
+          message_count: 0,
+          active_turn_count: 0,
+          created_at: now,
+          updated_at: now,
+        },
+        interrupted_active_turn: false,
+        cancelled_queued_turns: 0,
+      }),
+    ),
+    continueCommsRoom: vi.fn<DispatchApiClient["continueCommsRoom"]>(
+      async (roomId) => ({
+        room: {
+          id: roomId,
+          org_id: "org_demo",
+          title: "Room",
+          topic: "",
+          kind: "intra_team",
+          status: "active",
+          created_by_owner: true,
+          turn_count: 0,
+          turn_limit: 20,
+          participants: [],
+          message_count: 0,
+          active_turn_count: 0,
+          created_at: now,
+          updated_at: now,
+        },
+        interrupted_active_turn: false,
+        cancelled_queued_turns: 0,
+      }),
+    ),
+    closeCommsRoom: vi.fn<DispatchApiClient["closeCommsRoom"]>(
+      async (roomId) => ({
+        room: {
+          id: roomId,
+          org_id: "org_demo",
+          title: "Room",
+          topic: "",
+          kind: "intra_team",
+          status: "closed",
+          created_by_owner: true,
+          turn_count: 0,
+          turn_limit: 20,
+          participants: [],
+          message_count: 0,
+          active_turn_count: 0,
+          created_at: now,
+          updated_at: now,
+          closed_at: now,
+        },
+        interrupted_active_turn: false,
+        cancelled_queued_turns: 0,
+      }),
+    ),
+    inviteCommsRoomParticipant: vi.fn<
+      DispatchApiClient["inviteCommsRoomParticipant"]
+    >(async (roomId, body) => ({
+      room_id: roomId,
+      agent_id: body.agent_id,
+      agent_name: "Agent",
+      agent_role: "Engineer",
+      team_id: "team_eng",
+      team_name: "Engineering",
+      is_team_lead: false,
+      status: "active",
+      invited_by_owner: true,
+      joined_at: now,
+    })),
+    commsEventsStreamUrl: vi.fn<DispatchApiClient["commsEventsStreamUrl"]>(
+      () => "/api/v1/comms/events/stream",
+    ),
+    openCommsEventsStream: vi.fn<DispatchApiClient["openCommsEventsStream"]>(
       () => ({ close: vi.fn() }),
     ),
   };

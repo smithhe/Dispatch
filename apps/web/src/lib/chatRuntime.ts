@@ -610,6 +610,16 @@ export interface ChatCheckpointInfo {
   summary?: string;
 }
 
+export interface CommsRoomOpenedCardState {
+  roomId: string;
+  title: string;
+  topic?: string;
+  participantAgentIds: string[];
+  seq: number;
+  turnId?: string;
+  createdAt: string;
+}
+
 export interface DerivedChatRuntimeState {
   turnStatuses: Map<string, DerivedTurnStatus>;
   streamingTextByTurn: Map<string, string>;
@@ -618,6 +628,7 @@ export interface DerivedChatRuntimeState {
   toolCalls: ChatToolCallCardState[];
   approvals: ChatApprovalCardState[];
   checkpointsByTurn: Map<string, ChatCheckpointInfo>;
+  commsRoomsOpened: CommsRoomOpenedCardState[];
   activeTurn: {
     id: string;
     turnSeq: number;
@@ -739,6 +750,8 @@ export function deriveChatRuntimeState(
   const ignoredToolCallKeys = new Set<string>();
   const approvalsByKey = new Map<string, ChatApprovalCardState>();
   const approvalOrder: string[] = [];
+  const commsRoomsById = new Map<string, CommsRoomOpenedCardState>();
+  const commsRoomOrder: string[] = [];
 
   const telemetryAsOfSeq =
     initialTelemetry?.asOfSeq !== undefined &&
@@ -1040,6 +1053,30 @@ export function deriveChatRuntimeState(
         }
         break;
       }
+      case "comms_room_opened": {
+        const roomId = asString(payload.room_id)?.trim();
+        if (!roomId) break;
+        const title = asString(payload.title)?.trim() || "Agent Comms Room";
+        const topic = asString(payload.topic)?.trim() || undefined;
+        const rawParticipants = Array.isArray(payload.participant_agent_ids)
+          ? payload.participant_agent_ids.filter(
+              (item): item is string => typeof item === "string" && item.length > 0,
+            )
+          : [];
+        if (!commsRoomsById.has(roomId)) {
+          commsRoomOrder.push(roomId);
+        }
+        commsRoomsById.set(roomId, {
+          roomId,
+          title,
+          topic,
+          participantAgentIds: rawParticipants,
+          seq: ev.seq,
+          turnId,
+          createdAt: ev.created_at,
+        });
+        break;
+      }
       default:
         break;
     }
@@ -1120,6 +1157,7 @@ export function deriveChatRuntimeState(
       .map((k) => toolCallsByKey.get(k)!),
     approvals: approvalOrder.map((k) => approvalsByKey.get(k)!),
     checkpointsByTurn,
+    commsRoomsOpened: commsRoomOrder.map((id) => commsRoomsById.get(id)!),
     activeTurn,
     queuedTurns,
     latestEventSeq,

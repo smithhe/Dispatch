@@ -587,6 +587,24 @@ export function InboxView() {
                     </button>
                   ) : null}
 
+                  {activeCard.comms_room_id ? (
+                    <button
+                      type="button"
+                      className="inbox-ctx-link inbox-ctx-comms-link"
+                      onClick={() =>
+                        void navigate({
+                          to: "/comms",
+                          search: { room: activeCard.comms_room_id },
+                        })
+                      }
+                    >
+                      <span className="inbox-ctx-val">Open Agent Room</span>
+                      <span className="inbox-ctx-arrow" aria-hidden="true">
+                        →
+                      </span>
+                    </button>
+                  ) : null}
+
                   {activeCard.repository ? (
                     <span className="inbox-ctx-chip inbox-ctx-mono" title="Repository">
                       <svg

@@ -109,6 +109,8 @@ export interface AgentChatPanelProps {
   onNavigateAgentSettings?: (agentId: string) => void;
   /** Optional callback to navigate to `Settings → Hosts` (`/settings?tab=hosts`). */
   onNavigateHosts?: () => void;
+  /** Optional callback to open a linked Agent Comms room (`/comms?room=...`). */
+  onOpenCommsRoom?: (roomId: string) => void;
   /** Optional organization scope override. */
   orgId?: string;
   /** Optional fixed scope kind; defaults to "workspace" when creating sessions. */
@@ -591,6 +593,7 @@ export function AgentChatPanel({
   onNavigateProviders,
   onNavigateAgentSettings,
   onNavigateHosts,
+  onOpenCommsRoom,
   orgId,
   scopeKind,
   productId,
@@ -4993,6 +4996,39 @@ export function AgentChatPanel({
                           </div>
                         );
                       })}
+
+                    {/* Agent Comms room jump link chips (keeps multi-agent transcripts out of personal /chat) */}
+                    {runtimeState.commsRoomsOpened.length > 0 ? (
+                      <div
+                        className="chat-comms-links"
+                        aria-label="Opened Agent Comms rooms"
+                      >
+                        {runtimeState.commsRoomsOpened.map((room) => (
+                          <a
+                            key={room.roomId}
+                            href={`/comms?room=${encodeURIComponent(room.roomId)}`}
+                            className="chat-comms-room-chip"
+                            onClick={(e) => {
+                              if (onOpenCommsRoom) {
+                                e.preventDefault();
+                                onOpenCommsRoom(room.roomId);
+                              }
+                            }}
+                          >
+                            <span className="chat-comms-room-chip-label">
+                              Opened Agent Comms room:{" "}
+                              <strong>{room.title}</strong>
+                            </span>
+                            <span
+                              className="chat-comms-room-chip-arrow"
+                              aria-hidden="true"
+                            >
+                              →
+                            </span>
+                          </a>
+                        ))}
+                      </div>
+                    ) : null}
 
                     {/* Reconciled fallback bubbles for terminal turns before DB message commits */}
                     {reconciledTerminalBubbles.map((item) => (
