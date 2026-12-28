@@ -9124,11 +9124,13 @@ async fn migration_0015_agent_comms_rooms_and_team_leads_postgres_parity() {
             room_id: room_id.clone(),
             sender_kind: dispatch_core::CommsMessageSenderKind::Agent,
             sender_agent_id: Some(lead_a.clone()),
+            turn_id: None,
             content: "Please review.".to_string(),
             mentioned_agent_ids: vec![lead_b.clone()],
             model: None,
             tool_summary_json: None,
             resume_from_owner_input: false,
+            allow_non_active_for_close: false,
         })
         .await
         .unwrap();

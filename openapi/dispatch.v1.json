@@ -12279,14 +12279,11 @@
         "operationId": "stream_comms_events",
         "parameters": [
           {
-            "in": "path",
+            "in": "query",
             "name": "org_id",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           }
         ],
@@ -12357,41 +12354,28 @@
         "operationId": "list_comms_rooms",
         "parameters": [
           {
-            "in": "path",
+            "in": "query",
             "name": "org_id",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           },
           {
-            "in": "path",
+            "in": "query",
             "name": "status",
-            "required": true,
+            "required": false,
             "schema": {
-              "oneOf": [
-                {
-                  "$ref": "#/components/schemas/CommsRoomStatus"
-                },
-                {
-                  "type": "null"
-                }
-              ]
+              "$ref": "#/components/schemas/CommsRoomStatus"
             }
           },
           {
-            "in": "path",
+            "in": "query",
             "name": "limit",
-            "required": true,
+            "required": false,
             "schema": {
               "minimum": 0,
-              "type": [
-                "integer",
-                "null"
-              ]
+              "type": "integer"
             }
           }
         ],
@@ -12543,14 +12527,11 @@
             }
           },
           {
-            "in": "path",
+            "in": "query",
             "name": "org_id",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           }
         ],
@@ -12624,14 +12605,11 @@
             }
           },
           {
-            "in": "path",
+            "in": "query",
             "name": "org_id",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           }
         ],
@@ -12716,14 +12694,11 @@
             }
           },
           {
-            "in": "path",
+            "in": "query",
             "name": "org_id",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           }
         ],
@@ -12818,14 +12793,11 @@
             }
           },
           {
-            "in": "path",
+            "in": "query",
             "name": "org_id",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           }
         ],
@@ -12930,14 +12902,11 @@
             }
           },
           {
-            "in": "path",
+            "in": "query",
             "name": "org_id",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           }
         ],
@@ -13042,14 +13011,11 @@
             }
           },
           {
-            "in": "path",
+            "in": "query",
             "name": "org_id",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           }
         ],
@@ -16279,14 +16245,11 @@
             }
           },
           {
-            "in": "path",
+            "in": "query",
             "name": "org_id",
-            "required": true,
+            "required": false,
             "schema": {
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             }
           }
         ],

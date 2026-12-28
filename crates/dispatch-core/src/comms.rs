@@ -28,6 +28,9 @@ pub const COMMS_ROOM_CONTINUE_TURN_INCREMENT: i32 = 10;
 /// Upper bound on room turn limit allowed per room.
 pub const MAX_COMMS_ROOM_TURN_LIMIT: i32 = 200;
 
+/// Maximum number of non-closed multi-agent communication rooms a single agent may create.
+pub const MAX_ACTIVE_COMMS_ROOMS_PER_AGENT: usize = 10;
+
 /// Validation errors for structured agent-to-agent communication rooms.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CommsError {

@@ -93,6 +93,9 @@ pub struct McpBridgeConfig {
     pub worker_token: RuntimeSecret,
     /// Optional non-secret environment variables passed alongside the MCP bridge config.
     pub extra_env: BTreeMap<String, String>,
+    /// True ONLY when `worker_token` is an ephemeral token strictly scoped to a single
+    /// multi-agent comms room turn, permitting ACP providers to attach it under `PlanReadOnly`.
+    pub comms_room_scoped: bool,
 }
 
 /// Environment variable keys forbidden in [`McpBridgeConfig::extra_env`] to prevent overriding
@@ -129,7 +132,14 @@ impl McpBridgeConfig {
             endpoint_url: endpoint_url.into(),
             worker_token,
             extra_env: BTreeMap::new(),
+            comms_room_scoped: false,
         }
+    }
+
+    /// Marks this MCP bridge as carrying a server-enforced room-scoped comms turn token.
+    pub fn with_comms_room_scoped(mut self, scoped: bool) -> Self {
+        self.comms_room_scoped = scoped;
+        self
     }
 
     /// Validates endpoint TLS policy, worker token header safety, and `extra_env` key/value
@@ -199,6 +209,7 @@ impl fmt::Debug for McpBridgeConfig {
             .field("endpoint_url", &self.endpoint_url)
             .field("worker_token", &"[REDACTED]")
             .field("extra_env_keys", &self.extra_env.keys().collect::<Vec<_>>())
+            .field("comms_room_scoped", &self.comms_room_scoped)
             .finish()
     }
 }

@@ -950,6 +950,14 @@ pub trait OwnerBackend: Send + Sync {
         input: &AppendCommsMessageInput,
     ) -> Result<(CommsRoomRecord, CommsMessageRecord), OwnerError>;
 
+    /// Atomically appends a room message and enqueues all mentioned turns under a single
+    /// room lock / transaction, rejecting closed rooms and non-participant agent senders.
+    async fn append_comms_message_and_enqueue_turns(
+        &self,
+        input: &AppendCommsMessageInput,
+        turns: &[EnqueueCommsTurnInput],
+    ) -> Result<(CommsRoomRecord, CommsMessageRecord, Vec<CommsTurnRecord>), OwnerError>;
+
     async fn enqueue_comms_turns(
         &self,
         turns: &[EnqueueCommsTurnInput],
@@ -982,6 +990,14 @@ pub trait OwnerBackend: Send + Sync {
         pause_reason: &str,
         escalation_card_id: Option<&DecisionCardId>,
     ) -> Result<Option<CommsRoomRecord>, OwnerError>;
+
+    /// Atomically escalates an active room to `needs_owner_input` and persists its Decision
+    /// Inbox card inside a single transaction/lock. Rejects `closed` or `paused` rooms, and
+    /// returns the existing escalation card idempotently if already `needs_owner_input`.
+    async fn escalate_comms_room(
+        &self,
+        input: &EscalateCommsRoomInput,
+    ) -> Result<EscalateCommsRoomResult, OwnerError>;
 
     async fn continue_comms_room(
         &self,
@@ -1061,6 +1077,7 @@ pub struct CommsMessageRecord {
     pub seq: i64,
     pub sender_kind: CommsMessageSenderKind,
     pub sender_agent_id: Option<AgentId>,
+    pub turn_id: Option<RoomTurnId>,
     pub content: String,
     pub mentioned_agent_ids: Vec<AgentId>,
     pub model: Option<String>,
@@ -1110,11 +1127,31 @@ pub struct AppendCommsMessageInput {
     pub room_id: RoomId,
     pub sender_kind: CommsMessageSenderKind,
     pub sender_agent_id: Option<AgentId>,
+    pub turn_id: Option<RoomTurnId>,
     pub content: String,
     pub mentioned_agent_ids: Vec<AgentId>,
     pub model: Option<String>,
     pub tool_summary_json: Option<Value>,
     pub resume_from_owner_input: bool,
+    pub allow_non_active_for_close: bool,
+}
+
+/// Input for atomically escalating an active comms room to `needs_owner_input`.
+#[derive(Debug, Clone)]
+pub struct EscalateCommsRoomInput {
+    pub org_id: OrgId,
+    pub room_id: RoomId,
+    pub pause_reason: String,
+    pub decision_card: Option<DecisionCard>,
+    pub inbox_metadata: Value,
+}
+
+/// Result of atomically escalating a comms room.
+#[derive(Debug, Clone)]
+pub struct EscalateCommsRoomResult {
+    pub room: CommsRoomRecord,
+    pub escalation_card_id: Option<DecisionCardId>,
+    pub already_escalated: bool,
 }
 
 /// Input for enqueueing a durable `@mention` turn.

@@ -18,7 +18,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use cookie::time::Duration as CookieDuration;
 use cookie::{Cookie, SameSite};
 use dispatch_core::config::canonicalize_strict_origin;
-use dispatch_core::{AgentId, CredentialId, OrgId, ServerConfig};
+use dispatch_core::{AgentId, CredentialId, OrgId, RoomId, RoomTurnId, ServerConfig};
 use serde::Serialize;
 use thiserror::Error;
 use url::{Host, Url};
@@ -697,6 +697,39 @@ impl AuthService {
         label: Option<String>,
         ttl_secs: Option<i64>,
     ) -> Result<IssuedWorkerToken, AuthError> {
+        self.issue_worker_token_with_scope(org_id, agent_id, label, ttl_secs, None)
+            .await
+    }
+
+    /// Issues an ephemeral worker bearer token strictly scoped to a single multi-agent comms
+    /// `(room_id, turn_id)` turn.
+    pub async fn issue_comms_turn_worker_token(
+        &self,
+        org_id: OrgId,
+        agent_id: AgentId,
+        room_id: RoomId,
+        turn_id: RoomTurnId,
+        label: Option<String>,
+        ttl_secs: Option<i64>,
+    ) -> Result<IssuedWorkerToken, AuthError> {
+        self.issue_worker_token_with_scope(
+            org_id,
+            agent_id,
+            label,
+            ttl_secs,
+            Some((room_id, turn_id)),
+        )
+        .await
+    }
+
+    async fn issue_worker_token_with_scope(
+        &self,
+        org_id: OrgId,
+        agent_id: AgentId,
+        label: Option<String>,
+        ttl_secs: Option<i64>,
+        comms_scope: Option<(RoomId, RoomTurnId)>,
+    ) -> Result<IssuedWorkerToken, AuthError> {
         let ttl = ttl_secs.unwrap_or(self.policy.default_worker_token_ttl_secs);
         if ttl <= 0 || ttl > self.policy.max_worker_token_ttl_secs {
             return Err(AuthError::BadRequest);
@@ -722,7 +755,7 @@ impl AuthService {
         let bearer_token =
             generate_secret_token(WORKER_TOKEN_PREFIX, 32).map_err(|_| AuthError::Internal)?;
 
-        let record = WorkerTokenRecord::new(
+        let mut record = WorkerTokenRecord::new(
             token_id,
             hash_worker_token(bearer_token.expose()),
             org_id,
@@ -731,6 +764,9 @@ impl AuthService {
             now,
             expires_at,
         );
+        if let Some((room_id, turn_id)) = comms_scope {
+            record = record.with_comms_scope(room_id, turn_id);
+        }
 
         self.worker_tokens
             .insert(record.clone())

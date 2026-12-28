@@ -7086,11 +7086,11 @@ export interface operations {
     };
     stream_comms_events: {
         parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                org_id: string | null;
+            query?: {
+                org_id?: string;
             };
+            header?: never;
+            path?: never;
             cookie?: never;
         };
         requestBody?: never;
@@ -7144,13 +7144,13 @@ export interface operations {
     };
     list_comms_rooms: {
         parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                org_id: string | null;
-                status: components["schemas"]["CommsRoomStatus"] | null;
-                limit: number | null;
+            query?: {
+                org_id?: string;
+                status?: components["schemas"]["CommsRoomStatus"];
+                limit?: number;
             };
+            header?: never;
+            path?: never;
             cookie?: never;
         };
         requestBody?: never;
@@ -7255,12 +7255,13 @@ export interface operations {
     };
     get_comms_room: {
         parameters: {
-            query?: never;
+            query?: {
+                org_id?: string;
+            };
             header?: never;
             path: {
                 /** @description Communication room identifier */
                 room_id: components["schemas"]["RoomId"];
-                org_id: string | null;
             };
             cookie?: never;
         };
@@ -7306,12 +7307,13 @@ export interface operations {
     };
     close_comms_room: {
         parameters: {
-            query?: never;
+            query?: {
+                org_id?: string;
+            };
             header?: never;
             path: {
                 /** @description Communication room identifier */
                 room_id: components["schemas"]["RoomId"];
-                org_id: string | null;
             };
             cookie?: never;
         };
@@ -7366,12 +7368,13 @@ export interface operations {
     };
     continue_comms_room: {
         parameters: {
-            query?: never;
+            query?: {
+                org_id?: string;
+            };
             header?: never;
             path: {
                 /** @description Communication room identifier */
                 room_id: components["schemas"]["RoomId"];
-                org_id: string | null;
             };
             cookie?: never;
         };
@@ -7435,12 +7438,13 @@ export interface operations {
     };
     post_owner_comms_message: {
         parameters: {
-            query?: never;
+            query?: {
+                org_id?: string;
+            };
             header?: never;
             path: {
                 /** @description Communication room identifier */
                 room_id: components["schemas"]["RoomId"];
-                org_id: string | null;
             };
             cookie?: never;
         };
@@ -7508,12 +7512,13 @@ export interface operations {
     };
     invite_owner_comms_participant: {
         parameters: {
-            query?: never;
+            query?: {
+                org_id?: string;
+            };
             header?: never;
             path: {
                 /** @description Communication room identifier */
                 room_id: components["schemas"]["RoomId"];
-                org_id: string | null;
             };
             cookie?: never;
         };
@@ -7581,12 +7586,13 @@ export interface operations {
     };
     pause_comms_room: {
         parameters: {
-            query?: never;
+            query?: {
+                org_id?: string;
+            };
             header?: never;
             path: {
                 /** @description Communication room identifier */
                 room_id: components["schemas"]["RoomId"];
-                org_id: string | null;
             };
             cookie?: never;
         };
@@ -9819,12 +9825,13 @@ export interface operations {
     };
     update_team: {
         parameters: {
-            query?: never;
+            query?: {
+                org_id?: string;
+            };
             header?: never;
             path: {
                 /** @description Team identifier to update */
                 team_id: components["schemas"]["TeamId"];
-                org_id: string | null;
             };
             cookie?: never;
         };

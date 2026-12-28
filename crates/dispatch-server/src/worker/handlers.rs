@@ -100,6 +100,11 @@ pub async fn report_progress(
     path: Result<Path<String>, PathRejection>,
     payload: Result<Json<WorkerProgressRequest>, JsonRejection>,
 ) -> Result<Response, WorkerError> {
+    if worker.is_comms_room_scoped() {
+        return Err(WorkerError::Forbidden(
+            "comms room token cannot report ticket execution progress",
+        ));
+    }
     let ticket_id = parse_ticket_id(path)?;
     let body = parse_json(payload)?;
     let response = state
@@ -136,6 +141,11 @@ pub async fn ask_question(
     path: Result<Path<String>, PathRejection>,
     payload: Result<Json<WorkerAskQuestionRequest>, JsonRejection>,
 ) -> Result<Response, WorkerError> {
+    if worker.is_comms_room_scoped() {
+        return Err(WorkerError::Forbidden(
+            "comms room token cannot submit ticket clarification questions; use room escalation",
+        ));
+    }
     let ticket_id = parse_ticket_id(path)?;
     let body = parse_json(payload)?;
     let response = state.worker.ask_question(&worker, &ticket_id, body).await?;
@@ -170,6 +180,11 @@ pub async fn consult_agent(
     path: Result<Path<String>, PathRejection>,
     payload: Result<Json<WorkerConsultAgentRequest>, JsonRejection>,
 ) -> Result<Response, WorkerError> {
+    if worker.is_comms_room_scoped() {
+        return Err(WorkerError::Forbidden(
+            "comms room token cannot create ticket consultations",
+        ));
+    }
     let ticket_id = parse_ticket_id(path)?;
     let body = parse_json(payload)?;
     let response = state
@@ -246,6 +261,11 @@ pub async fn upload_artifact(
     path: Result<Path<String>, PathRejection>,
     payload: Result<Json<WorkerUploadArtifactRequest>, JsonRejection>,
 ) -> Result<Response, WorkerError> {
+    if worker.is_comms_room_scoped() {
+        return Err(WorkerError::Forbidden(
+            "comms room token cannot upload execution artifacts",
+        ));
+    }
     let ticket_id = parse_ticket_id(path)?;
     let body = parse_json(payload)?;
     let response = state
@@ -283,6 +303,11 @@ pub async fn report_pull_request(
     path: Result<Path<String>, PathRejection>,
     payload: Result<Json<WorkerReportPullRequestRequest>, JsonRejection>,
 ) -> Result<Response, WorkerError> {
+    if worker.is_comms_room_scoped() {
+        return Err(WorkerError::Forbidden(
+            "comms room token cannot report pull requests",
+        ));
+    }
     let ticket_id = parse_ticket_id(path)?;
     let body = parse_json(payload)?;
     let response = state

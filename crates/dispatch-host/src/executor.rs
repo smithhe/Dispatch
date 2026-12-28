@@ -1095,6 +1095,7 @@ impl HostRuntimeExecutor {
         let mcp_bridge = req.mcp_bridge.map(|m| {
             let mut cfg = McpBridgeConfig::new(m.server_url, RuntimeSecret::new(m.worker_token));
             cfg.extra_env = m.extra_env;
+            cfg.comms_room_scoped = m.comms_room_scoped;
             cfg
         });
 

@@ -8,7 +8,7 @@ use std::str::FromStr;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use dispatch_core::{AgentId, CredentialId, OrgId};
+use dispatch_core::{AgentId, CredentialId, OrgId, RoomId, RoomTurnId};
 use sqlx::{PgPool, Row};
 
 use crate::auth::crypto::constant_time_eq_digest;
@@ -275,12 +275,33 @@ fn map_worker_token_row(row: &sqlx::postgres::PgRow) -> Result<WorkerTokenRecord
     let agent_id =
         AgentId::new(agent_id_raw).map_err(|err| AuthStoreError::Storage(err.to_string()))?;
     let label: Option<String> = row.try_get("label").map_err(storage_err)?;
+    let comms_room_id = row
+        .try_get::<Option<String>, _>("comms_room_id")
+        .map_err(storage_err)?
+        .map(RoomId::new)
+        .transpose()
+        .map_err(|err| AuthStoreError::Storage(err.to_string()))?;
+    let comms_turn_id = row
+        .try_get::<Option<String>, _>("comms_turn_id")
+        .map_err(storage_err)?
+        .map(RoomTurnId::new)
+        .transpose()
+        .map_err(|err| AuthStoreError::Storage(err.to_string()))?;
     let created_at: DateTime<Utc> = row.try_get("created_at").map_err(storage_err)?;
     let expires_at: DateTime<Utc> = row.try_get("expires_at").map_err(storage_err)?;
     let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at").map_err(storage_err)?;
 
     Ok(WorkerTokenRecord::from_persisted(
-        token_id, token_hash, org_id, agent_id, label, created_at, expires_at, revoked_at,
+        token_id,
+        token_hash,
+        org_id,
+        agent_id,
+        label,
+        comms_room_id,
+        comms_turn_id,
+        created_at,
+        expires_at,
+        revoked_at,
     ))
 }
 
@@ -295,11 +316,13 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
                 org_id,
                 agent_id,
                 label,
+                comms_room_id,
+                comms_turn_id,
                 created_at,
                 expires_at,
                 revoked_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             "#,
         )
         .bind(record.token_id.as_str())
@@ -307,6 +330,8 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
         .bind(record.org_id.as_str())
         .bind(record.agent_id.as_str())
         .bind(&record.label)
+        .bind(record.comms_room_id.as_ref().map(RoomId::as_str))
+        .bind(record.comms_turn_id.as_ref().map(RoomTurnId::as_str))
         .bind(record.created_at)
         .bind(record.expires_at)
         .bind(record.revoked_at)
@@ -342,6 +367,8 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
                 org_id,
                 agent_id,
                 label,
+                comms_room_id,
+                comms_turn_id,
                 created_at,
                 expires_at,
                 revoked_at
@@ -378,6 +405,8 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
                 org_id,
                 agent_id,
                 label,
+                comms_room_id,
+                comms_turn_id,
                 created_at,
                 expires_at,
                 revoked_at
@@ -493,11 +522,13 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
                 org_id,
                 agent_id,
                 label,
+                comms_room_id,
+                comms_turn_id,
                 created_at,
                 expires_at,
                 revoked_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             "#,
         )
         .bind(replacement.token_id.as_str())
@@ -505,6 +536,8 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
         .bind(replacement.org_id.as_str())
         .bind(replacement.agent_id.as_str())
         .bind(&replacement.label)
+        .bind(replacement.comms_room_id.as_ref().map(RoomId::as_str))
+        .bind(replacement.comms_turn_id.as_ref().map(RoomTurnId::as_str))
         .bind(replacement.created_at)
         .bind(replacement.expires_at)
         .bind(replacement.revoked_at)
@@ -537,6 +570,8 @@ impl WorkerTokenStore for PostgresWorkerTokenStore {
                 org_id,
                 agent_id,
                 label,
+                comms_room_id,
+                comms_turn_id,
                 created_at,
                 expires_at,
                 revoked_at

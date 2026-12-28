@@ -820,6 +820,7 @@ impl HarnessProvider for RemoteHostHarnessProvider {
                 server_url: b.endpoint_url,
                 worker_token: b.worker_token.expose().to_string(),
                 extra_env: b.extra_env,
+                comms_room_scoped: b.comms_room_scoped,
             }),
             timeout_ms: req.timeout.as_millis().min(u64::MAX as u128) as u64,
             approval_timeout_ms: req

@@ -4,13 +4,14 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dispatch_core::{
     Agent, AgentId, AgentStatus, COMMS_ROOM_CONTINUE_TURN_INCREMENT, ChatMessageRole,
-    ChatMessageStatus, ChatSessionId, ChatSessionStatus, ChatTurnId, ChatTurnStatus, CommsRoomKind,
-    CommsRoomStatus, CommsTurnStatus, DecisionCard, DecisionCardId, ExecutionId, ExecutionOutcome,
-    ExecutionRecord, HostId, MAX_COMMS_ROOM_TURN_LIMIT, OrgId, OrgRoster, Organization, Product,
-    ProductId, ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope,
+    ChatMessageStatus, ChatSessionId, ChatSessionStatus, ChatTurnId, ChatTurnStatus,
+    CommsMessageSenderKind, CommsRoomKind, CommsRoomStatus, CommsTurnStatus, DecisionCard,
+    DecisionCardId, ExecutionId, ExecutionOutcome, ExecutionRecord, HostId,
+    MAX_ACTIVE_COMMS_ROOMS_PER_AGENT, MAX_COMMS_ROOM_TURN_LIMIT, OrgId, OrgRoster, Organization,
+    Product, ProductId, ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope,
     RepoIdentifier, ReviewGate, RoomId, RosterError, RuntimeKind, StopControl, StopScope, Team,
     TeamId, TicketId, TicketStage, default_product_name_from_id, slugify_product_name,
     validate_chat_base_ref, validate_chat_message_content, validate_chat_scope_binding,
@@ -34,12 +35,13 @@ use super::backend::{
     ClaimNextCommsTurnResult, CommsEventRecord, CommsMessageRecord, CommsParticipantRecord,
     CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput, CompleteCommsTurnInput,
     ConsumeHostPairingInput, DecisionCardRecord, DecisionCardResolutionPlan, EnqueueChatTurnInput,
-    EnqueueCommsTurnInput, HostPairingTokenRecord, LinkedHostRecord, NewChatSessionInput,
-    NewCommsRoomInput, OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation,
-    ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
-    RuntimeProviderConfigRecord, TeamMutation, TicketMutation, UpdateLinkedHostInput,
-    UpdateLinkedHostPresenceInput, format_chat_message_preview, merge_locked_product_policy,
-    resolve_locked_decision_card, resolve_locked_workflow,
+    EnqueueCommsTurnInput, EscalateCommsRoomInput, EscalateCommsRoomResult, HostPairingTokenRecord,
+    LinkedHostRecord, NewChatSessionInput, NewCommsRoomInput, OrgRuntimeModelPolicyRecord,
+    OwnerBackend, ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput,
+    ResolveDecisionCardOutcome, RoutineMutation, RuntimeProviderConfigRecord, TeamMutation,
+    TicketMutation, UpdateLinkedHostInput, UpdateLinkedHostPresenceInput,
+    format_chat_message_preview, merge_locked_product_policy, resolve_locked_decision_card,
+    resolve_locked_workflow,
 };
 
 #[derive(Default)]
@@ -77,6 +79,7 @@ struct MemoryOwnerState {
     host_pairing_tokens: HashMap<String, HostPairingTokenRecord>,
     agent_harness_auth: HashMap<(OrgId, AgentId), AgentHarnessAuthRecord>,
     org_runtime_model_policies: HashMap<(OrgId, RuntimeKind), OrgRuntimeModelPolicyRecord>,
+    fail_org_runtime_model_policy_reads: bool,
     comms_rooms: HashMap<(OrgId, RoomId), CommsRoomRecord>,
     comms_participants: HashMap<(OrgId, RoomId), Vec<CommsParticipantRecord>>,
     comms_messages: HashMap<(OrgId, RoomId), Vec<CommsMessageRecord>>,
@@ -100,6 +103,12 @@ impl fmt::Debug for InMemoryOwnerBackend {
 impl InMemoryOwnerBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Fault-injection hook for tests verifying fail-closed model policy enforcement.
+    pub async fn set_fail_org_runtime_model_policy_reads(&self, fail: bool) {
+        let mut guard = self.inner.write().await;
+        guard.fail_org_runtime_model_policy_reads = fail;
     }
 
     pub async fn seed_organization(&self, org: Organization) -> Result<(), RosterError> {
@@ -1279,6 +1288,55 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 )
                 .map_err(|_| OwnerError::Internal)?;
                 guard.teams.insert(old_team_key, cleared);
+            }
+
+            // Remove the reassigned agent from any `intra_team` comms rooms of their previous
+            // team, cancel their queued turns there, and pause any room left with 0 participants.
+            let now = Utc::now();
+            let affected_room_keys: Vec<(OrgId, RoomId)> = guard
+                .comms_rooms
+                .iter()
+                .filter(|((r_org, _), room)| {
+                    r_org == org_id && room.kind == CommsRoomKind::IntraTeam
+                })
+                .filter_map(|(r_key, _)| {
+                    let is_member = guard
+                        .comms_participants
+                        .get(r_key)
+                        .is_some_and(|list| list.iter().any(|p| &p.agent_id == agent_id));
+                    is_member.then(|| r_key.clone())
+                })
+                .collect();
+
+            for r_key in affected_room_keys {
+                let remaining_count = if let Some(list) = guard.comms_participants.get_mut(&r_key) {
+                    list.retain(|p| &p.agent_id != agent_id);
+                    list.len()
+                } else {
+                    0
+                };
+                if let Some(turns) = guard.comms_turns.get_mut(&r_key) {
+                    for t in turns.iter_mut() {
+                        if t.status == CommsTurnStatus::Queued
+                            && (&t.target_agent_id == agent_id || remaining_count == 0)
+                        {
+                            t.status = CommsTurnStatus::Cancelled;
+                            t.error_message =
+                                Some("Target agent moved to a different team".to_string());
+                            t.completed_at = Some(now);
+                        }
+                    }
+                }
+                if let Some(room) = guard.comms_rooms.get_mut(&r_key) {
+                    room.updated_at = advance_timestamp(room.updated_at, now);
+                    if remaining_count == 0 && !room.status.is_closed() {
+                        room.status = CommsRoomStatus::Paused;
+                        room.pause_reason = Some(
+                            "Paused after last team participant moved to a different team"
+                                .to_string(),
+                        );
+                    }
+                }
             }
         }
 
@@ -3636,6 +3694,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
         runtime_kind: RuntimeKind,
     ) -> Result<Option<OrgRuntimeModelPolicyRecord>, OwnerError> {
         let guard = self.inner.read().await;
+        if guard.fail_org_runtime_model_policy_reads {
+            return Err(OwnerError::Internal);
+        }
         Ok(guard
             .org_runtime_model_policies
             .get(&(org_id.clone(), runtime_kind))
@@ -3701,6 +3762,69 @@ impl OwnerBackend for InMemoryOwnerBackend {
         let key = (input.room.org_id.clone(), input.room.id.clone());
         if guard.comms_rooms.contains_key(&key) {
             return Err(OwnerError::Conflict("comms room already exists"));
+        }
+        if let Some(ref creator_id) = input.room.created_by_agent_id {
+            if !guard
+                .agents
+                .contains_key(&(input.room.org_id.clone(), creator_id.clone()))
+            {
+                return Err(OwnerError::NotFound(
+                    "creator agent not found in organization",
+                ));
+            }
+            let active_count = guard
+                .comms_rooms
+                .values()
+                .filter(|r| {
+                    r.org_id == input.room.org_id
+                        && !r.status.is_closed()
+                        && r.created_by_agent_id.as_ref() == Some(creator_id)
+                })
+                .count();
+            if active_count >= MAX_ACTIVE_COMMS_ROOMS_PER_AGENT {
+                return Err(OwnerError::Conflict(
+                    "agent has reached the maximum number of active communication rooms",
+                ));
+            }
+        }
+        if let Some(ref sid) = input.room.parent_chat_session_id
+            && !guard
+                .chat_sessions
+                .contains_key(&(input.room.org_id.clone(), sid.clone()))
+        {
+            return Err(OwnerError::NotFound(
+                "parent chat session not found in organization",
+            ));
+        }
+        if let Some(ref pid) = input.room.product_id
+            && !guard
+                .products
+                .contains_key(&(input.room.org_id.clone(), pid.clone()))
+        {
+            return Err(OwnerError::NotFound("product not found in organization"));
+        }
+        if let Some(ref prid) = input.room.project_id
+            && !guard
+                .projects
+                .contains_key(&(input.room.org_id.clone(), prid.clone()))
+        {
+            return Err(OwnerError::NotFound("project not found in organization"));
+        }
+        if let Some(ref tid) = input.room.ticket_id
+            && !guard
+                .tickets
+                .contains_key(&(input.room.org_id.clone(), tid.clone()))
+        {
+            return Err(OwnerError::NotFound("ticket not found in organization"));
+        }
+        if let Some(ref cid) = input.room.escalation_card_id
+            && !guard
+                .decision_cards
+                .contains_key(&(input.room.org_id.clone(), cid.clone()))
+        {
+            return Err(OwnerError::NotFound(
+                "escalation decision card not found in organization",
+            ));
         }
         for p in &input.participants {
             if !guard
@@ -3773,26 +3897,38 @@ impl OwnerBackend for InMemoryOwnerBackend {
         {
             return Err(OwnerError::NotFound("agent not found in organization"));
         }
-        let Some(room) = guard.comms_rooms.get_mut(&key) else {
+        let Some(room_status) = guard.comms_rooms.get(&key).map(|r| r.status) else {
             return Err(OwnerError::NotFound("comms room not found"));
         };
-        if room.status.is_closed() {
+        if room_status.is_closed() {
             return Err(OwnerError::Conflict(
                 "cannot invite participants to a closed room",
             ));
         }
-        if upgrade_to_cross_team {
-            room.kind = CommsRoomKind::CrossTeam;
-        }
-        room.updated_at = Utc::now();
-
-        let list = guard.comms_participants.entry(key).or_default();
-        if list.iter().any(|p| p.agent_id == participant.agent_id) {
+        // Check duplicate membership BEFORE mutating `room.kind` or `room.updated_at`.
+        if guard
+            .comms_participants
+            .get(&key)
+            .is_some_and(|list| list.iter().any(|p| p.agent_id == participant.agent_id))
+        {
             return Err(OwnerError::Conflict(
                 "agent is already a participant in this room",
             ));
         }
-        list.push(participant.clone());
+
+        let now = Utc::now();
+        if let Some(room) = guard.comms_rooms.get_mut(&key) {
+            if upgrade_to_cross_team {
+                room.kind = CommsRoomKind::CrossTeam;
+            }
+            room.updated_at = advance_timestamp(room.updated_at, now);
+        }
+
+        guard
+            .comms_participants
+            .entry(key)
+            .or_default()
+            .push(participant.clone());
         Ok(participant.clone())
     }
 
@@ -3829,9 +3965,38 @@ impl OwnerBackend for InMemoryOwnerBackend {
         &self,
         input: &AppendCommsMessageInput,
     ) -> Result<(CommsRoomRecord, CommsMessageRecord), OwnerError> {
+        let (room, msg, _) = self
+            .append_comms_message_and_enqueue_turns(input, &[])
+            .await?;
+        Ok((room, msg))
+    }
+
+    async fn append_comms_message_and_enqueue_turns(
+        &self,
+        input: &AppendCommsMessageInput,
+        turns: &[EnqueueCommsTurnInput],
+    ) -> Result<(CommsRoomRecord, CommsMessageRecord, Vec<CommsTurnRecord>), OwnerError> {
         let mut guard = self.inner.write().await;
         let key = (input.org_id.clone(), input.room_id.clone());
         let now = Utc::now();
+
+        if !guard.comms_rooms.contains_key(&key) {
+            return Err(OwnerError::NotFound("comms room not found"));
+        }
+        if input.sender_kind == CommsMessageSenderKind::Agent
+            && let Some(ref sender_id) = input.sender_agent_id
+        {
+            let is_member = guard
+                .comms_participants
+                .get(&key)
+                .is_some_and(|list| list.iter().any(|p| &p.agent_id == sender_id));
+            if !is_member {
+                return Err(OwnerError::Forbidden(
+                    "agent is not a participant in this room",
+                ));
+            }
+        }
+
         let next_seq = guard
             .comms_messages
             .get(&key)
@@ -3839,21 +4004,21 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .unwrap_or(1);
 
         let room_snapshot = {
-            let Some(room) = guard.comms_rooms.get_mut(&key) else {
-                return Err(OwnerError::NotFound("comms room not found"));
-            };
+            let room = guard.comms_rooms.get_mut(&key).unwrap();
             if room.status.is_closed() {
                 return Err(OwnerError::Conflict("comms room is closed"));
             }
             if room.status == CommsRoomStatus::NeedsOwnerInput && input.resume_from_owner_input {
                 room.status = CommsRoomStatus::Active;
                 room.pause_reason = None;
+            } else if input.allow_non_active_for_close {
+                // Closing summary allowed on active, paused, or needs_owner_input rooms.
             } else if room.status != CommsRoomStatus::Active {
                 return Err(OwnerError::Conflict(
                     "comms room is not active; resume or continue before posting",
                 ));
             }
-            room.updated_at = now;
+            room.updated_at = advance_timestamp(room.updated_at, now);
             room.clone()
         };
 
@@ -3864,6 +4029,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             seq: next_seq,
             sender_kind: input.sender_kind,
             sender_agent_id: input.sender_agent_id.clone(),
+            turn_id: input.turn_id.clone(),
             content: input.content.clone(),
             mentioned_agent_ids: input.mentioned_agent_ids.clone(),
             model: input.model.clone(),
@@ -3872,10 +4038,33 @@ impl OwnerBackend for InMemoryOwnerBackend {
         };
         guard
             .comms_messages
-            .entry(key)
+            .entry(key.clone())
             .or_default()
             .push(msg.clone());
-        Ok((room_snapshot, msg))
+
+        let mut created_turns = Vec::with_capacity(turns.len());
+        for t in turns {
+            let rec = CommsTurnRecord {
+                id: t.id.clone(),
+                org_id: t.org_id.clone(),
+                room_id: t.room_id.clone(),
+                target_agent_id: t.target_agent_id.clone(),
+                triggered_by_message_id: t.triggered_by_message_id.clone(),
+                status: CommsTurnStatus::Queued,
+                error_message: None,
+                created_at: now,
+                started_at: None,
+                completed_at: None,
+            };
+            guard
+                .comms_turns
+                .entry(key.clone())
+                .or_default()
+                .push(rec.clone());
+            created_turns.push(rec);
+        }
+
+        Ok((room_snapshot, msg, created_turns))
     }
 
     async fn enqueue_comms_turns(
@@ -3887,12 +4076,18 @@ impl OwnerBackend for InMemoryOwnerBackend {
         }
         let mut guard = self.inner.write().await;
         let now = Utc::now();
+        for t in turns {
+            let key = (t.org_id.clone(), t.room_id.clone());
+            let Some(room) = guard.comms_rooms.get(&key) else {
+                return Err(OwnerError::NotFound("comms room not found"));
+            };
+            if room.status.is_closed() {
+                return Err(OwnerError::Conflict("comms room is closed"));
+            }
+        }
         let mut created = Vec::with_capacity(turns.len());
         for t in turns {
             let key = (t.org_id.clone(), t.room_id.clone());
-            if !guard.comms_rooms.contains_key(&key) {
-                return Err(OwnerError::NotFound("comms room not found"));
-            }
             let rec = CommsTurnRecord {
                 id: t.id.clone(),
                 org_id: t.org_id.clone(),
@@ -3964,15 +4159,40 @@ impl OwnerBackend for InMemoryOwnerBackend {
             return Ok(ClaimNextCommsTurnResult::Empty);
         }
 
-        let next_idx = guard.comms_turns.get(&key).and_then(|list| {
-            list.iter()
-                .position(|t| t.status == CommsTurnStatus::Queued)
-        });
+        let now = Utc::now();
+        let participant_ids: HashSet<AgentId> = guard
+            .comms_participants
+            .get(&key)
+            .map(|list| list.iter().map(|p| p.agent_id.clone()).collect())
+            .unwrap_or_default();
+
+        // Cancel any queued turns whose target agent is no longer a participant in the room.
+        let mut next_idx: Option<usize> = None;
+        let mut cancelled_any = false;
+        if let Some(turns) = guard.comms_turns.get_mut(&key) {
+            for (idx, t) in turns.iter_mut().enumerate() {
+                if t.status != CommsTurnStatus::Queued {
+                    continue;
+                }
+                if !participant_ids.contains(&t.target_agent_id) {
+                    t.status = CommsTurnStatus::Cancelled;
+                    t.error_message =
+                        Some("Target agent is no longer a participant in this room".to_string());
+                    t.completed_at = Some(now);
+                    cancelled_any = true;
+                    continue;
+                }
+                next_idx = Some(idx);
+                break;
+            }
+        }
+        if cancelled_any && let Some(room) = guard.comms_rooms.get_mut(&key) {
+            room.updated_at = advance_timestamp(room.updated_at, now);
+        }
         let Some(idx) = next_idx else {
             return Ok(ClaimNextCommsTurnResult::Empty);
         };
 
-        let now = Utc::now();
         let (over_limit, room_snapshot) = {
             let room = guard.comms_rooms.get_mut(&key).unwrap();
             if room.turn_count >= room.turn_limit {
@@ -3981,11 +4201,11 @@ impl OwnerBackend for InMemoryOwnerBackend {
                     "Turn limit reached ({} turns). Continue (+{} turns) or Close.",
                     room.turn_limit, COMMS_ROOM_CONTINUE_TURN_INCREMENT
                 ));
-                room.updated_at = now;
+                room.updated_at = advance_timestamp(room.updated_at, now);
                 (true, room.clone())
             } else {
                 room.turn_count += 1;
-                room.updated_at = now;
+                room.updated_at = advance_timestamp(room.updated_at, now);
                 (false, room.clone())
             }
         };
@@ -4011,19 +4231,27 @@ impl OwnerBackend for InMemoryOwnerBackend {
     ) -> Result<Option<CommsTurnRecord>, OwnerError> {
         let mut guard = self.inner.write().await;
         let key = (input.org_id.clone(), input.room_id.clone());
-        let Some(list) = guard.comms_turns.get_mut(&key) else {
-            return Ok(None);
+        let now = Utc::now();
+        let (transitioned, updated_turn) = {
+            let Some(list) = guard.comms_turns.get_mut(&key) else {
+                return Ok(None);
+            };
+            let Some(turn) = list.iter_mut().find(|t| t.id == input.turn_id) else {
+                return Ok(None);
+            };
+            if turn.status.is_terminal() {
+                (false, turn.clone())
+            } else {
+                turn.status = input.status;
+                turn.error_message = input.error_message.clone();
+                turn.completed_at = Some(now);
+                (true, turn.clone())
+            }
         };
-        let Some(turn) = list.iter_mut().find(|t| t.id == input.turn_id) else {
-            return Ok(None);
-        };
-        if turn.status.is_terminal() {
-            return Ok(Some(turn.clone()));
+        if transitioned && let Some(room) = guard.comms_rooms.get_mut(&key) {
+            room.updated_at = advance_timestamp(room.updated_at, now);
         }
-        turn.status = input.status;
-        turn.error_message = input.error_message.clone();
-        turn.completed_at = Some(Utc::now());
-        Ok(Some(turn.clone()))
+        Ok(Some(updated_turn))
     }
 
     async fn pause_comms_room(
@@ -4042,13 +4270,88 @@ impl OwnerBackend for InMemoryOwnerBackend {
         if room.status.is_closed() {
             return Err(OwnerError::Conflict("closed room cannot be paused"));
         }
+        let now = Utc::now();
         room.status = status;
         room.pause_reason = Some(pause_reason.to_string());
         if let Some(cid) = escalation_card_id {
             room.escalation_card_id = Some(cid.clone());
         }
-        room.updated_at = Utc::now();
+        room.updated_at = advance_timestamp(room.updated_at, now);
         Ok(Some(room.clone()))
+    }
+
+    async fn escalate_comms_room(
+        &self,
+        input: &EscalateCommsRoomInput,
+    ) -> Result<EscalateCommsRoomResult, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (input.org_id.clone(), input.room_id.clone());
+        let Some(room_status) = guard.comms_rooms.get(&key).map(|r| r.status) else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        match room_status {
+            CommsRoomStatus::Closed => {
+                return Err(OwnerError::Conflict("cannot escalate a closed room"));
+            }
+            CommsRoomStatus::Paused => {
+                return Err(OwnerError::Conflict("cannot escalate a paused room"));
+            }
+            CommsRoomStatus::NeedsOwnerInput => {
+                let existing = guard.comms_rooms.get(&key).unwrap().clone();
+                let card_id = existing.escalation_card_id.clone();
+                return Ok(EscalateCommsRoomResult {
+                    room: existing,
+                    escalation_card_id: card_id,
+                    already_escalated: true,
+                });
+            }
+            CommsRoomStatus::Active => {}
+        }
+
+        let now = Utc::now();
+        let mut created_card_id = None;
+        if let Some(ref card) = input.decision_card {
+            let Some(product_record) = guard
+                .products
+                .get(&(card.org_id().clone(), card.product_id().clone()))
+            else {
+                return Err(OwnerError::NotFound("product not found in organization"));
+            };
+            if product_record.product.status().is_archived() {
+                return Err(OwnerError::Conflict(
+                    "cannot create decision cards under an archived product",
+                ));
+            }
+            let card_key = (card.org_id().clone(), card.id().clone());
+            if guard.decision_cards.contains_key(&card_key) {
+                return Err(OwnerError::Conflict(
+                    "decision card identifier already exists",
+                ));
+            }
+            guard.decision_cards.insert(
+                card_key,
+                DecisionCardRecord {
+                    card: card.clone(),
+                    inbox_metadata: input.inbox_metadata.clone(),
+                    created_at: now,
+                    resolved_at: None,
+                },
+            );
+            created_card_id = Some(card.id().clone());
+        }
+
+        let room = guard.comms_rooms.get_mut(&key).unwrap();
+        room.status = CommsRoomStatus::NeedsOwnerInput;
+        room.pause_reason = Some(input.pause_reason.clone());
+        if let Some(ref cid) = created_card_id {
+            room.escalation_card_id = Some(cid.clone());
+        }
+        room.updated_at = advance_timestamp(room.updated_at, now);
+        Ok(EscalateCommsRoomResult {
+            room: room.clone(),
+            escalation_card_id: room.escalation_card_id.clone(),
+            already_escalated: false,
+        })
     }
 
     async fn continue_comms_room(
@@ -4073,9 +4376,10 @@ impl OwnerBackend for InMemoryOwnerBackend {
             }
             room.turn_limit = (room.turn_limit + extend_by).min(MAX_COMMS_ROOM_TURN_LIMIT);
         }
+        let now = Utc::now();
         room.status = CommsRoomStatus::Active;
         room.pause_reason = None;
-        room.updated_at = Utc::now();
+        room.updated_at = advance_timestamp(room.updated_at, now);
         Ok(Some(room.clone()))
     }
 
@@ -4093,7 +4397,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             };
             room.status = CommsRoomStatus::Closed;
             room.pause_reason = None;
-            room.updated_at = now;
+            room.updated_at = advance_timestamp(room.updated_at, now);
             if room.closed_at.is_none() {
                 room.closed_at = Some(now);
             }
@@ -4153,6 +4457,13 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .map(|list| list.iter().filter(|e| e.seq > since_seq).cloned().collect())
             .unwrap_or_default())
     }
+}
+
+fn advance_timestamp(prev: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    let min_next = prev
+        .checked_add_signed(ChronoDuration::microseconds(1))
+        .unwrap_or(now);
+    if now > min_next { now } else { min_next }
 }
 
 fn build_memory_org_roster(

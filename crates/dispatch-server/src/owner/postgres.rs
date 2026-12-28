@@ -9,12 +9,12 @@ use dispatch_core::{
     ChatMessageId, ChatMessageRole, ChatMessageStatus, ChatScopeKind, ChatSessionId,
     ChatSessionStatus, ChatTurnId, ChatTurnMode, ChatTurnStatus, CommsMessageSenderKind,
     CommsRoomKind, CommsRoomStatus, CommsTurnStatus, DecisionCard, DecisionCardId,
-    DecisionCardKind, HostId, MAX_COMMS_ROOM_TURN_LIMIT, OrgId, OrgRoster, Organization, Product,
-    ProductId, ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope,
-    RepoIdentifier, ReviewGate, RoomId, RoomMessageId, RoomTurnId, RuntimeKind, StopControl, Team,
-    TeamId, TicketId, TicketStage, WorkflowError, validate_chat_base_ref,
-    validate_chat_message_content, validate_chat_scope_binding, validate_chat_session_title,
-    validate_session_autonomy_override,
+    DecisionCardKind, HostId, MAX_ACTIVE_COMMS_ROOMS_PER_AGENT, MAX_COMMS_ROOM_TURN_LIMIT, OrgId,
+    OrgRoster, Organization, Product, ProductId, ProductPolicy, ProductStatus, ProjectGuardrails,
+    ProjectId, ProjectScope, RepoIdentifier, ReviewGate, RoomId, RoomMessageId, RoomTurnId,
+    RuntimeKind, StopControl, Team, TeamId, TicketId, TicketStage, WorkflowError,
+    validate_chat_base_ref, validate_chat_message_content, validate_chat_scope_binding,
+    validate_chat_session_title, validate_session_autonomy_override,
 };
 use serde_json::{Value, json};
 
@@ -38,12 +38,12 @@ use super::backend::{
     CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput, CompleteCommsTurnInput,
     ConsumeHostPairingInput, DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord,
     DecisionCardResolutionPlan, EnqueueChatTurnInput, EnqueueCommsTurnInput,
-    HostPairingTokenRecord, LinkedHostRecord, NewChatSessionInput, NewCommsRoomInput,
-    OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation, ProductPolicyMutation,
-    ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
-    RuntimeProviderConfigRecord, TeamMutation, TicketMutation, UpdateLinkedHostInput,
-    UpdateLinkedHostPresenceInput, format_chat_message_preview, merge_locked_product_policy,
-    resolve_locked_decision_card, resolve_locked_workflow,
+    EscalateCommsRoomInput, EscalateCommsRoomResult, HostPairingTokenRecord, LinkedHostRecord,
+    NewChatSessionInput, NewCommsRoomInput, OrgRuntimeModelPolicyRecord, OwnerBackend,
+    ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
+    RoutineMutation, RuntimeProviderConfigRecord, TeamMutation, TicketMutation,
+    UpdateLinkedHostInput, UpdateLinkedHostPresenceInput, format_chat_message_preview,
+    merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
 };
 use super::memory::map_roster_err_to_owner;
 
@@ -1287,6 +1287,128 @@ impl OwnerBackend for PostgresOwnerBackend {
             .execute(&mut *tx)
             .await
             .map_err(|e| map_db_err(map_write_error(e)))?;
+
+            // Remove the reassigned agent from any `intra_team` comms rooms of their previous
+            // team, cancel their queued turns there, and pause any room left with 0 participants.
+            let affected_rooms: Vec<String> = sqlx::query_scalar(
+                r#"
+                SELECT r.id
+                FROM agent_comms_rooms r
+                JOIN agent_comms_participants p
+                  ON p.org_id = r.org_id AND p.room_id = r.id
+                WHERE r.org_id = $1
+                  AND r.kind = 'intra_team'
+                  AND p.agent_id = $2
+                FOR UPDATE OF r
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(agent_id.as_str())
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+            if !affected_rooms.is_empty() {
+                let now = Utc::now();
+                for affected_room_id in &affected_rooms {
+                    sqlx::query(
+                        r#"
+                        DELETE FROM agent_comms_participants
+                        WHERE org_id = $1 AND room_id = $2 AND agent_id = $3
+                        "#,
+                    )
+                    .bind(org_id.as_str())
+                    .bind(affected_room_id.as_str())
+                    .bind(agent_id.as_str())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err(map_write_error(e)))?;
+
+                    let remaining: i64 = sqlx::query_scalar(
+                        r#"
+                        SELECT COUNT(*)::BIGINT
+                        FROM agent_comms_participants
+                        WHERE org_id = $1 AND room_id = $2
+                        "#,
+                    )
+                    .bind(org_id.as_str())
+                    .bind(affected_room_id.as_str())
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err(e.into()))?;
+
+                    if remaining == 0 {
+                        sqlx::query(
+                            r#"
+                            UPDATE agent_comms_turns
+                            SET status = 'cancelled',
+                                error_message = 'Target agent moved to a different team',
+                                completed_at = $3
+                            WHERE org_id = $1 AND room_id = $2 AND status = 'queued'
+                            "#,
+                        )
+                        .bind(org_id.as_str())
+                        .bind(affected_room_id.as_str())
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+                        sqlx::query(
+                            r#"
+                            UPDATE agent_comms_rooms
+                            SET status = CASE WHEN status = 'closed' THEN status ELSE 'paused' END,
+                                pause_reason = CASE
+                                    WHEN status = 'closed' THEN pause_reason
+                                    ELSE 'Paused after last team participant moved to a different team'
+                                END,
+                                updated_at = GREATEST(updated_at + interval '1 microsecond', $3)
+                            WHERE org_id = $1 AND id = $2
+                            "#,
+                        )
+                        .bind(org_id.as_str())
+                        .bind(affected_room_id.as_str())
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| map_db_err(map_write_error(e)))?;
+                    } else {
+                        sqlx::query(
+                            r#"
+                            UPDATE agent_comms_turns
+                            SET status = 'cancelled',
+                                error_message = 'Target agent moved to a different team',
+                                completed_at = $4
+                            WHERE org_id = $1
+                              AND room_id = $2
+                              AND target_agent_id = $3
+                              AND status = 'queued'
+                            "#,
+                        )
+                        .bind(org_id.as_str())
+                        .bind(affected_room_id.as_str())
+                        .bind(agent_id.as_str())
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+                        sqlx::query(
+                            r#"
+                            UPDATE agent_comms_rooms
+                            SET updated_at = GREATEST(updated_at + interval '1 microsecond', $3)
+                            WHERE org_id = $1 AND id = $2
+                            "#,
+                        )
+                        .bind(org_id.as_str())
+                        .bind(affected_room_id.as_str())
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| map_db_err(map_write_error(e)))?;
+                    }
+                }
+            }
         }
 
         sqlx::query(
@@ -5747,6 +5869,40 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?;
 
         let r = &input.room;
+        if let Some(ref creator_id) = r.created_by_agent_id {
+            let exists =
+                sqlx::query("SELECT 1 FROM agents WHERE org_id = $1 AND id = $2 FOR NO KEY UPDATE")
+                    .bind(r.org_id.as_str())
+                    .bind(creator_id.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| map_db_err(e.into()))?;
+            if exists.is_none() {
+                return Err(OwnerError::NotFound(
+                    "creator agent not found in organization",
+                ));
+            }
+            let active_count: i64 = sqlx::query_scalar(
+                r#"
+                SELECT COUNT(*)::BIGINT
+                FROM agent_comms_rooms
+                WHERE org_id = $1
+                  AND created_by_agent_id = $2
+                  AND status <> 'closed'
+                "#,
+            )
+            .bind(r.org_id.as_str())
+            .bind(creator_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            if active_count >= MAX_ACTIVE_COMMS_ROOMS_PER_AGENT as i64 {
+                return Err(OwnerError::Conflict(
+                    "agent has reached the maximum number of active communication rooms",
+                ));
+            }
+        }
+
         let room_row = sqlx::query(
             r#"
             INSERT INTO agent_comms_rooms (
@@ -5926,7 +6082,8 @@ impl OwnerBackend for PostgresOwnerBackend {
             sqlx::query(
                 r#"
                 UPDATE agent_comms_rooms
-                SET kind = 'cross_team', updated_at = NOW()
+                SET kind = 'cross_team',
+                    updated_at = GREATEST(updated_at + interval '1 microsecond', NOW())
                 WHERE org_id = $1 AND id = $2
                 "#,
             )
@@ -5939,7 +6096,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             sqlx::query(
                 r#"
                 UPDATE agent_comms_rooms
-                SET updated_at = NOW()
+                SET updated_at = GREATEST(updated_at + interval '1 microsecond', NOW())
                 WHERE org_id = $1 AND id = $2
                 "#,
             )
@@ -5962,7 +6119,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, org_id, room_id, seq, sender_kind, sender_agent_id,
+                id, org_id, room_id, seq, sender_kind, sender_agent_id, turn_id,
                 content, mentioned_agent_ids, model, tool_summary_json, created_at
             FROM agent_comms_messages
             WHERE org_id = $1 AND room_id = $2
@@ -5993,6 +6150,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                 latest.seq,
                 latest.sender_kind,
                 latest.sender_agent_id,
+                latest.turn_id,
                 latest.content,
                 latest.mentioned_agent_ids,
                 latest.model,
@@ -6001,7 +6159,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                 stats.msg_count
             FROM (
                 SELECT DISTINCT ON (room_id)
-                    id, org_id, room_id, seq, sender_kind, sender_agent_id,
+                    id, org_id, room_id, seq, sender_kind, sender_agent_id, turn_id,
                     content, mentioned_agent_ids, model, tool_summary_json, created_at
                 FROM agent_comms_messages
                 WHERE org_id = $1
@@ -6036,6 +6194,17 @@ impl OwnerBackend for PostgresOwnerBackend {
         &self,
         input: &AppendCommsMessageInput,
     ) -> Result<(CommsRoomRecord, CommsMessageRecord), OwnerError> {
+        let (room, msg, _) = self
+            .append_comms_message_and_enqueue_turns(input, &[])
+            .await?;
+        Ok((room, msg))
+    }
+
+    async fn append_comms_message_and_enqueue_turns(
+        &self,
+        input: &AppendCommsMessageInput,
+        turns: &[EnqueueCommsTurnInput],
+    ) -> Result<(CommsRoomRecord, CommsMessageRecord, Vec<CommsTurnRecord>), OwnerError> {
         let mut tx = self
             .repos
             .pool()
@@ -6068,16 +6237,40 @@ impl OwnerBackend for PostgresOwnerBackend {
         if room.status.is_closed() {
             return Err(OwnerError::Conflict("comms room is closed"));
         }
+        if input.sender_kind == CommsMessageSenderKind::Agent
+            && let Some(ref sender_id) = input.sender_agent_id
+        {
+            let is_member = sqlx::query(
+                r#"
+                SELECT 1
+                FROM agent_comms_participants
+                WHERE org_id = $1 AND room_id = $2 AND agent_id = $3
+                "#,
+            )
+            .bind(input.org_id.as_str())
+            .bind(input.room_id.as_str())
+            .bind(sender_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            if is_member.is_none() {
+                return Err(OwnerError::Forbidden(
+                    "agent is not a participant in this room",
+                ));
+            }
+        }
+
         let now = Utc::now();
         if room.status == CommsRoomStatus::NeedsOwnerInput && input.resume_from_owner_input {
             room.status = CommsRoomStatus::Active;
             room.pause_reason = None;
+        } else if input.allow_non_active_for_close {
+            // Closing summary allowed on active, paused, or needs_owner_input rooms.
         } else if room.status != CommsRoomStatus::Active {
             return Err(OwnerError::Conflict(
                 "comms room is not active; resume or continue before posting",
             ));
         }
-        room.updated_at = now;
 
         let next_seq: i64 = sqlx::query_scalar(
             r#"
@@ -6098,12 +6291,12 @@ impl OwnerBackend for PostgresOwnerBackend {
         let msg_row = sqlx::query(
             r#"
             INSERT INTO agent_comms_messages (
-                id, org_id, room_id, seq, sender_kind, sender_agent_id,
+                id, org_id, room_id, seq, sender_kind, sender_agent_id, turn_id,
                 content, mentioned_agent_ids, model, tool_summary_json, created_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             RETURNING
-                id, org_id, room_id, seq, sender_kind, sender_agent_id,
+                id, org_id, room_id, seq, sender_kind, sender_agent_id, turn_id,
                 content, mentioned_agent_ids, model, tool_summary_json, created_at
             "#,
         )
@@ -6113,6 +6306,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(next_seq)
         .bind(input.sender_kind.as_str())
         .bind(input.sender_agent_id.as_ref().map(AgentId::as_str))
+        .bind(input.turn_id.as_ref().map(RoomTurnId::as_str))
         .bind(&input.content)
         .bind(sqlx::types::Json(mentions_json))
         .bind(input.model.as_deref())
@@ -6122,11 +6316,44 @@ impl OwnerBackend for PostgresOwnerBackend {
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
 
-        sqlx::query(
+        let mut enqueued = Vec::with_capacity(turns.len());
+        for t in turns {
+            let t_row = sqlx::query(
+                r#"
+                INSERT INTO agent_comms_turns (
+                    id, org_id, room_id, target_agent_id, triggered_by_message_id,
+                    status, error_message, created_at, started_at, completed_at
+                )
+                VALUES ($1, $2, $3, $4, $5, 'queued', NULL, $6, NULL, NULL)
+                RETURNING
+                    id, org_id, room_id, target_agent_id, triggered_by_message_id,
+                    status, error_message, created_at, started_at, completed_at
+                "#,
+            )
+            .bind(t.id.as_str())
+            .bind(t.org_id.as_str())
+            .bind(t.room_id.as_str())
+            .bind(t.target_agent_id.as_str())
+            .bind(t.triggered_by_message_id.as_str())
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+            enqueued.push(map_comms_turn_row(&t_row).map_err(map_db_err)?);
+        }
+
+        let updated_room_row = sqlx::query(
             r#"
             UPDATE agent_comms_rooms
-            SET status = $3, pause_reason = $4, updated_at = $5
+            SET status = $3,
+                pause_reason = $4,
+                updated_at = GREATEST(updated_at + interval '1 microsecond', $5)
             WHERE org_id = $1 AND id = $2
+            RETURNING
+                id, org_id, title, topic, kind, status, pause_reason,
+                created_by_agent_id, created_by_owner, parent_chat_session_id,
+                product_id, project_id, ticket_id, turn_count, turn_limit,
+                escalation_card_id, created_at, updated_at, closed_at
             "#,
         )
         .bind(input.org_id.as_str())
@@ -6134,13 +6361,14 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(room.status.as_str())
         .bind(room.pause_reason.as_deref())
         .bind(now)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
 
         tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        let updated_room = map_comms_room_row(&updated_room_row).map_err(map_db_err)?;
         let msg = map_comms_message_row(&msg_row).map_err(map_db_err)?;
-        Ok((room, msg))
+        Ok((updated_room, msg, enqueued))
     }
 
     async fn enqueue_comms_turns(
@@ -6159,6 +6387,19 @@ impl OwnerBackend for PostgresOwnerBackend {
         let now = Utc::now();
         let mut out = Vec::with_capacity(turns.len());
         for t in turns {
+            let room_status: Option<String> = sqlx::query_scalar(
+                "SELECT status FROM agent_comms_rooms WHERE org_id = $1 AND id = $2 FOR UPDATE",
+            )
+            .bind(t.org_id.as_str())
+            .bind(t.room_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            match room_status.as_deref() {
+                None => return Err(OwnerError::NotFound("comms room not found")),
+                Some("closed") => return Err(OwnerError::Conflict("comms room is closed")),
+                _ => {}
+            }
             let row = sqlx::query(
                 r#"
                 INSERT INTO agent_comms_turns (
@@ -6265,7 +6506,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         let Some(room_row) = room_row else {
             return Ok(ClaimNextCommsTurnResult::NotActive);
         };
-        let mut room = map_comms_room_row(&room_row).map_err(map_db_err)?;
+        let room = map_comms_room_row(&room_row).map_err(map_db_err)?;
         if room.status != CommsRoomStatus::Active {
             return Ok(ClaimNextCommsTurnResult::NotActive);
         }
@@ -6287,6 +6528,34 @@ impl OwnerBackend for PostgresOwnerBackend {
             return Ok(ClaimNextCommsTurnResult::Empty);
         }
 
+        let now = Utc::now();
+
+        // Cancel any queued turns whose target agent is no longer a participant in the room.
+        let cancelled_non_members = sqlx::query(
+            r#"
+            UPDATE agent_comms_turns t
+            SET status = 'cancelled',
+                error_message = 'Target agent is no longer a participant in this room',
+                completed_at = $3
+            WHERE t.org_id = $1
+              AND t.room_id = $2
+              AND t.status = 'queued'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM agent_comms_participants p
+                  WHERE p.org_id = t.org_id
+                    AND p.room_id = t.room_id
+                    AND p.agent_id = t.target_agent_id
+              )
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
         let next_turn = sqlx::query(
             r#"
             SELECT id
@@ -6304,41 +6573,63 @@ impl OwnerBackend for PostgresOwnerBackend {
         .map_err(|e| map_db_err(e.into()))?;
 
         let Some(next_turn) = next_turn else {
+            if cancelled_non_members.rows_affected() > 0 {
+                sqlx::query(
+                    r#"
+                    UPDATE agent_comms_rooms
+                    SET updated_at = GREATEST(updated_at + interval '1 microsecond', $3)
+                    WHERE org_id = $1 AND id = $2
+                    "#,
+                )
+                .bind(org_id.as_str())
+                .bind(room_id.as_str())
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(map_write_error(e)))?;
+                tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+            }
             return Ok(ClaimNextCommsTurnResult::Empty);
         };
         let next_turn_id: String = next_turn.try_get("id").map_err(|e| map_db_err(e.into()))?;
 
-        let now = Utc::now();
         if room.turn_count >= room.turn_limit {
             let reason = format!(
                 "Turn limit reached ({} turns). Continue (+{} turns) or Close.",
                 room.turn_limit, COMMS_ROOM_CONTINUE_TURN_INCREMENT
             );
-            sqlx::query(
+            let paused_row = sqlx::query(
                 r#"
                 UPDATE agent_comms_rooms
-                SET status = 'paused', pause_reason = $3, updated_at = $4
+                SET status = 'paused',
+                    pause_reason = $3,
+                    updated_at = GREATEST(updated_at + interval '1 microsecond', $4)
                 WHERE org_id = $1 AND id = $2
+                RETURNING
+                    id, org_id, title, topic, kind, status, pause_reason,
+                    created_by_agent_id, created_by_owner, parent_chat_session_id,
+                    product_id, project_id, ticket_id, turn_count, turn_limit,
+                    escalation_card_id, created_at, updated_at, closed_at
                 "#,
             )
             .bind(org_id.as_str())
             .bind(room_id.as_str())
             .bind(&reason)
             .bind(now)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|e| map_db_err(map_write_error(e)))?;
             tx.commit().await.map_err(|e| map_db_err(e.into()))?;
-            room.status = CommsRoomStatus::Paused;
-            room.pause_reason = Some(reason);
-            room.updated_at = now;
-            return Ok(ClaimNextCommsTurnResult::TurnLimitReached { room });
+            return Ok(ClaimNextCommsTurnResult::TurnLimitReached {
+                room: map_comms_room_row(&paused_row).map_err(map_db_err)?,
+            });
         }
 
         let updated_room_row = sqlx::query(
             r#"
             UPDATE agent_comms_rooms
-            SET turn_count = turn_count + 1, updated_at = $3
+            SET turn_count = turn_count + 1,
+                updated_at = GREATEST(updated_at + interval '1 microsecond', $3)
             WHERE org_id = $1 AND id = $2
             RETURNING
                 id, org_id, title, topic, kind, status, pause_reason,
@@ -6383,18 +6674,33 @@ impl OwnerBackend for PostgresOwnerBackend {
         &self,
         input: &CompleteCommsTurnInput,
     ) -> Result<Option<CommsTurnRecord>, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
         let now = Utc::now();
         let row = sqlx::query(
             r#"
-            UPDATE agent_comms_turns
+            WITH existing AS (
+                SELECT status AS prev_status
+                FROM agent_comms_turns
+                WHERE org_id = $1 AND room_id = $2 AND id = $3
+                FOR UPDATE
+            )
+            UPDATE agent_comms_turns t
             SET
-                status = CASE WHEN status IN ('queued', 'running') THEN $4 ELSE status END,
-                error_message = CASE WHEN status IN ('queued', 'running') THEN $5 ELSE error_message END,
-                completed_at = CASE WHEN status IN ('queued', 'running') THEN $6 ELSE completed_at END
-            WHERE org_id = $1 AND room_id = $2 AND id = $3
+                status = CASE WHEN t.status IN ('queued', 'running') THEN $4 ELSE t.status END,
+                error_message = CASE WHEN t.status IN ('queued', 'running') THEN $5 ELSE t.error_message END,
+                completed_at = CASE WHEN t.status IN ('queued', 'running') THEN $6 ELSE t.completed_at END
+            FROM existing
+            WHERE t.org_id = $1 AND t.room_id = $2 AND t.id = $3
             RETURNING
-                id, org_id, room_id, target_agent_id, triggered_by_message_id,
-                status, error_message, created_at, started_at, completed_at
+                t.id, t.org_id, t.room_id, t.target_agent_id, t.triggered_by_message_id,
+                t.status, t.error_message, t.created_at, t.started_at, t.completed_at,
+                (existing.prev_status IN ('queued', 'running')) AS transitioned
             "#,
         )
         .bind(input.org_id.as_str())
@@ -6403,13 +6709,34 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(input.status.as_str())
         .bind(input.error_message.as_deref())
         .bind(now)
-        .fetch_optional(self.repos.pool())
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
-        row.as_ref()
-            .map(map_comms_turn_row)
-            .transpose()
-            .map_err(map_db_err)
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let transitioned: bool = row
+            .try_get("transitioned")
+            .map_err(|e| map_db_err(e.into()))?;
+        if transitioned {
+            sqlx::query(
+                r#"
+                UPDATE agent_comms_rooms
+                SET updated_at = GREATEST(updated_at + interval '1 microsecond', $3)
+                WHERE org_id = $1 AND id = $2
+                "#,
+            )
+            .bind(input.org_id.as_str())
+            .bind(input.room_id.as_str())
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+        }
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(Some(map_comms_turn_row(&row).map_err(map_db_err)?))
     }
 
     async fn pause_comms_room(
@@ -6453,7 +6780,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                 status = $3,
                 pause_reason = $4,
                 escalation_card_id = COALESCE($5, escalation_card_id),
-                updated_at = NOW()
+                updated_at = GREATEST(updated_at + interval '1 microsecond', NOW())
             WHERE org_id = $1 AND id = $2
             RETURNING
                 id, org_id, title, topic, kind, status, pause_reason,
@@ -6473,6 +6800,156 @@ impl OwnerBackend for PostgresOwnerBackend {
 
         tx.commit().await.map_err(|e| map_db_err(e.into()))?;
         Ok(Some(map_comms_room_row(&row).map_err(map_db_err)?))
+    }
+
+    async fn escalate_comms_room(
+        &self,
+        input: &EscalateCommsRoomInput,
+    ) -> Result<EscalateCommsRoomResult, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let room_row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, title, topic, kind, status, pause_reason,
+                created_by_agent_id, created_by_owner, parent_chat_session_id,
+                product_id, project_id, ticket_id, turn_count, turn_limit,
+                escalation_card_id, created_at, updated_at, closed_at
+            FROM agent_comms_rooms
+            WHERE org_id = $1 AND id = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.room_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let Some(room_row) = room_row else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        let room = map_comms_room_row(&room_row).map_err(map_db_err)?;
+        match room.status {
+            CommsRoomStatus::Closed => {
+                return Err(OwnerError::Conflict("cannot escalate a closed room"));
+            }
+            CommsRoomStatus::Paused => {
+                return Err(OwnerError::Conflict("cannot escalate a paused room"));
+            }
+            CommsRoomStatus::NeedsOwnerInput => {
+                let card_id = room.escalation_card_id.clone();
+                tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+                return Ok(EscalateCommsRoomResult {
+                    room,
+                    escalation_card_id: card_id,
+                    already_escalated: true,
+                });
+            }
+            CommsRoomStatus::Active => {}
+        }
+
+        let mut created_card_id = None;
+        if let Some(ref card) = input.decision_card {
+            let payload = serde_json::to_value(card.kind()).map_err(|_| OwnerError::Internal)?;
+            let resolution = card
+                .resolution()
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|_| OwnerError::Internal)?;
+            let resolved_at: Option<DateTime<Utc>> = resolution.as_ref().map(|_| Utc::now());
+
+            let Some(product_record) = crate::db::policy::lock_product_for_share_in_tx(
+                &mut tx,
+                card.org_id(),
+                card.product_id(),
+            )
+            .await
+            .map_err(map_db_err)?
+            else {
+                return Err(OwnerError::NotFound("product not found in organization"));
+            };
+            if product_record.product.status().is_archived() {
+                return Err(OwnerError::Conflict(
+                    "cannot create decision cards under an archived product",
+                ));
+            }
+
+            sqlx::query(
+                r#"
+                INSERT INTO decision_cards (
+                    id,
+                    org_id,
+                    product_id,
+                    project_id,
+                    ticket_id,
+                    requested_by,
+                    title,
+                    card_kind,
+                    payload,
+                    resolution,
+                    resolved_at,
+                    inbox_metadata
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                "#,
+            )
+            .bind(card.id().as_str())
+            .bind(card.org_id().as_str())
+            .bind(card.product_id().as_str())
+            .bind(card.project_id().map(ProjectId::as_str))
+            .bind(card.ticket_id().map(TicketId::as_str))
+            .bind(card.requested_by().map(AgentId::as_str))
+            .bind(card.title())
+            .bind(card_kind_str(card.kind()))
+            .bind(sqlx::types::Json(payload))
+            .bind(resolution.map(sqlx::types::Json))
+            .bind(resolved_at)
+            .bind(sqlx::types::Json(&input.inbox_metadata))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+
+            created_card_id = Some(card.id().clone());
+        }
+
+        let updated_row = sqlx::query(
+            r#"
+            UPDATE agent_comms_rooms
+            SET
+                status = 'needs_owner_input',
+                pause_reason = $3,
+                escalation_card_id = COALESCE($4, escalation_card_id),
+                updated_at = GREATEST(updated_at + interval '1 microsecond', NOW())
+            WHERE org_id = $1 AND id = $2
+            RETURNING
+                id, org_id, title, topic, kind, status, pause_reason,
+                created_by_agent_id, created_by_owner, parent_chat_session_id,
+                product_id, project_id, ticket_id, turn_count, turn_limit,
+                escalation_card_id, created_at, updated_at, closed_at
+            "#,
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.room_id.as_str())
+        .bind(&input.pause_reason)
+        .bind(created_card_id.as_ref().map(DecisionCardId::as_str))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        let updated_room = map_comms_room_row(&updated_row).map_err(map_db_err)?;
+        let final_card_id = updated_room.escalation_card_id.clone();
+        Ok(EscalateCommsRoomResult {
+            room: updated_room,
+            escalation_card_id: final_card_id,
+            already_escalated: false,
+        })
     }
 
     async fn continue_comms_room(
@@ -6525,7 +7002,10 @@ impl OwnerBackend for PostgresOwnerBackend {
         let row = sqlx::query(
             r#"
             UPDATE agent_comms_rooms
-            SET status = 'active', pause_reason = NULL, turn_limit = $3, updated_at = NOW()
+            SET status = 'active',
+                pause_reason = NULL,
+                turn_limit = $3,
+                updated_at = GREATEST(updated_at + interval '1 microsecond', NOW())
             WHERE org_id = $1 AND id = $2
             RETURNING
                 id, org_id, title, topic, kind, status, pause_reason,
@@ -6565,7 +7045,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                 status = 'closed',
                 pause_reason = NULL,
                 closed_at = COALESCE(closed_at, $3),
-                updated_at = $3
+                updated_at = GREATEST(updated_at + interval '1 microsecond', $3)
             WHERE org_id = $1 AND id = $2
             RETURNING
                 id, org_id, title, topic, kind, status, pause_reason,
@@ -6939,6 +7419,10 @@ fn map_comms_message_row(row: &sqlx::postgres::PgRow) -> Result<CommsMessageReco
         .try_get::<Option<String>, _>("sender_agent_id")?
         .map(AgentId::new)
         .transpose()?;
+    let turn_id = row
+        .try_get::<Option<String>, _>("turn_id")?
+        .map(RoomTurnId::new)
+        .transpose()?;
     let content: String = row.try_get("content")?;
     let mentions_json: sqlx::types::Json<Value> = row.try_get("mentioned_agent_ids")?;
     let mentioned_agent_ids: Vec<AgentId> = serde_json::from_value(mentions_json.0)?;
@@ -6954,6 +7438,7 @@ fn map_comms_message_row(row: &sqlx::postgres::PgRow) -> Result<CommsMessageReco
         seq,
         sender_kind,
         sender_agent_id,
+        turn_id,
         content,
         mentioned_agent_ids,
         model,

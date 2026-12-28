@@ -10,7 +10,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use dispatch_core::{AgentId, CredentialId, OrgId};
+use dispatch_core::{AgentId, CredentialId, OrgId, RoomId, RoomTurnId};
 use tokio::sync::RwLock;
 
 use super::crypto::{SecretToken, constant_time_eq_digest};
@@ -26,6 +26,8 @@ pub struct WorkerTokenRecord {
     pub org_id: OrgId,
     pub agent_id: AgentId,
     pub label: Option<String>,
+    pub comms_room_id: Option<RoomId>,
+    pub comms_turn_id: Option<RoomTurnId>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
@@ -48,14 +50,23 @@ impl WorkerTokenRecord {
             org_id,
             agent_id,
             label,
+            comms_room_id: None,
+            comms_turn_id: None,
             created_at,
             expires_at,
             revoked_at: None,
         }
     }
 
-    /// Reconstructs a [`WorkerTokenRecord`] from persisted storage fields (preserving `revoked_at`
-    /// and `token_hash`).
+    /// Attaches an explicit room/turn comms scope to this worker token record.
+    pub fn with_comms_scope(mut self, room_id: RoomId, turn_id: RoomTurnId) -> Self {
+        self.comms_room_id = Some(room_id);
+        self.comms_turn_id = Some(turn_id);
+        self
+    }
+
+    /// Reconstructs a [`WorkerTokenRecord`] from persisted storage fields (preserving `revoked_at`,
+    /// `token_hash`, and optional comms room/turn scope).
     #[allow(clippy::too_many_arguments)]
     pub fn from_persisted(
         token_id: CredentialId,
@@ -63,6 +74,8 @@ impl WorkerTokenRecord {
         org_id: OrgId,
         agent_id: AgentId,
         label: Option<String>,
+        comms_room_id: Option<RoomId>,
+        comms_turn_id: Option<RoomTurnId>,
         created_at: DateTime<Utc>,
         expires_at: DateTime<Utc>,
         revoked_at: Option<DateTime<Utc>>,
@@ -73,6 +86,8 @@ impl WorkerTokenRecord {
             org_id,
             agent_id,
             label,
+            comms_room_id,
+            comms_turn_id,
             created_at,
             expires_at,
             revoked_at,
@@ -96,6 +111,8 @@ impl fmt::Debug for WorkerTokenRecord {
             .field("org_id", &self.org_id)
             .field("agent_id", &self.agent_id)
             .field("label", &self.label)
+            .field("comms_room_id", &self.comms_room_id)
+            .field("comms_turn_id", &self.comms_turn_id)
             .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
             .field("revoked_at", &self.revoked_at)

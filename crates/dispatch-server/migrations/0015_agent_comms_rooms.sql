@@ -161,3 +161,34 @@ CREATE TABLE agent_comms_events (
 
 CREATE INDEX idx_agent_comms_events_org_room_seq
     ON agent_comms_events (org_id, room_id, seq ASC);
+
+-- Tag room messages authored during a specific `@mention` turn for exact deduplication.
+ALTER TABLE agent_comms_messages
+    ADD COLUMN turn_id TEXT;
+
+ALTER TABLE agent_comms_messages
+    ADD CONSTRAINT agent_comms_messages_turn_fkey
+        FOREIGN KEY (org_id, room_id, turn_id)
+        REFERENCES agent_comms_turns (org_id, room_id, id)
+        ON DELETE SET NULL (turn_id);
+
+-- Explicit server-enforced room/turn scope for ephemeral per-turn comms worker tokens.
+ALTER TABLE worker_tokens
+    ADD COLUMN comms_room_id TEXT,
+    ADD COLUMN comms_turn_id TEXT;
+
+ALTER TABLE worker_tokens
+    ADD CONSTRAINT worker_tokens_comms_scope_check
+        CHECK ((comms_room_id IS NULL) = (comms_turn_id IS NULL));
+
+ALTER TABLE worker_tokens
+    ADD CONSTRAINT worker_tokens_comms_room_fkey
+        FOREIGN KEY (org_id, comms_room_id)
+        REFERENCES agent_comms_rooms (org_id, id)
+        ON DELETE CASCADE;
+
+ALTER TABLE worker_tokens
+    ADD CONSTRAINT worker_tokens_comms_turn_fkey
+        FOREIGN KEY (org_id, comms_room_id, comms_turn_id)
+        REFERENCES agent_comms_turns (org_id, room_id, id)
+        ON DELETE CASCADE;

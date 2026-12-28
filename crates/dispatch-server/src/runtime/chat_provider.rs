@@ -2231,6 +2231,7 @@ fn fingerprint_mcp_bridge(bridge: Option<&McpBridgeConfig>) -> Option<[u8; 32]> 
     hasher.update(bridge.endpoint_url.as_bytes());
     hasher.update([0]);
     hasher.update(bridge.worker_token.expose().as_bytes());
+    hasher.update([u8::from(bridge.comms_room_scoped)]);
     for (k, v) in &bridge.extra_env {
         hasher.update([0]);
         hasher.update(k.as_bytes());
@@ -4449,15 +4450,17 @@ impl HarnessProvider for AcpChatProvider {
             key: turn_key,
         };
 
-        // Defense-in-depth: never attach write-capable MCP credentials or repo worktree cwd under
-        // `PlanReadOnly`, even if a caller passes them directly.
+        // Defense-in-depth: never attach unrestricted MCP credentials or repo worktree cwd under
+        // `PlanReadOnly`, even if a caller passes them directly. Explicitly room-scoped comms
+        // bridges (`comms_room_scoped == true`) are permitted because the server strictly limits
+        // their ephemeral token to the single active room turn.
         let effective_handle_cwd = if req.effective_autonomy == ChatAutonomyMode::PlanReadOnly {
             None
         } else {
             req.working_directory.clone()
         };
         let effective_mcp_bridge = if req.effective_autonomy == ChatAutonomyMode::PlanReadOnly {
-            None
+            req.mcp_bridge.as_ref().filter(|b| b.comms_room_scoped)
         } else {
             req.mcp_bridge.as_ref()
         };
@@ -16361,6 +16364,7 @@ done
             endpoint_url: "http://127.0.0.1:8080".to_string(),
             worker_token: RuntimeSecret::new("tok_plan_detached"),
             extra_env: std::collections::BTreeMap::new(),
+            comms_room_scoped: false,
         });
         let (ev_tx, mut ev_rx) = mpsc::channel(16);
         let out = agy
@@ -17983,5 +17987,138 @@ done
         assert_eq!(frames[6].1.get("serviceTier"), Some(&Value::Null));
         assert_eq!(frames[7].0, "turn/start");
         assert_eq!(frames[7].1.get("serviceTier"), Some(&Value::Null));
+    }
+
+    #[tokio::test]
+    async fn acp_plan_read_only_keeps_comms_room_scoped_mcp_bridge_and_strips_unrestricted_bridge()
+    {
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let seen_mcp_servers: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+
+        for idx in 0..2 {
+            let captured = Arc::clone(&seen_mcp_servers);
+            transport.push_connection(move |wd, mut rx, tx, _alive| {
+                let captured = Arc::clone(&captured);
+                async move {
+                    assert!(
+                        wd.is_none(),
+                        "PlanReadOnly must always detach working_directory"
+                    );
+                    let init = rx.recv().await.expect("initialize");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": init["id"],
+                        "result": { "protocolVersion": 1 }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let snew = rx.recv().await.expect("session/new");
+                    assert_eq!(snew["method"], "session/new");
+                    captured
+                        .lock()
+                        .unwrap()
+                        .push(snew["params"]["mcpServers"].clone());
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": snew["id"],
+                        "result": {
+                            "sessionId": format!("acp_ro_scope_{idx}"),
+                            "modes": {
+                                "currentModeId": "default",
+                                "availableModes": [
+                                    { "id": "default", "name": "Default" },
+                                    { "id": "plan", "name": "Plan" }
+                                ]
+                            }
+                        }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let set_mode = rx.recv().await.expect("session/set_mode");
+                    assert_eq!(set_mode["method"], "session/set_mode");
+                    assert_eq!(set_mode["params"]["modeId"], "plan");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": set_mode["id"],
+                        "result": {}
+                    }))
+                    .await
+                    .unwrap();
+
+                    let prompt = rx.recv().await.expect("session/prompt");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "ok" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+        }
+
+        let provider = AcpChatProvider::antigravity_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+
+        // 1. Unrestricted bridge under PlanReadOnly (/chat) MUST be stripped.
+        let mut unrestricted_req =
+            sample_turn_request("t_ro_unscoped", 1, ChatAutonomyMode::PlanReadOnly);
+        unrestricted_req.working_directory = Some("/tmp/repo-must-detach".to_string());
+        unrestricted_req.mcp_bridge = Some(McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_unscoped_strip"),
+        ));
+        let (ev_tx1, _ev_rx1) = mpsc::channel(8);
+        provider
+            .run_turn(unrestricted_req, ev_tx1)
+            .await
+            .expect("unscoped PlanReadOnly turn succeeds");
+
+        // 2. Room-scoped comms bridge under PlanReadOnly MUST be preserved while keeping cwd detached.
+        let mut scoped_req = sample_turn_request("t_ro_scoped", 2, ChatAutonomyMode::PlanReadOnly);
+        scoped_req.working_directory = Some("/tmp/repo-must-detach".to_string());
+        let mut scoped_bridge = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_room_scoped_keep"),
+        )
+        .with_comms_room_scoped(true);
+        scoped_bridge
+            .extra_env
+            .insert("DISPATCH_COMMS_ROOM_ID".to_string(), "room_abc".to_string());
+        scoped_req.mcp_bridge = Some(scoped_bridge);
+        let (ev_tx2, _ev_rx2) = mpsc::channel(8);
+        provider
+            .run_turn(scoped_req, ev_tx2)
+            .await
+            .expect("room-scoped PlanReadOnly turn succeeds");
+
+        let captured = seen_mcp_servers.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(
+            captured[0],
+            json!([]),
+            "unrestricted MCP bridge must be stripped under PlanReadOnly"
+        );
+        let scoped_servers = captured[1]
+            .as_array()
+            .expect("room-scoped bridge must attach mcpServers under PlanReadOnly");
+        assert_eq!(scoped_servers.len(), 1);
+        assert_eq!(scoped_servers[0]["name"], "dispatch");
+        let env_entries = scoped_servers[0]["env"].as_array().unwrap();
+        assert!(
+            env_entries
+                .iter()
+                .any(|e| e["name"] == "DISPATCH_WORKER_TOKEN"
+                    && e["value"] == "tok_room_scoped_keep")
+        );
+        assert!(
+            env_entries
+                .iter()
+                .any(|e| e["name"] == "DISPATCH_COMMS_ROOM_ID" && e["value"] == "room_abc")
+        );
     }
 }

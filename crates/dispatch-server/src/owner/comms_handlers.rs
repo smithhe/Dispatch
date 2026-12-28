@@ -33,12 +33,14 @@ use super::comms_types::{
 use super::types::OwnerTeamItem;
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct CommsOrgQuery {
     #[serde(default)]
     pub org_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct CommsRoomListQuery {
     #[serde(default)]
     pub org_id: Option<String>,
@@ -285,6 +287,8 @@ pub async fn stream_comms_events(
 
     let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(64);
     let target_org = org_id.clone();
+    let lag_owner = state.owner.clone();
+    let lag_comms_runtime = state.comms_runtime.clone();
     tokio::spawn(async move {
         let _permit = permit;
         for summary in initial_rooms {
@@ -315,15 +319,46 @@ pub async fn stream_comms_events(
                     if update.org_id != target_org {
                         continue;
                     }
-                    if let Ok(ev) = SseEvent::default()
-                        .event(&update.event_type)
-                        .json_data(&update)
+                    let mut sse_ev = SseEvent::default().event(&update.event_type);
+                    if let Some(seq) = update.seq {
+                        sse_ev = sse_ev.id(seq.to_string());
+                    }
+                    if let Ok(ev) = sse_ev.json_data(&update)
                         && tx.send(Ok(ev)).await.is_err()
                     {
                         break;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if let Ok(resp) = lag_comms_runtime
+                        .list_rooms(&lag_owner, Some(target_org.as_str()), None, Some(100))
+                        .await
+                    {
+                        let mut closed = false;
+                        for summary in resp.rooms {
+                            let snapshot = CommsStreamEvent {
+                                org_id: target_org.clone(),
+                                room_id: summary.id.clone(),
+                                seq: None,
+                                turn_id: None,
+                                event_type: "room_snapshot".to_string(),
+                                payload_json: json!({ "room": summary }),
+                                created_at: Utc::now(),
+                            };
+                            if let Ok(ev) = SseEvent::default()
+                                .event("room_snapshot")
+                                .json_data(&snapshot)
+                                && tx.send(Ok(ev)).await.is_err()
+                            {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        if closed {
+                            break;
+                        }
+                    }
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -435,7 +470,13 @@ pub async fn pause_comms_room(
     let body: PauseCommsRoomRequest = parse_optional_json(body)?;
     let response = state
         .comms_runtime
-        .pause_room_as_owner(&state.owner, query.org_id.as_deref(), &room_id, body)
+        .pause_room_as_owner(
+            &state.owner,
+            &state.ai_chat,
+            query.org_id.as_deref(),
+            &room_id,
+            body,
+        )
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }
@@ -749,7 +790,7 @@ pub async fn worker_escalate_comms_room(
     let body = parse_json(payload)?;
     let response = state
         .comms_runtime
-        .escalate_room_as_worker(&state.owner, &worker, &room_id, body)
+        .escalate_room_as_worker(&state.owner, &state.ai_chat, &worker, &room_id, body)
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }
@@ -785,7 +826,7 @@ pub async fn worker_close_comms_room(
     let body: WorkerCloseCommsRoomRequest = parse_optional_json(body)?;
     let response = state
         .comms_runtime
-        .close_room_as_worker(&state.owner, &worker, &room_id, body)
+        .close_room_as_worker(&state.owner, &state.ai_chat, &worker, &room_id, body)
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }

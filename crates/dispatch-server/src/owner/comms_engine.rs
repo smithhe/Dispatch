@@ -41,8 +41,8 @@ use super::ai::WorkspaceAiService;
 use super::backend::{
     AppendChatEventInput, AppendCommsEventInput, AppendCommsMessageInput, ClaimNextCommsTurnResult,
     CommsEventRecord, CommsMessageRecord, CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord,
-    CompleteCommsTurnInput, EnqueueCommsTurnInput, NewCommsRoomInput, OwnerBackend,
-    format_chat_message_preview,
+    CompleteCommsTurnInput, EnqueueCommsTurnInput, EscalateCommsRoomInput, NewCommsRoomInput,
+    OwnerBackend, format_chat_message_preview,
 };
 use super::chat_engine::{ChatRuntimeEngine, format_chat_event};
 use super::comms_types::{
@@ -71,17 +71,31 @@ struct ActiveRoomTurnControl {
     provider: Option<Arc<dyn HarnessProvider>>,
     interrupt_flag: Arc<AtomicBool>,
     interrupt_reason: Arc<StdMutex<Option<String>>>,
+    wait_notify: Arc<Notify>,
+    cancel_notify: Arc<Notify>,
+    token_id: Arc<StdMutex<Option<CredentialId>>>,
+    auth: AuthService,
 }
 
 struct RoomSlotGuard {
     slots: Arc<StdMutex<HashSet<(OrgId, RoomId)>>>,
     key: (OrgId, RoomId),
+    released: bool,
+}
+
+impl RoomSlotGuard {
+    fn release(&mut self) {
+        if !self.released {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.remove(&self.key);
+            self.released = true;
+        }
+    }
 }
 
 impl Drop for RoomSlotGuard {
     fn drop(&mut self) {
-        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        slots.remove(&self.key);
+        self.release();
     }
 }
 
@@ -130,6 +144,8 @@ impl Drop for EphemeralCommsTokenGuard {
     }
 }
 
+type RoomEventLocks = Arc<StdMutex<HashMap<(OrgId, RoomId), Arc<tokio::sync::Mutex<()>>>>>;
+
 /// Async multi-agent room coordinator driving `@mention` turns, read-only `PlanReadOnly`
 /// harness execution, turn-budget auto-pausing, Decision Inbox escalations, and SSE fan-out.
 #[derive(Clone)]
@@ -138,6 +154,7 @@ pub struct CommsRuntimeEngine {
     stream_permits: Arc<Semaphore>,
     room_slots: Arc<StdMutex<HashSet<(OrgId, RoomId)>>>,
     active_turns: Arc<StdMutex<HashMap<(OrgId, RoomId), ActiveRoomTurnControl>>>,
+    room_event_locks: RoomEventLocks,
     shutting_down: Arc<AtomicBool>,
     turn_timeout: Duration,
 }
@@ -164,6 +181,7 @@ impl CommsRuntimeEngine {
             stream_permits: Arc::new(Semaphore::new(DEFAULT_MAX_COMMS_STREAMS)),
             room_slots: Arc::new(StdMutex::new(HashSet::new())),
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
+            room_event_locks: Arc::new(StdMutex::new(HashMap::new())),
             shutting_down: Arc::new(AtomicBool::new(false)),
             turn_timeout: DEFAULT_ROOM_TURN_TIMEOUT,
         }
@@ -199,6 +217,23 @@ impl CommsRuntimeEngine {
             if let Ok(mut reason) = ctrl.interrupt_reason.lock() {
                 *reason = Some("Server shutting down".to_string());
             }
+            ctrl.wait_notify.notify_one();
+            ctrl.wait_notify.notify_waiters();
+            ctrl.cancel_notify.notify_one();
+            ctrl.cancel_notify.notify_waiters();
+            let active_token = ctrl
+                .token_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(tid) = active_token
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                let auth = ctrl.auth.clone();
+                handle.spawn(async move {
+                    let _ = auth.revoke_worker_token(&tid).await;
+                });
+            }
         }
     }
 
@@ -219,6 +254,18 @@ impl CommsRuntimeEngine {
         ctrl.interrupt_flag.store(true, Ordering::SeqCst);
         if let Ok(mut r) = ctrl.interrupt_reason.lock() {
             *r = Some(reason.to_string());
+        }
+        ctrl.wait_notify.notify_one();
+        ctrl.wait_notify.notify_waiters();
+        ctrl.cancel_notify.notify_one();
+        ctrl.cancel_notify.notify_waiters();
+        let active_token = ctrl
+            .token_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(tid) = active_token {
+            let _ = ctrl.auth.revoke_worker_token(&tid).await;
         }
         if let Some(provider) = ctrl.provider
             && let Ok(chat_sid) = ChatSessionId::new(room_id.as_str())
@@ -256,29 +303,16 @@ impl CommsRuntimeEngine {
                     if is_local {
                         continue;
                     }
-                    let _ = backend
-                        .complete_comms_turn(&CompleteCommsTurnInput {
-                            org_id: turn.org_id.clone(),
-                            room_id: turn.room_id.clone(),
-                            turn_id: turn.id.clone(),
-                            status: CommsTurnStatus::Interrupted,
-                            error_message: Some("Interrupted by server restart".to_string()),
-                        })
-                        .await;
-                    let _ = self
-                        .record_and_publish_event(
-                            backend.as_ref(),
-                            &turn.org_id,
-                            &turn.room_id,
-                            Some(turn.id.clone()),
-                            "turn_interrupted",
-                            json!({
-                                "turn_id": turn.id,
-                                "target_agent_id": turn.target_agent_id,
-                                "reason": "Interrupted by server restart",
-                            }),
-                        )
-                        .await;
+                    self.finish_turn(
+                        backend.as_ref(),
+                        &turn.org_id,
+                        &turn.room_id,
+                        &turn,
+                        CommsTurnStatus::Interrupted,
+                        Some("Interrupted by server restart".to_string()),
+                        "turn_interrupted",
+                    )
+                    .await;
                     recovered += 1;
                     if seen.insert(key.clone()) {
                         rooms_to_wake.push(key);
@@ -367,9 +401,9 @@ impl CommsRuntimeEngine {
         req: CreateCommsRoomRequest,
     ) -> Result<CommsRoomDetailResponse, OwnerError> {
         let org_id = owner.resolve_required_org(req.org_id.as_ref()).await?;
-        let title = validate_comms_room_title(&req.title).map_err(map_comms_err)?;
+        let title = redact_and_validate_title(ai_service, &req.title)?;
         let topic = match req.topic.as_deref() {
-            Some(raw) => validate_comms_room_topic(raw).map_err(map_comms_err)?,
+            Some(raw) => redact_and_validate_topic(ai_service, raw)?,
             None => String::new(),
         };
         let turn_limit = match req.turn_limit {
@@ -509,6 +543,7 @@ impl CommsRuntimeEngine {
                     &room_id,
                     CommsMessageSenderKind::Owner,
                     None,
+                    None,
                     content,
                     mentions,
                     true,
@@ -547,6 +582,7 @@ impl CommsRuntimeEngine {
             room_id,
             CommsMessageSenderKind::Owner,
             None,
+            None,
             content,
             mentions,
             true,
@@ -557,6 +593,7 @@ impl CommsRuntimeEngine {
     pub async fn pause_room_as_owner(
         &self,
         owner: &OwnerService,
+        ai_service: &WorkspaceAiService,
         requested_org_id: Option<&str>,
         room_id: &RoomId,
         req: PauseCommsRoomRequest,
@@ -564,15 +601,14 @@ impl CommsRuntimeEngine {
         let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
             return Err(OwnerError::NotFound("comms room not found"));
         };
-        let reason = req
+        let raw_reason = req
             .reason
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Paused by owner")
-            .chars()
-            .take(500)
-            .collect::<String>();
+            .unwrap_or("Paused by owner");
+        let (safe_reason, _) = ai_service.redact_text(raw_reason);
+        let reason = safe_reason.chars().take(500).collect::<String>();
 
         let backend = owner.backend();
         let Some(updated) = backend
@@ -827,9 +863,14 @@ impl CommsRuntimeEngine {
         worker: &WorkerPrincipal,
         req: WorkerOpenCommsRoomRequest,
     ) -> Result<WorkerOpenCommsRoomResponse, OwnerError> {
-        let title = validate_comms_room_title(&req.title).map_err(map_comms_err)?;
+        if worker.is_comms_room_scoped() {
+            return Err(OwnerError::Forbidden(
+                "comms room turn token cannot open new communication rooms",
+            ));
+        }
+        let title = redact_and_validate_title(ai_service, &req.title)?;
         let topic = match req.topic.as_deref() {
-            Some(raw) => validate_comms_room_topic(raw).map_err(map_comms_err)?,
+            Some(raw) => redact_and_validate_topic(ai_service, raw)?,
             None => String::new(),
         };
         let initial_content =
@@ -978,6 +1019,7 @@ impl CommsRuntimeEngine {
                 &room_id,
                 CommsMessageSenderKind::Agent,
                 Some(worker.agent_id.clone()),
+                None,
                 initial_content,
                 mentions,
                 false,
@@ -1010,6 +1052,11 @@ impl CommsRuntimeEngine {
         room_id: &RoomId,
         req: PostCommsMessageRequest,
     ) -> Result<PostCommsMessageResponse, OwnerError> {
+        if !worker.allows_comms_room(room_id) {
+            return Err(OwnerError::Forbidden(
+                "worker token is scoped to a different communication room",
+            ));
+        }
         let content = validate_comms_message_content(&req.content).map_err(map_comms_err)?;
         let mentions = validate_comms_mentions(&req.mentioned_agent_ids).map_err(map_comms_err)?;
 
@@ -1042,6 +1089,7 @@ impl CommsRuntimeEngine {
             room_id,
             CommsMessageSenderKind::Agent,
             Some(worker.agent_id.clone()),
+            worker.comms_turn_id.clone(),
             content,
             mentions,
             false,
@@ -1056,6 +1104,11 @@ impl CommsRuntimeEngine {
         room_id: &RoomId,
         req: InviteCommsParticipantRequest,
     ) -> Result<CommsParticipantItem, OwnerError> {
+        if !worker.allows_comms_room(room_id) {
+            return Err(OwnerError::Forbidden(
+                "worker token is scoped to a different communication room",
+            ));
+        }
         let backend = owner.backend();
         let Some(room) = backend.get_comms_room(&worker.org_id, room_id).await? else {
             return Err(OwnerError::NotFound("comms room not found"));
@@ -1125,33 +1178,69 @@ impl CommsRuntimeEngine {
     pub async fn escalate_room_as_worker(
         &self,
         owner: &OwnerService,
+        ai_service: &WorkspaceAiService,
         worker: &WorkerPrincipal,
         room_id: &RoomId,
         req: WorkerEscalateCommsRoomRequest,
     ) -> Result<WorkerEscalateCommsRoomResponse, OwnerError> {
-        let reason = req.reason.trim();
-        if reason.is_empty() || reason.contains('\0') {
+        if !worker.allows_comms_room(room_id) {
+            return Err(OwnerError::Forbidden(
+                "worker token is scoped to a different communication room",
+            ));
+        }
+        let raw_reason = req.reason.trim();
+        if raw_reason.is_empty() || raw_reason.contains('\0') {
             return Err(OwnerError::BadRequest(
                 "escalation reason must not be empty",
             ));
         }
-        let reason_bounded: String = reason.chars().take(1000).collect();
+        let (safe_reason, _) = ai_service.redact_text(raw_reason);
+        let reason_bounded: String = safe_reason.trim().chars().take(1000).collect();
+        if reason_bounded.is_empty() {
+            return Err(OwnerError::BadRequest(
+                "escalation reason must not be empty",
+            ));
+        }
 
-        let question_text = req
+        let raw_question = req
             .question
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(reason_bounded.as_str())
-            .chars()
-            .take(1000)
-            .collect::<String>();
+            .filter(|s| !s.is_empty());
+        if let Some(q) = raw_question
+            && q.contains('\0')
+        {
+            return Err(OwnerError::BadRequest(
+                "escalation question contains invalid characters",
+            ));
+        }
+        let question_text = match raw_question {
+            Some(q) => {
+                let (safe_q, _) = ai_service.redact_text(q);
+                let bounded: String = safe_q.trim().chars().take(1000).collect();
+                if bounded.is_empty() {
+                    reason_bounded.clone()
+                } else {
+                    bounded
+                }
+            }
+            None => reason_bounded.clone(),
+        };
 
         let mut cleaned_options = Vec::new();
         for opt in &req.options {
             let trimmed = opt.trim();
-            if !trimmed.is_empty() && !trimmed.contains('\0') {
-                cleaned_options.push(trimmed.chars().take(160).collect::<String>());
+            if trimmed.contains('\0') {
+                return Err(OwnerError::BadRequest(
+                    "escalation option contains invalid characters",
+                ));
+            }
+            if !trimmed.is_empty() {
+                let (safe_opt, _) = ai_service.redact_text(trimmed);
+                let bounded: String = safe_opt.trim().chars().take(160).collect();
+                if !bounded.is_empty() {
+                    cleaned_options.push(bounded);
+                }
             }
         }
         if cleaned_options.len() > 8 {
@@ -1161,12 +1250,15 @@ impl CommsRuntimeEngine {
         }
 
         let backend = owner.backend();
+        let Some(agent) = backend.get_agent(&worker.org_id, &worker.agent_id).await? else {
+            return Err(OwnerError::Forbidden("authenticated agent not found"));
+        };
+        if agent.status() != AgentStatus::Active {
+            return Err(OwnerError::Forbidden("authenticated agent is not active"));
+        }
         let Some(room) = backend.get_comms_room(&worker.org_id, room_id).await? else {
             return Err(OwnerError::NotFound("comms room not found"));
         };
-        if room.status.is_closed() {
-            return Err(OwnerError::Conflict("cannot escalate a closed room"));
-        }
         let participants = backend
             .list_comms_participants(&worker.org_id, room_id)
             .await?;
@@ -1174,6 +1266,27 @@ impl CommsRuntimeEngine {
             return Err(OwnerError::Forbidden(
                 "agent is not a participant in this room",
             ));
+        }
+
+        // Fast-path idempotent / status checks before preparing a new card; the backend
+        // `escalate_comms_room` enforces the exact same checks atomically under row lock.
+        match room.status {
+            CommsRoomStatus::Closed => {
+                return Err(OwnerError::Conflict("cannot escalate a closed room"));
+            }
+            CommsRoomStatus::Paused => {
+                return Err(OwnerError::Conflict("cannot escalate a paused room"));
+            }
+            CommsRoomStatus::NeedsOwnerInput => {
+                let summary = self
+                    .build_single_room_summary(backend.as_ref(), &worker.org_id, &room)
+                    .await?;
+                return Ok(WorkerEscalateCommsRoomResponse {
+                    room: summary,
+                    escalation_card_id: room.escalation_card_id,
+                });
+            }
+            CommsRoomStatus::Active => {}
         }
 
         // Resolve a product for Decision Inbox card routing (preferring room.product_id, then
@@ -1190,7 +1303,7 @@ impl CommsRuntimeEngine {
             }
         };
 
-        let escalation_card_id = if let Some(product_id) = target_product_id {
+        let (decision_card, inbox_metadata) = if let Some(product_id) = target_product_id {
             let card_id =
                 DecisionCardId::new(generate_hex_id("card_")?).map_err(|_| OwnerError::Internal)?;
             let card_title = format!("Room Escalation: {}", room.title)
@@ -1198,7 +1311,7 @@ impl CommsRuntimeEngine {
                 .take(160)
                 .collect::<String>();
             let card = DecisionCard::new(
-                card_id.clone(),
+                card_id,
                 worker.org_id.clone(),
                 product_id,
                 card_title,
@@ -1215,7 +1328,7 @@ impl CommsRuntimeEngine {
             )
             .map_err(|_| OwnerError::Internal)?;
 
-            let inbox_metadata = json!({
+            let meta = json!({
                 "source": "agent_comms_room",
                 "comms_room_id": room_id,
                 "comms_room_title": room.title,
@@ -1224,62 +1337,69 @@ impl CommsRuntimeEngine {
                 "why_you": reason_bounded,
                 "after_your_answer": format!("Reply or resume room {} in /comms?room={}", room.title, room_id.as_str()),
             });
-
-            backend
-                .create_decision_card_with_metadata(&card, &inbox_metadata)
-                .await?;
-            Some(card_id)
+            (Some(card), meta)
         } else {
-            None
+            (None, json!({}))
         };
 
-        let Some(updated) = backend
-            .pause_comms_room(
-                &worker.org_id,
-                room_id,
-                CommsRoomStatus::NeedsOwnerInput,
-                &reason_bounded,
-                escalation_card_id.as_ref(),
-            )
-            .await?
-        else {
-            return Err(OwnerError::NotFound("comms room not found"));
-        };
+        let escalated = backend
+            .escalate_comms_room(&EscalateCommsRoomInput {
+                org_id: worker.org_id.clone(),
+                room_id: room_id.clone(),
+                pause_reason: reason_bounded,
+                decision_card,
+                inbox_metadata,
+            })
+            .await?;
 
-        let _ = self
-            .record_and_publish_event(
-                backend.as_ref(),
-                &worker.org_id,
-                room_id,
-                None,
-                "room_escalated",
-                json!({
-                    "room_id": room_id,
-                    "status": updated.status,
-                    "pause_reason": updated.pause_reason,
-                    "escalated_by_agent_id": worker.agent_id,
-                    "escalation_card_id": escalation_card_id,
-                }),
-            )
-            .await;
+        if !escalated.already_escalated {
+            let _ = self
+                .record_and_publish_event(
+                    backend.as_ref(),
+                    &worker.org_id,
+                    room_id,
+                    None,
+                    "room_escalated",
+                    json!({
+                        "room_id": room_id,
+                        "status": escalated.room.status,
+                        "pause_reason": escalated.room.pause_reason,
+                        "escalated_by_agent_id": worker.agent_id,
+                        "escalation_card_id": escalated.escalation_card_id,
+                    }),
+                )
+                .await;
+        }
 
         let summary = self
-            .build_single_room_summary(backend.as_ref(), &worker.org_id, &updated)
+            .build_single_room_summary(backend.as_ref(), &worker.org_id, &escalated.room)
             .await?;
         Ok(WorkerEscalateCommsRoomResponse {
             room: summary,
-            escalation_card_id,
+            escalation_card_id: escalated.escalation_card_id,
         })
     }
 
     pub async fn close_room_as_worker(
         &self,
         owner: &OwnerService,
+        ai_service: &WorkspaceAiService,
         worker: &WorkerPrincipal,
         room_id: &RoomId,
         req: WorkerCloseCommsRoomRequest,
     ) -> Result<CommsRoomActionResponse, OwnerError> {
+        if !worker.allows_comms_room(room_id) {
+            return Err(OwnerError::Forbidden(
+                "worker token is scoped to a different communication room",
+            ));
+        }
         let backend = owner.backend();
+        let Some(agent) = backend.get_agent(&worker.org_id, &worker.agent_id).await? else {
+            return Err(OwnerError::Forbidden("authenticated agent not found"));
+        };
+        if agent.status() != AgentStatus::Active {
+            return Err(OwnerError::Forbidden("authenticated agent is not active"));
+        }
         let Some(_room) = backend.get_comms_room(&worker.org_id, room_id).await? else {
             return Err(OwnerError::NotFound("comms room not found"));
         };
@@ -1298,22 +1418,36 @@ impl CommsRuntimeEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let valid_summary = validate_comms_message_content(summary).map_err(map_comms_err)?;
+            let safe_summary = redact_and_validate_message_content(ai_service, summary)?;
             let msg_id =
                 RoomMessageId::new(generate_hex_id("rmsg_")?).map_err(|_| OwnerError::Internal)?;
-            let _ = backend
+            let (_, persisted_msg) = backend
                 .append_comms_message(&AppendCommsMessageInput {
                     id: msg_id,
                     org_id: worker.org_id.clone(),
                     room_id: room_id.clone(),
                     sender_kind: CommsMessageSenderKind::Agent,
                     sender_agent_id: Some(worker.agent_id.clone()),
-                    content: valid_summary,
+                    turn_id: worker.comms_turn_id.clone(),
+                    content: safe_summary,
                     mentioned_agent_ids: Vec::new(),
                     model: None,
                     tool_summary_json: None,
                     resume_from_owner_input: false,
+                    allow_non_active_for_close: true,
                 })
+                .await?;
+            let agents = backend.list_agents_for_org(&worker.org_id).await?;
+            let msg_item = format_message_item(&persisted_msg, &agents);
+            let _ = self
+                .record_and_publish_event(
+                    backend.as_ref(),
+                    &worker.org_id,
+                    room_id,
+                    worker.comms_turn_id.clone(),
+                    "message_posted",
+                    json!({ "message": msg_item }),
+                )
                 .await;
         }
 
@@ -1342,6 +1476,7 @@ impl CommsRuntimeEngine {
         room_id: &RoomId,
         sender_kind: CommsMessageSenderKind,
         sender_agent_id: Option<AgentId>,
+        turn_id: Option<RoomTurnId>,
         content: String,
         mentions: Vec<AgentId>,
         resume_from_owner_input: bool,
@@ -1379,25 +1514,45 @@ impl CommsRuntimeEngine {
             target_mentions.push(mentioned_id.clone());
         }
 
-        let (safe_content, _) = ai_service.redact_text(&content);
+        let safe_content = redact_and_validate_message_content(ai_service, &content)?;
         let msg_id =
             RoomMessageId::new(generate_hex_id("rmsg_")?).map_err(|_| OwnerError::Internal)?;
-        let (mut room, message) = backend
-            .append_comms_message(&AppendCommsMessageInput {
-                id: msg_id,
+        let mut turn_inputs = Vec::with_capacity(target_mentions.len());
+        for target_id in &target_mentions {
+            let tid =
+                RoomTurnId::new(generate_hex_id("rturn_")?).map_err(|_| OwnerError::Internal)?;
+            turn_inputs.push(EnqueueCommsTurnInput {
+                id: tid,
                 org_id: org_id.clone(),
                 room_id: room_id.clone(),
-                sender_kind,
-                sender_agent_id: sender_agent_id.clone(),
-                content: safe_content,
-                mentioned_agent_ids: target_mentions.clone(),
-                model: None,
-                tool_summary_json: None,
-                resume_from_owner_input,
-            })
+                target_agent_id: target_id.clone(),
+                triggered_by_message_id: msg_id.clone(),
+            });
+        }
+
+        let (room, message, enqueued_records) = backend
+            .append_comms_message_and_enqueue_turns(
+                &AppendCommsMessageInput {
+                    id: msg_id,
+                    org_id: org_id.clone(),
+                    room_id: room_id.clone(),
+                    sender_kind,
+                    sender_agent_id: sender_agent_id.clone(),
+                    turn_id: turn_id.clone(),
+                    content: safe_content,
+                    mentioned_agent_ids: target_mentions.clone(),
+                    model: None,
+                    tool_summary_json: None,
+                    resume_from_owner_input,
+                    allow_non_active_for_close: false,
+                },
+                &turn_inputs,
+            )
             .await?;
 
-        if was_needs_owner_input && room.status == CommsRoomStatus::Active {
+        let resumed_from_owner_input =
+            was_needs_owner_input && room.status == CommsRoomStatus::Active;
+        if resumed_from_owner_input {
             let _ = self
                 .record_and_publish_event(
                     backend.as_ref(),
@@ -1420,7 +1575,7 @@ impl CommsRuntimeEngine {
                 backend.as_ref(),
                 org_id,
                 room_id,
-                None,
+                turn_id,
                 "message_posted",
                 json!({
                     "message": msg_item,
@@ -1428,71 +1583,21 @@ impl CommsRuntimeEngine {
             )
             .await;
 
-        let mut enqueued_records = Vec::new();
-        let mut auto_paused = false;
-
-        if !target_mentions.is_empty() {
-            let mut turn_inputs = Vec::with_capacity(target_mentions.len());
-            for target_id in &target_mentions {
-                let tid = RoomTurnId::new(generate_hex_id("rturn_")?)
-                    .map_err(|_| OwnerError::Internal)?;
-                turn_inputs.push(EnqueueCommsTurnInput {
-                    id: tid,
-                    org_id: org_id.clone(),
-                    room_id: room_id.clone(),
-                    target_agent_id: target_id.clone(),
-                    triggered_by_message_id: message.id.clone(),
-                });
-            }
-            enqueued_records = backend.enqueue_comms_turns(&turn_inputs).await?;
-
-            // If room is already at its turn budget, auto-pause immediately (leaving newly
-            // queued turns ready for `Continue (+10)` to resume!).
-            if room.turn_count >= room.turn_limit {
-                let pause_reason = format!(
-                    "Turn limit reached ({} turns). Continue (+{} turns) or Close.",
-                    room.turn_limit, COMMS_ROOM_CONTINUE_TURN_INCREMENT
-                );
-                if let Some(paused) = backend
-                    .pause_comms_room(
-                        org_id,
-                        room_id,
-                        CommsRoomStatus::Paused,
-                        &pause_reason,
-                        None,
-                    )
-                    .await?
-                {
-                    room = paused;
-                    auto_paused = true;
-                    let _ = self
-                        .record_and_publish_event(
-                            backend.as_ref(),
-                            org_id,
-                            room_id,
-                            None,
-                            "room_paused",
-                            json!({
-                                "room_id": room_id,
-                                "status": room.status,
-                                "pause_reason": room.pause_reason,
-                                "turn_count": room.turn_count,
-                                "turn_limit": room.turn_limit,
-                            }),
-                        )
-                        .await;
-                }
-            } else {
-                self.ensure_room_worker(
-                    owner.clone(),
-                    auth.clone(),
-                    ai_service.clone(),
-                    chat_runtime.clone(),
-                    hosts.clone(),
-                    org_id.clone(),
-                    room_id.clone(),
-                );
-            }
+        // Always wake the room worker when mentions were enqueued OR when an owner reply resumed
+        // `needs_owner_input` (so any previously queued turns drain). Turn-limit auto-pausing is
+        // handled atomically inside `claim_next_queued_comms_turn` once any active turn finishes.
+        if (!target_mentions.is_empty() || resumed_from_owner_input)
+            && room.status == CommsRoomStatus::Active
+        {
+            self.ensure_room_worker(
+                owner.clone(),
+                auth.clone(),
+                ai_service.clone(),
+                chat_runtime.clone(),
+                hosts.clone(),
+                org_id.clone(),
+                room_id.clone(),
+            );
         }
 
         let summary = self
@@ -1507,7 +1612,7 @@ impl CommsRuntimeEngine {
             room: summary,
             message: msg_item,
             enqueued_turns,
-            auto_paused,
+            auto_paused: false,
         })
     }
 
@@ -1573,9 +1678,10 @@ impl CommsRuntimeEngine {
         }
         let engine = self.clone();
         tokio::spawn(async move {
-            let _guard = RoomSlotGuard {
+            let slot_guard = RoomSlotGuard {
                 slots: Arc::clone(&engine.room_slots),
                 key,
+                released: false,
             };
             engine
                 .drain_room_turns(
@@ -1586,6 +1692,7 @@ impl CommsRuntimeEngine {
                     hosts,
                     org_id,
                     room_id,
+                    slot_guard,
                 )
                 .await;
         });
@@ -1601,8 +1708,10 @@ impl CommsRuntimeEngine {
         hosts: HostService,
         org_id: OrgId,
         room_id: RoomId,
+        mut slot_guard: RoomSlotGuard,
     ) {
         let backend = owner.backend();
+        let key = (org_id.clone(), room_id.clone());
         loop {
             if self.shutting_down.load(Ordering::SeqCst) {
                 break;
@@ -1642,7 +1751,70 @@ impl CommsRuntimeEngine {
                         .await;
                     break;
                 }
-                Ok(ClaimNextCommsTurnResult::NotActive | ClaimNextCommsTurnResult::Empty) => {
+                Ok(ClaimNextCommsTurnResult::NotActive) => {
+                    break;
+                }
+                Ok(ClaimNextCommsTurnResult::Empty) => {
+                    // Since we exclusively hold `slot_guard`, check if an orphaned `running`
+                    // turn exists without a live control entry (e.g., after a task panic) and
+                    // recover it cleanly so the room is never permanently wedged.
+                    let orphaned_running: Option<CommsTurnRecord> = backend
+                        .list_comms_turns(&org_id, &room_id)
+                        .await
+                        .ok()
+                        .and_then(|turns| {
+                            turns
+                                .into_iter()
+                                .find(|t| t.status == CommsTurnStatus::Running)
+                        })
+                        .filter(|running| {
+                            let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                            !map.get(&key).is_some_and(|c| c.turn_id == running.id)
+                        });
+                    if let Some(orphan) = orphaned_running {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            room_id = %room_id,
+                            turn_id = %orphan.id,
+                            "recovering orphaned running comms turn with no active control entry"
+                        );
+                        self.finish_turn(
+                            backend.as_ref(),
+                            &org_id,
+                            &room_id,
+                            &orphan,
+                            CommsTurnStatus::Interrupted,
+                            Some("Recovered orphaned running turn".to_string()),
+                            "turn_interrupted",
+                        )
+                        .await;
+                        continue;
+                    }
+
+                    // Release worker slot and re-check once to eliminate missed-wakeup races.
+                    slot_guard.release();
+                    if self.shutting_down.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let should_resume = match backend.get_comms_room(&org_id, &room_id).await {
+                        Ok(Some(room)) if room.status == CommsRoomStatus::Active => backend
+                            .list_comms_turns(&org_id, &room_id)
+                            .await
+                            .map(|turns| turns.iter().any(|t| t.status == CommsTurnStatus::Queued))
+                            .unwrap_or(false),
+                        _ => false,
+                    };
+                    if should_resume {
+                        let reacquired = {
+                            let mut slots =
+                                self.room_slots.lock().unwrap_or_else(|e| e.into_inner());
+                            slots.insert(key.clone())
+                        };
+                        if reacquired {
+                            slot_guard.released = false;
+                            continue;
+                        }
+                    }
                     break;
                 }
                 Err(err) => {
@@ -1675,6 +1847,9 @@ impl CommsRuntimeEngine {
 
         let interrupt_flag = Arc::new(AtomicBool::new(false));
         let interrupt_reason: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+        let wait_notify = Arc::new(Notify::new());
+        let cancel_notify = Arc::new(Notify::new());
+        let token_id_slot: Arc<StdMutex<Option<CredentialId>>> = Arc::new(StdMutex::new(None));
         let key = (org_id.clone(), room_id.clone());
         {
             let mut active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
@@ -1685,6 +1860,10 @@ impl CommsRuntimeEngine {
                     provider: None,
                     interrupt_flag: Arc::clone(&interrupt_flag),
                     interrupt_reason: Arc::clone(&interrupt_reason),
+                    wait_notify: Arc::clone(&wait_notify),
+                    cancel_notify: Arc::clone(&cancel_notify),
+                    token_id: Arc::clone(&token_id_slot),
+                    auth: auth.clone(),
                 },
             );
         }
@@ -1692,6 +1871,85 @@ impl CommsRuntimeEngine {
             active: Arc::clone(&self.active_turns),
             key: key.clone(),
         };
+
+        // Re-read authoritative room status AFTER registering in `active_turns` so a concurrent
+        // `pause_room` or `close_room` that raced between claim and registration is never missed.
+        match backend.get_comms_room(org_id, room_id).await {
+            Ok(Some(fresh_room)) if fresh_room.status == CommsRoomStatus::Active => {}
+            Ok(Some(fresh_room)) => {
+                let (status, event_type, reason) = if fresh_room.status.is_closed() {
+                    (
+                        CommsTurnStatus::Cancelled,
+                        "turn_cancelled",
+                        "Room closed before turn started".to_string(),
+                    )
+                } else {
+                    (
+                        CommsTurnStatus::Interrupted,
+                        "turn_interrupted",
+                        fresh_room
+                            .pause_reason
+                            .unwrap_or_else(|| "Room paused before turn started".to_string()),
+                    )
+                };
+                self.finish_turn(
+                    backend.as_ref(),
+                    org_id,
+                    room_id,
+                    &turn,
+                    status,
+                    Some(reason),
+                    event_type,
+                )
+                .await;
+                return;
+            }
+            Ok(None) => {
+                self.finish_turn(
+                    backend.as_ref(),
+                    org_id,
+                    room_id,
+                    &turn,
+                    CommsTurnStatus::Cancelled,
+                    Some("Room no longer exists".to_string()),
+                    "turn_cancelled",
+                )
+                .await;
+                return;
+            }
+            Err(_) => {
+                self.finish_turn(
+                    backend.as_ref(),
+                    org_id,
+                    room_id,
+                    &turn,
+                    CommsTurnStatus::Failed,
+                    Some("Failed to verify room status before execution".to_string()),
+                    "turn_failed",
+                )
+                .await;
+                return;
+            }
+        }
+
+        if interrupt_flag.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
+            let reason = interrupt_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "Interrupted".to_string());
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Interrupted,
+                Some(reason),
+                "turn_interrupted",
+            )
+            .await;
+            return;
+        }
 
         let Some(agent) = backend
             .get_agent(org_id, &turn.target_agent_id)
@@ -1726,7 +1984,8 @@ impl CommsRuntimeEngine {
             return;
         }
 
-        // Acquire per-host concurrency slot via HostConcurrencyScheduler.
+        // Acquire per-host concurrency slot via HostConcurrencyScheduler using the registered
+        // `wait_notify` so Pause/Close wakes slot waiters immediately.
         let host_id = effective_agent_host_id(&agent);
         let db_limit = backend
             .get_linked_host(org_id, &host_id)
@@ -1734,27 +1993,77 @@ impl CommsRuntimeEngine {
             .ok()
             .flatten()
             .and_then(|h| h.max_concurrent_runs);
-        let wait_notify = Arc::new(Notify::new());
+        if interrupt_flag.load(Ordering::SeqCst) {
+            let reason = interrupt_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "Interrupted".to_string());
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Interrupted,
+                Some(reason),
+                "turn_interrupted",
+            )
+            .await;
+            return;
+        }
         let _host_permit = match hosts
             .scheduler()
-            .acquire(org_id.clone(), host_id, db_limit, wait_notify)
+            .acquire(org_id.clone(), host_id, db_limit, Arc::clone(&wait_notify))
             .await
         {
             HostSlotAcquireOutcome::Acquired(permit) => Some(permit),
             HostSlotAcquireOutcome::Interrupted => {
+                let reason = interrupt_reason
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| {
+                        "Interrupted while waiting for host execution slot".to_string()
+                    });
                 self.finish_turn(
                     backend.as_ref(),
                     org_id,
                     room_id,
                     &turn,
                     CommsTurnStatus::Interrupted,
-                    Some("Interrupted while waiting for host execution slot".to_string()),
+                    Some(reason),
                     "turn_interrupted",
                 )
                 .await;
                 return;
             }
         };
+
+        if interrupt_flag.load(Ordering::SeqCst)
+            || !backend
+                .get_comms_room(org_id, room_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.status == CommsRoomStatus::Active)
+        {
+            let reason = interrupt_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "Interrupted".to_string());
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Interrupted,
+                Some(reason),
+                "turn_interrupted",
+            )
+            .await;
+            return;
+        }
 
         let agents = backend
             .list_agents_for_org(org_id)
@@ -1770,45 +2079,82 @@ impl CommsRuntimeEngine {
             .list_comms_participants(org_id, room_id)
             .await
             .unwrap_or_default();
+        if !participants.iter().any(|p| p.agent_id == *agent.id()) {
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Cancelled,
+                Some("Target agent is no longer a participant in this room".to_string()),
+                "turn_cancelled",
+            )
+            .await;
+            return;
+        }
         let messages = backend
             .list_comms_messages(org_id, room_id)
             .await
             .unwrap_or_default();
-        let last_seq_before_turn = messages.last().map(|m| m.seq).unwrap_or(0);
 
         let runtime_kind = agent.runtime();
 
-        // Enforce org runtime model allowlist.
+        // Enforce org runtime model allowlist FAIL-CLOSED: any backend error verifying policy
+        // must fail the turn rather than silently bypassing policy.
         let configured_model = agent_meta
             .as_ref()
             .and_then(|m| m.model.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if let Ok(Some(policy)) = backend
+        match backend
             .get_org_runtime_model_policy(org_id, runtime_kind)
             .await
-            && !policy.allowed_models.is_empty()
         {
-            let policy_err = match configured_model {
-                None => Some(format!(
-                    "Organization model policy requires an explicitly allowlisted model for {}",
-                    crate::db::runtime_kind_to_str(runtime_kind)
-                )),
-                Some(m) if !crate::hosts::model_allowed_by_policy(m, &policy.allowed_models) => {
-                    Some(format!(
-                        "Model `{m}` is not permitted by the organization model policy"
-                    ))
+            Ok(Some(policy)) if !policy.allowed_models.is_empty() => {
+                let policy_err = match configured_model {
+                    None => Some(format!(
+                        "Organization model policy requires an explicitly allowlisted model for {}",
+                        crate::db::runtime_kind_to_str(runtime_kind)
+                    )),
+                    Some(m)
+                        if !crate::hosts::model_allowed_by_policy(m, &policy.allowed_models) =>
+                    {
+                        Some(format!(
+                            "Model `{m}` is not permitted by the organization model policy"
+                        ))
+                    }
+                    Some(_) => None,
+                };
+                if let Some(err_msg) = policy_err {
+                    self.finish_turn(
+                        backend.as_ref(),
+                        org_id,
+                        room_id,
+                        &turn,
+                        CommsTurnStatus::Failed,
+                        Some(err_msg),
+                        "turn_failed",
+                    )
+                    .await;
+                    return;
                 }
-                Some(_) => None,
-            };
-            if let Some(err_msg) = policy_err {
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    org_id = %org_id,
+                    room_id = %room_id,
+                    turn_id = %turn.id,
+                    error = ?err,
+                    "failed to load organization runtime model policy; failing turn closed"
+                );
                 self.finish_turn(
                     backend.as_ref(),
                     org_id,
                     room_id,
                     &turn,
                     CommsTurnStatus::Failed,
-                    Some(err_msg),
+                    Some("Failed to verify organization model policy".to_string()),
                     "turn_failed",
                 )
                 .await;
@@ -1852,6 +2198,25 @@ impl CommsRuntimeEngine {
             }
         }
 
+        if interrupt_flag.load(Ordering::SeqCst) {
+            let reason = interrupt_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "Interrupted".to_string());
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Interrupted,
+                Some(reason),
+                "turn_interrupted",
+            )
+            .await;
+            return;
+        }
+
         let _ = self
             .record_and_publish_event(
                 backend.as_ref(),
@@ -1884,58 +2249,88 @@ impl CommsRuntimeEngine {
             return;
         };
 
-        // Mint short-lived per-turn ephemeral worker token for dispatch-mcp (auto-revoked on drop).
+        // Mint short-lived per-turn ephemeral room-scoped worker token for dispatch-mcp
+        // (strictly bound to `(room_id, turn_id)` and auto-revoked on drop or interrupt).
         let mut token_guard: Option<EphemeralCommsTokenGuard> = None;
         let mcp_bridge = if !interrupt_flag.load(Ordering::SeqCst)
             && provider.capabilities().supports_mcp
         {
             let label = format!("comms:{}:{}", room_id.as_str(), turn.id.as_str());
             match auth
-                .issue_worker_token(
+                .issue_comms_turn_worker_token(
                     org_id.clone(),
                     agent.id().clone(),
+                    room_id.clone(),
+                    turn.id.clone(),
                     Some(label),
                     Some(EPHEMERAL_COMMS_MCP_TOKEN_TTL_SECS),
                 )
                 .await
             {
                 Ok(issued) => {
+                    let issued_token_id = issued.record.token_id.clone();
                     let mut guard =
-                        EphemeralCommsTokenGuard::new(auth.clone(), issued.record.token_id);
-                    let endpoint = owner.public_url().trim_end_matches('/').to_string();
-                    let mut bridge = McpBridgeConfig::new(
-                        endpoint,
-                        RuntimeSecret::new(issued.bearer_token.expose().to_string()),
-                    );
-                    let mut extra = BTreeMap::new();
-                    extra.insert(
-                        "DISPATCH_COMMS_ROOM_ID".to_string(),
-                        room_id.as_str().to_string(),
-                    );
-                    extra.insert(
-                        "DISPATCH_COMMS_TURN_ID".to_string(),
-                        turn.id.as_str().to_string(),
-                    );
-                    extra.insert(
-                        "DISPATCH_CHAT_AUTONOMY_MODE".to_string(),
-                        ChatAutonomyMode::PlanReadOnly.as_str().to_string(),
-                    );
-                    if let Some(ref pid) = room.product_id {
-                        extra.insert("DISPATCH_PRODUCT_ID".to_string(), pid.as_str().to_string());
+                        EphemeralCommsTokenGuard::new(auth.clone(), issued_token_id.clone());
+                    {
+                        let mut slot = token_id_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        *slot = Some(issued_token_id);
                     }
-                    if let Some(ref proj) = room.project_id {
-                        extra.insert("DISPATCH_PROJECT_ID".to_string(), proj.as_str().to_string());
-                    }
-                    if let Some(ref tid) = room.ticket_id {
-                        extra.insert("DISPATCH_TICKET_ID".to_string(), tid.as_str().to_string());
-                    }
-                    bridge.extra_env = extra;
-                    if bridge.validate().is_ok() {
-                        token_guard = Some(guard);
-                        Some(bridge)
-                    } else {
+                    if interrupt_flag.load(Ordering::SeqCst) {
+                        {
+                            let mut slot = token_id_slot.lock().unwrap_or_else(|e| e.into_inner());
+                            slot.take();
+                        }
                         guard.revoke_now().await;
                         None
+                    } else {
+                        let endpoint = owner.public_url().trim_end_matches('/').to_string();
+                        let mut bridge = McpBridgeConfig::new(
+                            endpoint,
+                            RuntimeSecret::new(issued.bearer_token.expose().to_string()),
+                        )
+                        .with_comms_room_scoped(true);
+                        let mut extra = BTreeMap::new();
+                        extra.insert(
+                            "DISPATCH_COMMS_ROOM_ID".to_string(),
+                            room_id.as_str().to_string(),
+                        );
+                        extra.insert(
+                            "DISPATCH_COMMS_TURN_ID".to_string(),
+                            turn.id.as_str().to_string(),
+                        );
+                        extra.insert(
+                            "DISPATCH_CHAT_AUTONOMY_MODE".to_string(),
+                            ChatAutonomyMode::PlanReadOnly.as_str().to_string(),
+                        );
+                        if let Some(ref pid) = room.product_id {
+                            extra.insert(
+                                "DISPATCH_PRODUCT_ID".to_string(),
+                                pid.as_str().to_string(),
+                            );
+                        }
+                        if let Some(ref proj) = room.project_id {
+                            extra.insert(
+                                "DISPATCH_PROJECT_ID".to_string(),
+                                proj.as_str().to_string(),
+                            );
+                        }
+                        if let Some(ref tid) = room.ticket_id {
+                            extra
+                                .insert("DISPATCH_TICKET_ID".to_string(), tid.as_str().to_string());
+                        }
+                        bridge.extra_env = extra;
+                        if bridge.validate().is_ok() {
+                            token_guard = Some(guard);
+                            Some(bridge)
+                        } else {
+                            {
+                                let mut slot =
+                                    token_id_slot.lock().unwrap_or_else(|e| e.into_inner());
+                                slot.take();
+                            }
+                            guard.revoke_now().await;
+                            None
+                        }
                     }
                 }
                 Err(err) => {
@@ -1951,6 +2346,28 @@ impl CommsRuntimeEngine {
         } else {
             None
         };
+
+        if interrupt_flag.load(Ordering::SeqCst) {
+            if let Some(mut guard) = token_guard {
+                guard.revoke_now().await;
+            }
+            let reason = interrupt_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "Interrupted".to_string());
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Interrupted,
+                Some(reason),
+                "turn_interrupted",
+            )
+            .await;
+            return;
+        }
 
         let (workspace_context, prompt, history) = build_room_turn_prompt(
             ai_service,
@@ -2064,17 +2481,47 @@ impl CommsRuntimeEngine {
         });
 
         let Ok(chat_sid) = ChatSessionId::new(room_id.as_str()) else {
+            drop(ev_tx);
+            let _ = consumer.await;
+            if let Some(mut guard) = token_guard {
+                guard.revoke_now().await;
+            }
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Failed,
+                Some("Invalid room identifier for harness execution".to_string()),
+                "turn_failed",
+            )
+            .await;
             return;
         };
         let Ok(chat_tid) = ChatTurnId::new(turn.id.as_str()) else {
+            drop(ev_tx);
+            let _ = consumer.await;
+            if let Some(mut guard) = token_guard {
+                guard.revoke_now().await;
+            }
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Failed,
+                Some("Invalid turn identifier for harness execution".to_string()),
+                "turn_failed",
+            )
+            .await;
             return;
         };
 
         // HARD INVARIANT: Multi-agent rooms ALWAYS run in strict `PlanReadOnly` autonomy mode.
         let provider_req = ChatProviderTurnRequest {
             org_id: org_id.clone(),
-            session_id: chat_sid,
-            turn_id: chat_tid,
+            session_id: chat_sid.clone(),
+            turn_id: chat_tid.clone(),
             turn_seq: i64::from(room.turn_count.max(1)),
             agent_id: agent.id().clone(),
             agent_name: agent.name().to_string(),
@@ -2095,13 +2542,42 @@ impl CommsRuntimeEngine {
             approval_timeout: None,
         };
 
-        let run_result = provider.run_turn(provider_req, ev_tx).await;
+        // Arm `cancel_notify` BEFORE checking `interrupt_flag` so no Pause/Close notification
+        // can be missed, and race `provider.run_turn` against `cancel_notify` via `select!`.
+        let run_result = {
+            let cancelled = cancel_notify.notified();
+            tokio::pin!(cancelled);
+            cancelled.as_mut().enable();
+            if interrupt_flag.load(Ordering::SeqCst) {
+                drop(ev_tx);
+                None
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => {
+                        let reason = interrupt_reason
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                            .unwrap_or_else(|| "Interrupted".to_string());
+                        let _ = provider.interrupt_turn(&chat_sid, &chat_tid, &reason).await;
+                        None
+                    }
+                    res = provider.run_turn(provider_req, ev_tx) => Some(res),
+                }
+            }
+        };
+
         let _ = consumer.await;
+        {
+            let mut slot = token_id_slot.lock().unwrap_or_else(|e| e.into_inner());
+            slot.take();
+        }
         if let Some(mut guard) = token_guard {
             guard.revoke_now().await;
         }
 
-        if interrupt_flag.load(Ordering::SeqCst) {
+        if interrupt_flag.load(Ordering::SeqCst) || run_result.is_none() {
             let reason = interrupt_reason
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2120,7 +2596,7 @@ impl CommsRuntimeEngine {
             return;
         }
 
-        match run_result {
+        match run_result.expect("checked is_some above") {
             Ok(output) => {
                 if output.interrupted {
                     self.finish_turn(
@@ -2136,17 +2612,15 @@ impl CommsRuntimeEngine {
                     return;
                 }
 
-                // Check if the agent already posted via `post_room_message` during the turn to
-                // avoid persisting a duplicate message.
+                // Check strictly whether THIS specific turn already posted a room message via
+                // `post_room_message` so concurrent messages from other turns never suppress it.
                 let latest_messages = backend
                     .list_comms_messages(org_id, room_id)
                     .await
                     .unwrap_or_default();
-                let already_posted = latest_messages.iter().any(|m| {
-                    m.seq > last_seq_before_turn
-                        && m.sender_kind == CommsMessageSenderKind::Agent
-                        && m.sender_agent_id.as_ref() == Some(agent.id())
-                });
+                let already_posted = latest_messages
+                    .iter()
+                    .any(|m| m.turn_id.as_ref() == Some(&turn.id));
 
                 if !already_posted {
                     let buffered = partial_acc
@@ -2167,45 +2641,51 @@ impl CommsRuntimeEngine {
                             .is_some_and(|r| r.status == CommsRoomStatus::Active)
                     {
                         let (safe_text, _) = ai_service.redact_text(trimmed);
-                        let bounded =
-                            truncate_utf8(&safe_text, dispatch_core::MAX_COMMS_MESSAGE_CONTENT_LEN);
-                        let tools_vec = tool_calls_acc
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone();
-                        let tool_summary_json = if tools_vec.is_empty() {
-                            None
-                        } else {
-                            Some(json!({ "tools": tools_vec }))
-                        };
-                        if let Ok(msg_id) = generate_hex_id("rmsg_")
-                            .and_then(|s| RoomMessageId::new(s).map_err(|_| OwnerError::Internal))
-                            && let Ok((_, persisted_msg)) = backend
+                        let bounded = truncate_utf8(
+                            safe_text.trim(),
+                            dispatch_core::MAX_COMMS_MESSAGE_CONTENT_LEN,
+                        );
+                        if !bounded.trim().is_empty() {
+                            let tools_vec = tool_calls_acc
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let tool_summary_json = if tools_vec.is_empty() {
+                                None
+                            } else {
+                                Some(json!({ "tools": tools_vec }))
+                            };
+                            if let Ok(msg_id) = generate_hex_id("rmsg_").and_then(|s| {
+                                RoomMessageId::new(s).map_err(|_| OwnerError::Internal)
+                            }) && let Ok((_, persisted_msg)) = backend
                                 .append_comms_message(&AppendCommsMessageInput {
                                     id: msg_id,
                                     org_id: org_id.clone(),
                                     room_id: room_id.clone(),
                                     sender_kind: CommsMessageSenderKind::Agent,
                                     sender_agent_id: Some(agent.id().clone()),
+                                    turn_id: Some(turn.id.clone()),
                                     content: bounded,
                                     mentioned_agent_ids: Vec::new(),
                                     model: output.model.clone(),
                                     tool_summary_json,
                                     resume_from_owner_input: false,
+                                    allow_non_active_for_close: false,
                                 })
                                 .await
-                        {
-                            let msg_item = format_message_item(&persisted_msg, &agents);
-                            let _ = self
-                                .record_and_publish_event(
-                                    backend.as_ref(),
-                                    org_id,
-                                    room_id,
-                                    Some(turn.id.clone()),
-                                    "message_posted",
-                                    json!({ "message": msg_item }),
-                                )
-                                .await;
+                            {
+                                let msg_item = format_message_item(&persisted_msg, &agents);
+                                let _ = self
+                                    .record_and_publish_event(
+                                        backend.as_ref(),
+                                        org_id,
+                                        room_id,
+                                        Some(turn.id.clone()),
+                                        "message_posted",
+                                        json!({ "message": msg_item }),
+                                    )
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -2249,27 +2729,72 @@ impl CommsRuntimeEngine {
         error_message: Option<String>,
         event_type: &str,
     ) {
-        let _ = backend
-            .complete_comms_turn(&CompleteCommsTurnInput {
-                org_id: org_id.clone(),
-                room_id: room_id.clone(),
-                turn_id: turn.id.clone(),
-                status,
-                error_message: error_message.clone(),
-            })
-            .await;
+        let primary = CompleteCommsTurnInput {
+            org_id: org_id.clone(),
+            room_id: room_id.clone(),
+            turn_id: turn.id.clone(),
+            status,
+            error_message: error_message.clone(),
+        };
+        let mut final_status = status;
+        let mut final_error = error_message;
+        let mut final_event = event_type;
+
+        if let Err(err) = backend.complete_comms_turn(&primary).await {
+            tracing::error!(
+                org_id = %org_id,
+                room_id = %room_id,
+                turn_id = %turn.id,
+                error = ?err,
+                "primary complete_comms_turn failed; retrying minimal terminal finalization"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if let Err(retry_err) = backend.complete_comms_turn(&primary).await {
+                tracing::error!(
+                    org_id = %org_id,
+                    room_id = %room_id,
+                    turn_id = %turn.id,
+                    error = ?retry_err,
+                    "retry complete_comms_turn failed; falling back to minimal Failed state"
+                );
+                let fallback_msg = Some("Turn finalization failed".to_string());
+                let fallback = CompleteCommsTurnInput {
+                    org_id: org_id.clone(),
+                    room_id: room_id.clone(),
+                    turn_id: turn.id.clone(),
+                    status: CommsTurnStatus::Failed,
+                    error_message: fallback_msg.clone(),
+                };
+                match backend.complete_comms_turn(&fallback).await {
+                    Ok(_) => {
+                        final_status = CommsTurnStatus::Failed;
+                        final_error = fallback_msg;
+                        final_event = "turn_failed";
+                    }
+                    Err(fallback_err) => {
+                        tracing::error!(
+                            org_id = %org_id,
+                            room_id = %room_id,
+                            turn_id = %turn.id,
+                            error = ?fallback_err,
+                            "fallback complete_comms_turn also failed"
+                        );
+                    }
+                }
+            }
+        }
         let _ = self
             .record_and_publish_event(
                 backend,
                 org_id,
                 room_id,
                 Some(turn.id.clone()),
-                event_type,
+                final_event,
                 json!({
                     "turn_id": turn.id,
                     "target_agent_id": turn.target_agent_id,
-                    "status": status,
-                    "error_message": error_message,
+                    "status": final_status,
+                    "error_message": final_error,
                 }),
             )
             .await;
@@ -2284,6 +2809,20 @@ impl CommsRuntimeEngine {
         event_type: &str,
         payload_json: Value,
     ) -> Result<CommsEventRecord, OwnerError> {
+        // Serialize durable event append + broadcast per room so SSE observers always receive
+        // events for a given room in strictly monotonic `seq` order.
+        let room_lock = {
+            let mut locks = self
+                .room_event_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                locks
+                    .entry((org_id.clone(), room_id.clone()))
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let _guard = room_lock.lock().await;
         let rec = backend
             .append_comms_event(&AppendCommsEventInput {
                 org_id: org_id.clone(),
@@ -2885,6 +3424,36 @@ fn generate_hex_id(prefix: &str) -> Result<String, OwnerError> {
         let _ = write!(&mut out, "{b:02x}");
     }
     Ok(out)
+}
+
+fn redact_and_validate_title(
+    ai_service: &WorkspaceAiService,
+    raw: &str,
+) -> Result<String, OwnerError> {
+    let valid_raw = validate_comms_room_title(raw).map_err(map_comms_err)?;
+    let (redacted, _) = ai_service.redact_text(&valid_raw);
+    validate_comms_room_title(&redacted).map_err(map_comms_err)
+}
+
+fn redact_and_validate_topic(
+    ai_service: &WorkspaceAiService,
+    raw: &str,
+) -> Result<String, OwnerError> {
+    let valid_raw = validate_comms_room_topic(raw).map_err(map_comms_err)?;
+    if valid_raw.is_empty() {
+        return Ok(String::new());
+    }
+    let (redacted, _) = ai_service.redact_text(&valid_raw);
+    validate_comms_room_topic(&redacted).map_err(map_comms_err)
+}
+
+fn redact_and_validate_message_content(
+    ai_service: &WorkspaceAiService,
+    raw: &str,
+) -> Result<String, OwnerError> {
+    let valid_raw = validate_comms_message_content(raw).map_err(map_comms_err)?;
+    let (redacted, _) = ai_service.redact_text(&valid_raw);
+    validate_comms_message_content(&redacted).map_err(map_comms_err)
 }
 
 fn truncate_utf8(input: &str, max_bytes: usize) -> String {
