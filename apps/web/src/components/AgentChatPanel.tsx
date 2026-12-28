@@ -99,6 +99,8 @@ export interface AgentChatPanelProps {
   controlledSessionId?: string | null;
   /** Callback invoked when the active session changes. */
   onSessionSelect?: (sessionId: string | null) => void;
+  /** Optional request to focus the chat composer once the target session is mounted. */
+  focusComposerRequest?: { sessionId: string; seq: number } | null;
   /** Optional override to open an external New Chat dialog (e.g. from ChatHubView). */
   onOpenNewChat?: () => void;
   /** Optional callback to navigate to `/settings?tab=providers` via router (legacy fallback). */
@@ -584,6 +586,7 @@ export function AgentChatPanel({
   hideSessionRail = false,
   controlledSessionId,
   onSessionSelect,
+  focusComposerRequest = null,
   onOpenNewChat,
   onNavigateProviders,
   onNavigateAgentSettings,
@@ -628,6 +631,11 @@ export function AgentChatPanel({
 
   // + New Chat inline creator state
   const [creatingNew, setCreatingNew] = useState(false);
+  const [internalFocusRequest, setInternalFocusRequest] = useState<{
+    sessionId: string;
+    seq: number;
+  } | null>(null);
+  const lastFocusedComposerKeyRef = useRef<string | null>(null);
   const [newAgentId, setNewAgentId] = useState<string>(defaultAgentId ?? "");
   const [newTitle, setNewTitle] = useState("");
   const [newPinned, setNewPinned] = useState(defaultPinned);
@@ -2099,6 +2107,10 @@ export function AgentChatPanel({
       setNewAutonomyOverride("");
       resetSessionTransientState();
       setActiveSessionId(created.session.id);
+      setInternalFocusRequest((prev) => ({
+        sessionId: created.session.id,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
     },
     onError: (err, variables) => {
       if (interactionEpochRef.current !== variables.epoch) {
@@ -3012,6 +3024,40 @@ export function AgentChatPanel({
       el.style.height = `${Math.min(Math.max(el.scrollHeight, 68), 220)}px`;
     }
   }, [activeSessionId, messageDraft]);
+
+  // Focus the composer input immediately when a newly created chat opens.
+  const pendingComposerFocusKey =
+    focusComposerRequest &&
+    activeSessionId === focusComposerRequest.sessionId
+      ? `ext:${focusComposerRequest.seq}:${focusComposerRequest.sessionId}`
+      : internalFocusRequest &&
+          activeSessionId === internalFocusRequest.sessionId
+        ? `int:${internalFocusRequest.seq}:${internalFocusRequest.sessionId}`
+        : null;
+
+  useEffect(() => {
+    if (
+      !pendingComposerFocusKey ||
+      lastFocusedComposerKeyRef.current === pendingComposerFocusKey
+    ) {
+      return;
+    }
+    const el = composerTextareaRef.current;
+    if (!el || el.disabled) {
+      return;
+    }
+    lastFocusedComposerKeyRef.current = pendingComposerFocusKey;
+    el.focus();
+    const rafId = window.requestAnimationFrame(() => {
+      if (
+        composerTextareaRef.current &&
+        !composerTextareaRef.current.disabled
+      ) {
+        composerTextareaRef.current.focus();
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [pendingComposerFocusKey, composerDisabled, activeSession?.id]);
 
   // Slash command & skills palette computation.
   const slashTriggerMatch = useMemo(() => {

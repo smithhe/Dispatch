@@ -162,6 +162,25 @@ interface PortalMenuPosition {
   maxHeight: number;
 }
 
+function renderHighlightedText(text: string, query: string) {
+  const trimmed = query.trim();
+  if (!trimmed) return text;
+  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const regex = new RegExp(`(${escaped})`, "ig");
+  const parts = text.split(regex);
+  if (parts.length <= 1) return text;
+  const lower = trimmed.toLowerCase();
+  return parts.map((part, idx) =>
+    part.toLowerCase() === lower ? (
+      <mark key={idx} className="chat-hub-search-mark">
+        {part}
+      </mark>
+    ) : (
+      part
+    ),
+  );
+}
+
 function computePortalMenuPosition(triggerRect: DOMRect): PortalMenuPosition {
   const menuWidth = 228;
   const viewportW =
@@ -204,6 +223,11 @@ export function ChatHubView({
   const [archivedFooterOpen, setArchivedFooterOpen] = useState(
     () => initialSearch.bucket === "archived",
   );
+  const [archivedSearchDismissed, setArchivedSearchDismissed] = useState(false);
+  const [focusComposerRequest, setFocusComposerRequest] = useState<{
+    sessionId: string;
+    seq: number;
+  } | null>(null);
 
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
     initialSearch.session ?? null,
@@ -834,6 +858,10 @@ export function ChatHubView({
       setNewChatError(null);
       setExplicitSelection(true);
       setSelectedSessionId(created.session.id);
+      setFocusComposerRequest((prev) => ({
+        sessionId: created.session.id,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
       syncUrlSearch({ session: created.session.id });
     },
     onError: (err) => {
@@ -1043,10 +1071,13 @@ export function ChatHubView({
     const menuOpen = openMenuSessionId === session.id;
     const isRenaming = renamingSessionId === session.id;
 
+    const trimmedSearch = searchQuery.trim();
+    const isSearchMatch = trimmedSearch.length > 0;
+
     return (
       <div
         key={session.id}
-        className={`chat-hub-row${isSelected ? " is-active" : ""}${session.status === "archived" ? " is-archived" : ""}${needsAttention ? " is-attention" : ""}`}
+        className={`chat-hub-row${isSelected ? " is-active" : ""}${session.status === "archived" ? " is-archived" : ""}${needsAttention ? " is-attention" : ""}${isSearchMatch ? " is-search-match" : ""}`}
       >
         {isRenaming ? (
           <form
@@ -1108,7 +1139,9 @@ export function ChatHubView({
                     </svg>
                   </span>
                 ) : null}
-                <span className="chat-hub-row-title" title={session.title}>{session.title}</span>
+                <span className="chat-hub-row-title" title={session.title}>
+                  {renderHighlightedText(session.title, trimmedSearch)}
+                </span>
                 {isRunning ? (
                   <span
                     className="chat-hub-row-spinner"
@@ -1144,7 +1177,9 @@ export function ChatHubView({
                 ) : null}
               </div>
               <div className="chat-hub-row-line2">
-                <span className="chat-hub-row-agent" title={session.agent_name}>{session.agent_name}</span>
+                <span className="chat-hub-row-agent" title={session.agent_name}>
+                  {renderHighlightedText(session.agent_name, trimmedSearch)}
+                </span>
                 {statusIndicator ? (
                   <span
                     className={`chat-hub-row-status is-${statusIndicator.tone}`}
@@ -1229,7 +1264,10 @@ export function ChatHubView({
                 aria-label="Search threads"
                 placeholder="Search threads..."
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setArchivedSearchDismissed(false);
+                }}
               />
               <button
                 ref={filterToggleRef}
@@ -1309,6 +1347,7 @@ export function ChatHubView({
                         setProjectFilter("");
                         setTicketFilter("");
                         setSearchQuery("");
+                        setArchivedSearchDismissed(false);
                         syncUrlSearch({
                           bucket: "all",
                           agentId: undefined,
@@ -1544,51 +1583,71 @@ export function ChatHubView({
           ) : null}
 
           {/* Minimized collapsible Archived footer — always visible whenever archived threads exist */}
-          {bucket !== "archived" && archivedSessions.length > 0 ? (
-            <div
-              className={`chat-hub-snoozed-footer${archivedFooterOpen ? " is-open" : ""}`}
-              aria-label="Archived threads"
-            >
-              <button
-                type="button"
-                className="chat-hub-snoozed-toggle"
-                aria-expanded={archivedFooterOpen}
-                aria-controls={archivedFooterListId}
-                onClick={() => setArchivedFooterOpen((open) => !open)}
+          {(() => {
+            const hasActiveSearch = searchQuery.trim().length > 0;
+            const isArchivedDrawerOpen =
+              archivedFooterOpen ||
+              (hasActiveSearch && !archivedSearchDismissed);
+            if (bucket === "archived" || archivedSessions.length === 0) {
+              return null;
+            }
+            return (
+              <div
+                className={`chat-hub-snoozed-footer chat-hub-archived-footer${isArchivedDrawerOpen ? " is-open" : ""}${hasActiveSearch ? " is-search-active" : ""}`}
+                aria-label="Archived threads"
               >
-                <span className="chat-hub-snoozed-toggle-left">
-                  <svg
-                    className={`chat-hub-snoozed-chevron${archivedFooterOpen ? " is-open" : ""}`}
-                    width="12"
-                    height="12"
-                    viewBox="0 0 16 16"
-                    fill="none"
-                    aria-hidden="true"
-                  >
-                    <path
-                      d="M6 4.25 10.25 8 6 11.75"
-                      stroke="currentColor"
-                      strokeWidth="1.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                  <span>Archived</span>
-                </span>
-                <span className="chat-hub-snoozed-count">
-                  {archivedSessions.length}
-                </span>
-              </button>
-              {archivedFooterOpen ? (
-                <div
-                  id={archivedFooterListId}
-                  className="chat-hub-snoozed-list"
+                <button
+                  type="button"
+                  className="chat-hub-snoozed-toggle"
+                  aria-expanded={isArchivedDrawerOpen}
+                  aria-controls={archivedFooterListId}
+                  onClick={() => {
+                    if (hasActiveSearch) {
+                      if (isArchivedDrawerOpen) {
+                        setArchivedFooterOpen(false);
+                        setArchivedSearchDismissed(true);
+                      } else {
+                        setArchivedSearchDismissed(false);
+                      }
+                    } else {
+                      setArchivedFooterOpen((open) => !open);
+                    }
+                  }}
                 >
-                  {archivedSessions.map(renderSessionRow)}
-                </div>
-              ) : null}
-            </div>
-          ) : null}
+                  <span className="chat-hub-snoozed-toggle-left">
+                    <svg
+                      className={`chat-hub-snoozed-chevron${isArchivedDrawerOpen ? " is-open" : ""}`}
+                      width="12"
+                      height="12"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M6 4.25 10.25 8 6 11.75"
+                        stroke="currentColor"
+                        strokeWidth="1.5"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                    <span>Archived</span>
+                  </span>
+                  <span className="chat-hub-snoozed-count">
+                    {archivedSessions.length}
+                  </span>
+                </button>
+                {isArchivedDrawerOpen ? (
+                  <div
+                    id={archivedFooterListId}
+                    className="chat-hub-snoozed-list"
+                  >
+                    {archivedSessions.map(renderSessionRow)}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })()}
         </aside>
 
         {/* Right Live Thread Panel */}
@@ -1597,6 +1656,7 @@ export function ChatHubView({
             variant="embedded"
             hideSessionRail
             controlledSessionId={selectedSessionId}
+            focusComposerRequest={focusComposerRequest}
             autoMarkRead={explicitSelection}
             onSessionSelect={handleSelectSession}
             onOpenNewChat={openNewChatModal}

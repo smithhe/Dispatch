@@ -1175,15 +1175,33 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       within(archivedFooter).getByRole("button", { name: /^Archived\b/i }),
     );
 
-    // Search input filtering on compact toolbar row.
+    // Search input filtering on compact toolbar row highlights active matches
+    // and auto-expands the capped Archived footer when archived threads match.
     const searchInput = within(hubSidebar).getByLabelText("Search threads");
     await user.type(searchInput, "Architecture");
-    expect(
-      within(hubSidebar).getByText("Architecture Notes"),
-    ).toBeInTheDocument();
+    const archTitle = within(hubSidebar).getByTitle("Architecture Notes");
+    expect(archTitle).toBeInTheDocument();
+    expect(archTitle.querySelector("mark.chat-hub-search-mark")).toHaveTextContent(
+      "Architecture",
+    );
+    expect(archTitle.closest(".chat-hub-row")).toHaveClass("is-search-match");
     expect(
       within(hubSidebar).queryByText("Live Build & Review"),
     ).not.toBeInTheDocument();
+
+    await user.clear(searchInput);
+    await user.type(searchInput, "Old Sprint");
+    const matchedArchivedFooter = within(hubSidebar).getByLabelText(
+      "Archived threads",
+    );
+    expect(matchedArchivedFooter).toHaveClass("chat-hub-archived-footer");
+    const archivedTitle =
+      within(matchedArchivedFooter).getByTitle("Old Sprint Retro");
+    expect(archivedTitle).toBeInTheDocument();
+    expect(archivedTitle.closest(".chat-hub-row")).toHaveClass(
+      "is-archived",
+      "is-search-match",
+    );
     await user.clear(searchInput);
 
     // Re-open filter popover (clicking the Archived footer outside dismissed it)
@@ -1450,6 +1468,13 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
           autonomy_override: "plan_read_only",
         }),
       );
+    });
+
+    // Newly created chat automatically focuses the composer textarea so the user
+    // can begin typing immediately.
+    const composer = await screen.findByLabelText("Message Codex Builder");
+    await waitFor(() => {
+      expect(composer).toHaveFocus();
     });
   });
 
