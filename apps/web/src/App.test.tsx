@@ -317,6 +317,11 @@ function createMockClient() {
           kind: "question",
           reference: "Which callback origin should be added first?",
         },
+        {
+          label: "Callback audit",
+          kind: "log",
+          reference: "oidc-callback-audit.log",
+        },
       ],
       impact: "Unblocks OIDC callback verification ticket.",
       after_your_answer: "Restores blocked ticket to Ready.",
@@ -3119,15 +3124,21 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       expect(within(card).getByRole("button", { name })).toBeVisible();
     }
 
+    // The question the agent asked is part of the default view, and shown only once.
+    expect(
+      within(card).getByText("Which callback origin should be added first?"),
+    ).toBeVisible();
+
     // Secondary brief fields stay collapsed until asked for.
     const impact = within(card).getByText(
       "Unblocks OIDC callback verification ticket.",
     );
-    const evidence = within(card).getByText(
-      "Which callback origin should be added first?",
-    );
+    const evidence = within(card).getByText("oidc-callback-audit.log");
     expect(impact).not.toBeVisible();
     expect(evidence).not.toBeVisible();
+    expect(
+      within(card).getByText("Impact, 1 evidence item, linked ticket"),
+    ).toBeVisible();
     await user.click(within(card).getByText("Details and context"));
     expect(impact).toBeVisible();
     expect(evidence).toBeVisible();
@@ -3147,16 +3158,13 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(
       within(card).queryByRole("button", { name: "Accept" }),
     ).not.toBeInTheDocument();
-    await user.click(
+    expect(
       within(card).getByRole("button", { name: "Submit alternative" }),
-    );
-    expect(within(card).getByRole("alert")).toHaveTextContent(
-      "Select an alternative before submitting.",
-    );
-    expect(client.resolveInboxCard).not.toHaveBeenCalled();
+    ).toBeDisabled();
     await user.click(
       within(card).getByRole("radio", { name: "https://staging.example.com" }),
     );
+    expect(client.resolveInboxCard).not.toHaveBeenCalled();
     await user.click(
       within(card).getByRole("button", { name: "Submit alternative" }),
     );
@@ -3238,6 +3246,153 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       ),
     );
   });
+
+  it("keeps the Accept note and reply drafts separate when a reply is cancelled", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    vi.mocked(client.resolveInboxCard).mockRejectedValue(
+      new ApiError(503, "unavailable", "Try again shortly."),
+    );
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/inbox"] })}
+      />,
+    );
+    const card = await screen.findByRole("region", {
+      name: "Decision Card: Approve OIDC callback origin list",
+    });
+    const press = (name: string) =>
+      user.click(within(card).getByRole("button", { name }));
+
+    await press("Add a note");
+    await user.type(
+      within(card).getByLabelText("Note (optional)"),
+      "Ship it after standup",
+    );
+    await press("Ask a question");
+    const question = within(card).getByLabelText("What do you want to know?");
+    expect(question).toHaveValue("");
+    await user.type(question, "Is staging affected?{Escape}");
+
+    // The acceptance note survives; the cancelled question is gone everywhere.
+    expect(within(card).getByLabelText("Note (optional)")).toHaveValue(
+      "Ship it after standup",
+    );
+    await press("Accept");
+    await waitFor(() =>
+      expect(client.resolveInboxCard).toHaveBeenLastCalledWith(
+        "card_inbox_1",
+        expect.objectContaining({
+          action: "accept",
+          note: "Ship it after standup",
+        }),
+      ),
+    );
+    await within(card).findByRole("alert");
+
+    await press("Request changes");
+    expect(within(card).queryByRole("alert")).not.toBeInTheDocument();
+    expect(within(card).getByLabelText("What should change?")).toHaveValue("");
+    await press("Cancel");
+
+    // Removing the note discards it rather than hiding it.
+    await press("Remove note");
+    await press("Add a note");
+    expect(within(card).getByLabelText("Note (optional)")).toHaveValue("");
+    await press("Accept");
+    await waitFor(() =>
+      expect(client.resolveInboxCard).toHaveBeenLastCalledWith(
+        "card_inbox_1",
+        expect.objectContaining({ action: "accept", note: undefined }),
+      ),
+    );
+  });
+
+  it.each([
+    ["one option", ["Yes"]],
+    ["several options", ["Yes", "No"]],
+  ])(
+    "requires an explicit alternative on every open with %s",
+    async (_label, options) => {
+      const user = userEvent.setup();
+      const { client } = createMockClient();
+      const inbox = await client.listInbox({ status: "pending" });
+      vi.mocked(client.listInbox).mockResolvedValue({
+        ...inbox,
+        cards: inbox.cards.map((c) => ({ ...c, options })),
+      });
+      render(
+        <App
+          apiClient={client}
+          history={createMemoryHistory({ initialEntries: ["/inbox"] })}
+        />,
+      );
+      const card = await screen.findByRole("region", {
+        name: "Decision Card: Approve OIDC callback origin list",
+      });
+
+      // The second pass proves a cancelled choice is not remembered.
+      for (const close of ["Cancel", "Submit alternative"]) {
+        await user.click(
+          within(card).getByRole("button", { name: "Choose alternative" }),
+        );
+        const submit = within(card).getByRole("button", {
+          name: "Submit alternative",
+        });
+        expect(submit).toBeDisabled();
+        for (const radio of within(card).getAllByRole("radio")) {
+          expect(radio).not.toBeChecked();
+        }
+        await user.click(within(card).getByRole("radio", { name: "Yes" }));
+        expect(submit).toBeEnabled();
+        expect(client.resolveInboxCard).not.toHaveBeenCalled();
+        await user.click(within(card).getByRole("button", { name: close }));
+      }
+      await waitFor(() =>
+        expect(client.resolveInboxCard).toHaveBeenCalledWith(
+          "card_inbox_1",
+          expect.objectContaining({
+            action: "choose_alternative",
+            selected_option: "Yes",
+          }),
+        ),
+      );
+    },
+  );
+
+  it.each([
+    ["the title", { title: "Which callback origin should be added first?" }],
+    [
+      "the reason",
+      {
+        why_you:
+          "Agent requested owner clarification: Which callback origin should be added first?",
+      },
+    ],
+  ])(
+    "does not repeat a Decision Card question already stated in %s",
+    async (_label, overrides) => {
+      const { client } = createMockClient();
+      const inbox = await client.listInbox({ status: "pending" });
+      vi.mocked(client.listInbox).mockResolvedValue({
+        ...inbox,
+        cards: inbox.cards.map((c) => ({ ...c, ...overrides })),
+      });
+      render(
+        <App
+          apiClient={client}
+          history={createMemoryHistory({ initialEntries: ["/inbox"] })}
+        />,
+      );
+      const card = await screen.findByRole("region", {
+        name: /^Decision Card:/,
+      });
+      expect(
+        within(card).getAllByText(/Which callback origin should be added/),
+      ).toHaveLength(1);
+    },
+  );
 
   it("renders Agents & Teams, edits runtime config, rotates one-time token (scrubbing on close), and submits roster request", async () => {
     const user = userEvent.setup();

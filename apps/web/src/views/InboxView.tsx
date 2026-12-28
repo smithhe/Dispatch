@@ -18,6 +18,7 @@ import {
 } from "../lib/format";
 import type {
   InboxCardItem,
+  InboxEvidenceItem,
   InboxResolutionAction,
   InboxStatusFilter,
   OwnerDecisionCardKind,
@@ -81,13 +82,41 @@ function pluralize(count: number, singular: string, plural: string): string {
   return `${count} ${count === 1 ? singular : plural}`;
 }
 
+function isQuestionEvidence(evidence: InboxEvidenceItem): boolean {
+  return evidence.kind.toLowerCase() === "question";
+}
+
+function normalizeText(text: string): string {
+  return text.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+/**
+ * The questions an agent actually asked, minus any the title or "why you" text
+ * already spells out (the server may prefix it: "Agent requested ...: <question>").
+ */
+function promotedQuestions(card: InboxCardItem): string[] {
+  const title = normalizeText(card.title);
+  const whyYou = normalizeText(card.why_you);
+  const seen = new Set<string>(["", title, whyYou]);
+  const questions: string[] = [];
+  for (const evidence of card.evidence) {
+    if (!isQuestionEvidence(evidence)) continue;
+    const normalized = normalizeText(evidence.reference);
+    if (seen.has(normalized) || whyYou.endsWith(`: ${normalized}`)) continue;
+    seen.add(normalized);
+    questions.push(evidence.reference);
+  }
+  return questions;
+}
+
 /** Names what the collapsed section holds so nothing is hidden silently. */
-function describeCardDetails(card: InboxCardItem): string {
+function describeCardDetails(
+  card: InboxCardItem,
+  evidenceCount: number,
+): string {
   const parts = ["Impact"];
-  if (card.evidence.length > 0) {
-    parts.push(
-      pluralize(card.evidence.length, "evidence item", "evidence items"),
-    );
+  if (evidenceCount > 0) {
+    parts.push(pluralize(evidenceCount, "evidence item", "evidence items"));
   }
   const followUps = card.follow_up_questions?.length ?? 0;
   if (followUps > 0) {
@@ -128,7 +157,9 @@ export function InboxView({
   );
   const deepLinkedCardRef = useRef<string | null>(null);
   const [selectedOption, setSelectedOption] = useState<string>("");
-  const [note, setNote] = useState<string>("");
+  // Separate drafts: text typed into a reply form can never become the Accept note.
+  const [acceptNote, setAcceptNote] = useState<string>("");
+  const [replyNote, setReplyNote] = useState<string>("");
   const [terminalOutcome, setTerminalOutcome] = useState<TerminalOutcome | "">(
     "",
   );
@@ -182,18 +213,18 @@ export function InboxView({
 
   const activeCard: InboxCardItem | null =
     cards.find((c) => c.id === selectedCardId) ?? cards[0] ?? null;
+  const activeQuestions = activeCard ? promotedQuestions(activeCard) : [];
+  const detailEvidence =
+    activeCard?.evidence.filter((ev) => !isQuestionEvidence(ev)) ?? [];
+  const hasValidAlternative = Boolean(
+    selectedOption && activeCard?.options.includes(selectedOption),
+  );
   const activeCardIdRef = useRef<string | null>(null);
   activeCardIdRef.current = activeCard?.id ?? null;
 
   useEffect(() => {
     if (activeCard) {
-      setSelectedOption(
-        activeCard.options.length === 1 ? activeCard.options[0]! : "",
-      );
-      setNote("");
-      setTerminalOutcome("");
-      setReplyMode(null);
-      setNoteOpen(false);
+      resetDrafts();
       setActionError(null);
     }
   }, [activeCard?.id]);
@@ -206,7 +237,27 @@ export function InboxView({
       ?.focus();
   }, [replyMode]);
 
+  /** Every reply form opens and closes blank, including the alternative picker. */
+  function resetReplyDraft() {
+    setReplyNote("");
+    setSelectedOption("");
+  }
+
+  function resetDrafts() {
+    resetReplyDraft();
+    setAcceptNote("");
+    setTerminalOutcome("");
+    setReplyMode(null);
+    setNoteOpen(false);
+  }
+
+  function toggleAcceptNote() {
+    setAcceptNote("");
+    setNoteOpen((open) => !open);
+  }
+
   function openReply(mode: ReplyMode) {
+    resetReplyDraft();
     setActionError(null);
     setActionSuccess(null);
     setReplyMode(mode);
@@ -214,6 +265,7 @@ export function InboxView({
 
   function cancelReply() {
     const trigger = replyMode;
+    resetReplyDraft();
     setActionError(null);
     setReplyMode(null);
     window.requestAnimationFrame(() => {
@@ -264,10 +316,7 @@ export function InboxView({
     onSuccess: (res, variables) => {
       if (activeCardIdRef.current === variables.cardId) {
         setActionError(null);
-        setNote("");
-        setTerminalOutcome("");
-        setReplyMode(null);
-        setNoteOpen(false);
+        resetDrafts();
       }
       if (res.card.status === "pending") {
         setActionSuccess(
@@ -307,8 +356,7 @@ export function InboxView({
     setActionError(null);
     setActionSuccess(null);
 
-    // A note typed into a reply form that was cancelled must not ride along with Accept.
-    const trimmedNote = action === "accept" && !noteOpen ? "" : note.trim();
+    const trimmedNote = (action === "accept" ? acceptNote : replyNote).trim();
     if (action === "choose_alternative") {
       if (activeCard.is_unknown_outcome_hold) {
         setActionError(
@@ -316,7 +364,7 @@ export function InboxView({
         );
         return;
       }
-      if (!selectedOption) {
+      if (!hasValidAlternative) {
         setActionError("Select an alternative before submitting.");
         return;
       }
@@ -618,6 +666,11 @@ export function InboxView({
 
               <div className="decision-question">
                 <h2 className="decision-title">{activeCard.title}</h2>
+                {activeQuestions.map((question) => (
+                  <p key={question} className="decision-asked">
+                    {question}
+                  </p>
+                ))}
                 <p className="decision-summary">{activeCard.why_you}</p>
               </div>
 
@@ -700,8 +753,8 @@ export function InboxView({
                         id={`${fieldIdBase}-reply`}
                         className="field-textarea inbox-note-input"
                         rows={replyMode === "alternative" ? 2 : 3}
-                        value={note}
-                        onChange={(event) => setNote(event.target.value)}
+                        value={replyNote}
+                        onChange={(event) => setReplyNote(event.target.value)}
                       />
                       {replyMode === "question" ? (
                         <p className="decision-field-hint">
@@ -720,7 +773,10 @@ export function InboxView({
                       <button
                         type="submit"
                         className="decision-btn is-primary"
-                        disabled={resolveMutation.isPending}
+                        disabled={
+                          resolveMutation.isPending ||
+                          (replyMode === "alternative" && !hasValidAlternative)
+                        }
                       >
                         {replyMode === "alternative"
                           ? "Submit alternative"
@@ -770,8 +826,10 @@ export function InboxView({
                           className="field-textarea inbox-note-input"
                           rows={2}
                           autoFocus
-                          value={note}
-                          onChange={(event) => setNote(event.target.value)}
+                          value={acceptNote}
+                          onChange={(event) =>
+                            setAcceptNote(event.target.value)
+                          }
                         />
                       </div>
                     ) : null}
@@ -840,7 +898,7 @@ export function InboxView({
                         type="button"
                         className="decision-note-toggle"
                         aria-expanded={noteOpen}
-                        onClick={() => setNoteOpen((open) => !open)}
+                        onClick={toggleAcceptNote}
                       >
                         {noteOpen ? "Remove note" : "Add a note"}
                       </button>
@@ -856,7 +914,7 @@ export function InboxView({
                     Details and context
                   </span>
                   <span className="decision-details-hint">
-                    {describeCardDetails(activeCard)}
+                    {describeCardDetails(activeCard, detailEvidence.length)}
                   </span>
                 </summary>
                 <dl className="decision-facts">
@@ -868,12 +926,12 @@ export function InboxView({
                     <dt>After you answer</dt>
                     <dd>{activeCard.after_your_answer}</dd>
                   </div>
-                  {activeCard.evidence.length > 0 ? (
+                  {detailEvidence.length > 0 ? (
                     <div>
                       <dt>Evidence</dt>
                       <dd>
                         <ul className="decision-evidence">
-                          {activeCard.evidence.map((ev, idx) => (
+                          {detailEvidence.map((ev, idx) => (
                             <li key={`${ev.label}-${idx}`}>
                               <span className="decision-evidence-label">
                                 {ev.label}

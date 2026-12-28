@@ -2037,7 +2037,9 @@ export function AgentCommsView({
                     ) : null}
                   </div>
                   {activeRoom.topic ? (
-                    <p className="comms-room-topic">{activeRoom.topic}</p>
+                    <p className="comms-room-topic" title={activeRoom.topic}>
+                      {activeRoom.topic}
+                    </p>
                   ) : null}
                 </div>
 
@@ -2626,8 +2628,20 @@ export function AgentCommsView({
                             role="group"
                             aria-label="Mention agents"
                           >
-                            <span className="comms-mention-bar-label">
-                              Mention
+                            <span
+                              className={`comms-mention-bar-label${
+                                activeMentions.length >= MAX_MENTIONS
+                                  ? " is-at-limit"
+                                  : ""
+                              }`}
+                            >
+                              Mention{" "}
+                              <span className="comms-mention-bar-count">
+                                {activeMentions.length}/{MAX_MENTIONS}
+                                {activeMentions.length >= MAX_MENTIONS
+                                  ? " max"
+                                  : ""}
+                              </span>
                             </span>
                             <div className="comms-mention-bar-chips">
                               {mentionableParticipants.map((p) => {
@@ -2658,11 +2672,11 @@ export function AgentCommsView({
                                   );
                                 })}
                             </div>
-                            {activeMentions.length >= MAX_MENTIONS ? (
-                              <span className="comms-mention-limit-hint">
-                                Maximum 2 mentions per message
-                              </span>
-                            ) : null}
+                            <span className="sr-only" aria-live="polite">
+                              {activeMentions.length >= MAX_MENTIONS
+                                ? `Maximum ${MAX_MENTIONS} mentions per message`
+                                : ""}
+                            </span>
                           </div>
                         ) : null
                       }

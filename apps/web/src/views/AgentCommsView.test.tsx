@@ -1232,6 +1232,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     expect(
       within(composer).getByText("Maximum 2 mentions per message"),
     ).toBeInTheDocument();
+    expect(within(composer).getByText("2/2 max")).toBeVisible();
 
     await user.type(
       within(composer).getByLabelText("Room message"),
@@ -2359,6 +2360,53 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       await screen.findByText(/Room slash commands: \/pause/i),
     ).toBeInTheDocument();
     expect(textarea).toHaveValue("");
+  });
+
+  it("selects slash options on primary click only and links the palette to the textarea", async () => {
+    const user = userEvent.setup();
+    const { client } = createCommsMockHarness();
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({
+          initialEntries: ["/comms?room=room_active_1"],
+        })}
+      />,
+    );
+    const textarea = await screen.findByLabelText("Room message");
+    expect(textarea).not.toHaveAttribute("aria-controls");
+    expect(textarea).not.toHaveAttribute("aria-activedescendant");
+
+    await user.type(textarea, "/");
+    const palette = screen.getByRole("listbox", {
+      name: "Slash commands and skills",
+    });
+    const option = (name: RegExp) =>
+      within(palette).getByRole("option", { name });
+    expect(textarea).toHaveAttribute("aria-controls", palette.id);
+    const active = () =>
+      document.getElementById(textarea.getAttribute("aria-activedescendant")!);
+    expect(active()).toBe(option(/^\/pause/));
+    await user.keyboard("{ArrowDown}");
+    expect(active()).toBe(option(/^\/continue/));
+    expect(active()).toHaveAttribute("aria-selected", "true");
+
+    // Right and middle clicks never run a command.
+    const close = option(/^\/close/);
+    await user.pointer({ keys: "[MouseRight]", target: close });
+    await user.pointer({ keys: "[MouseMiddle]", target: close });
+    expect(client.closeCommsRoom).not.toHaveBeenCalled();
+    expect(palette).toBeInTheDocument();
+
+    // Primary press keeps the draft focused, and waits for the click to select.
+    textarea.focus();
+    expect(fireEvent.mouseDown(close, { button: 0 })).toBe(false);
+    expect(fireEvent.mouseDown(close, { button: 2 })).toBe(true);
+    expect(client.closeCommsRoom).not.toHaveBeenCalled();
+    act(() => close.click());
+    await waitFor(() =>
+      expect(client.closeCommsRoom).toHaveBeenCalledTimes(1),
+    );
   });
 
   it("invalidates open room detail on SSE room_snapshot lag recovery so missed messages are fetched", async () => {
