@@ -975,7 +975,8 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     expect(
       within(hubSidebar).getAllByText("Input needed").length,
     ).toBeGreaterThanOrEqual(2);
-    expect(within(hubSidebar).getByText("Done")).toBeInTheDocument();
+    // Settled idle threads stay clean without a noisy "Done" badge.
+    expect(within(hubSidebar).queryByText("Done")).not.toBeInTheDocument();
     expect(within(hubSidebar).getAllByText("now").length).toBeGreaterThan(0);
 
     // No separate "Needs Attention" section group in default All view; attention threads stay in Pinned/Active with warm-amber highlight.
@@ -1021,11 +1022,11 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       within(hubSidebar).queryByText("Follow up next week"),
     ).not.toBeInTheDocument();
 
-    // Blue spinning in-progress icon replaces elapsed time & "Done" while a session turn is running.
+    // Blue spinning in-progress icon replaces elapsed time while a session turn is running.
     const archRowBtn = within(hubSidebar)
       .getByText("Architecture Notes")
       .closest("button")!;
-    expect(within(archRowBtn).getByText("Done")).toBeInTheDocument();
+    expect(within(archRowBtn).queryByText("Done")).not.toBeInTheDocument();
     expect(within(archRowBtn).getByText("now")).toBeInTheDocument();
     expect(
       within(archRowBtn).queryByLabelText("In progress"),
@@ -1082,7 +1083,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     });
     expect(within(archRowBtn).getByLabelText("In progress")).toBeInTheDocument();
 
-    // Completing turn 2 clears the spinner and restores "Done" + elapsed time.
+    // Completing turn 2 clears the spinner and restores elapsed time (no "Done" badge).
     act(() => {
       mock.emitGlobalEvent({
         org_id: "org_demo",
@@ -1103,7 +1104,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
         within(archRowBtn).queryByLabelText("In progress"),
       ).not.toBeInTheDocument();
     });
-    expect(within(archRowBtn).getByText("Done")).toBeInTheDocument();
+    expect(within(archRowBtn).queryByText("Done")).not.toBeInTheDocument();
     expect(within(archRowBtn).getByText("now")).toBeInTheDocument();
 
     // Open compact Filter popover next to search input.

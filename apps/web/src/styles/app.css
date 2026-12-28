@@ -9453,21 +9453,21 @@ a {
 .chat-hub-list {
   flex: 1;
   overflow-y: auto;
-  padding: 8px 8px 16px;
+  padding: 12px 10px 18px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 14px;
 }
 
 .chat-hub-group {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
 }
 
 .chat-hub-group + .chat-hub-group {
-  margin-top: 6px;
-  padding-top: 10px;
+  margin-top: 8px;
+  padding-top: 14px;
   border-top: 1px solid var(--border-subtle);
 }
 
@@ -9476,7 +9476,7 @@ a {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin: 4px 8px 4px;
+  margin: 2px 6px 6px;
 }
 
 .chat-hub-group-label {
@@ -9529,9 +9529,14 @@ a {
 }
 
 .chat-hub-row {
-  border-radius: 8px;
-  border: 1px solid transparent;
+  border-radius: 9px;
+  border: 1px solid var(--border-hairline);
+  background: rgba(255, 255, 255, 0.015);
   transition: background 120ms ease, border-color 120ms ease;
+}
+
+:root[data-theme="light"] .chat-hub-row {
+  background: rgba(15, 23, 42, 0.015);
 }
 
 .chat-hub-row.is-attention {
@@ -9624,19 +9629,19 @@ a {
   background: transparent;
   border: none;
   text-align: left;
-  padding: 7px 4px 7px 9px;
+  padding: 10px 6px 10px 12px;
   color: var(--text-primary);
   font-family: inherit;
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 5px;
 }
 
 .chat-hub-row-line1 {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
 }
 
@@ -9650,9 +9655,9 @@ a {
 .chat-hub-row-title {
   flex: 1;
   min-width: 0;
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 550;
-  line-height: 1.25;
+  line-height: 1.35;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -9695,8 +9700,8 @@ a {
   justify-content: space-between;
   gap: 8px;
   min-width: 0;
-  font-size: 11.5px;
-  line-height: 1.2;
+  font-size: 12px;
+  line-height: 1.3;
 }
 
 .chat-hub-row-agent {
@@ -9786,7 +9791,7 @@ a {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 9px 6px 9px 12px;
+  padding: 11px 6px 11px 12px;
   border: none;
   background: transparent;
   color: var(--text-muted);
@@ -9830,12 +9835,12 @@ a {
 .chat-hub-snoozed-list {
   max-height: 220px;
   overflow-y: auto;
-  padding: 6px 8px 8px;
+  padding: 8px 10px 10px;
   border-top: 1px solid var(--border-hairline);
   background: var(--bg-surface);
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
 }
 
 .chat-hub-archived-footer {

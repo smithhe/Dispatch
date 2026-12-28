@@ -79,7 +79,7 @@ const GROUP_SECTIONS: readonly {
   { id: "archived", label: "Archived" },
 ];
 
-type RowStatusTone = "attention" | "unread" | "done" | "muted" | "error";
+type RowStatusTone = "attention" | "unread" | "muted" | "error";
 
 function getRowStatusIndicator(
   session: AgentChatSessionSummary,
@@ -144,13 +144,6 @@ function getRowStatusIndicator(
     liveEvent?.kind === "turn_interrupted"
   ) {
     return { label: "Stopped", tone: "muted" };
-  }
-  if (
-    latestTurnStatus === "completed" ||
-    liveEvent?.kind === "turn_completed" ||
-    (!latestTurnStatus && session.message_count > 0)
-  ) {
-    return { label: "Done", tone: "done" };
   }
   return null;
 }
