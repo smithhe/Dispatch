@@ -14,8 +14,23 @@ export interface MentionMatch {
   start: number;
   /** Index just past the matched name or ID. */
   end: number;
-  /** One agent, or several when a bare name is shared by more than one participant. */
+  /**
+   * One agent, several when a bare name is shared by more than one participant, or
+   * none when `staleQualifier` is set.
+   */
   agentIds: string[];
+  /** The ID in `@Name (agent_id)` when no participant has both that name and that ID. */
+  staleQualifier?: string;
+  /** Set when nobody known has the name, so where it starts is all that is certain. */
+  unknownName?: true;
+}
+
+export interface MentionCompletion {
+  /** Text inserted after `@`. */
+  label: string;
+  draft: string;
+  /** Caret position just past the inserted mention. */
+  caret: number;
 }
 
 export interface ActiveMentionQuery {
@@ -36,54 +51,144 @@ function qualifiedName(participant: MentionParticipant): string {
   return `${participant.agent_name.trim()} (${participant.agent_id})`;
 }
 
-/** Everything that can follow `@`, longest first so `@Lead Engineer` beats `@Lead`. */
-function mentionTokens(participants: readonly MentionParticipant[]) {
-  const byText = new Map<string, Set<string>>();
-  function add(text: string, agentId: string) {
-    const key = text.toLowerCase();
-    if (!key) return;
-    byText.set(key, (byText.get(key) ?? new Set()).add(agentId));
+/**
+ * Case-folds one code point at a time, so folded text can be matched against a draft
+ * without assuming both have the same length: "İ" lowercases to two code units.
+ */
+function foldChar(char: string): string {
+  return char.normalize("NFD").toLowerCase().replace(/ς/g, "σ");
+}
+
+function fold(text: string): string {
+  return Array.from(text, foldChar).join("");
+}
+
+/** Equal for names that `@name` cannot tell apart. */
+export function mentionNameKey(name: string): string {
+  return fold(name.trim());
+}
+
+/** Index in `draft` just past `folded` when it occurs at `from`, or -1. */
+function matchFoldedAt(draft: string, from: number, folded: string): number {
+  let end = from;
+  let matched = 0;
+  while (matched < folded.length) {
+    const codePoint = draft.codePointAt(end);
+    if (codePoint === undefined) return -1;
+    const char = String.fromCodePoint(codePoint);
+    const foldedChar = foldChar(char);
+    if (!folded.startsWith(foldedChar, matched)) return -1;
+    matched += foldedChar.length;
+    end += char.length;
   }
+  return end;
+}
+
+const QUALIFIER = /[^\S\n]*\([^\S\n]*([^\s()]+)[^\S\n]*\)/y;
+const GENERATED_ID = /^agent[_-]/i;
+/** A name nobody known has, up to its qualifier. Punctuation ends the search. */
+const UNKNOWN_NAME = /[^\s@()[\]{},;:!?][^\n@()[\]{},;:!?]{0,79}?(?=[^\S\n]*\()/y;
+
+/** Finds the mention, if any, whose name starts at `nameStart`. */
+function createMentionMatcher(
+  participants: readonly MentionParticipant[],
+  knownAgents: readonly MentionParticipant[],
+) {
+  const everyone = [...participants, ...knownAgents];
+  const knownIds = new Set(everyone.map((p) => fold(p.agent_id)));
+  // Longest first, so `@Lead Engineer` beats `@Lead`.
+  const names = [...new Set(everyone.map((p) => mentionNameKey(p.agent_name)))]
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+
+  const byText = new Map<string, Set<string>>();
   for (const p of participants) {
-    add(p.agent_name.trim(), p.agent_id);
-    add(qualifiedName(p), p.agent_id);
+    const key = mentionNameKey(p.agent_name);
+    if (!key) continue;
+    byText.set(key, (byText.get(key) ?? new Set()).add(p.agent_id));
   }
   // An ID always means its own agent, even if someone else is named after it.
   for (const p of participants) {
-    byText.set(p.agent_id.toLowerCase(), new Set([p.agent_id]));
+    byText.set(fold(p.agent_id), new Set([p.agent_id]));
   }
-  return [...byText]
+  const bareTokens = [...byText]
     .map(([text, ids]) => ({ text, agentIds: [...ids] }))
     .sort((a, b) => b.text.length - a.text.length);
+
+  /** The `(agent_id)` at `from`. Other parenthesized text is just prose. */
+  function qualifierAt(draft: string, from: number) {
+    QUALIFIER.lastIndex = from;
+    const id = QUALIFIER.exec(draft)?.[1];
+    if (!id || !(GENERATED_ID.test(id) || knownIds.has(fold(id)))) return null;
+    return { id, end: QUALIFIER.lastIndex };
+  }
+
+  return (
+    draft: string,
+    nameStart: number,
+  ): Omit<MentionMatch, "start"> | null => {
+    // A qualifier is authoritative: it never falls back to whoever else has the name.
+    for (const name of names) {
+      const nameEnd = matchFoldedAt(draft, nameStart, name);
+      const qualifier = nameEnd === -1 ? null : qualifierAt(draft, nameEnd);
+      if (!qualifier) continue;
+      const { id, end } = qualifier;
+      const agent = participants.find(
+        (p) =>
+          fold(p.agent_id) === fold(id) && mentionNameKey(p.agent_name) === name,
+      );
+      return agent
+        ? { end, agentIds: [agent.agent_id] }
+        : { end, agentIds: [], staleQualifier: id };
+    }
+
+    for (const { text, agentIds } of bareTokens) {
+      const end = matchFoldedAt(draft, nameStart, text);
+      if (
+        end !== -1 &&
+        (end === draft.length || AFTER_MENTION.test(draft.charAt(end)))
+      ) {
+        return { end, agentIds };
+      }
+    }
+
+    // `@Old Name (agent_id)`, for an agent since renamed or deleted.
+    UNKNOWN_NAME.lastIndex = nameStart;
+    if (UNKNOWN_NAME.test(draft)) {
+      const qualifier = qualifierAt(draft, UNKNOWN_NAME.lastIndex);
+      if (qualifier) {
+        return {
+          end: qualifier.end,
+          agentIds: [],
+          staleQualifier: qualifier.id,
+          unknownName: true,
+        };
+      }
+    }
+    return null;
+  };
 }
 
-/** Every `@name`, `@agent_id`, or `@Name (agent_id)` in the draft, in order. */
+/**
+ * Every `@name`, `@agent_id`, or `@Name (agent_id)` in the draft, in order.
+ *
+ * `knownAgents` are agents who cannot be mentioned, such as removed participants. Their
+ * names only help recognize a stale `@Name (agent_id)`.
+ */
 export function findMentions(
   draft: string,
   participants: readonly MentionParticipant[],
+  knownAgents: readonly MentionParticipant[] = [],
 ): MentionMatch[] {
   const matches: MentionMatch[] = [];
   let at = draft.indexOf("@");
   if (at === -1) return matches;
 
-  const tokens = mentionTokens(participants);
+  const matchMention = createMentionMatcher(participants, knownAgents);
   while (at !== -1) {
-    let next = at + 1;
-    if (canStartMention(draft, at)) {
-      const nameStart = at + 1;
-      const token = tokens.find(({ text }) => {
-        const end = nameStart + text.length;
-        return (
-          draft.slice(nameStart, end).toLowerCase() === text &&
-          (end === draft.length || AFTER_MENTION.test(draft.charAt(end)))
-        );
-      });
-      if (token) {
-        next = nameStart + token.text.length;
-        matches.push({ start: at, end: next, agentIds: token.agentIds });
-      }
-    }
-    at = draft.indexOf("@", next);
+    const match = canStartMention(draft, at) ? matchMention(draft, at + 1) : null;
+    if (match) matches.push({ start: at, ...match });
+    at = draft.indexOf("@", match?.end ?? at + 1);
   }
   return matches;
 }
@@ -98,21 +203,33 @@ function distinctAgentIds(matches: readonly MentionMatch[]): string[] {
 
 /**
  * Distinct agents mentioned in the draft, in order of first appearance. A bare name
- * shared by several participants identifies nobody; see `mentionProblem`.
+ * shared by several participants, or a stale `@Name (agent_id)`, identifies nobody; see
+ * `mentionProblem`.
  */
 export function extractMentionedAgentIds(
   draft: string,
   activeParticipants: readonly MentionParticipant[],
+  knownAgents: readonly MentionParticipant[] = [],
 ): string[] {
-  return distinctAgentIds(findMentions(draft, activeParticipants));
+  return distinctAgentIds(findMentions(draft, activeParticipants, knownAgents));
 }
 
 /** Why the draft's mentions cannot be sent as written, or null when they can. */
 export function mentionProblem(
   draft: string,
   activeParticipants: readonly MentionParticipant[],
+  knownAgents: readonly MentionParticipant[] = [],
 ): string | null {
-  const matches = findMentions(draft, activeParticipants);
+  const matches = findMentions(draft, activeParticipants, knownAgents);
+  const stale = matches.find((m) => m.staleQualifier !== undefined);
+  if (stale) {
+    const written = draft.slice(stale.start, stale.end);
+    const id = fold(stale.staleQualifier ?? "");
+    const renamed = activeParticipants.find((p) => fold(p.agent_id) === id);
+    return renamed
+      ? `${written} does not match that agent’s name. Use @${qualifiedName(renamed)}`
+      : `${written} is not one of this room’s active participants. Remove the mention or choose another agent`;
+  }
   if (distinctAgentIds(matches).length > MAX_MENTIONS) {
     return `Mention at most ${MAX_MENTIONS} agents per message`;
   }
@@ -154,21 +271,21 @@ export function searchMentionParticipants<T extends MentionParticipant>(
   query: string,
   participants: readonly T[],
 ): T[] {
-  const q = query.toLowerCase();
+  const q = fold(query);
   function rank(p: T): number {
     // Shared names include the ID here, so `@Builder (agent_…` keeps matching.
-    const name = mentionText(p, participants).toLowerCase();
+    const name = fold(mentionText(p, participants));
     if (name.startsWith(q)) return 0;
-    if (p.agent_name.toLowerCase().includes(q)) return 1;
+    if (fold(p.agent_name).includes(q)) return 1;
     const role = p.agent_role ?? "";
     if (
-      role.toLowerCase().includes(q) ||
-      formatAgentRoleLabel(role).toLowerCase().includes(q)
+      fold(role).includes(q) ||
+      fold(formatAgentRoleLabel(role)).includes(q)
     ) {
       return 2;
     }
     // One or two characters would hit most generated IDs.
-    if (q.length > 2 && p.agent_id.toLowerCase().includes(q)) return 2;
+    if (q.length > 2 && fold(p.agent_id).includes(q)) return 2;
     return 3;
   }
   const ranked = participants
@@ -187,4 +304,53 @@ export function mentionText(
   const name = participant.agent_name.trim();
   const ids = extractMentionedAgentIds(`@${name}`, participants);
   return ids[0] === participant.agent_id ? name : qualifiedName(participant);
+}
+
+/**
+ * Completes the `@…` query between `start` and `caretIndex` as a mention of
+ * `participant`. Uses the qualified form whenever the bare name would mean someone else
+ * once joined to the text that follows, as `@Lead` does before "Engineer".
+ */
+export function completeMention(
+  draft: string,
+  { start, query }: ActiveMentionQuery,
+  participant: MentionParticipant,
+  participants: readonly MentionParticipant[],
+  knownAgents: readonly MentionParticipant[] = [],
+): MentionCompletion {
+  const caretIndex = start + 1 + query.length;
+  const current = findMentions(draft, participants, knownAgents).find(
+    (m) => m.start === start,
+  );
+  // With the caret inside a finished mention, replace all of it. The exceptions are text
+  // that may just be prose, and a fully typed name that only reads as a longer one
+  // because of the text after it.
+  const typedInFull =
+    mentionNameKey(query) === mentionNameKey(participant.agent_name) &&
+    current?.staleQualifier === undefined &&
+    !current?.agentIds.includes(participant.agent_id);
+  const end =
+    !current || current.unknownName || typedInFull
+      ? caretIndex
+      : Math.max(caretIndex, current.end);
+  const before = draft.slice(0, start);
+  const after = draft.slice(end).replace(/^ /, "");
+
+  const name = participant.agent_name.trim();
+  const parsed = findMentions(
+    `${before}@${name} ${after}`,
+    participants,
+    knownAgents,
+  ).find((m) => m.start === start);
+  const bareIsExact =
+    parsed?.end === start + 1 + name.length &&
+    parsed.agentIds.length === 1 &&
+    parsed.agentIds[0] === participant.agent_id;
+  const label = bareIsExact ? name : qualifiedName(participant);
+  const inserted = `@${label} `;
+  return {
+    label,
+    draft: before + inserted + after,
+    caret: before.length + inserted.length,
+  };
 }

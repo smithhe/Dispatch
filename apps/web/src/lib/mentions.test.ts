@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  completeMention,
   extractMentionedAgentIds,
   findActiveMentionQuery,
+  findMentions,
   mentionProblem,
   mentionText,
   searchMentionParticipants,
@@ -90,6 +92,168 @@ describe("extractMentionedAgentIds", () => {
       ).toEqual([twin.agent_id]);
     }
     expect(mentionText(leadEng, room)).toBe("Lead Engineer");
+  });
+});
+
+describe("qualified mentions", () => {
+  const ceo = { agent_id: "agent_ceo", agent_name: "QA Lead" };
+  const stale = (draft: string, participants = room, known = [ceo]) => {
+    expect(extractMentionedAgentIds(draft, participants, known)).toEqual([]);
+    return mentionProblem(draft, participants, known);
+  };
+
+  it("never falls back to another participant with the same name", () => {
+    const draft = "@QA Lead (agent_ceo) status?";
+    expect(extractMentionedAgentIds(draft, [...room, ceo])).toEqual([
+      "agent_ceo",
+    ]);
+    const problem =
+      "@QA Lead (agent_ceo) is not one of this room’s active participants. Remove the mention or choose another agent";
+    expect(stale(draft)).toBe(problem);
+    // Also when nothing is known about the removed agent.
+    expect(stale(draft, room, [])).toBe(problem);
+    expect(findMentions(draft, room)).toEqual([
+      { start: 0, end: 20, agentIds: [], staleQualifier: "agent_ceo" },
+    ]);
+  });
+
+  it.each([
+    "@qa lead (AGENT_CEO)",
+    "@QA Lead  (agent_ceo)",
+    "@QA Lead(agent_ceo)",
+    "@QA Lead ( agent_ceo )",
+    "@QA Lead (agent_ceo)x",
+  ])("treats %j as qualified", (draft) => {
+    expect(stale(draft)).not.toBeNull();
+  });
+
+  it("does not fall back to a shorter name", () => {
+    expect(
+      stale("@Lead Engineer (agent_eng) go", [lead], [leadEng]),
+    ).not.toBeNull();
+  });
+
+  it("reports an ID whose agent has another name", () => {
+    expect(stale("@Lead (agent_qa) go")).toBe(
+      "@Lead (agent_qa) does not match that agent’s name. Use @QA Lead (agent_qa)",
+    );
+    expect(stale("@Old Name (agent_qa) go")).toBe(
+      "@Old Name (agent_qa) does not match that agent’s name. Use @QA Lead (agent_qa)",
+    );
+    expect(stale("@Old Name (agent_gone) go")).not.toBeNull();
+  });
+
+  it("reports a stale mention alongside valid ones", () => {
+    const draft = "@Lead and @QA Lead (agent_ceo)";
+    expect(extractMentionedAgentIds(draft, room)).toEqual(["agent_lead"]);
+    expect(mentionProblem(draft, room)).toMatch(/is not one of this room’s active participants/);
+  });
+
+  it("leaves ordinary parentheses alone", () => {
+    for (const draft of [
+      "@QA Lead (please check)",
+      "@QA Lead (urgent)",
+      "@QA Lead, ask them (agent_ceo)",
+    ]) {
+      expect(extractMentionedAgentIds(draft, room, [ceo])).toEqual(["agent_qa"]);
+      expect(mentionProblem(draft, room, [ceo])).toBeNull();
+    }
+  });
+});
+
+describe("Unicode names", () => {
+  it.each([
+    ["İpek", "agent_ipek"],
+    ["Ποιός ΟΔΟΣ", "agent_sigma"],
+    ["José", "agent_jose"],
+    ["𐐀da 🚀", "agent_astral"],
+  ])("round-trips %s", (name, id) => {
+    const people = [{ agent_id: id, agent_name: name }];
+    const written = [
+      name,
+      name.toLowerCase(),
+      name.normalize("NFD"),
+      `${name} (${id})`,
+    ];
+    for (const text of written) {
+      const draft = `İİ @${text}, then @${text}`;
+      expect(
+        findMentions(draft, people).map((m) => draft.slice(m.start, m.end)),
+      ).toEqual([`@${text}`, `@${text}`]);
+      expect(extractMentionedAgentIds(draft, people)).toEqual([id]);
+    }
+    expect(searchMentionParticipants(name, people)).toEqual(people);
+  });
+
+  it("does not match part of a character", () => {
+    const people = [{ agent_id: "agent_i", agent_name: "Rene" }];
+    for (const draft of ["@René", "@René".normalize("NFD")]) {
+      expect(extractMentionedAgentIds(draft, people)).toEqual([]);
+    }
+  });
+});
+
+describe("completeMention", () => {
+  /** `|` marks the caret. */
+  function complete(
+    marked: string,
+    participant: (typeof room)[number],
+    people = room,
+  ) {
+    const caret = marked.indexOf("|");
+    const draft = marked.replace("|", "");
+    const result = completeMention(
+      draft,
+      findActiveMentionQuery(draft, caret)!,
+      participant,
+      people,
+    );
+    return `${result.draft.slice(0, result.caret)}|${result.draft.slice(result.caret)}`;
+  }
+
+  it.each([
+    "@|Engineer about this",
+    "@Le| Engineer about this",
+    "@Lead| Engineer about this",
+  ])(
+    "qualifies a name that would run into the text after %j",
+    (marked) => {
+      const result = complete(marked, lead);
+      expect(result).toBe("@Lead (agent_lead) |Engineer about this");
+      expect(extractMentionedAgentIds(result.replace("|", ""), room)).toEqual([
+        "agent_lead",
+      ]);
+    },
+  );
+
+  it("keeps the bare name when the text after it is unrelated", () => {
+    expect(complete("Hi @le| about this", lead)).toBe("Hi @Lead |about this");
+    expect(complete("@|Engineers about this", lead)).toBe(
+      "@Lead |Engineers about this",
+    );
+    expect(complete("@|Engineer about this", qa)).toBe(
+      "@QA Lead |Engineer about this",
+    );
+  });
+
+  it("qualifies names that are shared or followed by another qualifier", () => {
+    const twins = [
+      { ...lead, agent_id: "agent_a" },
+      { ...lead, agent_id: "agent_b" },
+    ];
+    expect(complete("@| go", twins[1]!, twins)).toBe("@Lead (agent_b) |go");
+    expect(complete("@|(agent_qa) go", lead)).toBe(
+      "@Lead (agent_lead) |(agent_qa) go",
+    );
+  });
+
+  it("replaces a finished or stale mention but never plain text", () => {
+    expect(complete("@Lead| Engineer hi", qa)).toBe("@QA Lead |hi");
+    expect(complete("@Lead| (agent_lead) hi", lead)).toBe("@Lead |hi");
+    expect(complete("@QA| Lead (agent_ceo) hi", qa)).toBe("@QA Lead |hi");
+    expect(complete("@l| please ask Bob (agent_bob)", lead)).toBe(
+      "@Lead |please ask Bob (agent_bob)",
+    );
   });
 });
 

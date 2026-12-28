@@ -24,11 +24,12 @@ import { formatAgentInitials, formatRelativeTime } from "../lib/format";
 import { formatAgentRoleLabel } from "../lib/formatRole";
 import {
   MAX_MENTIONS,
+  completeMention,
   extractMentionedAgentIds,
   findActiveMentionQuery,
   findMentions,
+  mentionNameKey,
   mentionProblem,
-  mentionText,
   searchMentionParticipants,
   type MentionParticipant,
 } from "../lib/mentions";
@@ -111,6 +112,10 @@ const COMMS_BUILTIN_SLASH_COMMANDS: readonly SlashPaletteEntry[] = [
     badge: "Command",
   },
 ];
+
+const COMMS_BUILTIN_SLASH_COMMAND_NAMES: ReadonlySet<string> = new Set(
+  COMMS_BUILTIN_SLASH_COMMANDS.map((entry) => entry.name),
+);
 
 const COMMS_HELP_HINT_TEXT =
   "Room slash commands: /pause (pause turns), /continue (resume or extend +10 turns), /close (close room), /skills (browse skills), /help (show this hint).";
@@ -617,6 +622,21 @@ export function AgentCommsView({
     [allAgents],
   );
 
+  /** Lets a stale `@Name (agent_id)` be recognized once its agent cannot be mentioned. */
+  const knownMentionAgents = useMemo<MentionParticipant[]>(
+    () => allAgents.map((a) => ({ agent_id: a.id, agent_name: a.name })),
+    [allAgents],
+  );
+  const sharedAgentNames = useMemo(() => {
+    const seen = new Set<string>();
+    const shared = new Set<string>();
+    for (const agent of activeOrgAgents) {
+      const key = mentionNameKey(agent.name);
+      (seen.has(key) ? shared : seen).add(key);
+    }
+    return shared;
+  }, [activeOrgAgents]);
+
   // Merge REST room list with strictly newer live SSE room snapshots (prefer fresh REST on timestamp ties)
   const rooms = useMemo(() => {
     const list = roomsQuery.data?.rooms ?? [];
@@ -989,6 +1009,7 @@ export function AgentCommsView({
   const newMentionProblem = mentionProblem(
     newInitialMessage,
     newRoomParticipants,
+    knownMentionAgents,
   );
 
   // Mutations
@@ -1003,6 +1024,7 @@ export function AgentCommsView({
         mentioned_agent_ids: extractMentionedAgentIds(
           newInitialMessage.trim(),
           newRoomParticipants,
+          knownMentionAgents,
         ),
       }),
     onSuccess: (created) => {
@@ -1260,6 +1282,10 @@ export function AgentCommsView({
     () => (detail?.participants ?? []).filter((p) => p.status === "active"),
     [detail],
   );
+  const knownRoomMentionAgents = useMemo<MentionParticipant[]>(
+    () => [...(detail?.participants ?? []), ...knownMentionAgents],
+    [detail, knownMentionAgents],
+  );
 
   const invitableAgents = useMemo(() => {
     const existingIds = new Set(participants.map((p) => p.agent_id));
@@ -1381,16 +1407,18 @@ export function AgentCommsView({
   // Slash command & skills palette computation (strictly omits /compact and context management).
   const slashTriggerMatch = useMemo(() => {
     if (composerDisabled) return null;
+    // Inside a word, as in `/cl|ient`, the slash belongs to a path rather than a query.
+    if (/^[a-zA-Z0-9_.:/-]/.test(activeDraft.slice(caretIndex))) return null;
     return /(?:^|\s)\/([a-zA-Z0-9_.:-]*)$/.exec(
       activeDraft.slice(0, caretIndex),
     );
   }, [activeDraft, caretIndex, composerDisabled]);
 
   const slashQuery = slashTriggerMatch ? (slashTriggerMatch[1] ?? "") : "";
-  const slashPaletteOpen =
-    !composerDisabled &&
-    (slashPaletteManualOpen ||
-      (slashTriggerMatch !== null && slashDismissedDraft !== activeDraft));
+  // Room commands act at once and clear the draft, so any other text rules them out.
+  const roomCommandsAvailable = /^\s*(?:\/[a-zA-Z0-9_.:-]*\s*)?$/.test(
+    activeDraft,
+  );
 
   const slashCatalogEntries = useMemo<SlashPaletteEntry[]>(() => {
     const entries: SlashPaletteEntry[] = [...COMMS_BUILTIN_SLASH_COMMANDS];
@@ -1425,13 +1453,26 @@ export function AgentCommsView({
 
   const filteredSlashEntries = useMemo(() => {
     const q = slashQuery.trim().toLowerCase();
-    if (!q) return slashCatalogEntries;
-    return slashCatalogEntries.filter(
+    const available = roomCommandsAvailable
+      ? slashCatalogEntries
+      : slashCatalogEntries.filter(
+          (entry) => !COMMS_BUILTIN_SLASH_COMMAND_NAMES.has(entry.name),
+        );
+    if (!q) return available;
+    return available.filter(
       (entry) =>
         entry.name.toLowerCase().includes(q) ||
         entry.description.toLowerCase().includes(q),
     );
-  }, [slashCatalogEntries, slashQuery]);
+  }, [roomCommandsAvailable, slashCatalogEntries, slashQuery]);
+
+  // Within prose an unmatched slash is just text, not a failed search.
+  const slashPaletteOpen =
+    !composerDisabled &&
+    (slashPaletteManualOpen ||
+      (slashTriggerMatch !== null &&
+        slashDismissedDraft !== activeDraft &&
+        (roomCommandsAvailable || filteredSlashEntries.length > 0)));
 
   useEffect(() => {
     setSlashActiveIndex(0);
@@ -1469,14 +1510,23 @@ export function AgentCommsView({
 
   // The mention under the caret is being replaced, so it does not use up the cap.
   const otherMentionedIds = new Set(
-    findMentions(activeDraft, activeParticipants)
+    findMentions(activeDraft, activeParticipants, knownRoomMentionAgents)
       .filter((m) => m.start !== mentionQuery?.start)
       .flatMap((m) => (m.agentIds.length === 1 ? m.agentIds : [])),
   );
   const mentionCapReached = otherMentionedIds.size >= MAX_MENTIONS;
+  function completeActiveMention(participant: MentionParticipant) {
+    return completeMention(
+      activeDraft,
+      mentionQuery ?? { start: caretIndex, query: "" },
+      participant,
+      activeParticipants,
+      knownRoomMentionAgents,
+    );
+  }
   const mentionEntries = mentionResults.map<MentionPaletteEntry>((p) => ({
     agentId: p.agent_id,
-    label: mentionText(p, activeParticipants),
+    label: completeActiveMention(p).label,
     badge: formatAgentRoleLabel(p.agent_role),
     description: `${p.team_name}${p.is_team_lead ? " lead" : ""}${
       otherMentionedIds.has(p.agent_id) ? " · already mentioned" : ""
@@ -1502,19 +1552,17 @@ export function AgentCommsView({
 
   function applyMentionEntry(entry: MentionPaletteEntry) {
     if (!activeRoom || !mentionQuery || entry.disabled) return;
-    const { start } = mentionQuery;
-    // With the caret inside a finished mention, replace all of it.
-    const current = findMentions(activeDraft, activeParticipants).find(
-      (m) => m.start === start,
+    const participant = activeParticipants.find(
+      (p) => p.agent_id === entry.agentId,
     );
-    const rest = activeDraft.slice(Math.max(caretIndex, current?.end ?? 0));
-    const inserted = `@${entry.label} `;
-    const caret = start + inserted.length;
-    setRoomDraft(
-      activeRoom.id,
-      activeDraft.slice(0, start) + inserted + rest.replace(/^ /, ""),
-    );
-    setMentionDismissal({ start, query: `${entry.label} `, completed: true });
+    if (!participant) return;
+    const { label, draft, caret } = completeActiveMention(participant);
+    setRoomDraft(activeRoom.id, draft);
+    setMentionDismissal({
+      start: mentionQuery.start,
+      query: `${label} `,
+      completed: true,
+    });
     placeComposerCaret(caret);
   }
 
@@ -1648,6 +1696,7 @@ export function AgentCommsView({
     if (!activeRoom || activeRoom.status === "closed") return;
     if (
       entry.kind === "command" &&
+      roomCommandsAvailable &&
       executeRoomSlashCommand(entry.name, activeRoom)
     ) {
       if (entry.name.toLowerCase() !== "close") {
@@ -1697,7 +1746,7 @@ export function AgentCommsView({
     if (
       targetRoom.status === "paused" ||
       isSendingForRoom ||
-      mentionProblem(content, activeParticipants)
+      mentionProblem(content, activeParticipants, knownRoomMentionAgents)
     ) {
       return;
     }
@@ -1708,7 +1757,11 @@ export function AgentCommsView({
     postMessageMutation.mutate({
       roomId: targetRoomId,
       content,
-      mentioned_agent_ids: extractMentionedAgentIds(content, activeParticipants),
+      mentioned_agent_ids: extractMentionedAgentIds(
+        content,
+        activeParticipants,
+        knownRoomMentionAgents,
+      ),
     });
   }
 
@@ -2693,6 +2746,7 @@ export function AgentCommsView({
                   const draftMentionProblem = mentionProblem(
                     trimmedDraft,
                     activeParticipants,
+                    knownRoomMentionAgents,
                   );
                   const sendDisabled =
                     isSendingInActiveRoom ||
@@ -2901,6 +2955,9 @@ export function AgentCommsView({
                             {formatAgentRoleLabel(agent.role)} ·{" "}
                             {agent.team_name}
                           </span>
+                          {sharedAgentNames.has(mentionNameKey(agent.name)) ? (
+                            <span className="comms-picker-id">{agent.id}</span>
+                          ) : null}
                         </span>
                       </label>
                     );

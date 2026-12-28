@@ -10784,6 +10784,13 @@ a {
   color: var(--text-muted);
 }
 
+.comms-picker-id {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
 /* Personal /chat jump chip for opened Agent Comms rooms */
 .chat-comms-links {
   display: flex;

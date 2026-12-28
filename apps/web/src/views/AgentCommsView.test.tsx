@@ -2412,6 +2412,167 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     );
   });
 
+  describe("slash completion inside a longer draft", () => {
+    async function openRoom() {
+      const user = userEvent.setup();
+      const { client } = createCommsMockHarness();
+      vi.mocked(client.listChatSkills).mockResolvedValue({
+        commands: [],
+        skills: [
+          { name: "clean-build", description: "Rebuild", source: "workspace" },
+        ],
+      });
+      render(
+        <App
+          apiClient={client}
+          history={createMemoryHistory({
+            initialEntries: ["/comms?room=room_active_1"],
+          })}
+        />,
+      );
+      const input = await screen.findByLabelText<HTMLTextAreaElement>(
+        "Room message",
+      );
+      // Wait for the skill catalog, so that a closed palette means something.
+      fireEvent.change(input, { target: { value: "/" } });
+      await screen.findByText("/clean-build");
+      fireEvent.change(input, { target: { value: "" } });
+      /** `|` marks the caret. */
+      async function setDraft(marked: string) {
+        const offset = marked.indexOf("|");
+        fireEvent.change(input, { target: { value: marked.replace("|", "") } });
+        await user.pointer({ keys: "[MouseLeft]", target: input, offset });
+        expect(input.selectionStart).toBe(offset);
+      }
+      return { user, input, client, setDraft };
+    }
+    const palette = () =>
+      screen.queryByRole("listbox", { name: "Slash commands and skills" });
+    const options = () =>
+      within(palette()!)
+        .queryAllByRole("option")
+        .map((o) => o.querySelector(".chat-slash-item-name")!.textContent);
+
+    it("never runs a room command from inside a path", async () => {
+      const { user, input, client, setDraft } = await openRoom();
+      const draft = "Inspect /client after deployment";
+      await setDraft("Inspect /cl|ient after deployment");
+      expect(palette()).toBeNull();
+
+      await user.keyboard("{Tab}");
+      expect(input).toHaveValue(draft);
+      expect(client.closeCommsRoom).not.toHaveBeenCalled();
+
+      // Enter sends the message exactly as written.
+      await setDraft("Inspect /cl|ient after deployment");
+      await user.keyboard("{Enter}");
+      await waitFor(() =>
+        expect(client.postCommsRoomMessage).toHaveBeenCalledWith(
+          "room_active_1",
+          { content: draft, mentioned_agent_ids: [] },
+          { orgId: "org_demo" },
+        ),
+      );
+      expect(client.closeCommsRoom).not.toHaveBeenCalled();
+    });
+
+    it.each(["Tab", "Enter"])(
+      "offers and inserts only skills beside prose with %s",
+      async (key) => {
+        const { user, input, client, setDraft } = await openRoom();
+        for (const [marked, completed] of [
+          ["Inspect /cl| after", "Inspect /clean-build after"],
+          ["Inspect /cl|", "Inspect /clean-build "],
+          ["/cl| after", "/clean-build after"],
+        ] as const) {
+          await setDraft(marked);
+          expect(options()).toEqual(["/clean-build"]);
+          await user.keyboard(`{${key}}`);
+          expect(input).toHaveValue(completed);
+        }
+        await setDraft("Then /close|");
+        expect(palette()).toBeNull();
+        expect(client.closeCommsRoom).not.toHaveBeenCalled();
+        expect(client.postCommsRoomMessage).not.toHaveBeenCalled();
+      },
+    );
+
+    it("omits room commands from the Commands button while there is prose", async () => {
+      const { user, input, client, setDraft } = await openRoom();
+      const button = screen.getByRole("button", { name: "Commands and skills" });
+      await setDraft("Ready to ship|");
+      await user.click(button);
+      expect(options()).toEqual(["/clean-build"]);
+      await user.keyboard("{Escape}");
+
+      await setDraft("/clo|");
+      expect(options()).toContain("/close");
+      await user.keyboard("{Tab}");
+      await waitFor(() =>
+        expect(client.closeCommsRoom).toHaveBeenCalledTimes(1),
+      );
+      expect(input).toHaveValue("");
+    });
+  });
+
+  it("tells same-named agents apart in New Room and rejects a deselected one", async () => {
+    const user = userEvent.setup();
+    const { client } = createCommsMockHarness();
+    const roster = await client.listAgentsAndTeams();
+    vi.mocked(client.listAgentsAndTeams).mockResolvedValue({
+      ...roster,
+      agents: roster.agents.map((a) =>
+        a.id === "agent_ceo" ? { ...a, name: "QA Lead" } : a,
+      ),
+    });
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/comms"] })}
+      />,
+    );
+    const newRoom = await screen.findByRole("button", { name: "New Room" });
+    await waitFor(() => expect(newRoom).toBeEnabled());
+    await user.click(newRoom);
+    const dialog = screen.getByRole("dialog", { name: "New Agent Comms Room" });
+    const picker = within(dialog).getByRole("group", {
+      name: "Select room participants",
+    });
+    const ceo = within(picker).getByRole("checkbox", { name: /agent_ceo/ });
+    const qa = within(picker).getByRole("checkbox", { name: /agent_qa_lead/ });
+    // Unique names stay free of IDs.
+    expect(picker.querySelectorAll(".comms-picker-id")).toHaveLength(2);
+
+    await user.click(ceo);
+    await user.click(qa);
+    fireEvent.change(within(dialog).getByLabelText("Room Title"), {
+      target: { value: "Sync" },
+    });
+    fireEvent.change(
+      within(dialog).getByLabelText("Opening Message (optional)"),
+      { target: { value: "@QA Lead (agent_ceo) kick us off" } },
+    );
+    const create = within(dialog).getByRole("button", { name: "Create Room" });
+    expect(create).toBeEnabled();
+
+    await user.click(ceo);
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(
+      "@QA Lead (agent_ceo) is not one of this room’s active participants",
+    );
+    expect(create).toBeDisabled();
+    fireEvent.submit(create.closest("form")!);
+    expect(client.createCommsRoom).not.toHaveBeenCalled();
+
+    await user.click(ceo);
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
+    await user.click(create);
+    await waitFor(() =>
+      expect(client.createCommsRoom).toHaveBeenCalledWith(
+        expect.objectContaining({ mentioned_agent_ids: ["agent_ceo"] }),
+      ),
+    );
+  });
+
   describe("inline @mention autocomplete", () => {
     async function openRoom(
       harness = createCommsMockHarness(),
@@ -2581,7 +2742,14 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     });
 
     it("shows one palette at a time, following the trigger at the caret", async () => {
-      const { user, input } = await openRoom();
+      const harness = createCommsMockHarness();
+      vi.mocked(harness.client.listChatSkills).mockResolvedValue({
+        commands: [],
+        skills: [
+          { name: "patch-notes", description: "Draft notes", source: "workspace" },
+        ],
+      });
+      const { user, input } = await openRoom(harness);
       const slash = () =>
         screen.queryByRole("listbox", { name: "Slash commands and skills" });
       await user.type(input, "/pa @le");
@@ -2634,6 +2802,80 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
             content: "@QA Lead (agent_ceo) status?",
             mentioned_agent_ids: ["agent_ceo"],
           },
+          { orgId: "org_demo" },
+        ),
+      );
+    });
+
+    it("blocks a qualified mention once that participant is removed", async () => {
+      const harness = createCommsMockHarness();
+      const detail = harness.getRoomDetail("room_active_1")!;
+      const withCeo = (status: CommsParticipantItem["status"]) => ({
+        ...detail,
+        participants: detail.participants.map((p) =>
+          p.agent_id === "agent_ceo"
+            ? { ...p, agent_name: "QA Lead", status }
+            : p,
+        ),
+      });
+      harness.setRoomDetail("room_active_1", withCeo("active"));
+      const { input, client } = await openRoom(harness);
+      fireEvent.change(input, {
+        target: { value: "@QA Lead (agent_ceo) status?" },
+      });
+      const send = screen.getByRole("button", { name: "Send" });
+      expect(send).toBeEnabled();
+
+      harness.setRoomDetail("room_active_1", withCeo("disabled"));
+      act(() => {
+        harness.emitCommsEvent({
+          org_id: "org_demo",
+          room_id: "room_active_1",
+          event_type: "room_snapshot",
+          payload_json: {
+            room: { ...detail.room, updated_at: "2026-12-27T18:10:00Z" },
+          },
+          created_at: "2026-12-27T18:10:00Z",
+        });
+      });
+      expect(
+        await screen.findByText(/@QA Lead \(agent_ceo\) is not one of this room’s active/),
+      ).toBeVisible();
+      expect(send).toBeDisabled();
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(client.postCommsRoomMessage).not.toHaveBeenCalled();
+
+      fireEvent.change(input, { target: { value: "@QA Lead status?" } });
+      expect(send).toBeEnabled();
+    });
+
+    it("qualifies a name that would merge with the text after it", async () => {
+      const harness = createCommsMockHarness();
+      const detail = harness.getRoomDetail("room_active_1")!;
+      harness.setRoomDetail("room_active_1", {
+        ...detail,
+        participants: detail.participants.map((p) =>
+          p.agent_id === "agent_ceo" ? { ...p, agent_name: "Lead" } : p,
+        ),
+      });
+      const { user, input, client } = await openRoom(harness);
+      await user.type(input, "Engineer about this");
+      await user.type(input, "@", {
+        initialSelectionStart: 0,
+        initialSelectionEnd: 0,
+      });
+      await user.click(
+        within(popover()!).getByRole("option", { name: /^@Lead \(agent_ceo\)/ }),
+      );
+      const content = "@Lead (agent_ceo) Engineer about this";
+      expect(input).toHaveValue(content);
+      expect(input.selectionStart).toBe("@Lead (agent_ceo) ".length);
+      expect(popover()).toBeNull();
+      await user.keyboard("{Enter}");
+      await waitFor(() =>
+        expect(client.postCommsRoomMessage).toHaveBeenCalledWith(
+          "room_active_1",
+          { content, mentioned_agent_ids: ["agent_ceo"] },
           { orgId: "org_demo" },
         ),
       );
