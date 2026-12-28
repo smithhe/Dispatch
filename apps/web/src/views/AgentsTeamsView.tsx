@@ -38,7 +38,6 @@ import {
   type HostItem,
   type OwnerAgentDetail,
   type OwnerAgentStatus,
-  type RotateAgentTokenResponse,
   type RuntimeKind,
 } from "../types";
 
@@ -166,20 +165,6 @@ export function AgentsTeamsView({
   const editingAgentIdRef = useRef<string | null>(null);
   const editingSessionRef = useRef(0);
 
-  // Rotate Worker Token one-time secret modal state (explicitly cleared on close & unmount!)
-  const [rotateTarget, setRotateTarget] = useState<OwnerAgentDetail | null>(
-    null,
-  );
-  const [rotateLabel, setRotateLabel] = useState<string>("");
-  const [rotateTtlHours, setRotateTtlHours] = useState<string>("24");
-  const [rotatedToken, setRotatedToken] =
-    useState<RotateAgentTokenResponse | null>(null);
-  const [copied, setCopied] = useState(false);
-  const [clipboardError, setClipboardError] = useState<string | null>(null);
-  const [rotateError, setRotateError] = useState<string | null>(null);
-  const rotateSessionRef = useRef(0);
-  const rotateTargetAgentIdRef = useRef<string | null>(null);
-
   // Interactive agent chat drawer state (tracked by agent ID so live roster refreshes stay current)
   const [chatAgentId, setChatAgentId] = useState<string | null>(null);
 
@@ -200,32 +185,6 @@ export function AgentsTeamsView({
   const hireSessionRef = useRef(0);
   const autoOpenedAgentRef = useRef<string | null>(null);
 
-  function openRotateModal(agent: OwnerAgentDetail) {
-    rotateSessionRef.current += 1;
-    rotateTargetAgentIdRef.current = agent.id;
-    rotateTokenMutation.reset();
-    setRotateTarget(agent);
-    setRotatedToken(null);
-    setRotateError(null);
-    setClipboardError(null);
-    setRotateLabel("");
-    setRotateTtlHours("24");
-    setCopied(false);
-  }
-
-  function closeRotateModal() {
-    rotateSessionRef.current += 1;
-    rotateTargetAgentIdRef.current = null;
-    rotateTokenMutation.reset();
-    setRotateTarget(null);
-    setRotatedToken(null);
-    setRotateLabel("");
-    setRotateTtlHours("24");
-    setRotateError(null);
-    setClipboardError(null);
-    setCopied(false);
-  }
-
   function closeHireModal() {
     hireSessionRef.current += 1;
     setHireModalOpen(false);
@@ -241,7 +200,6 @@ export function AgentsTeamsView({
   }
 
   function startEditing(agent: OwnerAgentDetail) {
-    if (rotateTarget) closeRotateModal();
     updateAgentMutation.reset();
     editingSessionRef.current += 1;
     editingAgentIdRef.current = agent.id;
@@ -343,58 +301,12 @@ export function AgentsTeamsView({
     },
   });
 
-  const rotateTokenMutation = useMutation({
-    gcTime: 0,
-    mutationFn: (payload: {
-      agent: OwnerAgentDetail;
-      sessionId: number;
-      label?: string;
-      ttlSecs: number;
-    }) =>
-      api.rotateAgentToken(payload.agent.id, {
-        label: payload.label,
-        ttl_secs: payload.ttlSecs,
-      }),
-    onSuccess: (res, variables) => {
-      void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
-      if (
-        rotateSessionRef.current !== variables.sessionId ||
-        rotateTargetAgentIdRef.current !== variables.agent.id
-      ) {
-        return;
-      }
-      setRotateError(null);
-      setClipboardError(null);
-      setRotatedToken(res);
-      setCopied(false);
-    },
-    onError: (err, variables) => {
-      if (
-        rotateSessionRef.current !== variables.sessionId ||
-        rotateTargetAgentIdRef.current !== variables.agent.id
-      ) {
-        return;
-      }
-      setRotateError(
-        err instanceof ApiError
-          ? err.message
-          : "Unable to rotate worker token.",
-      );
-    },
-  });
-
-  const rotateResetRef = useRef(rotateTokenMutation.reset);
-  rotateResetRef.current = rotateTokenMutation.reset;
-
-  // Ensure any raw rotated bearer token and in-flight modal session are scrubbed on unmount.
+  // Invalidate in-flight modal sessions on unmount.
   useEffect(() => {
     return () => {
-      rotateSessionRef.current += 1;
-      rotateTargetAgentIdRef.current = null;
       editingSessionRef.current += 1;
       editingAgentIdRef.current = null;
       hireSessionRef.current += 1;
-      rotateResetRef.current();
     };
   }, []);
 
@@ -458,29 +370,6 @@ export function AgentsTeamsView({
     },
   });
 
-  function handleRotateSubmit(event: FormEvent) {
-    event.preventDefault();
-    if (!rotateTarget || rotateTokenMutation.isPending) return;
-    setRotateError(null);
-    const trimmedTtl = rotateTtlHours.trim();
-    const hours = Number(trimmedTtl);
-    if (
-      !trimmedTtl ||
-      !Number.isFinite(hours) ||
-      hours < 1 ||
-      hours > 720
-    ) {
-      setRotateError("TTL must be a number between 1 and 720 hours.");
-      return;
-    }
-    rotateTokenMutation.mutate({
-      agent: rotateTarget,
-      sessionId: rotateSessionRef.current,
-      label: rotateLabel.trim() || undefined,
-      ttlSecs: Math.round(hours * 3600),
-    });
-  }
-
   function handleHireSubmit(event: FormEvent) {
     event.preventDefault();
     if (hireMutation.isPending) return;
@@ -512,20 +401,6 @@ export function AgentsTeamsView({
         chat_autonomy_mode: hireChatAutonomyMode,
       },
     });
-  }
-
-  async function handleCopyToken() {
-    if (!rotatedToken) return;
-    setClipboardError(null);
-    try {
-      await navigator.clipboard.writeText(rotatedToken.bearer_token);
-      setCopied(true);
-    } catch {
-      setCopied(false);
-      setClipboardError(
-        "Unable to copy automatically. Select and copy the token from the field above.",
-      );
-    }
   }
 
   const data = agentsQuery.data;
@@ -1169,17 +1044,6 @@ export function AgentsTeamsView({
                 {editError}
               </div>
             ) : null}
-
-            <div className="agent-token-row">
-              <span className="host-concurrency-label">Worker Token</span>
-              <button
-                type="button"
-                className="inbox-btn roster-btn-sm"
-                onClick={() => openRotateModal(agent)}
-              >
-                Rotate Worker Token
-              </button>
-            </div>
           </div>
           <div className="modal-footer">
             <button
@@ -1696,13 +1560,6 @@ export function AgentsTeamsView({
                             >
                               Configure
                             </button>
-                            <button
-                              type="button"
-                              className="roster-action-btn roster-action-token"
-                              onClick={() => openRotateModal(agent)}
-                            >
-                              Rotate Worker Token
-                            </button>
                           </div>
                         </article>
                       );
@@ -1716,133 +1573,6 @@ export function AgentsTeamsView({
       ) : null}
 
       {editingAgent && renderAgentSettings(editingAgent)}
-
-      {rotateTarget ? (
-        <ModalLayer
-          labelledBy="rotate-token-title"
-          onDismiss={closeRotateModal}
-        >
-          <div className="modal-dialog">
-            <div className="modal-head">
-              <h2 id="rotate-token-title" className="modal-title">
-                Rotate Worker Token — {rotateTarget.name}
-              </h2>
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost"
-                onClick={closeRotateModal}
-              >
-                Close
-              </button>
-            </div>
-            {rotatedToken ? (
-              <>
-                <div className="modal-body">
-                  <div className="offline-banner" role="alert">
-                    <span>
-                      <strong>Copy this token now.</strong> For security, it is
-                      shown once and cleared immediately when you close this
-                      dialog. ({rotatedToken.revoked_count} prior token(s)
-                      revoked.)
-                    </span>
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="rotated-bearer-token">
-                      One-time Worker Bearer Token
-                    </label>
-                    <input
-                      id="rotated-bearer-token"
-                      className="field-input mono-ref"
-                      readOnly
-                      value={rotatedToken.bearer_token}
-                    />
-                  </div>
-                  <div className="goal-meta">
-                    Token ID: {rotatedToken.token_id} · Expires:{" "}
-                    {new Date(rotatedToken.expires_at).toLocaleString()}
-                  </div>
-                  {clipboardError ? (
-                    <div className="form-error" role="alert">
-                      {clipboardError}
-                    </div>
-                  ) : null}
-                </div>
-                <div className="modal-footer">
-                  <button
-                    type="button"
-                    className="inbox-btn inbox-btn-primary"
-                    onClick={() => void handleCopyToken()}
-                  >
-                    {copied ? "Copied!" : "Copy Token"}
-                  </button>
-                  <button
-                    type="button"
-                    className="inbox-btn"
-                    onClick={closeRotateModal}
-                  >
-                    Done
-                  </button>
-                </div>
-              </>
-            ) : (
-              <form noValidate onSubmit={handleRotateSubmit}>
-                <div className="modal-body">
-                  <p className="view-subtitle">
-                    Rotating revokes all currently active worker tokens for{" "}
-                    <strong>{rotateTarget.name}</strong> and issues a single
-                    fresh short-lived bearer token.
-                  </p>
-                  <div className="form-field">
-                    <label htmlFor="rotate-token-label">
-                      Token label (optional)
-                    </label>
-                    <input
-                      id="rotate-token-label"
-                      className="field-input inbox-field-control"
-                      value={rotateLabel}
-                      onChange={(e) => setRotateLabel(e.target.value)}
-                      placeholder="e.g. primary-runner"
-                    />
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="rotate-token-ttl">TTL (hours)</label>
-                    <input
-                      id="rotate-token-ttl"
-                      className="field-input inbox-field-control"
-                      type="number"
-                      min={1}
-                      max={720}
-                      value={rotateTtlHours}
-                      onChange={(e) => setRotateTtlHours(e.target.value)}
-                    />
-                  </div>
-                  {rotateError ? (
-                    <div className="form-error" role="alert">
-                      {rotateError}
-                    </div>
-                  ) : null}
-                </div>
-                <div className="modal-footer">
-                  <button
-                    type="button"
-                    className="inbox-btn"
-                    onClick={closeRotateModal}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    className="inbox-btn inbox-btn-warning"
-                    disabled={rotateTokenMutation.isPending}
-                  >
-                    Confirm Rotate
-                  </button>
-                </div>
-              </form>
-            )}
-          </div>
-        </ModalLayer>
-      ) : null}
 
       {/* Dedicated Hire Agent Modal */}
       {hireModalOpen ? (

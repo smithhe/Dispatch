@@ -30,7 +30,6 @@ import type {
   OwnerTicketDetailResponse,
   OwnerTicketSummary,
   ProviderAuthSessionSnapshot,
-  RotateAgentTokenResponse,
   RuntimeKind,
   RuntimeProviderItem,
   SavedViewItem,
@@ -2983,28 +2982,12 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       );
     });
 
-    // Rotate worker token -> displays one-time secret, then scrubs from DOM when closed
+    // Agent cards must not expose manual Worker Token rotation controls
     const codexCard = screen.getByRole("article", {
       name: "Agent Codex Builder",
     });
-    await user.click(
-      within(codexCard).getByRole("button", { name: "Rotate Worker Token" }),
-    );
-    const rotateDialog = await screen.findByRole("dialog");
-    await user.click(
-      within(rotateDialog).getByRole("button", { name: "Confirm Rotate" }),
-    );
-    const tokenInput = await within(rotateDialog).findByLabelText(
-      "One-time Worker Bearer Token",
-    );
-    expect(tokenInput).toHaveValue("dsp_wrk_onetime_secret_token_xyz");
-
-    await user.click(within(rotateDialog).getByRole("button", { name: "Done" }));
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    });
     expect(
-      screen.queryByDisplayValue("dsp_wrk_onetime_secret_token_xyz"),
+      within(codexCard).queryByRole("button", { name: "Rotate Worker Token" }),
     ).not.toBeInTheDocument();
 
     // Hire a new agent directly via POST /api/v1/agents
@@ -3651,67 +3634,7 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(await screen.findByText("Project is completed")).toBeInTheDocument();
     projectsRender.unmount();
 
-    // 2. AgentsTeamsView: Rotate Token form TTL validation, Escape dismissal, and cross-agent
-    //    stale response isolation.
-    const agentsHistory = createMemoryHistory({ initialEntries: ["/agents"] });
-    const agentsRender = render(
-      <App apiClient={client} history={agentsHistory} />,
-    );
-    const rotateButtons = await screen.findAllByRole("button", {
-      name: "Rotate Worker Token",
-    });
-    await user.click(rotateButtons[0]!);
-    const rotateDialog = await screen.findByRole("dialog");
-    const ttlInput = within(rotateDialog).getByLabelText("TTL (hours)");
-    await user.clear(ttlInput);
-    await user.type(ttlInput, "999");
-    await user.click(
-      within(rotateDialog).getByRole("button", { name: "Confirm Rotate" }),
-    );
-    expect(
-      await within(rotateDialog).findByText(
-        "TTL must be a number between 1 and 720 hours.",
-      ),
-    ).toBeInTheDocument();
-    expect(client.rotateAgentToken).not.toHaveBeenCalled();
-
-    // Valid rotate stays in flight while user presses Escape -> stale token must NEVER appear
-    let resolveRotate!: (val: RotateAgentTokenResponse) => void;
-    vi.mocked(client.rotateAgentToken).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveRotate = resolve;
-        }),
-    );
-    await user.clear(ttlInput);
-    await user.type(ttlInput, "24");
-    await user.click(
-      within(rotateDialog).getByRole("button", { name: "Confirm Rotate" }),
-    );
-    await waitFor(() => {
-      expect(client.rotateAgentToken).toHaveBeenCalledTimes(1);
-    });
-    await user.keyboard("{Escape}");
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    });
-    resolveRotate({
-      org_id: "org_demo",
-      agent_id: "agent_codex",
-      token_id: "wtok_stale",
-      token_type: "Bearer",
-      bearer_token: "dsp_wrk_stale_must_not_render",
-      created_at: "2026-12-13T18:00:00Z",
-      expires_at: "2026-12-14T18:00:00Z",
-      revoked_count: 1,
-    });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(
-      screen.queryByDisplayValue("dsp_wrk_stale_must_not_render"),
-    ).not.toBeInTheDocument();
-    agentsRender.unmount();
-
-    // 3. AiDrawer: unconfigured status, API error restores draft without orphan user message,
+    // 2. AiDrawer: unconfigured status, API error restores draft without orphan user message,
     //    and Clear discards stale in-flight replies.
     vi.mocked(client.sendAiChat)
       .mockResolvedValueOnce({
@@ -5650,7 +5573,7 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     ).toBeInTheDocument();
   });
 
-  it("dismisses deep-linked settings, discards drafts and isolates token rotation", async () => {
+  it("dismisses deep-linked settings, discards drafts, and hides worker token controls", async () => {
     const { client } = createMockClient();
     const user = userEvent.setup();
     const history = createMemoryHistory({
@@ -5671,16 +5594,9 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
     expect(agentSettings().getByLabelText("Name")).toHaveValue(
       "CursorCloud Reviewer",
     );
-    await user.click(
-      agentSettings().getByRole("button", { name: "Rotate Worker Token" }),
-    );
-    const rotate = screen.getByRole("dialog", { name: /Rotate Worker Token/ });
-    await user.click(
-      within(rotate).getByRole("button", { name: "Confirm Rotate" }),
-    );
-    await within(rotate).findByLabelText("One-time Worker Bearer Token");
-    await user.keyboard("{Escape}");
-    expect(rotate).not.toBeInTheDocument();
+    expect(
+      agentSettings().queryByRole("button", { name: "Rotate Worker Token" }),
+    ).not.toBeInTheDocument();
     await user.click(agentSettings().getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await user.click(configure);

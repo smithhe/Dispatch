@@ -3443,16 +3443,6 @@ a {
   max-width: 100%;
 }
 
-.agent-token-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 8px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border-subtle);
-}
-
 .modal-dialog {
   width: min(480px, 100%);
   background: var(--bg-surface);
@@ -4857,18 +4847,6 @@ a {
 .roster-action-btn:hover {
   background: var(--bg-hover);
   border-color: var(--border-strong);
-}
-
-.roster-action-token {
-  color: var(--text-muted);
-  background: transparent;
-  border-color: var(--border-hairline);
-}
-
-.roster-action-token:hover {
-  color: var(--status-blocked);
-  border-color: rgba(234, 179, 8, 0.38);
-  background: var(--status-blocked-surface);
 }
 
 .modal-layer select:disabled,
