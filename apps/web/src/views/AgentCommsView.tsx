@@ -17,13 +17,16 @@ import { formatAgentInitials, formatRelativeTime } from "../lib/format";
 import { formatAgentRoleLabel } from "../lib/formatRole";
 import { formatModelDisplayLabel } from "../lib/modelOptions";
 import type {
+  CommsEventItem,
   CommsMessageItem,
   CommsParticipantItem,
   CommsRoomDetailResponse,
   CommsRoomKind,
+  CommsRoomListResponse,
   CommsRoomStatus,
   CommsRoomSummary,
   CommsStreamEvent,
+  CommsTurnItem,
 } from "../types";
 
 export type CommsRoomBucket = "all" | "needs_input" | "active" | "closed";
@@ -166,6 +169,171 @@ function parsePersistedTools(
   return parsed;
 }
 
+function isTerminalTurnStatus(status: CommsTurnItem["status"]): boolean {
+  return (
+    status === "completed" ||
+    status === "failed" ||
+    status === "interrupted" ||
+    status === "cancelled"
+  );
+}
+
+type TurnEventLike = {
+  seq?: number;
+  event_type: string;
+  turn_id?: string;
+  payload_json: unknown;
+  created_at: string;
+};
+
+function resolveEventTurnId(event: TurnEventLike): string | undefined {
+  return event.turn_id ?? asString(asRecord(event.payload_json).turn_id);
+}
+
+function foldTurnOverlay(
+  roomId: string,
+  turnId: string,
+  persistedTurn: CommsTurnItem | undefined,
+  persistedEvents: readonly CommsEventItem[],
+  liveEvents: readonly CommsStreamEvent[],
+): LiveCommsTurnOverlay {
+  const seenSeqs = new Set<number>();
+  let maxPersistedSeq = 0;
+
+  const sortedPersisted = [...persistedEvents].sort((a, b) => a.seq - b.seq);
+  const merged: TurnEventLike[] = [];
+  for (const ev of sortedPersisted) {
+    if (seenSeqs.has(ev.seq)) continue;
+    seenSeqs.add(ev.seq);
+    if (ev.seq > maxPersistedSeq) {
+      maxPersistedSeq = ev.seq;
+    }
+    merged.push(ev);
+  }
+
+  const sequencedLive: (CommsStreamEvent & { seq: number })[] = [];
+  const unsequencedLive: CommsStreamEvent[] = [];
+  for (const ev of liveEvents) {
+    if (typeof ev.seq === "number") {
+      if (ev.seq <= maxPersistedSeq || seenSeqs.has(ev.seq)) {
+        continue;
+      }
+      seenSeqs.add(ev.seq);
+      sequencedLive.push(ev as CommsStreamEvent & { seq: number });
+    } else {
+      unsequencedLive.push(ev);
+    }
+  }
+  sequencedLive.sort((a, b) => a.seq - b.seq);
+  merged.push(...sequencedLive, ...unsequencedLive);
+
+  let targetAgentId = persistedTurn?.target_agent_id ?? "";
+  let targetAgentName = persistedTurn?.target_agent_name ?? "Agent";
+  let runtimeKind: string | undefined;
+  let streamingText = "";
+  let startedAt =
+    persistedTurn?.started_at ??
+    persistedTurn?.created_at ??
+    merged[0]?.created_at ??
+    "";
+  let toolCalls: LiveCommsToolCall[] = [];
+
+  for (const ev of merged) {
+    const payload = asRecord(ev.payload_json);
+    const payloadAgentId = asString(payload.target_agent_id);
+    if (!targetAgentId && payloadAgentId) {
+      targetAgentId = payloadAgentId;
+    }
+    const payloadAgentName = asString(payload.target_agent_name);
+    if (
+      payloadAgentName &&
+      (!targetAgentName || targetAgentName === "Agent")
+    ) {
+      targetAgentName = payloadAgentName;
+    }
+    if (!startedAt && ev.created_at) {
+      startedAt = ev.created_at;
+    }
+
+    switch (ev.event_type) {
+      case "turn_started": {
+        runtimeKind = asString(payload.runtime_kind) ?? runtimeKind;
+        if (payloadAgentName) {
+          targetAgentName = payloadAgentName;
+        }
+        if (payloadAgentId) {
+          targetAgentId = payloadAgentId;
+        }
+        break;
+      }
+      case "delta_text": {
+        const delta = asString(payload.delta) ?? "";
+        if (delta) {
+          streamingText += delta;
+        }
+        break;
+      }
+      case "tool_call_started": {
+        const callId =
+          asString(payload.call_id) ??
+          `call_${ev.seq ?? toolCalls.length + 1}`;
+        const toolName = asString(payload.tool_name) ?? "tool";
+        const summary = asString(payload.summary);
+        toolCalls = toolCalls.some((c) => c.callId === callId)
+          ? toolCalls.map((c) =>
+              c.callId === callId
+                ? {
+                    ...c,
+                    toolName,
+                    status: c.status === "running" ? "running" : c.status,
+                    summary: summary ?? c.summary,
+                  }
+                : c,
+            )
+          : [...toolCalls, { callId, toolName, status: "running", summary }];
+        break;
+      }
+      case "tool_call_completed": {
+        const callId =
+          asString(payload.call_id) ??
+          `call_${ev.seq ?? toolCalls.length + 1}`;
+        const toolName = asString(payload.tool_name) ?? "tool";
+        const succeeded = asBool(payload.succeeded) ?? true;
+        const summary = asString(payload.summary);
+        const status: "succeeded" | "failed" = succeeded
+          ? "succeeded"
+          : "failed";
+        toolCalls = toolCalls.some((c) => c.callId === callId)
+          ? toolCalls.map((c) =>
+              c.callId === callId
+                ? {
+                    ...c,
+                    toolName: toolName || c.toolName,
+                    status,
+                    summary: summary ?? c.summary,
+                  }
+                : c,
+            )
+          : [...toolCalls, { callId, toolName, status, summary }];
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  return {
+    turnId,
+    roomId,
+    targetAgentId,
+    targetAgentName,
+    runtimeKind,
+    streamingText,
+    toolCalls,
+    startedAt,
+  };
+}
+
 export function AgentCommsView({
   initialSearch = {},
 }: {
@@ -187,20 +355,28 @@ export function AgentCommsView({
   );
   const [searchQuery, setSearchQuery] = useState("");
 
-  // Live SSE overlays
+  // Live SSE overlays (room snapshots & per-turn streaming event logs)
   const [liveRoomSnapshots, setLiveRoomSnapshots] = useState<
     Record<string, CommsRoomSummary>
   >({});
-  const [liveTurnsByRoom, setLiveTurnsByRoom] = useState<
-    Record<string, Record<string, LiveCommsTurnOverlay>>
+  const [liveTurnEventsByRoom, setLiveTurnEventsByRoom] = useState<
+    Record<string, Record<string, CommsStreamEvent[]>>
   >({});
 
-  // Room composer state
-  const [draft, setDraft] = useState("");
-  const [selectedMentions, setSelectedMentions] = useState<string[]>([]);
-  const [actionError, setActionError] = useState<string | null>(null);
+  // Per-room composer drafts, @mentions, and action errors (strictly keyed by roomId)
+  const [draftsByRoom, setDraftsByRoom] = useState<Record<string, string>>({});
+  const [mentionsByRoom, setMentionsByRoom] = useState<
+    Record<string, string[]>
+  >({});
+  const [actionErrorByRoom, setActionErrorByRoom] = useState<
+    Record<string, string | null>
+  >({});
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingFocusRoomRef = useRef<string | null>(null);
+  const prevInitialRoomRef = useRef<string | undefined>(initialSearch.room);
+  const prevInitialStatusRef = useRef<CommsRoomBucket | undefined>(
+    initialSearch.status,
+  );
 
   // + New Room modal state
   const [newRoomOpen, setNewRoomOpen] = useState(false);
@@ -216,11 +392,20 @@ export function AgentCommsView({
   const [inviteAgentId, setInviteAgentId] = useState("");
   const [inviteError, setInviteError] = useState<string | null>(null);
 
-  // Sync external URL search changes (deep links, back/forward)
+  // Sync external URL search changes independently so changing status filter never unpins selectedRoomId
   useEffect(() => {
-    setSelectedRoomId(initialSearch.room ?? null);
-    setBucket(initialSearch.status ?? "all");
-  }, [initialSearch.room, initialSearch.status]);
+    if (prevInitialRoomRef.current !== initialSearch.room) {
+      prevInitialRoomRef.current = initialSearch.room;
+      setSelectedRoomId(initialSearch.room ?? null);
+    }
+  }, [initialSearch.room]);
+
+  useEffect(() => {
+    if (prevInitialStatusRef.current !== initialSearch.status) {
+      prevInitialStatusRef.current = initialSearch.status;
+      setBucket(initialSearch.status ?? "all");
+    }
+  }, [initialSearch.status]);
 
   function syncUrlSearch(overrides: Partial<AgentCommsSearchParams>) {
     const nextRoom =
@@ -241,12 +426,91 @@ export function AgentCommsView({
     });
   }
 
-  const roomsQuery = useQuery({
-    queryKey: ["comms-rooms"],
-    queryFn: ({ signal }) => api.listCommsRooms(undefined, signal),
+  // Query each status bucket independently so 100 newer closed rooms never hide active/paused/escalated rooms
+  const roomsQuery = useQuery<CommsRoomListResponse>({
+    queryKey: ["comms-rooms", "all-buckets"],
+    queryFn: async ({ signal }) => {
+      const [needsInputRes, pausedRes, activeRes, closedRes] =
+        await Promise.all([
+          api.listCommsRooms({ status: "needs_owner_input" }, signal),
+          api.listCommsRooms({ status: "paused" }, signal),
+          api.listCommsRooms({ status: "active" }, signal),
+          api.listCommsRooms({ status: "closed" }, signal),
+        ]);
+      const byId = new Map<string, CommsRoomSummary>();
+      for (const batch of [
+        needsInputRes.rooms,
+        pausedRes.rooms,
+        activeRes.rooms,
+        closedRes.rooms,
+      ]) {
+        for (const room of batch) {
+          const existing = byId.get(room.id);
+          if (
+            !existing ||
+            Date.parse(room.updated_at) > Date.parse(existing.updated_at)
+          ) {
+            byId.set(room.id, room);
+          }
+        }
+      }
+      return {
+        org_id:
+          needsInputRes.org_id ??
+          pausedRes.org_id ??
+          activeRes.org_id ??
+          closedRes.org_id,
+        rooms: Array.from(byId.values()),
+      };
+    },
     staleTime: 10_000,
     retry: false,
   });
+
+  // Retire superseded SSE room snapshots whenever fresh REST room data has >= updated_at
+  useEffect(() => {
+    const restRooms = roomsQuery.data?.rooms;
+    if (!restRooms || restRooms.length === 0) return;
+    const restById = new Map(restRooms.map((r) => [r.id, r]));
+    setLiveRoomSnapshots((prev) => {
+      let changed = false;
+      const next: Record<string, CommsRoomSummary> = {};
+      for (const [id, snap] of Object.entries(prev)) {
+        const rest = restById.get(id);
+        if (rest) {
+          const restTs = Date.parse(rest.updated_at);
+          const snapTs = Date.parse(snap.updated_at);
+          if (
+            Number.isNaN(snapTs) ||
+            (!Number.isNaN(restTs) && restTs >= snapTs)
+          ) {
+            changed = true;
+            continue;
+          }
+        }
+        next[id] = snap;
+      }
+      return changed ? next : prev;
+    });
+  }, [roomsQuery.data]);
+
+  function upsertRoomInListCache(updatedRoom: CommsRoomSummary) {
+    queryClient.setQueryData<CommsRoomListResponse>(
+      ["comms-rooms", "all-buckets"],
+      (prev) => {
+        if (!prev) {
+          return { org_id: updatedRoom.org_id, rooms: [updatedRoom] };
+        }
+        const exists = prev.rooms.some((r) => r.id === updatedRoom.id);
+        return {
+          ...prev,
+          rooms: exists
+            ? prev.rooms.map((r) => (r.id === updatedRoom.id ? updatedRoom : r))
+            : [updatedRoom, ...prev.rooms],
+        };
+      },
+    );
+  }
 
   const agentsQuery = useQuery({
     queryKey: ["agents-teams"],
@@ -269,7 +533,7 @@ export function AgentCommsView({
     [allAgents],
   );
 
-  // Merge API room list with any newer live SSE room snapshots
+  // Merge REST room list with strictly newer live SSE room snapshots (prefer fresh REST on timestamp ties)
   const rooms = useMemo(() => {
     const list = roomsQuery.data?.rooms ?? [];
     const byId = new Map<string, CommsRoomSummary>();
@@ -278,9 +542,13 @@ export function AgentCommsView({
     }
     for (const [id, snap] of Object.entries(liveRoomSnapshots)) {
       const existing = byId.get(id);
+      const snapTs = Date.parse(snap.updated_at);
+      const existingTs = existing
+        ? Date.parse(existing.updated_at)
+        : Number.NEGATIVE_INFINITY;
       if (
         !existing ||
-        Date.parse(snap.updated_at) >= Date.parse(existing.updated_at)
+        (!Number.isNaN(snapTs) && !Number.isNaN(existingTs) && snapTs > existingTs)
       ) {
         byId.set(id, snap);
       }
@@ -343,16 +611,16 @@ export function AgentCommsView({
     }
   }, [activeRooms, bucket, closedRooms, needsInputRooms]);
 
-  const effectiveRoomId = useMemo(() => {
-    if (selectedRoomId && rooms.some((r) => r.id === selectedRoomId)) {
-      return selectedRoomId;
+  const fallbackRoomId = visibleMainRooms[0]?.id ?? closedRooms[0]?.id ?? null;
+
+  // Pin initial selection once rooms load so SSE reorderings never silently jump selection mid-compose
+  useEffect(() => {
+    if (selectedRoomId === null && fallbackRoomId !== null) {
+      setSelectedRoomId(fallbackRoomId);
     }
-    if (selectedRoomId) {
-      // Allow deep-linked room id to load directly even before rooms list finishes
-      return selectedRoomId;
-    }
-    return visibleMainRooms[0]?.id ?? closedRooms[0]?.id ?? null;
-  }, [closedRooms, rooms, selectedRoomId, visibleMainRooms]);
+  }, [fallbackRoomId, selectedRoomId]);
+
+  const effectiveRoomId = selectedRoomId ?? fallbackRoomId;
 
   const detailQuery = useQuery({
     queryKey: ["comms-room-detail", effectiveRoomId],
@@ -363,13 +631,37 @@ export function AgentCommsView({
     retry: false,
   });
 
-  // Reset composer mentions/errors when switching rooms, and honor pending composer auto-focus
+  // Reset room-scoped modal state when switching rooms (keep draftsByRoom & mentionsByRoom isolated per room)
   useEffect(() => {
-    setSelectedMentions([]);
-    setActionError(null);
     setInviteOpen(false);
     setInviteError(null);
   }, [effectiveRoomId]);
+
+  // Prune any buffered SSE live turn events once detail confirms those turns reached a terminal status
+  useEffect(() => {
+    const loaded = detailQuery.data;
+    if (!loaded) return;
+    const roomId = loaded.room.id;
+    const terminalTurnIds = new Set(
+      loaded.turns.filter((t) => isTerminalTurnStatus(t.status)).map((t) => t.id),
+    );
+    if (terminalTurnIds.size === 0) return;
+    setLiveTurnEventsByRoom((prev) => {
+      const roomTurns = prev[roomId];
+      if (!roomTurns) return prev;
+      let changed = false;
+      const nextRoomTurns: Record<string, CommsStreamEvent[]> = {};
+      for (const [turnId, events] of Object.entries(roomTurns)) {
+        if (terminalTurnIds.has(turnId)) {
+          changed = true;
+          continue;
+        }
+        nextRoomTurns[turnId] = events;
+      }
+      if (!changed) return prev;
+      return { ...prev, [roomId]: nextRoomTurns };
+    });
+  }, [detailQuery.data]);
 
   useEffect(() => {
     if (
@@ -395,6 +687,50 @@ export function AgentCommsView({
       }, 250);
     };
 
+    const appendLiveTurnEvent = (
+      roomId: string,
+      turnId: string,
+      event: CommsStreamEvent,
+    ) => {
+      setLiveTurnEventsByRoom((prev) => {
+        const roomTurns = prev[roomId] ?? {};
+        const existingEvents = roomTurns[turnId] ?? [];
+        if (typeof event.seq === "number") {
+          let maxSeq = 0;
+          for (const e of existingEvents) {
+            if (typeof e.seq === "number") {
+              if (e.seq === event.seq) {
+                return prev;
+              }
+              if (e.seq > maxSeq) {
+                maxSeq = e.seq;
+              }
+            }
+          }
+          if (event.seq <= maxSeq) {
+            return prev;
+          }
+        }
+        return {
+          ...prev,
+          [roomId]: {
+            ...roomTurns,
+            [turnId]: [...existingEvents, event],
+          },
+        };
+      });
+    };
+
+    const clearLiveTurn = (roomId: string, turnId: string) => {
+      setLiveTurnEventsByRoom((prev) => {
+        const roomTurns = prev[roomId];
+        if (!roomTurns || !(turnId in roomTurns)) return prev;
+        const nextRoomTurns = { ...roomTurns };
+        delete nextRoomTurns[turnId];
+        return { ...prev, [roomId]: nextRoomTurns };
+      });
+    };
+
     const subscription = api.openCommsEventsStream({
       orgId,
       onStateChange: (state) => {
@@ -402,7 +738,7 @@ export function AgentCommsView({
           sawDisconnect = true;
         } else if (state === "open" && sawDisconnect) {
           sawDisconnect = false;
-          setLiveTurnsByRoom({});
+          // Preserve accumulated live overlays while refetching authoritative room detail & events
           scheduleRoomsRefresh();
           void queryClient.invalidateQueries({
             queryKey: ["comms-room-detail"],
@@ -412,7 +748,7 @@ export function AgentCommsView({
       onEvent: (event: CommsStreamEvent) => {
         const payload = asRecord(event.payload_json);
         const roomId = event.room_id;
-        const turnId = event.turn_id ?? asString(payload.turn_id);
+        const turnId = resolveEventTurnId(event);
 
         switch (event.event_type) {
           case "room_snapshot": {
@@ -427,32 +763,7 @@ export function AgentCommsView({
           }
           case "turn_started": {
             if (!turnId) break;
-            const targetAgentId = asString(payload.target_agent_id) ?? "";
-            const targetAgentName =
-              asString(payload.target_agent_name) ?? "Agent";
-            const runtimeKind = asString(payload.runtime_kind);
-            setLiveTurnsByRoom((prev) => {
-              const roomTurns = prev[roomId] ?? {};
-              const existing = roomTurns[turnId];
-              return {
-                ...prev,
-                [roomId]: {
-                  ...roomTurns,
-                  [turnId]: {
-                    turnId,
-                    roomId,
-                    targetAgentId:
-                      targetAgentId || existing?.targetAgentId || "",
-                    targetAgentName:
-                      targetAgentName || existing?.targetAgentName || "Agent",
-                    runtimeKind: runtimeKind ?? existing?.runtimeKind,
-                    streamingText: existing?.streamingText ?? "",
-                    toolCalls: existing?.toolCalls ?? [],
-                    startedAt: existing?.startedAt ?? event.created_at,
-                  },
-                },
-              };
-            });
+            appendLiveTurnEvent(roomId, turnId, event);
             scheduleRoomsRefresh();
             void queryClient.invalidateQueries({
               queryKey: ["comms-room-detail", roomId],
@@ -461,122 +772,14 @@ export function AgentCommsView({
           }
           case "delta_text": {
             if (!turnId) break;
-            const delta = asString(payload.delta) ?? "";
-            if (!delta) break;
-            const targetAgentId = asString(payload.target_agent_id) ?? "";
-            setLiveTurnsByRoom((prev) => {
-              const roomTurns = prev[roomId] ?? {};
-              const existing = roomTurns[turnId];
-              return {
-                ...prev,
-                [roomId]: {
-                  ...roomTurns,
-                  [turnId]: {
-                    turnId,
-                    roomId,
-                    targetAgentId:
-                      existing?.targetAgentId || targetAgentId || "",
-                    targetAgentName: existing?.targetAgentName || "Agent",
-                    runtimeKind: existing?.runtimeKind,
-                    streamingText: (existing?.streamingText ?? "") + delta,
-                    toolCalls: existing?.toolCalls ?? [],
-                    startedAt: existing?.startedAt ?? event.created_at,
-                  },
-                },
-              };
-            });
+            if (!asString(payload.delta)) break;
+            appendLiveTurnEvent(roomId, turnId, event);
             break;
           }
-          case "tool_call_started": {
-            if (!turnId) break;
-            const callId =
-              asString(payload.call_id) ?? `call_${event.seq ?? Date.now()}`;
-            const toolName = asString(payload.tool_name) ?? "tool";
-            const summary = asString(payload.summary);
-            const targetAgentId = asString(payload.target_agent_id) ?? "";
-            setLiveTurnsByRoom((prev) => {
-              const roomTurns = prev[roomId] ?? {};
-              const existing = roomTurns[turnId];
-              const existingCalls = existing?.toolCalls ?? [];
-              const nextCalls: LiveCommsToolCall[] = existingCalls.some(
-                (c) => c.callId === callId,
-              )
-                ? existingCalls.map((c) =>
-                    c.callId === callId
-                      ? { ...c, toolName, status: "running", summary }
-                      : c,
-                  )
-                : [
-                    ...existingCalls,
-                    { callId, toolName, status: "running", summary },
-                  ];
-              return {
-                ...prev,
-                [roomId]: {
-                  ...roomTurns,
-                  [turnId]: {
-                    turnId,
-                    roomId,
-                    targetAgentId:
-                      existing?.targetAgentId || targetAgentId || "",
-                    targetAgentName: existing?.targetAgentName || "Agent",
-                    runtimeKind: existing?.runtimeKind,
-                    streamingText: existing?.streamingText ?? "",
-                    toolCalls: nextCalls,
-                    startedAt: existing?.startedAt ?? event.created_at,
-                  },
-                },
-              };
-            });
-            break;
-          }
+          case "tool_call_started":
           case "tool_call_completed": {
             if (!turnId) break;
-            const callId =
-              asString(payload.call_id) ?? `call_${event.seq ?? Date.now()}`;
-            const toolName = asString(payload.tool_name) ?? "tool";
-            const succeeded = asBool(payload.succeeded) ?? true;
-            const summary = asString(payload.summary);
-            const targetAgentId = asString(payload.target_agent_id) ?? "";
-            setLiveTurnsByRoom((prev) => {
-              const roomTurns = prev[roomId] ?? {};
-              const existing = roomTurns[turnId];
-              const existingCalls = existing?.toolCalls ?? [];
-              const status: "succeeded" | "failed" = succeeded
-                ? "succeeded"
-                : "failed";
-              const nextCalls: LiveCommsToolCall[] = existingCalls.some(
-                (c) => c.callId === callId,
-              )
-                ? existingCalls.map((c) =>
-                    c.callId === callId
-                      ? {
-                          ...c,
-                          toolName: toolName || c.toolName,
-                          status,
-                          summary: summary ?? c.summary,
-                        }
-                      : c,
-                  )
-                : [...existingCalls, { callId, toolName, status, summary }];
-              return {
-                ...prev,
-                [roomId]: {
-                  ...roomTurns,
-                  [turnId]: {
-                    turnId,
-                    roomId,
-                    targetAgentId:
-                      existing?.targetAgentId || targetAgentId || "",
-                    targetAgentName: existing?.targetAgentName || "Agent",
-                    runtimeKind: existing?.runtimeKind,
-                    streamingText: existing?.streamingText ?? "",
-                    toolCalls: nextCalls,
-                    startedAt: existing?.startedAt ?? event.created_at,
-                  },
-                },
-              };
-            });
+            appendLiveTurnEvent(roomId, turnId, event);
             break;
           }
           case "message_posted": {
@@ -597,13 +800,7 @@ export function AgentCommsView({
               );
             }
             if (turnId) {
-              setLiveTurnsByRoom((prev) => {
-                const roomTurns = prev[roomId];
-                if (!roomTurns || !(turnId in roomTurns)) return prev;
-                const nextRoomTurns = { ...roomTurns };
-                delete nextRoomTurns[turnId];
-                return { ...prev, [roomId]: nextRoomTurns };
-              });
+              clearLiveTurn(roomId, turnId);
             }
             scheduleRoomsRefresh();
             void queryClient.invalidateQueries({
@@ -613,15 +810,10 @@ export function AgentCommsView({
           }
           case "turn_completed":
           case "turn_failed":
-          case "turn_interrupted": {
+          case "turn_interrupted":
+          case "turn_cancelled": {
             if (turnId) {
-              setLiveTurnsByRoom((prev) => {
-                const roomTurns = prev[roomId];
-                if (!roomTurns || !(turnId in roomTurns)) return prev;
-                const nextRoomTurns = { ...roomTurns };
-                delete nextRoomTurns[turnId];
-                return { ...prev, [roomId]: nextRoomTurns };
-              });
+              clearLiveTurn(roomId, turnId);
             }
             scheduleRoomsRefresh();
             void queryClient.invalidateQueries({
@@ -629,11 +821,22 @@ export function AgentCommsView({
             });
             break;
           }
+          case "room_escalated": {
+            scheduleRoomsRefresh();
+            void queryClient.invalidateQueries({
+              queryKey: ["comms-room-detail", roomId],
+            });
+            void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+            void queryClient.invalidateQueries({
+              queryKey: ["decision-cards"],
+            });
+            void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+            break;
+          }
           case "room_created":
           case "room_paused":
           case "room_continued":
           case "room_resumed":
-          case "room_escalated":
           case "room_closed":
           case "participant_invited":
           case "turn_queued": {
@@ -687,10 +890,7 @@ export function AgentCommsView({
         ["comms-room-detail", created.room.id],
         created,
       );
-      setLiveRoomSnapshots((prev) => ({
-        ...prev,
-        [created.room.id]: created.room,
-      }));
+      upsertRoomInListCache(created.room);
       syncUrlSearch({ room: created.room.id, status: "all" });
       void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
     },
@@ -718,10 +918,25 @@ export function AgentCommsView({
         { orgId },
       ),
     onSuccess: (res, vars) => {
-      setDraft("");
-      setSelectedMentions([]);
-      setActionError(null);
-      setLiveRoomSnapshots((prev) => ({ ...prev, [res.room.id]: res.room }));
+      setDraftsByRoom((prev) => {
+        if (!(vars.roomId in prev)) return prev;
+        const next = { ...prev };
+        delete next[vars.roomId];
+        return next;
+      });
+      setMentionsByRoom((prev) => {
+        if (!(vars.roomId in prev)) return prev;
+        const next = { ...prev };
+        delete next[vars.roomId];
+        return next;
+      });
+      setActionErrorByRoom((prev) => {
+        if (!prev[vars.roomId]) return prev;
+        const next = { ...prev };
+        delete next[vars.roomId];
+        return next;
+      });
+      upsertRoomInListCache(res.room);
       queryClient.setQueryData<CommsRoomDetailResponse>(
         ["comms-room-detail", vars.roomId],
         (prev) => {
@@ -748,61 +963,84 @@ export function AgentCommsView({
         queryKey: ["comms-room-detail", vars.roomId],
       });
     },
-    onError: (err) => {
-      setActionError(
-        err instanceof ApiError ? err.message : "Unable to send message.",
-      );
+    onError: (err, vars) => {
+      setActionErrorByRoom((prev) => ({
+        ...prev,
+        [vars.roomId]:
+          err instanceof ApiError ? err.message : "Unable to send message.",
+      }));
     },
   });
 
   const pauseMutation = useMutation({
     mutationFn: (roomId: string) => api.pauseCommsRoom(roomId, { orgId }),
     onSuccess: (res) => {
-      setActionError(null);
-      setLiveRoomSnapshots((prev) => ({ ...prev, [res.room.id]: res.room }));
+      setActionErrorByRoom((prev) => {
+        if (!prev[res.room.id]) return prev;
+        const next = { ...prev };
+        delete next[res.room.id];
+        return next;
+      });
+      upsertRoomInListCache(res.room);
       void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
       void queryClient.invalidateQueries({
         queryKey: ["comms-room-detail", res.room.id],
       });
     },
-    onError: (err) => {
-      setActionError(
-        err instanceof ApiError ? err.message : "Unable to pause room.",
-      );
+    onError: (err, roomId) => {
+      setActionErrorByRoom((prev) => ({
+        ...prev,
+        [roomId]:
+          err instanceof ApiError ? err.message : "Unable to pause room.",
+      }));
     },
   });
 
   const continueMutation = useMutation({
     mutationFn: (roomId: string) => api.continueCommsRoom(roomId, { orgId }),
     onSuccess: (res) => {
-      setActionError(null);
-      setLiveRoomSnapshots((prev) => ({ ...prev, [res.room.id]: res.room }));
+      setActionErrorByRoom((prev) => {
+        if (!prev[res.room.id]) return prev;
+        const next = { ...prev };
+        delete next[res.room.id];
+        return next;
+      });
+      upsertRoomInListCache(res.room);
       void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
       void queryClient.invalidateQueries({
         queryKey: ["comms-room-detail", res.room.id],
       });
     },
-    onError: (err) => {
-      setActionError(
-        err instanceof ApiError ? err.message : "Unable to resume room.",
-      );
+    onError: (err, roomId) => {
+      setActionErrorByRoom((prev) => ({
+        ...prev,
+        [roomId]:
+          err instanceof ApiError ? err.message : "Unable to resume room.",
+      }));
     },
   });
 
   const closeMutation = useMutation({
     mutationFn: (roomId: string) => api.closeCommsRoom(roomId, { orgId }),
     onSuccess: (res) => {
-      setActionError(null);
-      setLiveRoomSnapshots((prev) => ({ ...prev, [res.room.id]: res.room }));
+      setActionErrorByRoom((prev) => {
+        if (!prev[res.room.id]) return prev;
+        const next = { ...prev };
+        delete next[res.room.id];
+        return next;
+      });
+      upsertRoomInListCache(res.room);
       void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
       void queryClient.invalidateQueries({
         queryKey: ["comms-room-detail", res.room.id],
       });
     },
-    onError: (err) => {
-      setActionError(
-        err instanceof ApiError ? err.message : "Unable to close room.",
-      );
+    onError: (err, roomId) => {
+      setActionErrorByRoom((prev) => ({
+        ...prev,
+        [roomId]:
+          err instanceof ApiError ? err.message : "Unable to close room.",
+      }));
     },
   });
 
@@ -817,7 +1055,12 @@ export function AgentCommsView({
       setInviteOpen(false);
       setInviteAgentId("");
       setInviteError(null);
-      setActionError(null);
+      setActionErrorByRoom((prev) => {
+        if (!prev[vars.roomId]) return prev;
+        const next = { ...prev };
+        delete next[vars.roomId];
+        return next;
+      });
       void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
       void queryClient.invalidateQueries({
         queryKey: ["comms-room-detail", vars.roomId],
@@ -840,34 +1083,54 @@ export function AgentCommsView({
     syncUrlSearch({ status: next === "all" ? undefined : next });
   }
 
-  function toggleComposerMention(agentId: string) {
-    setSelectedMentions((prev) => {
-      if (prev.includes(agentId)) {
-        return prev.filter((id) => id !== agentId);
+  function setRoomDraft(roomId: string, value: string) {
+    if (selectedRoomId !== roomId) {
+      setSelectedRoomId(roomId);
+    }
+    setDraftsByRoom((prev) => ({ ...prev, [roomId]: value }));
+  }
+
+  function toggleComposerMention(roomId: string, agentId: string) {
+    if (selectedRoomId !== roomId) {
+      setSelectedRoomId(roomId);
+    }
+    setMentionsByRoom((prev) => {
+      const current = prev[roomId] ?? [];
+      if (current.includes(agentId)) {
+        return { ...prev, [roomId]: current.filter((id) => id !== agentId) };
       }
-      if (prev.length >= MAX_MENTIONS) {
+      if (current.length >= MAX_MENTIONS) {
         return prev;
       }
-      return [...prev, agentId];
+      return { ...prev, [roomId]: [...current, agentId] };
     });
   }
 
   function handleSendMessage(e?: FormEvent) {
     e?.preventDefault();
-    if (!detail || detail.room.status === "closed" || detail.room.status === "paused") {
+    if (
+      !detail ||
+      detail.room.id !== effectiveRoomId ||
+      detail.room.status === "closed" ||
+      detail.room.status === "paused"
+    ) {
       return;
     }
-    const content = draft.trim();
-    if (!content || postMessageMutation.isPending) return;
+    const targetRoomId = detail.room.id;
+    const isSendingForRoom =
+      postMessageMutation.isPending &&
+      postMessageMutation.variables?.roomId === targetRoomId;
+    const content = (draftsByRoom[targetRoomId] ?? "").trim();
+    if (!content || isSendingForRoom) return;
     postMessageMutation.mutate({
-      roomId: detail.room.id,
+      roomId: targetRoomId,
       content,
-      mentioned_agent_ids: selectedMentions,
+      mentioned_agent_ids: mentionsByRoom[targetRoomId] ?? [],
     });
   }
 
   function handleComposerKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       handleSendMessage();
     }
@@ -933,32 +1196,78 @@ export function AgentCommsView({
 
   const activeLiveTurns = useMemo(() => {
     if (!effectiveRoomId) return [];
-    const overlayMap = liveTurnsByRoom[effectiveRoomId] ?? {};
-    const overlays = Object.values(overlayMap);
-    // Also surface persisted `running` turns from detail if SSE hasn't emitted yet
-    const detailTurns = detail?.turns ?? [];
+    const detailTurns =
+      detail?.room.id === effectiveRoomId ? (detail.turns ?? []) : [];
+    const detailEvents =
+      detail?.room.id === effectiveRoomId ? (detail.events ?? []) : [];
+    const turnsById = new Map(detailTurns.map((t) => [t.id, t]));
+    const liveMap = liveTurnEventsByRoom[effectiveRoomId] ?? {};
+
+    const turnIds = new Set<string>();
     for (const turn of detailTurns) {
-      if (
-        turn.status === "running" &&
-        !overlays.some((o) => o.turnId === turn.id)
-      ) {
-        overlays.push({
-          turnId: turn.id,
-          roomId: turn.room_id,
-          targetAgentId: turn.target_agent_id,
-          targetAgentName: turn.target_agent_name,
-          streamingText: "",
-          toolCalls: [],
-          startedAt: turn.started_at ?? turn.created_at,
-        });
+      if (turn.status === "running") {
+        turnIds.add(turn.id);
       }
     }
+    for (const turnId of Object.keys(liveMap)) {
+      const persisted = turnsById.get(turnId);
+      if (persisted && isTerminalTurnStatus(persisted.status)) {
+        continue;
+      }
+      turnIds.add(turnId);
+    }
+
+    const eventsByTurnId = new Map<string, CommsEventItem[]>();
+    for (const ev of detailEvents) {
+      const tId = resolveEventTurnId(ev);
+      if (!tId || !turnIds.has(tId)) continue;
+      const list = eventsByTurnId.get(tId) ?? [];
+      list.push(ev);
+      eventsByTurnId.set(tId, list);
+    }
+
+    const overlays: LiveCommsTurnOverlay[] = [];
+    for (const turnId of turnIds) {
+      overlays.push(
+        foldTurnOverlay(
+          effectiveRoomId,
+          turnId,
+          turnsById.get(turnId),
+          eventsByTurnId.get(turnId) ?? [],
+          liveMap[turnId] ?? [],
+        ),
+      );
+    }
     return overlays;
-  }, [detail?.turns, effectiveRoomId, liveTurnsByRoom]);
+  }, [detail, effectiveRoomId, liveTurnEventsByRoom]);
+
+  const terminalNoticeTurns = useMemo(
+    () =>
+      (detail?.room.id === effectiveRoomId ? (detail.turns ?? []) : []).filter(
+        (t) => t.status === "failed" || t.status === "cancelled",
+      ),
+    [detail, effectiveRoomId],
+  );
 
   const queuedTurns = useMemo(
-    () => (detail?.turns ?? []).filter((t) => t.status === "queued"),
-    [detail?.turns],
+    () =>
+      (detail?.room.id === effectiveRoomId ? (detail.turns ?? []) : []).filter(
+        (t) => t.status === "queued",
+      ),
+    [detail, effectiveRoomId],
+  );
+
+  const activeDraft = activeRoom ? (draftsByRoom[activeRoom.id] ?? "") : "";
+  const activeMentions = activeRoom
+    ? (mentionsByRoom[activeRoom.id] ?? [])
+    : [];
+  const activeActionError = activeRoom
+    ? (actionErrorByRoom[activeRoom.id] ?? null)
+    : null;
+  const isSendingInActiveRoom = Boolean(
+    activeRoom &&
+      postMessageMutation.isPending &&
+      postMessageMutation.variables?.roomId === activeRoom.id,
   );
 
   const isTurnLimitPaused = Boolean(
@@ -979,7 +1288,7 @@ export function AgentCommsView({
     const isClosed = room.status === "closed";
     const hasLiveTurn =
       room.active_turn_count > 0 ||
-      Object.keys(liveTurnsByRoom[room.id] ?? {}).length > 0;
+      Object.keys(liveTurnEventsByRoom[room.id] ?? {}).length > 0;
     const participantLabel =
       room.participants.length > 0
         ? room.participants.map((p) => p.agent_name).join(", ")
@@ -1500,7 +1809,12 @@ export function AgentCommsView({
                       <button
                         type="button"
                         className="btn btn-sm"
-                        onClick={() => void navigate({ to: "/inbox" })}
+                        onClick={() =>
+                          void navigate({
+                            to: "/inbox",
+                            search: { card: activeRoom.escalation_card_id },
+                          })
+                        }
                       >
                         View Decision Card →
                       </button>
@@ -1525,19 +1839,22 @@ export function AgentCommsView({
                 </div>
               ) : null}
 
-              {actionError ? (
+              {activeActionError ? (
                 <div className="form-error comms-room-error" role="alert">
-                  {actionError}
+                  {activeActionError}
                 </div>
               ) : null}
 
               {/* Live Multi-Agent Transcript */}
               <div
                 className="comms-transcript"
+                role="log"
+                aria-live="polite"
                 aria-label="Multi-agent transcript"
               >
                 {detail.messages.length === 0 &&
-                activeLiveTurns.length === 0 ? (
+                activeLiveTurns.length === 0 &&
+                terminalNoticeTurns.length === 0 ? (
                   <div className="comms-transcript-empty">
                     No messages yet. Post a message below and @mention up to 2
                     participants to kick off the conversation.
@@ -1674,6 +1991,67 @@ export function AgentCommsView({
                   })
                 )}
 
+                {/* Persisted Failed / Cancelled Turns */}
+                {terminalNoticeTurns.map((turn) => {
+                  const participant = participantsById.get(
+                    turn.target_agent_id,
+                  );
+                  const displayName =
+                    participant?.agent_name ?? turn.target_agent_name;
+                  const isFailed = turn.status === "failed";
+                  return (
+                    <article
+                      key={`turn-${turn.id}`}
+                      className={`comms-msg-card is-turn-notice ${
+                        isFailed ? "is-turn-failed" : "is-turn-cancelled"
+                      }`}
+                      aria-label={`${isFailed ? "Failed" : "Cancelled"} turn for ${displayName}`}
+                    >
+                      <div className="comms-msg-head">
+                        <div className="comms-msg-sender">
+                          <span
+                            className="comms-msg-avatar"
+                            aria-hidden="true"
+                          >
+                            {formatAgentInitials(displayName)}
+                          </span>
+                          <strong className="comms-msg-name">
+                            {displayName}
+                          </strong>
+                          {participant ? (
+                            <>
+                              <span className="comms-role-badge">
+                                {formatAgentRoleLabel(participant.agent_role)}
+                              </span>
+                              <span className="comms-team-badge">
+                                {participant.team_name}
+                              </span>
+                            </>
+                          ) : null}
+                          <span
+                            className={
+                              isFailed ? "pill pill-stopped" : "pill"
+                            }
+                          >
+                            {isFailed ? "Turn Failed" : "Turn Cancelled"}
+                          </span>
+                        </div>
+                        <span className="comms-msg-time">
+                          {formatRelativeTime(
+                            turn.completed_at ?? turn.created_at,
+                          )}
+                        </span>
+                      </div>
+                      <p className="comms-turn-error-text">
+                        {turn.error_message ||
+                          (isFailed
+                            ? "Agent turn failed before posting a response."
+                            : "Agent turn was cancelled.")}
+                      </p>
+                    </article>
+                  );
+                })}
+
                 {/* Live Streaming Turns */}
                 {activeLiveTurns.map((turn) => {
                   const participant = participantsById.get(turn.targetAgentId);
@@ -1762,7 +2140,10 @@ export function AgentCommsView({
 
                       <div className="comms-msg-body">
                         {turn.streamingText ? (
-                          <SafeMarkdown content={turn.streamingText} />
+                          <SafeMarkdown
+                            content={turn.streamingText}
+                            isStreaming
+                          />
                         ) : (
                           <p className="comms-streaming-placeholder">
                             Thinking…
@@ -1797,18 +2178,18 @@ export function AgentCommsView({
                 >
                   <div className="comms-composer-mentions">
                     <span className="comms-composer-mentions-label">
-                      @mention ({selectedMentions.length}/{MAX_MENTIONS} max):
+                      @mention ({activeMentions.length}/{MAX_MENTIONS} max):
                     </span>
                     <div className="comms-composer-mention-chips">
                       {participants
                         .filter((p) => p.status === "active")
                         .map((p) => {
-                          const isSelected = selectedMentions.includes(
+                          const isSelected = activeMentions.includes(
                             p.agent_id,
                           );
                           const isAtCap =
                             !isSelected &&
-                            selectedMentions.length >= MAX_MENTIONS;
+                            activeMentions.length >= MAX_MENTIONS;
                           return (
                             <button
                               key={p.agent_id}
@@ -1818,14 +2199,16 @@ export function AgentCommsView({
                               }`}
                               aria-pressed={isSelected}
                               disabled={isAtCap}
-                              onClick={() => toggleComposerMention(p.agent_id)}
+                              onClick={() =>
+                                toggleComposerMention(activeRoom.id, p.agent_id)
+                              }
                             >
                               @{p.agent_name}
                             </button>
                           );
                         })}
                     </div>
-                    {selectedMentions.length >= MAX_MENTIONS ? (
+                    {activeMentions.length >= MAX_MENTIONS ? (
                       <span className="comms-mention-limit-hint">
                         Maximum 2 mentions per message
                       </span>
@@ -1848,11 +2231,12 @@ export function AgentCommsView({
                       aria-label="Room message"
                       placeholder="Message room or @mention an agent..."
                       disabled={
-                        activeRoom.status === "paused" ||
-                        postMessageMutation.isPending
+                        activeRoom.status === "paused" || isSendingInActiveRoom
                       }
-                      value={draft}
-                      onChange={(e) => setDraft(e.target.value)}
+                      value={activeDraft}
+                      onChange={(e) =>
+                        setRoomDraft(activeRoom.id, e.target.value)
+                      }
                       onKeyDown={handleComposerKeyDown}
                     />
                     <button
@@ -1860,11 +2244,11 @@ export function AgentCommsView({
                       className="btn btn-primary comms-composer-send"
                       disabled={
                         activeRoom.status === "paused" ||
-                        postMessageMutation.isPending ||
-                        draft.trim().length === 0
+                        isSendingInActiveRoom ||
+                        activeDraft.trim().length === 0
                       }
                     >
-                      {postMessageMutation.isPending ? "Sending…" : "Send"}
+                      {isSendingInActiveRoom ? "Sending…" : "Send"}
                     </button>
                   </div>
                 </form>

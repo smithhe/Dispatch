@@ -4704,6 +4704,7 @@ export function AgentChatPanel({
                   </div>
                 ) : messages.length === 0 &&
                   reconciledTerminalBubbles.length === 0 &&
+                  runtimeState.commsRoomsOpened.length === 0 &&
                   !runtimeState.toolCalls.some((c) =>
                     isTurnInVisibleWindow(c.turnId),
                   ) &&

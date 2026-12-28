@@ -7605,4 +7605,69 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
       );
     });
   });
+
+  it("deep-links /inbox?card=<id> to the requested pending or resolved decision card", async () => {
+    const { client } = createMockClient();
+    const baseCards = (await client.listInbox({ status: "all" })).cards;
+    const secondCard: InboxCardItem = {
+      ...baseCards[0]!,
+      id: "card_inbox_2",
+      title: "Approve staging deployment window",
+      status: "pending",
+      comms_room_id: "room_escalated_2",
+    };
+    const resolvedCard: InboxCardItem = {
+      ...baseCards[0]!,
+      id: "card_inbox_resolved",
+      title: "Historical resolved escalation",
+      status: "resolved",
+      resolution: {
+        action: "accept",
+        summary: "Approved by owner",
+        resolved_by: "Owner",
+        resolved_at: "2026-12-27T17:00:00Z",
+      },
+    };
+    const allCards = [...baseCards, secondCard, resolvedCard];
+    vi.mocked(client.listInbox).mockImplementation(async (params) => {
+      const status = params?.status ?? "pending";
+      const filtered = allCards.filter((c) => {
+        if (status !== "all" && c.status !== status) return false;
+        if (params?.kind && c.kind !== params.kind) return false;
+        return true;
+      });
+      return {
+        org_id: "org_demo",
+        cards: filtered,
+        total: filtered.length,
+        pending_count: allCards.filter((c) => c.status === "pending").length,
+        resolved_count: allCards.filter((c) => c.status === "resolved").length,
+      };
+    });
+
+    // Pending card deep-link selects card_inbox_2 instead of defaulting to card_inbox_1
+    const pendingHistory = createMemoryHistory({
+      initialEntries: ["/inbox?card=card_inbox_2"],
+    });
+    const firstRender = render(
+      <App apiClient={client} history={pendingHistory} />,
+    );
+    expect(
+      await screen.findByRole("region", {
+        name: "Decision Card: Approve staging deployment window",
+      }),
+    ).toBeInTheDocument();
+    firstRender.unmount();
+
+    // Resolved card deep-link switches filter to All and selects the resolved card
+    const resolvedHistory = createMemoryHistory({
+      initialEntries: ["/inbox?card=card_inbox_resolved"],
+    });
+    render(<App apiClient={client} history={resolvedHistory} />);
+    expect(
+      await screen.findByRole("region", {
+        name: "Decision Card: Historical resolved escalation",
+      }),
+    ).toBeInTheDocument();
+  });
 });

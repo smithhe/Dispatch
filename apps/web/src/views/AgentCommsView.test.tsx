@@ -1,10 +1,19 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import type {
-  CommsEventsStreamOptions,
-  DispatchApiClient,
+import {
+  ApiError,
+  type CommsEventsStreamOptions,
+  type CommsRoomListParams,
+  type DispatchApiClient,
 } from "../api/client";
 import { App } from "../App";
 import type {
@@ -24,8 +33,12 @@ import type {
 interface CommsTestHarness {
   client: DispatchApiClient;
   emitCommsEvent: (event: CommsStreamEvent) => void;
+  emitCommsState: (state: "connecting" | "open" | "reconnecting" | "closed" | "error") => void;
   getAgentsState: () => AgentsTeamsResponse;
   getRoomDetail: (roomId: string) => CommsRoomDetailResponse | undefined;
+  setRoomDetail: (roomId: string, detail: CommsRoomDetailResponse) => void;
+  setChatMessages: (messages: AgentChatMessageItem[]) => void;
+  setInboxCards: (cards: InboxCardItem[]) => void;
 }
 
 function createCommsMockHarness(): CommsTestHarness {
@@ -420,7 +433,7 @@ function createCommsMockHarness(): CommsTestHarness {
     },
   ];
 
-  const chatMessages: AgentChatMessageItem[] = [
+  let chatMessages: AgentChatMessageItem[] = [
     {
       id: "cmsg_1",
       session_id: "chat_1",
@@ -448,7 +461,7 @@ function createCommsMockHarness(): CommsTestHarness {
     },
   ];
 
-  const inboxCards: InboxCardItem[] = [
+  let inboxCards: InboxCardItem[] = [
     {
       id: "card_comms_1",
       org_id: "org_demo",
@@ -661,10 +674,25 @@ function createCommsMockHarness(): CommsTestHarness {
     })),
     openGlobalChatStream: vi.fn(() => ({ close: vi.fn() })),
     openChatSessionStream: vi.fn(() => ({ close: vi.fn() })),
-    listCommsRooms: vi.fn(async () => ({
-      org_id: "org_demo",
-      rooms: Array.from(roomsById.values()).map((d) => d.room),
-    })),
+    listCommsRooms: vi.fn(
+      async (orgIdOrParams?: string | CommsRoomListParams) => {
+        const params: CommsRoomListParams =
+          typeof orgIdOrParams === "object" && orgIdOrParams !== null
+            ? orgIdOrParams
+            : { org_id: orgIdOrParams };
+        let rooms = Array.from(roomsById.values())
+          .map((d) => d.room)
+          .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
+        if (params.status) {
+          rooms = rooms.filter((r) => r.status === params.status);
+        }
+        const limit = params.limit ?? 100;
+        return {
+          org_id: "org_demo",
+          rooms: rooms.slice(0, limit),
+        };
+      },
+    ),
     getCommsRoomDetail: vi.fn(async (roomId: string) => {
       const found = roomsById.get(roomId);
       if (!found) {
@@ -890,8 +918,24 @@ function createCommsMockHarness(): CommsTestHarness {
         sub.onEvent(event);
       }
     },
+    emitCommsState(
+      state: "connecting" | "open" | "reconnecting" | "closed" | "error",
+    ) {
+      for (const sub of [...commsStreamSubscribers]) {
+        sub.onStateChange?.(state);
+      }
+    },
     getAgentsState: () => agentsState,
     getRoomDetail: (roomId: string) => roomsById.get(roomId),
+    setRoomDetail: (roomId: string, detail: CommsRoomDetailResponse) => {
+      roomsById.set(roomId, detail);
+    },
+    setChatMessages: (messages: AgentChatMessageItem[]) => {
+      chatMessages = messages;
+    },
+    setInboxCards: (cards: InboxCardItem[]) => {
+      inboxCards = cards;
+    },
   };
 }
 
@@ -1030,8 +1074,11 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       1,
     );
 
-    // Transcript cards show formatted model badges & @mentions
-    const transcript = screen.getByLabelText("Multi-agent transcript");
+    // Transcript cards show formatted model badges & @mentions, with accessible live log semantics
+    const transcript = screen.getByRole("log", {
+      name: "Multi-agent transcript",
+    });
+    expect(transcript).toHaveAttribute("aria-live", "polite");
     expect(
       within(transcript).getByText("gpt-5.3-codex High"),
     ).toBeInTheDocument();
@@ -1103,7 +1150,24 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       within(liveCard).getByText("Looks solid — approved for staging."),
     ).toBeInTheDocument();
 
-    // Terminal message_posted + turn_completed clears live overlay and persists message
+    // Terminal message_posted + turn_completed clears live overlay and retains persisted message across refetch
+    const persistedCeoMessage: CommsMessageItem = {
+      id: "rmsg_final_ceo",
+      room_id: "room_active_1",
+      seq: 3,
+      sender_kind: "agent",
+      sender_agent_id: "agent_ceo",
+      sender_name: "Chief Executive",
+      content: "Looks solid — approved for staging.",
+      mentioned_agent_ids: [],
+      model: "gpt-5.3-codex",
+      created_at: "2026-12-27T18:01:04Z",
+    };
+    const currentDetail = harness.getRoomDetail("room_active_1")!;
+    harness.setRoomDetail("room_active_1", {
+      ...currentDetail,
+      messages: [...currentDetail.messages, persistedCeoMessage],
+    });
     act(() => {
       harness.emitCommsEvent({
         org_id: "org_demo",
@@ -1111,18 +1175,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         turn_id: "rturn_live_1",
         event_type: "message_posted",
         payload_json: {
-          message: {
-            id: "rmsg_final_ceo",
-            room_id: "room_active_1",
-            seq: 3,
-            sender_kind: "agent",
-            sender_agent_id: "agent_ceo",
-            sender_name: "Chief Executive",
-            content: "Looks solid — approved for staging.",
-            mentioned_agent_ids: [],
-            model: "gpt-5.3-codex",
-            created_at: "2026-12-27T18:01:04Z",
-          },
+          message: persistedCeoMessage,
         },
         created_at: "2026-12-27T18:01:04Z",
       });
@@ -1140,6 +1193,9 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       expect(
         screen.queryByLabelText("Live response from Chief Executive"),
       ).not.toBeInTheDocument();
+      expect(
+        within(transcript).getByText("Looks solid — approved for staging."),
+      ).toBeInTheDocument();
     });
   });
 
@@ -1388,5 +1444,781 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         }),
       );
     });
+  });
+
+  it("isolates per-room drafts, @mentions, and errors across room switches, pins selection against SSE reorderings, and guards IME Enter", async () => {
+    const user = userEvent.setup();
+    const harness = createCommsMockHarness();
+
+    // Add a second active room so we can switch between two active composers
+    const roomBDetail: CommsRoomDetailResponse = {
+      room: {
+        id: "room_active_2",
+        org_id: "org_demo",
+        title: "Storage Migration Sync",
+        topic: "Coordinate storage cutover",
+        kind: "intra_team",
+        status: "active",
+        created_by_owner: true,
+        turn_count: 1,
+        turn_limit: 20,
+        participants: [
+          {
+            agent_id: "agent_lead",
+            agent_name: "Lead Engineer",
+            agent_role: "lead_engineer",
+            team_id: "team_eng",
+            team_name: "Core Engineering",
+            is_team_lead: true,
+            status: "active",
+          },
+          {
+            agent_id: "agent_worker",
+            agent_name: "Systems Engineer",
+            agent_role: "engineer",
+            team_id: "team_eng",
+            team_name: "Core Engineering",
+            is_team_lead: false,
+            status: "active",
+          },
+        ],
+        message_count: 0,
+        active_turn_count: 0,
+        created_at: "2026-12-27T17:45:00Z",
+        updated_at: "2026-12-27T17:45:00Z",
+      },
+      participants: [
+        {
+          room_id: "room_active_2",
+          agent_id: "agent_lead",
+          agent_name: "Lead Engineer",
+          agent_role: "lead_engineer",
+          team_id: "team_eng",
+          team_name: "Core Engineering",
+          is_team_lead: true,
+          status: "active",
+          invited_by_owner: true,
+          joined_at: "2026-12-27T17:45:00Z",
+        },
+        {
+          room_id: "room_active_2",
+          agent_id: "agent_worker",
+          agent_name: "Systems Engineer",
+          agent_role: "engineer",
+          team_id: "team_eng",
+          team_name: "Core Engineering",
+          is_team_lead: false,
+          status: "active",
+          invited_by_owner: true,
+          joined_at: "2026-12-27T17:45:00Z",
+        },
+      ],
+      messages: [],
+      turns: [],
+      events: [],
+    };
+    harness.setRoomDetail("room_active_2", roomBDetail);
+
+    // Visit /comms without ?room= so initial selection is auto-pinned once rooms load
+    const history = createMemoryHistory({
+      initialEntries: ["/comms?room=room_active_1"],
+    });
+    render(<App apiClient={harness.client} history={history} />);
+
+    expect(
+      await screen.findByRole("heading", { name: "Release Readiness Sync" }),
+    ).toBeInTheDocument();
+
+    // Type draft and select @mention in Room A
+    const composerA = screen.getByRole("form", { name: "Chime in to room" });
+    await user.click(
+      within(composerA).getByRole("button", { name: "@Lead Engineer" }),
+    );
+    const inputA = within(composerA).getByLabelText("Room message");
+    await user.type(inputA, "Draft strictly for Room A");
+    expect(inputA).toHaveValue("Draft strictly for Room A");
+
+    // IME composition Enter must NOT submit
+    fireEvent.keyDown(inputA, { key: "Enter", isComposing: true });
+    expect(harness.client.postCommsRoomMessage).not.toHaveBeenCalled();
+
+    // SSE room_snapshot reorders Room B to the top of the list; selection must stay pinned on Room A
+    act(() => {
+      harness.emitCommsEvent({
+        org_id: "org_demo",
+        room_id: "room_active_2",
+        event_type: "room_snapshot",
+        payload_json: {
+          room: {
+            ...roomBDetail.room,
+            updated_at: "2026-12-27T19:00:00Z",
+          },
+        },
+        created_at: "2026-12-27T19:00:00Z",
+      });
+    });
+    expect(
+      screen.getByRole("heading", { name: "Release Readiness Sync" }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Room message")).toHaveValue(
+      "Draft strictly for Room A",
+    );
+
+    // Switch to Room B: draft and mentions must be empty, and pressing Enter must NOT send Room A's draft!
+    await user.click(screen.getByText("Storage Migration Sync"));
+    expect(
+      await screen.findByRole("heading", { name: "Storage Migration Sync" }),
+    ).toBeInTheDocument();
+    const composerB = screen.getByRole("form", { name: "Chime in to room" });
+    const inputB = within(composerB).getByLabelText("Room message");
+    expect(inputB).toHaveValue("");
+    expect(
+      within(composerB).getByRole("button", { name: "@Lead Engineer" }),
+    ).toHaveAttribute("aria-pressed", "false");
+    await user.click(inputB);
+    await user.keyboard("{Enter}");
+    expect(harness.client.postCommsRoomMessage).not.toHaveBeenCalled();
+
+    // Type a separate draft in Room B, then switch back to Room A and verify Room A's draft & mention survived
+    await user.type(inputB, "Room B note");
+    await user.click(screen.getByText("Release Readiness Sync"));
+    expect(
+      await screen.findByRole("heading", { name: "Release Readiness Sync" }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Room message")).toHaveValue(
+      "Draft strictly for Room A",
+    );
+    expect(
+      within(screen.getByRole("form", { name: "Chime in to room" })).getByRole(
+        "button",
+        { name: "@Lead Engineer" },
+      ),
+    ).toHaveAttribute("aria-pressed", "true");
+
+    // In-flight send error in Room A stays scoped to Room A after switching to Room B
+    let rejectRoomASend!: (err: Error) => void;
+    vi.mocked(harness.client.postCommsRoomMessage).mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectRoomASend = reject;
+        }),
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await user.click(screen.getByText("Storage Migration Sync"));
+    expect(
+      await screen.findByRole("heading", { name: "Storage Migration Sync" }),
+    ).toBeInTheDocument();
+
+    act(() => {
+      rejectRoomASend(
+        new ApiError(500, "internal_error", "Room A delivery failed"),
+      );
+    });
+    // Room B must NOT display Room A's error and still keeps Room B's draft
+    expect(
+      screen.queryByText("Room A delivery failed"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Room message")).toHaveValue("Room B note");
+
+    // Switching back to Room A shows Room A's scoped error
+    await user.click(screen.getByText("Release Readiness Sync"));
+    expect(
+      await screen.findByText("Room A delivery failed"),
+    ).toBeInTheDocument();
+  });
+
+  it("hydrates mid-turn delta_text and tool cards from detail.events on reconnect without duplicating deltas by seq", async () => {
+    const harness = createCommsMockHarness();
+    const base = harness.getRoomDetail("room_active_1")!;
+    harness.setRoomDetail("room_active_1", {
+      ...base,
+      turns: [
+        {
+          id: "rturn_mid_1",
+          room_id: "room_active_1",
+          triggered_by_message_id: "rmsg_2",
+          target_agent_id: "agent_ceo",
+          target_agent_name: "Chief Executive",
+          status: "running",
+          created_at: "2026-12-27T18:01:00Z",
+          started_at: "2026-12-27T18:01:00Z",
+        },
+      ],
+      events: [
+        {
+          org_id: "org_demo",
+          room_id: "room_active_1",
+          turn_id: "rturn_mid_1",
+          seq: 10,
+          event_type: "turn_started",
+          payload_json: {
+            turn_id: "rturn_mid_1",
+            target_agent_id: "agent_ceo",
+            target_agent_name: "Chief Executive",
+          },
+          created_at: "2026-12-27T18:01:00Z",
+        },
+        {
+          org_id: "org_demo",
+          room_id: "room_active_1",
+          turn_id: "rturn_mid_1",
+          seq: 11,
+          event_type: "tool_call_started",
+          payload_json: {
+            turn_id: "rturn_mid_1",
+            target_agent_id: "agent_ceo",
+            call_id: "tc_mid_1",
+            tool_name: "inspect_release_gate",
+            summary: "Checking staging health",
+          },
+          created_at: "2026-12-27T18:01:01Z",
+        },
+        {
+          org_id: "org_demo",
+          room_id: "room_active_1",
+          turn_id: "rturn_mid_1",
+          seq: 12,
+          event_type: "delta_text",
+          payload_json: {
+            turn_id: "rturn_mid_1",
+            target_agent_id: "agent_ceo",
+            delta: "Hydrated chunk one. ",
+          },
+          created_at: "2026-12-27T18:01:02Z",
+        },
+      ],
+    });
+
+    const history = createMemoryHistory({
+      initialEntries: ["/comms?room=room_active_1"],
+    });
+    render(<App apiClient={harness.client} history={history} />);
+
+    // Immediately hydrates accumulated text & tool card from persisted detail.events
+    const liveCard = await screen.findByLabelText(
+      "Live response from Chief Executive",
+    );
+    expect(
+      within(liveCard).getByText("inspect_release_gate"),
+    ).toBeInTheDocument();
+    expect(within(liveCard).getByText("Hydrated chunk one.")).toBeInTheDocument();
+
+    // Simulate SSE disconnect -> reconnect + duplicate seq 12 + fresh seq 13 & tool completion seq 14
+    act(() => {
+      harness.emitCommsState("reconnecting");
+      harness.emitCommsState("open");
+      harness.emitCommsEvent({
+        org_id: "org_demo",
+        room_id: "room_active_1",
+        turn_id: "rturn_mid_1",
+        seq: 12,
+        event_type: "delta_text",
+        payload_json: {
+          turn_id: "rturn_mid_1",
+          target_agent_id: "agent_ceo",
+          delta: "Hydrated chunk one. ",
+        },
+        created_at: "2026-12-27T18:01:02Z",
+      });
+      harness.emitCommsEvent({
+        org_id: "org_demo",
+        room_id: "room_active_1",
+        turn_id: "rturn_mid_1",
+        seq: 13,
+        event_type: "delta_text",
+        payload_json: {
+          turn_id: "rturn_mid_1",
+          target_agent_id: "agent_ceo",
+          delta: "Continued chunk two.",
+        },
+        created_at: "2026-12-27T18:01:03Z",
+      });
+      harness.emitCommsEvent({
+        org_id: "org_demo",
+        room_id: "room_active_1",
+        turn_id: "rturn_mid_1",
+        seq: 14,
+        event_type: "tool_call_completed",
+        payload_json: {
+          turn_id: "rturn_mid_1",
+          target_agent_id: "agent_ceo",
+          call_id: "tc_mid_1",
+          tool_name: "inspect_release_gate",
+          succeeded: true,
+          summary: "All checks green",
+        },
+        created_at: "2026-12-27T18:01:04Z",
+      });
+    });
+
+    await waitFor(() => {
+      expect(
+        within(liveCard).getByText("Hydrated chunk one. Continued chunk two."),
+      ).toBeInTheDocument();
+      expect(within(liveCard).getByText("Done")).toBeInTheDocument();
+      expect(within(liveCard).getByText("All checks green")).toBeInTheDocument();
+    });
+  });
+
+  it("reconciles turn_cancelled SSE events, renders failed/cancelled turn errors, and retires stale SSE room snapshots on timestamp ties", async () => {
+    const harness = createCommsMockHarness();
+    const tieTimestamp = "2026-12-27T18:05:00Z";
+    const history = createMemoryHistory({
+      initialEntries: ["/comms?room=room_active_1"],
+    });
+    render(<App apiClient={harness.client} history={history} />);
+
+    expect(
+      await screen.findByRole("heading", { name: "Release Readiness Sync" }),
+    ).toBeInTheDocument();
+
+    // Emit live turn_started + SSE room_snapshot showing active_turn_count = 1 at tieTimestamp
+    const base = harness.getRoomDetail("room_active_1")!;
+    act(() => {
+      harness.emitCommsEvent({
+        org_id: "org_demo",
+        room_id: "room_active_1",
+        event_type: "room_snapshot",
+        payload_json: {
+          room: {
+            ...base.room,
+            active_turn_count: 1,
+            updated_at: tieTimestamp,
+          },
+        },
+        created_at: tieTimestamp,
+      });
+      harness.emitCommsEvent({
+        org_id: "org_demo",
+        room_id: "room_active_1",
+        turn_id: "rturn_cancel_1",
+        seq: 20,
+        event_type: "turn_started",
+        payload_json: {
+          turn_id: "rturn_cancel_1",
+          target_agent_id: "agent_ceo",
+          target_agent_name: "Chief Executive",
+        },
+        created_at: tieTimestamp,
+      });
+    });
+
+    expect(
+      await screen.findByLabelText("Live response from Chief Executive"),
+    ).toBeInTheDocument();
+
+    // Backend marks turn cancelled & records a failed turn, and REST returns active_turn_count: 0 with SAME updated_at
+    harness.setRoomDetail("room_active_1", {
+      ...base,
+      room: {
+        ...base.room,
+        active_turn_count: 0,
+        updated_at: tieTimestamp,
+      },
+      turns: [
+        {
+          id: "rturn_fail_1",
+          room_id: "room_active_1",
+          triggered_by_message_id: "rmsg_1",
+          target_agent_id: "agent_qa_lead",
+          target_agent_name: "QA Lead",
+          status: "failed",
+          error_message: "Runtime provider quota exceeded",
+          created_at: tieTimestamp,
+          completed_at: tieTimestamp,
+        },
+        {
+          id: "rturn_cancel_1",
+          room_id: "room_active_1",
+          triggered_by_message_id: "rmsg_2",
+          target_agent_id: "agent_ceo",
+          target_agent_name: "Chief Executive",
+          status: "cancelled",
+          error_message: "Room closed before turn started",
+          created_at: tieTimestamp,
+          completed_at: tieTimestamp,
+        },
+      ],
+    });
+
+    act(() => {
+      harness.emitCommsEvent({
+        org_id: "org_demo",
+        room_id: "room_active_1",
+        turn_id: "rturn_cancel_1",
+        seq: 21,
+        event_type: "turn_cancelled",
+        payload_json: { turn_id: "rturn_cancel_1" },
+        created_at: tieTimestamp,
+      });
+    });
+
+    // Live overlay disappears, persisted failed & cancelled error notices appear, and stale running spinner clears on timestamp tie
+    await waitFor(() => {
+      expect(
+        screen.queryByLabelText("Live response from Chief Executive"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByText("Runtime provider quota exceeded"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText("Room closed before turn started"),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByLabelText("Agent turn running"),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it("queries status buckets independently so 100 newer closed rooms never hide an older escalation from nav badge or sidebar", async () => {
+    const harness = createCommsMockHarness();
+    const olderEscalated: CommsRoomSummary = {
+      id: "room_old_escalation",
+      org_id: "org_demo",
+      title: "Older Production Escalation",
+      topic: "Needs owner sign-off",
+      kind: "cross_team",
+      status: "needs_owner_input",
+      pause_reason: "Escalated for owner decision",
+      escalation_card_id: "card_comms_1",
+      created_by_owner: true,
+      turn_count: 3,
+      turn_limit: 20,
+      participants: [
+        {
+          agent_id: "agent_lead",
+          agent_name: "Lead Engineer",
+          agent_role: "lead_engineer",
+          team_id: "team_eng",
+          team_name: "Core Engineering",
+          is_team_lead: true,
+          status: "active",
+        },
+      ],
+      message_count: 1,
+      active_turn_count: 0,
+      created_at: "2026-12-20T10:00:00Z",
+      updated_at: "2026-12-20T10:00:00Z",
+    };
+    harness.setRoomDetail("room_old_escalation", {
+      room: olderEscalated,
+      participants: [
+        {
+          room_id: "room_old_escalation",
+          agent_id: "agent_lead",
+          agent_name: "Lead Engineer",
+          agent_role: "lead_engineer",
+          team_id: "team_eng",
+          team_name: "Core Engineering",
+          is_team_lead: true,
+          status: "active",
+          invited_by_owner: true,
+          joined_at: "2026-12-20T10:00:00Z",
+        },
+      ],
+      messages: [],
+      turns: [],
+      events: [],
+    });
+
+    // Add 105 newer closed rooms that would crowd out older rooms in an unscoped top-100 list
+    for (let i = 0; i < 105; i += 1) {
+      const id = `room_closed_bulk_${i}`;
+      const ts = new Date(Date.parse("2026-12-27T19:00:00Z") + i * 1000).toISOString();
+      harness.setRoomDetail(id, {
+        room: {
+          id,
+          org_id: "org_demo",
+          title: `Closed Bulk Room ${i}`,
+          topic: "Done",
+          kind: "intra_team",
+          status: "closed",
+          created_by_owner: true,
+          turn_count: 2,
+          turn_limit: 20,
+          participants: [],
+          message_count: 0,
+          active_turn_count: 0,
+          created_at: ts,
+          updated_at: ts,
+          closed_at: ts,
+        },
+        participants: [],
+        messages: [],
+        turns: [],
+        events: [],
+      });
+    }
+
+    const history = createMemoryHistory({ initialEntries: ["/comms"] });
+    render(<App apiClient={harness.client} history={history} />);
+
+    // Older escalation is still visible in Needs Input / Paused and counted in the nav badge (1 paused + 1 needs_owner_input = 2)
+    const needsGroup = await screen.findByRole("region", {
+      name: "Needs Input / Paused",
+    });
+    expect(
+      within(needsGroup).getByText("Older Production Escalation"),
+    ).toBeInTheDocument();
+
+    const nav = screen.getByRole("navigation", { name: "Primary navigation" });
+    const commsLink = within(nav).getByRole("link", { name: /Agent Comms/ });
+    expect(
+      await within(commsLink).findByLabelText(
+        "2 agent comms rooms need attention",
+      ),
+    ).toHaveTextContent("2");
+
+    expect(harness.client.listCommsRooms).toHaveBeenCalledWith(
+      { status: "needs_owner_input" },
+      expect.any(AbortSignal),
+    );
+    expect(harness.client.listCommsRooms).toHaveBeenCalledWith(
+      { status: "paused" },
+      expect.any(AbortSignal),
+    );
+  });
+
+  it("dismisses + New Room modal on Escape and keeps Show all visible when a focused section is empty", async () => {
+    const user = userEvent.setup();
+    const { client } = createCommsMockHarness();
+    const history = createMemoryHistory({ initialEntries: ["/comms"] });
+
+    render(<App apiClient={client} history={history} />);
+
+    await screen.findByRole("region", { name: "Active" });
+
+    // Open + New Room modal and dismiss via Escape
+    await user.click(screen.getByRole("button", { name: "New Room" }));
+    expect(
+      screen.getByRole("dialog", { name: "New Agent Comms Room" }),
+    ).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "New Agent Comms Room" }),
+      ).not.toBeInTheDocument();
+    });
+
+    // Focus Active rooms, then filter search so the focused section has 0 matches -> Show all button stays visible
+    await user.click(
+      screen.getByRole("button", { name: "Focus Active rooms" }),
+    );
+    const searchInput = screen.getByRole("searchbox", { name: "Search rooms" });
+    await user.type(searchInput, "zzz-no-matching-room");
+    expect(
+      screen.getByText("No rooms match this filter."),
+    ).toBeInTheDocument();
+    const showAllBtn = screen.getByRole("button", { name: "Show all rooms" });
+    expect(showAllBtn).toBeInTheDocument();
+
+    await user.clear(searchInput);
+    await user.click(showAllBtn);
+    expect(
+      screen.getByRole("region", { name: "Needs Input / Paused" }),
+    ).toBeInTheDocument();
+  });
+
+  it("shows comms_room_opened jump chip on an empty personal /chat thread and deep-links View Decision Card to /inbox?card=<id> while refreshing on room_escalated", async () => {
+    const user = userEvent.setup();
+    const harness = createCommsMockHarness();
+
+    // Empty messages array on personal /chat, only comms_room_opened event
+    harness.setChatMessages([]);
+
+    // Two pending decision cards in Inbox so deep-link selection of the second card is unambiguous
+    const now = "2026-12-27T18:00:00Z";
+    harness.setInboxCards([
+      {
+        id: "card_unrelated_1",
+        org_id: "org_demo",
+        product_id: "prod_alpha",
+        product_name: "Alpha Platform",
+        kind: "clarification_question",
+        status: "pending",
+        title: "First Unrelated Decision Card",
+        recommendation: "Wait for QA.",
+        why_you: "Owner preference.",
+        evidence: [],
+        options: ["Wait", "Proceed"],
+        impact: "Low",
+        after_your_answer: "Continues",
+        is_unknown_outcome_hold: false,
+        requested_by: "agent_worker",
+        requested_by_name: "Systems Engineer",
+        created_at: now,
+      },
+      {
+        id: "card_escalated_target",
+        org_id: "org_demo",
+        product_id: "prod_alpha",
+        product_name: "Alpha Platform",
+        kind: "escalation_hold_resolution",
+        status: "pending",
+        title: "Target Escalation Card From Room",
+        recommendation: "Approve production hotfix window.",
+        why_you: "Escalated from Agent Comms room.",
+        evidence: [],
+        options: ["Approve", "Defer"],
+        impact: "Unblocks release.",
+        after_your_answer: "Room resumes.",
+        is_unknown_outcome_hold: false,
+        comms_room_id: "room_escalated_1",
+        requested_by: "agent_lead",
+        requested_by_name: "Lead Engineer",
+        created_at: now,
+      },
+    ]);
+
+    harness.setRoomDetail("room_escalated_1", {
+      room: {
+        id: "room_escalated_1",
+        org_id: "org_demo",
+        title: "Hotfix Escalation Room",
+        topic: "Escalation handoff",
+        kind: "cross_team",
+        status: "needs_owner_input",
+        pause_reason: "Awaiting owner sign-off",
+        escalation_card_id: "card_escalated_target",
+        created_by_owner: true,
+        turn_count: 2,
+        turn_limit: 20,
+        participants: [
+          {
+            agent_id: "agent_lead",
+            agent_name: "Lead Engineer",
+            agent_role: "lead_engineer",
+            team_id: "team_eng",
+            team_name: "Core Engineering",
+            is_team_lead: true,
+            status: "active",
+          },
+        ],
+        message_count: 0,
+        active_turn_count: 0,
+        created_at: now,
+        updated_at: now,
+      },
+      participants: [
+        {
+          room_id: "room_escalated_1",
+          agent_id: "agent_lead",
+          agent_name: "Lead Engineer",
+          agent_role: "lead_engineer",
+          team_id: "team_eng",
+          team_name: "Core Engineering",
+          is_team_lead: true,
+          status: "active",
+          invited_by_owner: true,
+          joined_at: now,
+        },
+      ],
+      messages: [],
+      turns: [],
+      events: [],
+    });
+
+    // 1. Empty personal /chat session still renders the comms_room_opened jump chip instead of empty placeholder
+    const history = createMemoryHistory({
+      initialEntries: ["/chat?session=chat_1"],
+    });
+    render(<App apiClient={harness.client} history={history} />);
+
+    const chip = await screen.findByRole("link", {
+      name: /Opened Agent Comms room: Release Readiness Sync/i,
+    });
+    expect(chip).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Start talking with Lead Engineer/i),
+    ).not.toBeInTheDocument();
+
+    // 2. Navigate to escalated room, verify room_escalated SSE invalidates inbox, and click "View Decision Card →"
+    await user.click(chip);
+    await user.click(await screen.findByText("Hotfix Escalation Room"));
+    expect(
+      await screen.findByRole("heading", { name: "Hotfix Escalation Room" }),
+    ).toBeInTheDocument();
+
+    vi.mocked(harness.client.getDashboard).mockClear();
+    act(() => {
+      harness.emitCommsEvent({
+        org_id: "org_demo",
+        room_id: "room_escalated_1",
+        event_type: "room_escalated",
+        payload_json: {
+          room_id: "room_escalated_1",
+          escalation_card_id: "card_escalated_target",
+        },
+        created_at: now,
+      });
+    });
+    await waitFor(() => {
+      expect(harness.client.getDashboard).toHaveBeenCalled();
+    });
+
+    const viewCardBtn = screen.getByRole("button", {
+      name: /View Decision Card/i,
+    });
+    await user.click(viewCardBtn);
+
+    // Lands on /inbox?card=card_escalated_target and selects the exact second card!
+    await waitFor(() => {
+      expect(history.location.pathname).toBe("/inbox");
+      expect(history.location.search).toContain("card=card_escalated_target");
+      expect(
+        screen.getByRole("region", {
+          name: "Decision Card: Target Escalation Card From Room",
+        }),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it("excludes multi-level descendants in Reports To and surfaces rejected Team Lead mutation errors in AgentsTeamsView", async () => {
+    const user = userEvent.setup();
+    const { client } = createCommsMockHarness();
+    const history = createMemoryHistory({ initialEntries: ["/agents"] });
+
+    render(<App apiClient={client} history={history} />);
+
+    // Open Agent Settings for Chief Executive (agent_ceo -> agent_lead -> agent_worker)
+    const ceoCard = await screen.findByRole("article", {
+      name: "Agent Chief Executive",
+    });
+    await user.click(within(ceoCard).getByRole("button", { name: "Configure" }));
+    const ceoDialog = await screen.findByRole("dialog", {
+      name: "Agent Settings — Chief Executive",
+    });
+    const reportsSelect = within(ceoDialog).getByLabelText(
+      "Reports To",
+    ) as HTMLSelectElement;
+    const values = Array.from(reportsSelect.options).map((o) => o.value);
+    // Excludes self, direct reports (agent_lead, agent_qa_lead), AND grandchildren (agent_worker, agent_qa_auto)
+    expect(values).not.toContain("agent_ceo");
+    expect(values).not.toContain("agent_lead");
+    expect(values).not.toContain("agent_worker");
+    expect(values).not.toContain("agent_qa_lead");
+    expect(values).not.toContain("agent_qa_auto");
+
+    await user.click(within(ceoDialog).getByRole("button", { name: "Close" }));
+
+    // Rejected Team Lead mutation surfaces API error banner
+    vi.mocked(client.updateTeam).mockRejectedValueOnce(
+      new ApiError(
+        409,
+        "conflict",
+        "Team lead must be an active member of this team",
+      ),
+    );
+    const engSection = screen.getByRole("region", {
+      name: "Team Core Engineering",
+    });
+    const teamLeadSelect = within(engSection).getByLabelText(
+      "Team Lead for Core Engineering",
+    );
+    await user.selectOptions(teamLeadSelect, "agent_worker");
+
+    expect(
+      await screen.findByRole("alert"),
+    ).toHaveTextContent("Team lead must be an active member of this team");
   });
 });

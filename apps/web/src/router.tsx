@@ -177,7 +177,13 @@ const commsRoute = createRoute({
 const inboxRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/inbox",
-  component: InboxView,
+  validateSearch: (search: Record<string, unknown>): { card?: string } => ({
+    card: parseOptionalString(search.card),
+  }),
+  component: function InboxRouteComponent() {
+    const search = inboxRoute.useSearch();
+    return <InboxView initialCardId={search.card} />;
+  },
 });
 
 const agentsRoute = createRoute({

@@ -83,7 +83,11 @@ function isMonospaceEvidence(kind: string): boolean {
   );
 }
 
-export function InboxView() {
+export function InboxView({
+  initialCardId,
+}: {
+  initialCardId?: string;
+} = {}) {
   const api = useWorkspaceApi();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -91,7 +95,10 @@ export function InboxView() {
   const [statusFilter, setStatusFilter] =
     useState<InboxStatusFilter>("pending");
   const [kindFilter, setKindFilter] = useState<OwnerDecisionCardKind | "">("");
-  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
+  const [selectedCardId, setSelectedCardId] = useState<string | null>(
+    initialCardId ?? null,
+  );
+  const deepLinkedCardRef = useRef<string | null>(null);
   const [selectedOption, setSelectedOption] = useState<string>("");
   const [note, setNote] = useState<string>("");
   const [terminalOutcome, setTerminalOutcome] = useState<TerminalOutcome | "">(
@@ -99,6 +106,12 @@ export function InboxView() {
   );
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialCardId) {
+      setSelectedCardId(initialCardId);
+    }
+  }, [initialCardId]);
 
   const inboxQuery = useQuery({
     queryKey: ["inbox", statusFilter, kindFilter],
@@ -117,6 +130,21 @@ export function InboxView() {
   const cards = inboxQuery.data?.cards ?? [];
   const pendingCount = inboxQuery.data?.pending_count ?? 0;
   const resolvedCount = inboxQuery.data?.resolved_count ?? 0;
+
+  useEffect(() => {
+    if (
+      initialCardId &&
+      deepLinkedCardRef.current !== initialCardId &&
+      inboxQuery.isSuccess &&
+      statusFilter === "pending" &&
+      !cards.some((c) => c.id === initialCardId) &&
+      resolvedCount > 0
+    ) {
+      deepLinkedCardRef.current = initialCardId;
+      setStatusFilter("all");
+    }
+  }, [cards, inboxQuery.isSuccess, initialCardId, resolvedCount, statusFilter]);
+
   const activeCard: InboxCardItem | null =
     cards.find((c) => c.id === selectedCardId) ?? cards[0] ?? null;
   const activeCardIdRef = useRef<string | null>(null);

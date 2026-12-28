@@ -135,19 +135,26 @@ export function ShellLayout() {
 
   const commsRoomsBadgeQuery = useQuery({
     queryKey: ["comms-rooms", "shell-badge"],
-    queryFn: ({ signal }) => api.listCommsRooms(undefined, signal),
+    queryFn: async ({ signal }) => {
+      const [needsInputRes, pausedRes] = await Promise.all([
+        api.listCommsRooms({ status: "needs_owner_input" }, signal),
+        api.listCommsRooms({ status: "paused" }, signal),
+      ]);
+      const attentionIds = new Set<string>();
+      for (const room of [...needsInputRes.rooms, ...pausedRes.rooms]) {
+        if (room.status === "needs_owner_input" || room.status === "paused") {
+          attentionIds.add(room.id);
+        }
+      }
+      return { attentionCount: attentionIds.size };
+    },
     staleTime: 15_000,
     refetchInterval: 20_000,
     refetchIntervalInBackground: false,
     retry: false,
   });
 
-  const commsAttentionCount = useMemo(() => {
-    const rooms = commsRoomsBadgeQuery.data?.rooms ?? [];
-    return rooms.filter(
-      (r) => r.status === "needs_owner_input" || r.status === "paused",
-    ).length;
-  }, [commsRoomsBadgeQuery.data?.rooms]);
+  const commsAttentionCount = commsRoomsBadgeQuery.data?.attentionCount ?? 0;
 
   const resolvedOrgId =
     dashboard?.org_id ?? chatSessionsBadgeQuery.data?.org_id;
