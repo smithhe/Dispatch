@@ -3094,25 +3094,71 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(
       await screen.findByRole("heading", { name: "Decision Inbox" }),
     ).toBeInTheDocument();
-    expect(
-      await screen.findByText("Owner approval required to add a new callback origin."),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("Approve https://app.example.com first."),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("Unblocks OIDC callback verification ticket."),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("Restores blocked ticket to Ready."),
-    ).toBeInTheDocument();
+    const card = await screen.findByRole("region", {
+      name: "Decision Card: Approve OIDC callback origin list",
+    });
 
-    await user.selectOptions(
-      screen.getByLabelText("Alternative options"),
-      "https://staging.example.com",
+    // Default view answers: what is asked, what is recommended, which buttons to press.
+    expect(
+      within(card).getByText(
+        "Owner approval required to add a new callback origin.",
+      ),
+    ).toBeVisible();
+    expect(
+      within(card).getByRole("heading", { name: "Recommended approach" }),
+    ).toBeVisible();
+    expect(
+      within(card).getByText("Approve https://app.example.com first."),
+    ).toBeVisible();
+    for (const name of [
+      "Accept",
+      "Choose alternative",
+      "Request changes",
+      "Ask a question",
+    ]) {
+      expect(within(card).getByRole("button", { name })).toBeVisible();
+    }
+
+    // Secondary brief fields stay collapsed until asked for.
+    const impact = within(card).getByText(
+      "Unblocks OIDC callback verification ticket.",
+    );
+    const evidence = within(card).getByText(
+      "Which callback origin should be added first?",
+    );
+    expect(impact).not.toBeVisible();
+    expect(evidence).not.toBeVisible();
+    await user.click(within(card).getByText("Details and context"));
+    expect(impact).toBeVisible();
+    expect(evidence).toBeVisible();
+    expect(
+      within(card).getByText("Restores blocked ticket to Ready."),
+    ).toBeVisible();
+    expect(
+      within(card).getByRole("button", {
+        name: "Verify OIDC callback origins",
+      }),
+    ).toBeVisible();
+
+    // Choosing an alternative opens a picker; nothing is submitted without a choice.
+    await user.click(
+      within(card).getByRole("button", { name: "Choose alternative" }),
+    );
+    expect(
+      within(card).queryByRole("button", { name: "Accept" }),
+    ).not.toBeInTheDocument();
+    await user.click(
+      within(card).getByRole("button", { name: "Submit alternative" }),
+    );
+    expect(within(card).getByRole("alert")).toHaveTextContent(
+      "Select an alternative before submitting.",
+    );
+    expect(client.resolveInboxCard).not.toHaveBeenCalled();
+    await user.click(
+      within(card).getByRole("radio", { name: "https://staging.example.com" }),
     );
     await user.click(
-      screen.getByRole("button", { name: "Choose alternative" }),
+      within(card).getByRole("button", { name: "Submit alternative" }),
     );
 
     await waitFor(() => {
@@ -3125,6 +3171,71 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     });
     expect(await screen.findByRole("status")).toHaveTextContent(
       "Alternative Chosen",
+    );
+  });
+
+  it("requires a note for change requests, never sends a cancelled note with Accept, and sends an explicit Accept note", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/inbox"] })}
+      />,
+    );
+    const card = await screen.findByRole("region", {
+      name: "Decision Card: Approve OIDC callback origin list",
+    });
+
+    await user.click(
+      within(card).getByRole("button", { name: "Request changes" }),
+    );
+    const changes = within(card).getByLabelText("What should change?");
+    await waitFor(() => expect(changes).toHaveFocus());
+    await user.click(
+      within(card).getByRole("button", { name: "Send change request" }),
+    );
+    expect(within(card).getByRole("alert")).toHaveTextContent(
+      "Describe the changes you want before sending.",
+    );
+    expect(client.resolveInboxCard).not.toHaveBeenCalled();
+
+    // Escape backs out, clears the error, and returns focus to the trigger.
+    await user.type(changes, "Use the staging origin{Escape}");
+    await waitFor(() =>
+      expect(
+        within(card).getByRole("button", { name: "Request changes" }),
+      ).toHaveFocus(),
+    );
+    expect(within(card).queryByRole("alert")).not.toBeInTheDocument();
+
+    vi.mocked(client.resolveInboxCard).mockRejectedValueOnce(
+      new ApiError(503, "unavailable", "Try again shortly."),
+    );
+    await user.click(within(card).getByRole("button", { name: "Accept" }));
+    await waitFor(() =>
+      expect(client.resolveInboxCard).toHaveBeenLastCalledWith(
+        "card_inbox_1",
+        expect.objectContaining({ action: "accept", note: undefined }),
+      ),
+    );
+    expect(await within(card).findByRole("alert")).toHaveTextContent(
+      "Try again shortly.",
+    );
+
+    await user.click(within(card).getByRole("button", { name: "Add a note" }));
+    const note = within(card).getByLabelText("Note (optional)");
+    await user.clear(note);
+    await user.type(note, "Ship it after standup");
+    await user.click(within(card).getByRole("button", { name: "Accept" }));
+    await waitFor(() =>
+      expect(client.resolveInboxCard).toHaveBeenLastCalledWith(
+        "card_inbox_1",
+        expect.objectContaining({
+          action: "accept",
+          note: "Ship it after standup",
+        }),
+      ),
     );
   });
 
@@ -3527,11 +3638,12 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       screen.queryByRole("button", { name: "Request changes" }),
     ).not.toBeInTheDocument();
 
+    await user.click(screen.getByRole("button", { name: "Ask a question" }));
     await user.type(
-      screen.getByLabelText("Note / change request / follow-up question"),
+      screen.getByLabelText("What do you want to know?"),
       "Did the worker exit?",
     );
-    await user.click(screen.getByRole("button", { name: "Ask a question" }));
+    await user.click(screen.getByRole("button", { name: "Send question" }));
     await waitFor(() => {
       expect(client.resolveInboxCard).toHaveBeenCalledWith(
         "card_hold_ui_1",
@@ -3551,13 +3663,23 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     ).toBeInTheDocument();
 
     // Selecting an explicit terminal outcome enables Reconcile Hold.
-    await user.selectOptions(
-      screen.getByLabelText(
-        "Confirmed terminal outcome (required to reconcile hold)",
-      ),
-      "failed",
-    );
-    expect(reconcileBtn).toBeEnabled();
+    const outcomes = await screen.findByRole("group", {
+      name: "Confirmed terminal outcome (required to reconcile hold)",
+    });
+    expect(
+      screen.getByRole("button", { name: "Reconcile Hold" }),
+    ).toBeDisabled();
+    await user.click(within(outcomes).getByRole("radio", { name: "Failed" }));
+    await user.click(screen.getByRole("button", { name: "Reconcile Hold" }));
+    await waitFor(() => {
+      expect(client.resolveInboxCard).toHaveBeenLastCalledWith(
+        "card_hold_ui_1",
+        expect.objectContaining({
+          action: "accept",
+          terminal_outcome: "failed",
+        }),
+      );
+    });
     inboxRender.unmount();
 
     // 2. Hire Agent modal omits Model/Profile fields and submits cleanly.

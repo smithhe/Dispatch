@@ -13,6 +13,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
+import { ActionIcon } from "../components/ActionIcon";
 import { AgentChatPanel } from "../components/AgentChatPanel";
 import {
   agentAuthStatusPillClass,
@@ -1296,26 +1297,14 @@ export function ChatHubView({
               <button
                 ref={newChatTriggerRef}
                 type="button"
-                className="chat-hub-icon-btn is-primary"
+                className="header-action is-primary"
                 aria-label="New Chat"
                 title="New Chat"
                 disabled={selectableAgents.length === 0}
                 onClick={openNewChatModal}
               >
-                <svg
-                  width="14"
-                  height="14"
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  aria-hidden="true"
-                >
-                  <path
-                    d="M8 3.25v9.5M3.25 8h9.5"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                  />
-                </svg>
+                <ActionIcon name="plus" />
+                <span>New Chat</span>
               </button>
             </div>
 

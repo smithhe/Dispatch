@@ -11,6 +11,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
+import { ActionIcon } from "../components/ActionIcon";
+import { ChatComposer, type SlashPaletteEntry } from "../components/ChatComposer";
 import { ModalLayer } from "../components/ModalLayer";
 import { SafeMarkdown } from "../components/SafeMarkdown";
 import { formatAgentInitials, formatRelativeTime } from "../lib/format";
@@ -54,16 +56,9 @@ interface LiveCommsTurnOverlay {
   startedAt: string;
 }
 
-interface CommsSlashPaletteEntry {
-  kind: "command" | "skill";
-  name: string;
-  description: string;
-  badge: string;
-}
-
 const MAX_MENTIONS = 2;
 
-const COMMS_BUILTIN_SLASH_COMMANDS: readonly CommsSlashPaletteEntry[] = [
+const COMMS_BUILTIN_SLASH_COMMANDS: readonly SlashPaletteEntry[] = [
   {
     kind: "command",
     name: "pause",
@@ -1374,8 +1369,8 @@ export function AgentCommsView({
     (slashPaletteManualOpen ||
       (slashTriggerMatch !== null && slashDismissedDraft !== activeDraft));
 
-  const slashCatalogEntries = useMemo<CommsSlashPaletteEntry[]>(() => {
-    const entries: CommsSlashPaletteEntry[] = [...COMMS_BUILTIN_SLASH_COMMANDS];
+  const slashCatalogEntries = useMemo<SlashPaletteEntry[]>(() => {
+    const entries: SlashPaletteEntry[] = [...COMMS_BUILTIN_SLASH_COMMANDS];
     const seenNames = new Set(entries.map((entry) => entry.name.toLowerCase()));
     const catalog = skillsQuery.data;
     if (catalog) {
@@ -1537,7 +1532,7 @@ export function AgentCommsView({
     }
   }
 
-  function applySlashEntry(entry: CommsSlashPaletteEntry) {
+  function applySlashEntry(entry: SlashPaletteEntry) {
     if (!activeRoom || activeRoom.status === "closed") return;
     if (
       entry.kind === "command" &&
@@ -1778,26 +1773,13 @@ export function AgentCommsView({
               />
               <button
                 type="button"
-                className="chat-hub-icon-btn is-primary comms-new-room-btn"
+                className="header-action is-primary"
                 aria-label="New Room"
                 title="New Room"
                 disabled={activeOrgAgents.length === 0}
                 onClick={openNewRoomModal}
               >
-                <svg
-                  width="13"
-                  height="13"
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  aria-hidden="true"
-                >
-                  <path
-                    d="M8 3.25v9.5M3.25 8h9.5"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                  />
-                </svg>
+                <ActionIcon name="plus" />
                 <span>New Room</span>
               </button>
             </div>
@@ -2002,7 +1984,7 @@ export function AgentCommsView({
               </p>
               <button
                 type="button"
-                className="btn btn-primary"
+                className="header-action is-primary"
                 disabled={activeOrgAgents.length === 0}
                 onClick={openNewRoomModal}
               >
@@ -2059,14 +2041,15 @@ export function AgentCommsView({
                   ) : null}
                 </div>
 
-                <div className="comms-room-controls">
+                <div className="header-actions">
                   {activeRoom.status === "active" ? (
                     <button
                       type="button"
-                      className="btn btn-sm"
+                      className="header-action"
                       disabled={isBusyAction}
                       onClick={() => pauseMutation.mutate(activeRoom.id)}
                     >
+                      <ActionIcon name="pause" />
                       Pause
                     </button>
                   ) : null}
@@ -2074,10 +2057,11 @@ export function AgentCommsView({
                   activeRoom.status === "needs_owner_input" ? (
                     <button
                       type="button"
-                      className="btn btn-sm btn-primary"
+                      className="header-action is-primary"
                       disabled={isBusyAction}
                       onClick={() => continueMutation.mutate(activeRoom.id)}
                     >
+                      <ActionIcon name="play" />
                       {isTurnLimitPaused ? "Continue (+10 turns)" : "Resume"}
                     </button>
                   ) : null}
@@ -2085,7 +2069,7 @@ export function AgentCommsView({
                     <>
                       <button
                         type="button"
-                        className="btn btn-sm"
+                        className="header-action is-accent"
                         disabled={invitableAgents.length === 0}
                         onClick={() => {
                           setInviteAgentId(invitableAgents[0]?.id ?? "");
@@ -2093,14 +2077,16 @@ export function AgentCommsView({
                           setInviteOpen(true);
                         }}
                       >
-                        + Invite Agent
+                        <ActionIcon name="plus" />
+                        Invite Agent
                       </button>
                       <button
                         type="button"
-                        className="btn btn-sm btn-danger-ghost"
+                        className="header-action is-danger"
                         disabled={isBusyAction}
                         onClick={() => closeMutation.mutate(activeRoom.id)}
                       >
+                        <ActionIcon name="close" />
                         Close Room
                       </button>
                     </>
@@ -2108,174 +2094,333 @@ export function AgentCommsView({
                 </div>
               </header>
 
-              {/* Participant Strip */}
-              <div
-                className="comms-participant-strip"
-                aria-label="Room participants"
-              >
-                {participants.map((p) => {
-                  const provenance = formatInviteProvenance(p);
-                  return (
-                    <div
-                      key={p.agent_id}
-                      className="comms-participant-chip"
-                      title={`${p.agent_name} (${formatAgentRoleLabel(p.agent_role)}, ${p.team_name}) · ${provenance}`}
-                    >
-                      <span
-                        className="comms-participant-avatar"
-                        aria-hidden="true"
+              {/* Only this region gives up height, so the composer below is never clipped */}
+              <div className="comms-room-body">
+                {/* Participant Strip */}
+                <div
+                  className="comms-participant-strip"
+                  aria-label="Room participants"
+                >
+                  {participants.map((p) => {
+                    const provenance = formatInviteProvenance(p);
+                    return (
+                      <div
+                        key={p.agent_id}
+                        className="comms-participant-chip"
+                        title={`${p.agent_name} (${formatAgentRoleLabel(p.agent_role)}, ${p.team_name}) · ${provenance}`}
                       >
-                        {formatAgentInitials(p.agent_name)}
-                      </span>
-                      <div className="comms-participant-meta">
-                        <div className="comms-participant-line1">
-                          <span className="comms-participant-name">
-                            {p.agent_name}
-                          </span>
-                          <span className="comms-role-badge">
-                            {formatAgentRoleLabel(p.agent_role)}
-                          </span>
-                          <span className="comms-team-badge">
-                            {p.team_name}
-                            {p.is_team_lead ? " · Lead" : ""}
-                          </span>
-                        </div>
-                        <span className="comms-participant-provenance">
-                          {provenance}
+                        <span
+                          className="comms-participant-avatar"
+                          aria-hidden="true"
+                        >
+                          {formatAgentInitials(p.agent_name)}
                         </span>
+                        <div className="comms-participant-meta">
+                          <div className="comms-participant-line1">
+                            <span className="comms-participant-name">
+                              {p.agent_name}
+                            </span>
+                            <span className="comms-role-badge">
+                              {formatAgentRoleLabel(p.agent_role)}
+                            </span>
+                          </div>
+                          <div className="comms-participant-line2">
+                            <span>
+                              {p.team_name}
+                              {p.is_team_lead ? " lead" : ""}
+                            </span>
+                            <span>
+                              {provenance}
+                            </span>
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Live Multi-Agent Transcript */}
-              <div
-                className="comms-transcript"
-                role="log"
-                aria-live="polite"
-                aria-label="Multi-agent transcript"
-              >
-                {detail.messages.length === 0 &&
-                activeLiveTurns.length === 0 &&
-                terminalNoticeTurns.length === 0 ? (
-                  <div className="comms-transcript-empty">
-                    No messages yet. Post a message below and @mention up to 2
-                    participants to kick off the conversation.
-                  </div>
-                ) : (
-                  detail.messages.map((msg) => {
-                    const isOwner = msg.sender_kind === "owner";
-                    const isSystem = msg.sender_kind === "system";
-                    const senderParticipant = msg.sender_agent_id
-                      ? participantsById.get(msg.sender_agent_id)
-                      : undefined;
-                    const senderName = isOwner
-                      ? "You"
-                      : isSystem
-                        ? "System"
-                        : (msg.sender_name ??
-                          senderParticipant?.agent_name ??
-                          "Agent");
-                    const mentionedIds = msg.mentioned_agent_ids ?? [];
-                    const persistedTools = parsePersistedTools(
-                      msg.tool_summary_json,
                     );
+                  })}
+                </div>
 
+                {/* Live Multi-Agent Transcript */}
+                <div
+                  className="comms-transcript"
+                  role="log"
+                  aria-live="polite"
+                  aria-label="Multi-agent transcript"
+                >
+                  {detail.messages.length === 0 &&
+                  activeLiveTurns.length === 0 &&
+                  terminalNoticeTurns.length === 0 ? (
+                    <div className="comms-transcript-empty">
+                      No messages yet. Post a message below and @mention up to 2
+                      participants to kick off the conversation.
+                    </div>
+                  ) : (
+                    detail.messages.map((msg) => {
+                      const isOwner = msg.sender_kind === "owner";
+                      const isSystem = msg.sender_kind === "system";
+                      const senderParticipant = msg.sender_agent_id
+                        ? participantsById.get(msg.sender_agent_id)
+                        : undefined;
+                      const senderName = isOwner
+                        ? "You"
+                        : isSystem
+                          ? "System"
+                          : (msg.sender_name ??
+                            senderParticipant?.agent_name ??
+                            "Agent");
+                      const mentionedIds = msg.mentioned_agent_ids ?? [];
+                      const persistedTools = parsePersistedTools(
+                        msg.tool_summary_json,
+                      );
+
+                      return (
+                        <article
+                          key={msg.id}
+                          className={`comms-msg-card ${
+                            isOwner
+                              ? "is-owner"
+                              : isSystem
+                                ? "is-system"
+                                : "is-agent"
+                          }`}
+                        >
+                          <div className="comms-msg-head">
+                            <div className="comms-msg-sender">
+                              {!isSystem ? (
+                                <span
+                                  className={`comms-msg-avatar${
+                                    isOwner ? " is-owner" : ""
+                                  }`}
+                                  aria-hidden="true"
+                                >
+                                  {isOwner
+                                    ? "YOU"
+                                    : formatAgentInitials(senderName)}
+                                </span>
+                              ) : null}
+                              <strong className="comms-msg-name">
+                                {senderName}
+                              </strong>
+                              {isOwner ? (
+                                <span className="comms-owner-pill">Owner</span>
+                              ) : null}
+                              {senderParticipant ? (
+                                <>
+                                  <span className="comms-role-badge">
+                                    {formatAgentRoleLabel(
+                                      senderParticipant.agent_role,
+                                    )}
+                                  </span>
+                                  <span className="comms-team-badge">
+                                    {senderParticipant.team_name}
+                                  </span>
+                                </>
+                              ) : null}
+                              {msg.model ? (
+                                <span className="ticket-id comms-model-badge">
+                                  {formatModelDisplayLabel(msg.model)}
+                                </span>
+                              ) : null}
+                            </div>
+                            <span className="comms-msg-time">
+                              {formatRelativeTime(msg.created_at)}
+                            </span>
+                          </div>
+
+                          {mentionedIds.length > 0 ? (
+                            <div
+                              className="comms-mention-row"
+                              aria-label="Mentioned agents"
+                            >
+                              {mentionedIds.map((agentId) => {
+                                const target =
+                                  participantsById.get(agentId) ??
+                                  agentsById.get(agentId);
+                                const label = target
+                                  ? "agent_name" in target
+                                    ? target.agent_name
+                                    : target.name
+                                  : agentId;
+                                return (
+                                  <span
+                                    key={agentId}
+                                    className="comms-mention-pill"
+                                  >
+                                    @{label}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          ) : null}
+
+                          {persistedTools.length > 0 ? (
+                            <div
+                              className="comms-tool-cards"
+                              aria-label="Message tool activity"
+                            >
+                              {persistedTools.map((tool, idx) => (
+                                <div
+                                  key={`${tool.toolName}-${idx}`}
+                                  className={`comms-tool-card ${
+                                    tool.succeeded ? "is-succeeded" : "is-failed"
+                                  }`}
+                                >
+                                  <span className="comms-tool-name">
+                                    {tool.toolName}
+                                  </span>
+                                  {tool.summary ? (
+                                    <span className="comms-tool-summary">
+                                      {tool.summary}
+                                    </span>
+                                  ) : null}
+                                </div>
+                              ))}
+                            </div>
+                          ) : null}
+
+                          <div className="comms-msg-body">
+                            <SafeMarkdown content={msg.content} />
+                          </div>
+                        </article>
+                      );
+                    })
+                  )}
+
+                  {/* Persisted Failed / Cancelled Turns */}
+                  {terminalNoticeTurns.map((turn) => {
+                    const participant = participantsById.get(
+                      turn.target_agent_id,
+                    );
+                    const displayName =
+                      participant?.agent_name ?? turn.target_agent_name;
+                    const isFailed = turn.status === "failed";
                     return (
                       <article
-                        key={msg.id}
-                        className={`comms-msg-card ${
-                          isOwner
-                            ? "is-owner"
-                            : isSystem
-                              ? "is-system"
-                              : "is-agent"
+                        key={`turn-${turn.id}`}
+                        className={`comms-msg-card is-turn-notice ${
+                          isFailed ? "is-turn-failed" : "is-turn-cancelled"
                         }`}
+                        aria-label={`${isFailed ? "Failed" : "Cancelled"} turn for ${displayName}`}
                       >
                         <div className="comms-msg-head">
                           <div className="comms-msg-sender">
-                            {!isSystem ? (
-                              <span
-                                className={`comms-msg-avatar${
-                                  isOwner ? " is-owner" : ""
-                                }`}
-                                aria-hidden="true"
-                              >
-                                {isOwner
-                                  ? "YOU"
-                                  : formatAgentInitials(senderName)}
-                              </span>
-                            ) : null}
+                            <span
+                              className="comms-msg-avatar"
+                              aria-hidden="true"
+                            >
+                              {formatAgentInitials(displayName)}
+                            </span>
                             <strong className="comms-msg-name">
-                              {senderName}
+                              {displayName}
                             </strong>
-                            {isOwner ? (
-                              <span className="comms-owner-pill">Owner</span>
-                            ) : null}
-                            {senderParticipant ? (
+                            {participant ? (
                               <>
                                 <span className="comms-role-badge">
-                                  {formatAgentRoleLabel(
-                                    senderParticipant.agent_role,
-                                  )}
+                                  {formatAgentRoleLabel(participant.agent_role)}
                                 </span>
                                 <span className="comms-team-badge">
-                                  {senderParticipant.team_name}
+                                  {participant.team_name}
                                 </span>
                               </>
                             ) : null}
-                            {msg.model ? (
-                              <span className="ticket-id comms-model-badge">
-                                {formatModelDisplayLabel(msg.model)}
-                              </span>
-                            ) : null}
+                            <span
+                              className={
+                                isFailed ? "pill pill-stopped" : "pill"
+                              }
+                            >
+                              {isFailed ? "Turn Failed" : "Turn Cancelled"}
+                            </span>
                           </div>
                           <span className="comms-msg-time">
-                            {formatRelativeTime(msg.created_at)}
+                            {formatRelativeTime(
+                              turn.completed_at ?? turn.created_at,
+                            )}
                           </span>
                         </div>
+                        <p className="comms-turn-error-text">
+                          {turn.error_message ||
+                            (isFailed
+                              ? "Agent turn failed before posting a response."
+                              : "Agent turn was cancelled.")}
+                        </p>
+                      </article>
+                    );
+                  })}
 
-                        {mentionedIds.length > 0 ? (
-                          <div
-                            className="comms-mention-row"
-                            aria-label="Mentioned agents"
-                          >
-                            {mentionedIds.map((agentId) => {
-                              const target =
-                                participantsById.get(agentId) ??
-                                agentsById.get(agentId);
-                              const label = target
-                                ? "agent_name" in target
-                                  ? target.agent_name
-                                  : target.name
-                                : agentId;
-                              return (
-                                <span
-                                  key={agentId}
-                                  className="comms-mention-pill"
-                                >
-                                  @{label}
+                  {/* Live Streaming Turns */}
+                  {activeLiveTurns.map((turn) => {
+                    const participant = participantsById.get(turn.targetAgentId);
+                    const displayName =
+                      participant?.agent_name ?? turn.targetAgentName;
+                    return (
+                      <article
+                        key={`live-${turn.turnId}`}
+                        className="comms-msg-card is-agent is-streaming"
+                        aria-label={`Live response from ${displayName}`}
+                      >
+                        <div className="comms-msg-head">
+                          <div className="comms-msg-sender">
+                            <span
+                              className="chat-hub-row-spinner"
+                              aria-hidden="true"
+                            >
+                              <svg
+                                width="13"
+                                height="13"
+                                viewBox="0 0 16 16"
+                                fill="none"
+                              >
+                                <circle
+                                  cx="8"
+                                  cy="8"
+                                  r="5.5"
+                                  stroke="currentColor"
+                                  strokeOpacity="0.25"
+                                  strokeWidth="2"
+                                />
+                                <path
+                                  d="M13.5 8a5.5 5.5 0 0 0-5.5-5.5"
+                                  stroke="currentColor"
+                                  strokeWidth="2"
+                                  strokeLinecap="round"
+                                />
+                              </svg>
+                            </span>
+                            <strong className="comms-msg-name">
+                              {displayName}
+                            </strong>
+                            {participant ? (
+                              <>
+                                <span className="comms-role-badge">
+                                  {formatAgentRoleLabel(participant.agent_role)}
                                 </span>
-                              );
-                            })}
+                                <span className="comms-team-badge">
+                                  {participant.team_name}
+                                </span>
+                              </>
+                            ) : null}
+                            <span className="pill pill-running">Responding…</span>
                           </div>
-                        ) : null}
+                        </div>
 
-                        {persistedTools.length > 0 ? (
+                        {turn.toolCalls.length > 0 ? (
                           <div
                             className="comms-tool-cards"
-                            aria-label="Message tool activity"
+                            aria-label="Live tool activity"
                           >
-                            {persistedTools.map((tool, idx) => (
+                            {turn.toolCalls.map((tool) => (
                               <div
-                                key={`${tool.toolName}-${idx}`}
-                                className={`comms-tool-card ${
-                                  tool.succeeded ? "is-succeeded" : "is-failed"
-                                }`}
+                                key={tool.callId}
+                                className={`comms-tool-card is-${tool.status}`}
                               >
                                 <span className="comms-tool-name">
                                   {tool.toolName}
+                                </span>
+                                <span className="comms-tool-state">
+                                  {tool.status === "running"
+                                    ? "Running"
+                                    : tool.status === "succeeded"
+                                      ? "Done"
+                                      : "Failed"}
                                 </span>
                                 {tool.summary ? (
                                   <span className="comms-tool-summary">
@@ -2288,189 +2433,36 @@ export function AgentCommsView({
                         ) : null}
 
                         <div className="comms-msg-body">
-                          <SafeMarkdown content={msg.content} />
+                          {turn.streamingText ? (
+                            <SafeMarkdown
+                              content={turn.streamingText}
+                              isStreaming
+                            />
+                          ) : (
+                            <p className="comms-streaming-placeholder">
+                              Thinking…
+                            </p>
+                          )}
                         </div>
                       </article>
                     );
-                  })
-                )}
+                  })}
 
-                {/* Persisted Failed / Cancelled Turns */}
-                {terminalNoticeTurns.map((turn) => {
-                  const participant = participantsById.get(
-                    turn.target_agent_id,
-                  );
-                  const displayName =
-                    participant?.agent_name ?? turn.target_agent_name;
-                  const isFailed = turn.status === "failed";
-                  return (
-                    <article
-                      key={`turn-${turn.id}`}
-                      className={`comms-msg-card is-turn-notice ${
-                        isFailed ? "is-turn-failed" : "is-turn-cancelled"
-                      }`}
-                      aria-label={`${isFailed ? "Failed" : "Cancelled"} turn for ${displayName}`}
+                  {queuedTurns.length > 0 ? (
+                    <div
+                      className="comms-queued-strip"
+                      aria-label="Queued agent turns"
                     >
-                      <div className="comms-msg-head">
-                        <div className="comms-msg-sender">
-                          <span
-                            className="comms-msg-avatar"
-                            aria-hidden="true"
-                          >
-                            {formatAgentInitials(displayName)}
-                          </span>
-                          <strong className="comms-msg-name">
-                            {displayName}
-                          </strong>
-                          {participant ? (
-                            <>
-                              <span className="comms-role-badge">
-                                {formatAgentRoleLabel(participant.agent_role)}
-                              </span>
-                              <span className="comms-team-badge">
-                                {participant.team_name}
-                              </span>
-                            </>
-                          ) : null}
-                          <span
-                            className={
-                              isFailed ? "pill pill-stopped" : "pill"
-                            }
-                          >
-                            {isFailed ? "Turn Failed" : "Turn Cancelled"}
-                          </span>
-                        </div>
-                        <span className="comms-msg-time">
-                          {formatRelativeTime(
-                            turn.completed_at ?? turn.created_at,
-                          )}
+                      <span>Queued next:</span>
+                      {queuedTurns.map((t) => (
+                        <span key={t.id} className="comms-mention-pill">
+                          @{t.target_agent_name}
                         </span>
-                      </div>
-                      <p className="comms-turn-error-text">
-                        {turn.error_message ||
-                          (isFailed
-                            ? "Agent turn failed before posting a response."
-                            : "Agent turn was cancelled.")}
-                      </p>
-                    </article>
-                  );
-                })}
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
 
-                {/* Live Streaming Turns */}
-                {activeLiveTurns.map((turn) => {
-                  const participant = participantsById.get(turn.targetAgentId);
-                  const displayName =
-                    participant?.agent_name ?? turn.targetAgentName;
-                  return (
-                    <article
-                      key={`live-${turn.turnId}`}
-                      className="comms-msg-card is-agent is-streaming"
-                      aria-label={`Live response from ${displayName}`}
-                    >
-                      <div className="comms-msg-head">
-                        <div className="comms-msg-sender">
-                          <span
-                            className="chat-hub-row-spinner"
-                            aria-hidden="true"
-                          >
-                            <svg
-                              width="13"
-                              height="13"
-                              viewBox="0 0 16 16"
-                              fill="none"
-                            >
-                              <circle
-                                cx="8"
-                                cy="8"
-                                r="5.5"
-                                stroke="currentColor"
-                                strokeOpacity="0.25"
-                                strokeWidth="2"
-                              />
-                              <path
-                                d="M13.5 8a5.5 5.5 0 0 0-5.5-5.5"
-                                stroke="currentColor"
-                                strokeWidth="2"
-                                strokeLinecap="round"
-                              />
-                            </svg>
-                          </span>
-                          <strong className="comms-msg-name">
-                            {displayName}
-                          </strong>
-                          {participant ? (
-                            <>
-                              <span className="comms-role-badge">
-                                {formatAgentRoleLabel(participant.agent_role)}
-                              </span>
-                              <span className="comms-team-badge">
-                                {participant.team_name}
-                              </span>
-                            </>
-                          ) : null}
-                          <span className="pill pill-running">Responding…</span>
-                        </div>
-                      </div>
-
-                      {turn.toolCalls.length > 0 ? (
-                        <div
-                          className="comms-tool-cards"
-                          aria-label="Live tool activity"
-                        >
-                          {turn.toolCalls.map((tool) => (
-                            <div
-                              key={tool.callId}
-                              className={`comms-tool-card is-${tool.status}`}
-                            >
-                              <span className="comms-tool-name">
-                                {tool.toolName}
-                              </span>
-                              <span className="comms-tool-state">
-                                {tool.status === "running"
-                                  ? "Running"
-                                  : tool.status === "succeeded"
-                                    ? "Done"
-                                    : "Failed"}
-                              </span>
-                              {tool.summary ? (
-                                <span className="comms-tool-summary">
-                                  {tool.summary}
-                                </span>
-                              ) : null}
-                            </div>
-                          ))}
-                        </div>
-                      ) : null}
-
-                      <div className="comms-msg-body">
-                        {turn.streamingText ? (
-                          <SafeMarkdown
-                            content={turn.streamingText}
-                            isStreaming
-                          />
-                        ) : (
-                          <p className="comms-streaming-placeholder">
-                            Thinking…
-                          </p>
-                        )}
-                      </div>
-                    </article>
-                  );
-                })}
-
-                {queuedTurns.length > 0 ? (
-                  <div
-                    className="comms-queued-strip"
-                    aria-label="Queued agent turns"
-                  >
-                    <span>Queued next:</span>
-                    {queuedTurns.map((t) => (
-                      <span key={t.id} className="comms-mention-pill">
-                        @{t.target_agent_name}
-                      </span>
-                    ))}
-                  </div>
-                ) : null}
               </div>
 
               {/* Pause / Escalation Banner — docked directly below transcript and above composer */}
@@ -2513,7 +2505,7 @@ export function AgentCommsView({
                     {activeRoom.escalation_card_id ? (
                       <button
                         type="button"
-                        className="btn btn-sm"
+                        className="header-action is-accent"
                         onClick={() =>
                           void navigate({
                             to: "/inbox",
@@ -2521,24 +2513,16 @@ export function AgentCommsView({
                           })
                         }
                       >
-                        View Decision Card →
+                        View Decision Card
                       </button>
                     ) : null}
                     <button
                       type="button"
-                      className="btn btn-sm btn-primary"
+                      className="header-action"
                       disabled={isBusyAction}
                       onClick={() => continueMutation.mutate(activeRoom.id)}
                     >
                       {isTurnLimitPaused ? "Continue (+10 turns)" : "Resume"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={isBusyAction}
-                      onClick={() => closeMutation.mutate(activeRoom.id)}
-                    >
-                      Close Room
                     </button>
                   </div>
                 </div>
@@ -2558,111 +2542,95 @@ export function AgentCommsView({
                     (activeRoom.status === "paused" && !draftIsRoomCommand) ||
                     (draftIsRoomCommand && isBusyAction);
 
+                  const mentionableParticipants = participants.filter(
+                    (p) => p.status === "active",
+                  );
+
                   return (
-                    <div
-                      ref={composerWrapRef}
-                      className="agent-chat-composer-wrap comms-composer-wrap"
-                    >
-                      {activeActionError ? (
-                        <div className="form-error" role="alert">
-                          {activeActionError}
-                        </div>
-                      ) : null}
-                      {activeCommandNotice ? (
-                        <div
-                          className="agent-chat-notice comms-command-notice"
-                          role="status"
-                        >
-                          <span>{activeCommandNotice}</span>
-                          <button
-                            type="button"
-                            className="inbox-banner-dismiss"
-                            aria-label="Dismiss command notice"
-                            onClick={() => clearCommandNotice(activeRoom.id)}
-                          >
-                            ×
-                          </button>
-                        </div>
-                      ) : null}
-
-                      {slashPaletteOpen ? (
-                        <div
-                          className="chat-slash-palette"
-                          role="listbox"
-                          aria-label="Slash commands and skills"
-                        >
-                          <div className="chat-slash-palette-head">
-                            <span>
-                              Commands &amp; Skills (
-                              {filteredSlashEntries.length})
-                            </span>
-                            <span className="chat-slash-palette-hint">
-                              ↑↓ navigate · Enter/Tab select · Esc close
-                            </span>
-                          </div>
-                          {filteredSlashEntries.length === 0 ? (
-                            <div className="chat-slash-empty">
-                              No matching commands or skills for &ldquo;/
-                              {slashQuery}&rdquo;.
+                    <ChatComposer
+                      wrapRef={composerWrapRef}
+                      textareaRef={composerRef}
+                      formLabel="Chime in to room"
+                      textareaLabel="Room message"
+                      placeholder={
+                        activeRoom.status === "paused"
+                          ? "Room is paused — type /continue to resume or /close to close room"
+                          : "Message this room... (Type / for commands & skills, Shift+Enter for newline)"
+                      }
+                      value={activeDraft}
+                      disabled={isSendingInActiveRoom}
+                      onValueChange={(nextVal) => {
+                        setRoomDraft(activeRoom.id, nextVal);
+                        if (slashDismissedDraft !== null) {
+                          setSlashDismissedDraft(null);
+                        }
+                        if (
+                          slashPaletteManualOpen &&
+                          !/(?:^|\s)\/[a-zA-Z0-9_.:-]*$/.test(nextVal)
+                        ) {
+                          setSlashPaletteManualOpen(false);
+                        }
+                      }}
+                      onKeyDown={handleComposerKeyDown}
+                      onSubmit={handleSendMessage}
+                      slash={{
+                        open: slashPaletteOpen,
+                        query: slashQuery,
+                        entries: filteredSlashEntries,
+                        activeIndex: slashActiveIndex,
+                        listRef: slashPaletteListRef,
+                        onActiveIndexChange: setSlashActiveIndex,
+                        onSelect: applySlashEntry,
+                        onToggle: () => {
+                          if (slashPaletteOpen) {
+                            setSlashPaletteManualOpen(false);
+                            setSlashDismissedDraft(activeDraft);
+                          } else {
+                            setSlashDismissedDraft(null);
+                            setSlashPaletteManualOpen(true);
+                          }
+                          composerRef.current?.focus();
+                        },
+                      }}
+                      sendLabel={isSendingInActiveRoom ? "Sending..." : "Send"}
+                      sendDisabled={sendDisabled}
+                      notices={
+                        <>
+                          {activeActionError ? (
+                            <div className="form-error" role="alert">
+                              {activeActionError}
                             </div>
-                          ) : (
+                          ) : null}
+                          {activeCommandNotice ? (
                             <div
-                              ref={slashPaletteListRef}
-                              className="chat-slash-items chat-slash-palette-list"
+                              className="agent-chat-notice comms-command-notice"
+                              role="status"
                             >
-                              {filteredSlashEntries.map((entry, idx) => (
-                                <button
-                                  key={`${entry.kind}:${entry.name}`}
-                                  type="button"
-                                  role="option"
-                                  data-slash-index={idx}
-                                  aria-selected={idx === slashActiveIndex}
-                                  className={`chat-slash-item${
-                                    idx === slashActiveIndex ? " is-active" : ""
-                                  }`}
-                                  onMouseEnter={() => setSlashActiveIndex(idx)}
-                                  onMouseDown={(e) => {
-                                    e.preventDefault();
-                                    applySlashEntry(entry);
-                                  }}
-                                >
-                                  <div className="chat-slash-item-top">
-                                    <span className="chat-slash-item-name">
-                                      /{entry.name}
-                                    </span>
-                                    <span className="chat-slash-item-badge">
-                                      {entry.badge}
-                                    </span>
-                                  </div>
-                                  <span className="chat-slash-item-desc">
-                                    {entry.description}
-                                  </span>
-                                </button>
-                              ))}
+                              <span>{activeCommandNotice}</span>
+                              <button
+                                type="button"
+                                className="inbox-banner-dismiss"
+                                aria-label="Dismiss command notice"
+                                onClick={() => clearCommandNotice(activeRoom.id)}
+                              >
+                                ×
+                              </button>
                             </div>
-                          )}
-                        </div>
-                      ) : null}
-
-                      <form
-                        className="agent-chat-composer"
-                        onSubmit={handleSendMessage}
-                        aria-label="Chime in to room"
-                      >
-                        <div
-                          className={`agent-chat-composer-box${
-                            isSendingInActiveRoom ? " is-disabled" : ""
-                          }`}
-                        >
-                          <div className="comms-composer-mentions-strip">
-                            <span className="comms-composer-mentions-label">
-                              @mention ({activeMentions.length}/{MAX_MENTIONS}{" "}
-                              max):
+                          ) : null}
+                        </>
+                      }
+                      targeting={
+                        mentionableParticipants.length > 0 ? (
+                          <div
+                            className="comms-mention-bar"
+                            role="group"
+                            aria-label="Mention agents"
+                          >
+                            <span className="comms-mention-bar-label">
+                              Mention
                             </span>
-                            <div className="comms-composer-mention-chips">
-                              {participants
-                                .filter((p) => p.status === "active")
-                                .map((p) => {
+                            <div className="comms-mention-bar-chips">
+                              {mentionableParticipants.map((p) => {
                                   const isSelected = activeMentions.includes(
                                     p.agent_id,
                                   );
@@ -2696,85 +2664,9 @@ export function AgentCommsView({
                               </span>
                             ) : null}
                           </div>
-
-                          <textarea
-                            ref={composerRef}
-                            className="agent-chat-textarea"
-                            aria-label="Room message"
-                            rows={2}
-                            maxLength={8192}
-                            placeholder={
-                              activeRoom.status === "paused"
-                                ? "Room is paused — type /continue to resume or /close to close room"
-                                : "Message room or @mention an agent... (Type / for commands & skills, Shift+Enter for newline)"
-                            }
-                            disabled={isSendingInActiveRoom}
-                            value={activeDraft}
-                            onChange={(e) => {
-                              const nextVal = e.target.value;
-                              setRoomDraft(activeRoom.id, nextVal);
-                              if (slashDismissedDraft !== null) {
-                                setSlashDismissedDraft(null);
-                              }
-                              if (
-                                slashPaletteManualOpen &&
-                                !/(?:^|\s)\/[a-zA-Z0-9_.:-]*$/.test(nextVal)
-                              ) {
-                                setSlashPaletteManualOpen(false);
-                              }
-                            }}
-                            onKeyDown={handleComposerKeyDown}
-                          />
-
-                          <div className="agent-chat-composer-footer">
-                            <div className="agent-chat-composer-meta">
-                              <button
-                                type="button"
-                                className={`chat-composer-tool-btn${
-                                  slashPaletteOpen ? " is-active" : ""
-                                }`}
-                                aria-haspopup="listbox"
-                                aria-expanded={slashPaletteOpen}
-                                aria-label="Commands and skills"
-                                title="Slash commands & skills (/)"
-                                disabled={isSendingInActiveRoom}
-                                onClick={() => {
-                                  if (slashPaletteOpen) {
-                                    setSlashPaletteManualOpen(false);
-                                    setSlashDismissedDraft(activeDraft);
-                                  } else {
-                                    setSlashDismissedDraft(null);
-                                    setSlashPaletteManualOpen(true);
-                                  }
-                                  composerRef.current?.focus();
-                                }}
-                              >
-                                <span className="chat-composer-slash-glyph">
-                                  /
-                                </span>
-                                <span>Commands</span>
-                              </button>
-
-                              {activeRoom.status === "paused" ? (
-                                <span className="comms-composer-paused-note">
-                                  Room paused · run /continue to resume
-                                </span>
-                              ) : null}
-                            </div>
-
-                            <div className="agent-chat-composer-btns">
-                              <button
-                                type="submit"
-                                className="inbox-btn inbox-btn-primary roster-btn-sm"
-                                disabled={sendDisabled}
-                              >
-                                {isSendingInActiveRoom ? "Sending…" : "Send"}
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      </form>
-                    </div>
+                        ) : null
+                      }
+                    />
                   );
                 })()
               ) : (

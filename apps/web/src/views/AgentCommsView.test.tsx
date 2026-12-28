@@ -1251,7 +1251,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     });
 
     // Invite participant modal
-    await user.click(screen.getByRole("button", { name: "+ Invite Agent" }));
+    await user.click(screen.getByRole("button", { name: "Invite Agent" }));
     const inviteDialog = screen.getByRole("dialog", {
       name: "Invite Agent to Room",
     });
@@ -2424,34 +2424,137 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     ).toBeInTheDocument();
   });
 
-  it("renders redesigned Decision Card header Open Agent Room CTA and clickable option cards synced with Alternative options select", async () => {
+  it("never preselects a Decision Card alternative and opens the source room from the card header", async () => {
     const user = userEvent.setup();
     const { client } = createCommsMockHarness();
     const history = createMemoryHistory({ initialEntries: ["/inbox"] });
 
     render(<App apiClient={client} history={history} />);
 
-    const cardViewer = await screen.findByRole("region", {
+    const card = await screen.findByRole("region", {
       name: "Decision Card: Approve rollout window from Release Readiness Sync",
     });
-    const viewerHead = cardViewer.querySelector("header.inbox-viewer-head")!;
-    expect(
-      within(viewerHead as HTMLElement).getByRole("button", {
-        name: /Open Agent Room/i,
-      }),
-    ).toBeInTheDocument();
-
-    // Clicking an option card syncs with the accessible select
-    const altSelect = within(cardViewer).getByLabelText(
-      "Alternative options",
-    ) as HTMLSelectElement;
-    expect(altSelect.value).toBe("Approve window");
-
-    const deferOptionCard = within(cardViewer).getByRole("radio", {
-      name: "Defer until tomorrow",
+    await user.click(
+      within(card).getByRole("button", { name: "Choose alternative" }),
+    );
+    const picker = within(card).getByRole("form", {
+      name: "Choose alternative",
     });
-    await user.click(deferOptionCard);
-    expect(deferOptionCard).toHaveAttribute("aria-checked", "true");
-    expect(altSelect.value).toBe("Defer until tomorrow");
+    // No option is preselected, so an alternative is always a deliberate choice.
+    for (const radio of within(picker).getAllByRole("radio")) {
+      expect(radio).not.toBeChecked();
+    }
+    await user.click(
+      within(picker).getByRole("radio", { name: "Defer until tomorrow" }),
+    );
+    expect(
+      within(picker).getByRole("radio", { name: "Defer until tomorrow" }),
+    ).toBeChecked();
+    await user.click(within(picker).getByRole("button", { name: "Cancel" }));
+    expect(within(card).getByRole("button", { name: "Accept" })).toBeVisible();
+
+    await user.click(
+      await screen.findByRole("button", { name: "Open Agent Room" }),
+    );
+    expect(history.location.pathname).toBe("/comms");
+    expect(history.location.search).toContain("room_active_1");
+  });
+
+  it("renders the same composer in /comms and /chat, with mentions outside the input box and no context controls in rooms", async () => {
+    const { client } = createCommsMockHarness();
+
+    // Structural fingerprint of the input box, minus the controls only /chat has.
+    function composerShape(): string[] {
+      const box = document.querySelector(".agent-chat-composer-box")!;
+      return Array.from(box.querySelectorAll("textarea, button"))
+        .filter((el) => el.textContent !== "Compact")
+        .map((el) => `${el.tagName}.${el.className}.${el.textContent}`);
+    }
+
+    const roomRender = render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({
+          initialEntries: ["/comms?room=room_paused_limit"],
+        })}
+      />,
+    );
+    const form = await screen.findByRole("form", { name: "Chime in to room" });
+    const box = form.querySelector<HTMLElement>(".agent-chat-composer-box")!;
+    const mentions = within(form).getByRole("group", {
+      name: "Mention agents",
+    });
+    expect(box).not.toContainElement(mentions);
+    expect(
+      mentions.compareDocumentPosition(box) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    // Commands stays available while the attention banner is showing.
+    expect(screen.getByLabelText("Room attention banner")).toBeVisible();
+    const commands = within(box).getByRole("button", {
+      name: "Commands and skills",
+    });
+    expect(commands).toBeEnabled();
+    expect(commands).toHaveTextContent("Commands");
+    expect(form.querySelector(".chat-context-meter")).toBeNull();
+    const roomShape = composerShape();
+    roomRender.unmount();
+
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({
+          initialEntries: ["/chat?session=chat_1"],
+        })}
+      />,
+    );
+    await screen.findByRole("button", { name: "Commands and skills" });
+    expect(composerShape()).toEqual(roomShape);
+  });
+
+  it("uses one header action style across /comms and /chat with primary, accent and destructive emphasis", async () => {
+    const { client } = createCommsMockHarness();
+    const roomRender = render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({
+          initialEntries: ["/comms?room=room_paused_limit"],
+        })}
+      />,
+    );
+    const header = (
+      await screen.findByRole("heading", { name: "Architecture Budget Review" })
+    ).closest("header")!;
+    expect(
+      within(header).getByRole("button", { name: "Continue (+10 turns)" }),
+    ).toHaveClass("header-action", "is-primary");
+    expect(
+      within(header).getByRole("button", { name: "Invite Agent" }),
+    ).toHaveClass("header-action", "is-accent");
+    expect(
+      within(header).getByRole("button", { name: "Close Room" }),
+    ).toHaveClass("header-action", "is-danger");
+    expect(screen.getByRole("button", { name: "New Room" })).toHaveClass(
+      "header-action",
+      "is-primary",
+    );
+    roomRender.unmount();
+
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({
+          initialEntries: ["/chat?session=chat_1"],
+        })}
+      />,
+    );
+    for (const name of ["Rename", /^(Pin|Unpin)$/, "Snooze", "Archive"]) {
+      expect(await screen.findByRole("button", { name })).toHaveClass(
+        "header-action",
+      );
+    }
+    expect(screen.getByRole("button", { name: "New Chat" })).toHaveClass(
+      "header-action",
+      "is-primary",
+    );
   });
 });

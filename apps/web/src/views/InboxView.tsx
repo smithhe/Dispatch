@@ -1,10 +1,17 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
+import { ActionIcon } from "../components/ActionIcon";
 import {
-  formatAgentInitials,
   formatRelativeTime,
   formatStageLabel,
   resolveProductName,
@@ -22,24 +29,11 @@ function formatCardKindLabel(kind: OwnerDecisionCardKind): string {
     case "clarification_question":
       return "Clarification";
     case "plan_action_approval":
-      return "Plan Approval";
+      return "Plan approval";
     case "infra_exact_plan_approval":
-      return "Infra Exact Plan";
+      return "Infrastructure plan";
     case "escalation_hold_resolution":
-      return "Hold / Escalation";
-  }
-}
-
-function cardKindPillClass(kind: OwnerDecisionCardKind): string {
-  switch (kind) {
-    case "clarification_question":
-      return "pill pill-running";
-    case "plan_action_approval":
-      return "pill pill-review";
-    case "infra_exact_plan_approval":
-      return "pill pill-blocked";
-    case "escalation_hold_resolution":
-      return "pill pill-stopped";
+      return "Hold or escalation";
   }
 }
 
@@ -69,6 +63,40 @@ function formatResolutionActionLabel(action: InboxResolutionAction): string {
     case "ask_question":
       return "Question Asked";
   }
+}
+
+/** Which reply form is open. With none open the card shows its decision buttons. */
+type ReplyMode = "alternative" | "changes" | "question";
+
+const TERMINAL_OUTCOME_CHOICES: readonly {
+  id: TerminalOutcome;
+  label: string;
+}[] = [
+  { id: "completed", label: "Completed" },
+  { id: "failed", label: "Failed" },
+  { id: "cancelled", label: "Cancelled" },
+];
+
+function pluralize(count: number, singular: string, plural: string): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+/** Names what the collapsed section holds so nothing is hidden silently. */
+function describeCardDetails(card: InboxCardItem): string {
+  const parts = ["Impact"];
+  if (card.evidence.length > 0) {
+    parts.push(
+      pluralize(card.evidence.length, "evidence item", "evidence items"),
+    );
+  }
+  const followUps = card.follow_up_questions?.length ?? 0;
+  if (followUps > 0) {
+    parts.push(pluralize(followUps, "question asked", "questions asked"));
+  }
+  if (card.ticket_id) {
+    parts.push("linked ticket");
+  }
+  return parts.join(", ");
 }
 
 function isMonospaceEvidence(kind: string): boolean {
@@ -104,6 +132,13 @@ export function InboxView({
   const [terminalOutcome, setTerminalOutcome] = useState<TerminalOutcome | "">(
     "",
   );
+  const [replyMode, setReplyMode] = useState<ReplyMode | null>(null);
+  const [noteOpen, setNoteOpen] = useState(false);
+  const replyFormRef = useRef<HTMLFormElement | null>(null);
+  const replyTriggerRefs = useRef<
+    Partial<Record<ReplyMode, HTMLButtonElement | null>>
+  >({});
+  const fieldIdBase = useId();
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
@@ -152,12 +187,65 @@ export function InboxView({
 
   useEffect(() => {
     if (activeCard) {
-      setSelectedOption(activeCard.options[0] ?? "");
+      setSelectedOption(
+        activeCard.options.length === 1 ? activeCard.options[0]! : "",
+      );
       setNote("");
       setTerminalOutcome("");
+      setReplyMode(null);
+      setNoteOpen(false);
       setActionError(null);
     }
   }, [activeCard?.id]);
+
+  // Move focus into a reply form as it opens so keyboard owners can answer at once.
+  useEffect(() => {
+    if (!replyMode) return;
+    replyFormRef.current
+      ?.querySelector<HTMLElement>("input, textarea")
+      ?.focus();
+  }, [replyMode]);
+
+  function openReply(mode: ReplyMode) {
+    setActionError(null);
+    setActionSuccess(null);
+    setReplyMode(mode);
+  }
+
+  function cancelReply() {
+    const trigger = replyMode;
+    setActionError(null);
+    setReplyMode(null);
+    window.requestAnimationFrame(() => {
+      if (trigger) {
+        replyTriggerRefs.current[trigger]?.focus();
+      }
+    });
+  }
+
+  function handleReplyKeyDown(event: KeyboardEvent<HTMLFormElement>) {
+    if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      cancelReply();
+    }
+  }
+
+  function handleReplySubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    switch (replyMode) {
+      case "alternative":
+        submitAction("choose_alternative");
+        return;
+      case "changes":
+        submitAction("request_changes");
+        return;
+      case "question":
+        submitAction("ask_question");
+        return;
+      case null:
+        return;
+    }
+  }
 
   const resolveMutation = useMutation({
     mutationFn: (payload: {
@@ -178,6 +266,8 @@ export function InboxView({
         setActionError(null);
         setNote("");
         setTerminalOutcome("");
+        setReplyMode(null);
+        setNoteOpen(false);
       }
       if (res.card.status === "pending") {
         setActionSuccess(
@@ -217,7 +307,8 @@ export function InboxView({
     setActionError(null);
     setActionSuccess(null);
 
-    const trimmedNote = note.trim();
+    // A note typed into a reply form that was cancelled must not ride along with Accept.
+    const trimmedNote = action === "accept" && !noteOpen ? "" : note.trim();
     if (action === "choose_alternative") {
       if (activeCard.is_unknown_outcome_hold) {
         setActionError(
@@ -226,7 +317,7 @@ export function InboxView({
         return;
       }
       if (!selectedOption) {
-        setActionError("Select an alternative option before submitting.");
+        setActionError("Select an alternative before submitting.");
         return;
       }
       resolveMutation.mutate({
@@ -244,8 +335,8 @@ export function InboxView({
     ) {
       setActionError(
         action === "request_changes"
-          ? "Enter a note describing the requested changes."
-          : "Enter your follow-up question in the note field.",
+          ? "Describe the changes you want before sending."
+          : "Enter your question before sending it.",
       );
       return;
     }
@@ -337,9 +428,9 @@ export function InboxView({
           >
             <option value="">All decision types</option>
             <option value="clarification_question">Clarification</option>
-            <option value="plan_action_approval">Plan Approval</option>
-            <option value="infra_exact_plan_approval">Infra Exact Plan</option>
-            <option value="escalation_hold_resolution">Hold / Escalation</option>
+            <option value="plan_action_approval">Plan approval</option>
+            <option value="infra_exact_plan_approval">Infrastructure plan</option>
+            <option value="escalation_hold_resolution">Hold or escalation</option>
           </select>
 
           <button
@@ -454,459 +545,247 @@ export function InboxView({
                   type="button"
                   role="option"
                   aria-selected={isSelected}
-                  className={`inbox-queue-item inbox-tone-${tone}${isSelected ? " active" : ""}`}
+                  className={`inbox-queue-item${isSelected ? " active" : ""}`}
                   onClick={() => {
                     setSelectedCardId(card.id);
                     setActionError(null);
                     setActionSuccess(null);
                   }}
                 >
-                  <div className="inbox-queue-head">
-                    <div className="inbox-queue-badges">
-                      <span className={cardKindPillClass(card.kind)}>
-                        {formatCardKindLabel(card.kind)}
-                      </span>
-                      {card.status === "resolved" ? (
-                        <span className="pill pill-done">Resolved</span>
-                      ) : null}
-                    </div>
+                  <span className="inbox-queue-head">
+                    <span className={`decision-kind is-${tone}`}>
+                      {formatCardKindLabel(card.kind)}
+                    </span>
                     <span className="inbox-queue-time">
-                      {formatRelativeTime(card.created_at)}
+                      {card.status === "resolved"
+                        ? "Resolved"
+                        : formatRelativeTime(card.created_at)}
                     </span>
-                  </div>
-
-                  <div className="inbox-queue-title">{card.title}</div>
-
-                  <div className="inbox-queue-meta">
-                    {card.requested_by_name ? (
-                      <span className="inbox-queue-agent">
-                        <span className="inbox-monogram" aria-hidden="true">
-                          {formatAgentInitials(card.requested_by_name)}
-                        </span>
-                        <span className="inbox-queue-agent-name">
-                          {card.requested_by_name}
-                        </span>
-                      </span>
-                    ) : null}
-                    <span className="inbox-queue-product">
-                      {resolveProductName(card.product_id, card.product_name)}
-                    </span>
-                  </div>
+                  </span>
+                  <span className="inbox-queue-title">{card.title}</span>
+                  <span className="inbox-queue-meta">
+                    {[
+                      card.requested_by_name,
+                      resolveProductName(card.product_id, card.product_name),
+                    ]
+                      .filter(Boolean)
+                      .join(", ")}
+                  </span>
                 </button>
               );
             })}
           </div>
 
-          {/* Right structured card viewer */}
+          {/* Decision card: the question, the recommendation with its buttons, then everything else */}
           {activeCard ? (
             <section
-              className={`inbox-viewer inbox-viewer-${cardKindTone(activeCard.kind)}`}
+              className="inbox-viewer decision-card"
               aria-label={`Decision Card: ${activeCard.title}`}
             >
               <header className="inbox-viewer-head">
-                <div className="inbox-viewer-status-row">
-                  <div className="inbox-viewer-badges">
-                    <span className={cardKindPillClass(activeCard.kind)}>
-                      {formatCardKindLabel(activeCard.kind)}
-                    </span>
-                    <span
-                      className={
-                        activeCard.status === "pending"
-                          ? "pill pill-blocked"
-                          : "pill pill-done"
-                      }
-                    >
-                      {activeCard.status === "pending" ? "Pending" : "Resolved"}
-                    </span>
-                    {activeCard.is_unknown_outcome_hold ? (
-                      <span className="inbox-hold-flag">
-                        Requires outcome confirmation
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="inbox-viewer-header-actions">
-                    <span
-                      className="inbox-viewer-time"
-                      title={`Card ID: ${activeCard.id}`}
-                    >
-                      {formatRelativeTime(activeCard.created_at)}
-                    </span>
-                    {activeCard.comms_room_id ? (
-                      <button
-                        type="button"
-                        className="inbox-open-room-cta"
-                        onClick={() =>
-                          void navigate({
-                            to: "/comms",
-                            search: { room: activeCard.comms_room_id },
-                          })
-                        }
-                      >
-                        <svg
-                          width="13"
-                          height="13"
-                          viewBox="0 0 16 16"
-                          fill="none"
-                          aria-hidden="true"
-                        >
-                          <path
-                            d="M2.5 3.75A1.75 1.75 0 0 1 4.25 2h7.5A1.75 1.75 0 0 1 13.5 3.75v5.5A1.75 1.75 0 0 1 11.75 11H6.2l-2.8 2.4c-.36.3-.9.05-.9-.42V3.75Z"
-                            stroke="currentColor"
-                            strokeWidth="1.35"
-                            strokeLinejoin="round"
-                          />
-                        </svg>
-                        <span>Open Agent Room</span>
-                        <span className="inbox-open-room-arrow" aria-hidden="true">
-                          →
-                        </span>
-                      </button>
-                    ) : null}
-                  </div>
-                </div>
-
-                <h2 className="inbox-viewer-title">{activeCard.title}</h2>
-
-                {/* Single-row metadata strip */}
-                <div className="inbox-context-strip" aria-label="Decision metadata">
-                  {activeCard.requested_by_name ? (
-                    <span className="inbox-meta-item" title="Requested by">
-                      <span className="inbox-monogram" aria-hidden="true">
-                        {formatAgentInitials(activeCard.requested_by_name)}
-                      </span>
-                      <span className="inbox-meta-label">Requested by</span>
-                      <span className="inbox-meta-val">
-                        {activeCard.requested_by_name}
-                      </span>
-                    </span>
-                  ) : null}
-
-                  <span className="inbox-meta-item" title="Product">
-                    <span className="inbox-meta-label">Product</span>
-                    <span className="inbox-meta-val">
-                      {resolveProductName(
-                        activeCard.product_id,
-                        activeCard.product_name,
-                      )}
-                    </span>
+                <div className="decision-byline">
+                  <span
+                    className={`decision-kind is-${cardKindTone(activeCard.kind)}`}
+                  >
+                    {formatCardKindLabel(activeCard.kind)}
                   </span>
-
-                  {activeCard.project_id ? (
-                    <button
-                      type="button"
-                      className="inbox-meta-link"
-                      onClick={() =>
-                        void navigate({
-                          to: "/board",
-                          search: { projectId: activeCard.project_id },
-                        })
-                      }
-                    >
-                      <span className="inbox-meta-label">Project</span>
-                      <span className="inbox-meta-val">
-                        {activeCard.project_title ?? activeCard.project_id}
-                      </span>
-                      <span className="inbox-ctx-arrow" aria-hidden="true">
-                        ↗
-                      </span>
-                    </button>
+                  {activeCard.requested_by_name ? (
+                    <span>from {activeCard.requested_by_name}</span>
                   ) : null}
-
-                  {activeCard.ticket_id ? (
-                    <button
-                      type="button"
-                      className="inbox-meta-link"
-                      onClick={() =>
-                        void navigate({
-                          to: "/board",
-                          search: { ticket: activeCard.ticket_id },
-                        })
-                      }
-                    >
-                      <span className="inbox-meta-label">Ticket</span>
-                      <span className="inbox-meta-val">
-                        {activeCard.ticket_title ?? activeCard.ticket_id}
-                      </span>
-                      {activeCard.ticket_stage ? (
-                        <span className="inbox-ctx-stage">
-                          {formatStageLabel(activeCard.ticket_stage)}
-                        </span>
-                      ) : null}
-                      <span className="inbox-ctx-arrow" aria-hidden="true">
-                        ↗
-                      </span>
-                    </button>
-                  ) : null}
-
-                  {activeCard.repository ? (
-                    <span
-                      className="inbox-meta-item inbox-ctx-mono"
-                      title="Repository"
-                    >
-                      <span className="inbox-meta-label">Repo</span>
-                      <span className="inbox-meta-val">
-                        {activeCard.repository}
-                      </span>
-                    </span>
-                  ) : null}
-
-                  {activeCard.target_environment ? (
-                    <span
-                      className="inbox-meta-item"
-                      title="Target environment"
-                    >
-                      <span className="inbox-meta-label">Env</span>
-                      <span className="inbox-meta-val">
-                        {activeCard.target_environment.name} (
-                        {activeCard.target_environment.tier})
-                      </span>
+                  <span>{formatRelativeTime(activeCard.created_at)}</span>
+                  {activeCard.target_environment?.tier === "production" ? (
+                    <span className="decision-production">
+                      Affects production
                     </span>
                   ) : null}
                 </div>
+                {activeCard.comms_room_id ? (
+                  <button
+                    type="button"
+                    className="header-action"
+                    onClick={() =>
+                      void navigate({
+                        to: "/comms",
+                        search: { room: activeCard.comms_room_id },
+                      })
+                    }
+                  >
+                    <ActionIcon name="room" />
+                    Open Agent Room
+                  </button>
+                ) : null}
               </header>
 
-              {/* Structured decision brief */}
-              <div className="inbox-brief">
-                <div
-                  className={`inbox-recommendation-hero${
-                    activeCard.is_unknown_outcome_hold
-                      ? " inbox-recommendation-hold"
-                      : ""
-                  }`}
-                >
-                  <h3 className="inbox-section-label">Recommendation</h3>
-                  <p className="inbox-recommendation-body">
-                    {activeCard.recommendation}
-                  </p>
-                </div>
-
-                <div className="inbox-details-grid" aria-label="Decision details">
-                  <div className="inbox-detail-col">
-                    <h3 className="inbox-section-label">Why you</h3>
-                    <p>{activeCard.why_you}</p>
-                  </div>
-                  <div className="inbox-detail-col">
-                    <h3 className="inbox-section-label">Impact</h3>
-                    <p>{activeCard.impact}</p>
-                  </div>
-                  <div className="inbox-detail-col">
-                    <h3 className="inbox-section-label">After your answer</h3>
-                    <p>{activeCard.after_your_answer}</p>
-                  </div>
-                </div>
-
-                {activeCard.evidence.length > 0 ? (
-                  <div className="inbox-evidence-section">
-                    <h3 className="inbox-section-label">Evidence</h3>
-                    <ul className="evidence-list">
-                      {activeCard.evidence.map((ev, idx) => (
-                        <li
-                          key={`${ev.label}-${idx}`}
-                          className="evidence-item"
-                        >
-                          <span className="inbox-evidence-tag">{ev.label}</span>
-                          {isMonospaceEvidence(ev.kind) ? (
-                            <code className="mono-ref inbox-evidence-code">
-                              {ev.reference}
-                            </code>
-                          ) : (
-                            <span className="inbox-evidence-text">
-                              {ev.reference}
-                            </span>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ) : null}
+              <div className="decision-question">
+                <h2 className="decision-title">{activeCard.title}</h2>
+                <p className="decision-summary">{activeCard.why_you}</p>
               </div>
 
-              {activeCard.follow_up_questions &&
-              activeCard.follow_up_questions.length > 0 ? (
-                <div
-                  className="inbox-evidence-section"
-                  aria-label="Follow-up questions"
-                >
-                  <h3 className="inbox-section-label">Follow-up questions</h3>
-                  <ul className="inbox-followup-list">
-                    {activeCard.follow_up_questions.map((fq, idx) => (
-                      <li
-                        key={`${fq.asked_at}-${idx}`}
-                        className="inbox-followup-item"
-                      >
-                        <div className="inbox-followup-head">
-                          <span className="inbox-followup-author">
-                            {fq.asked_by}
-                          </span>
-                          <span className="inbox-followup-time">
-                            {formatRelativeTime(fq.asked_at)}
-                          </span>
-                        </div>
-                        <p className="inbox-followup-text">{fq.question}</p>
-                      </li>
-                    ))}
-                  </ul>
+              <div
+                className={`decision-slip${
+                  activeCard.is_unknown_outcome_hold ? " is-hold" : ""
+                }`}
+              >
+                <div className="decision-recommendation">
+                  <h3 className="decision-recommendation-label">
+                    Recommended approach
+                  </h3>
+                  <p>{activeCard.recommendation}</p>
                 </div>
-              ) : null}
 
-              {activeCard.status === "resolved" && activeCard.resolution ? (
-                <div
-                  className="inbox-resolution-card"
-                  aria-label="Resolution summary"
-                >
-                  <div className="inbox-resolution-head">
-                    <span className="inbox-resolution-badge">
-                      <svg
-                        width="13"
-                        height="13"
-                        viewBox="0 0 16 16"
-                        fill="none"
-                        aria-hidden="true"
-                      >
-                        <path
-                          d="M3.5 8.5l3 3 6-6.5"
-                          stroke="currentColor"
-                          strokeWidth="1.6"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        />
-                      </svg>
-                      {formatResolutionActionLabel(
-                        activeCard.resolution.action,
-                      )}
-                    </span>
-                    {activeCard.resolution.resolved_by ? (
-                      <span className="inbox-resolution-meta">
-                        by {activeCard.resolution.resolved_by}
-                        {activeCard.resolution.resolved_at
-                          ? ` · ${formatRelativeTime(activeCard.resolution.resolved_at)}`
-                          : ""}
+                {activeCard.status === "resolved" && activeCard.resolution ? (
+                  <div
+                    className="decision-resolution"
+                    aria-label="Resolution summary"
+                  >
+                    <div className="decision-resolution-head">
+                      <span className="decision-resolution-action">
+                        <ActionIcon name="check" />
+                        {formatResolutionActionLabel(
+                          activeCard.resolution.action,
+                        )}
                       </span>
+                      {activeCard.resolution.resolved_by ? (
+                        <span className="decision-resolution-by">
+                          by {activeCard.resolution.resolved_by}
+                          {activeCard.resolution.resolved_at
+                            ? `, ${formatRelativeTime(activeCard.resolution.resolved_at)}`
+                            : ""}
+                        </span>
+                      ) : null}
+                    </div>
+                    <p>{activeCard.resolution.summary}</p>
+                  </div>
+                ) : replyMode ? (
+                  <form
+                    ref={replyFormRef}
+                    className="decision-reply"
+                    aria-label={
+                      replyMode === "alternative"
+                        ? "Choose alternative"
+                        : replyMode === "changes"
+                          ? "Request changes"
+                          : "Ask a question"
+                    }
+                    onSubmit={handleReplySubmit}
+                    onKeyDown={handleReplyKeyDown}
+                  >
+                    {replyMode === "alternative" ? (
+                      <fieldset className="decision-choices">
+                        <legend>Choose a different approach</legend>
+                        {activeCard.options.map((opt) => (
+                          <label key={opt} className="decision-choice">
+                            <input
+                              type="radio"
+                              name={`${fieldIdBase}-alternative`}
+                              value={opt}
+                              checked={selectedOption === opt}
+                              onChange={() => setSelectedOption(opt)}
+                            />
+                            <span>{opt}</span>
+                          </label>
+                        ))}
+                      </fieldset>
                     ) : null}
-                  </div>
-                  <p className="inbox-resolution-summary">
-                    {activeCard.resolution.summary}
-                  </p>
-                </div>
-              ) : (
-                <div className="inbox-actions-panel">
-                  <div className="inbox-actions-head">
-                    <h3 className="inbox-section-label">
-                      {activeCard.is_unknown_outcome_hold
-                        ? "Reconcile execution hold"
-                        : "Your decision"}
-                    </h3>
-                  </div>
 
-                  {activeCard.options.length > 0 ? (
-                    <div className="inbox-options-block">
-                      <div className="inbox-options-head">
-                        <label
-                          htmlFor="inbox-alt-option"
-                          className="inbox-options-label"
-                        >
-                          Alternative options
-                        </label>
-                        <select
-                          id="inbox-alt-option"
-                          aria-label="Alternative options"
-                          className="field-select inbox-field-control inbox-alt-select-inline"
-                          value={selectedOption}
-                          onChange={(event) =>
-                            setSelectedOption(event.target.value)
-                          }
-                        >
-                          {activeCard.options.map((opt) => (
-                            <option key={opt} value={opt}>
-                              {opt}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div
-                        className="inbox-option-cards"
-                        role="radiogroup"
-                        aria-label="Alternative option choices"
-                      >
-                        {activeCard.options.map((opt) => {
-                          const isSelected = selectedOption === opt;
-                          return (
-                            <button
-                              key={opt}
-                              type="button"
-                              role="radio"
-                              aria-checked={isSelected}
-                              className={`inbox-option-card${
-                                isSelected ? " is-selected" : ""
-                              }`}
-                              onClick={() => setSelectedOption(opt)}
-                            >
-                              <span
-                                className="inbox-option-dot"
-                                aria-hidden="true"
-                              />
-                              <span className="inbox-option-text">{opt}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ) : null}
-
-                  {activeCard.is_unknown_outcome_hold ? (
-                    <div className="form-field inbox-hold-field">
-                      <label htmlFor="inbox-terminal-outcome">
-                        Confirmed terminal outcome (required to reconcile hold)
+                    <div className="decision-field">
+                      <label htmlFor={`${fieldIdBase}-reply`}>
+                        {replyMode === "alternative"
+                          ? "Note (optional)"
+                          : replyMode === "changes"
+                            ? "What should change?"
+                            : "What do you want to know?"}
                       </label>
-                      <select
-                        id="inbox-terminal-outcome"
-                        className="field-select inbox-field-control"
-                        value={terminalOutcome}
-                        onChange={(event) =>
-                          setTerminalOutcome(
-                            event.target.value as TerminalOutcome | "",
-                          )
-                        }
+                      <textarea
+                        id={`${fieldIdBase}-reply`}
+                        className="field-textarea inbox-note-input"
+                        rows={replyMode === "alternative" ? 2 : 3}
+                        value={note}
+                        onChange={(event) => setNote(event.target.value)}
+                      />
+                      {replyMode === "question" ? (
+                        <p className="decision-field-hint">
+                          The card stays pending until you decide.
+                        </p>
+                      ) : null}
+                    </div>
+
+                    {actionError ? (
+                      <div className="form-error" role="alert">
+                        {actionError}
+                      </div>
+                    ) : null}
+
+                    <div className="decision-actions">
+                      <button
+                        type="submit"
+                        className="decision-btn is-primary"
+                        disabled={resolveMutation.isPending}
                       >
-                        <option value="">
-                          Select confirmed terminal outcome...
-                        </option>
-                        <option value="completed">Completed</option>
-                        <option value="failed">Failed</option>
-                        <option value="cancelled">Cancelled</option>
-                      </select>
-                    </div>
-                  ) : null}
-
-                  <div className="form-field">
-                    <label htmlFor="inbox-decision-note">
-                      Note / change request / follow-up question
-                    </label>
-                    <textarea
-                      id="inbox-decision-note"
-                      className="field-textarea inbox-note-input"
-                      rows={3}
-                      placeholder={
-                        activeCard.is_unknown_outcome_hold
-                          ? "Optional reconciliation note; required to ask a follow-up question..."
-                          : "Optional note for Accept / Choose alternative; required for Request changes or Ask a question..."
-                      }
-                      value={note}
-                      onChange={(event) => setNote(event.target.value)}
-                    />
-                  </div>
-
-                  {actionError ? (
-                    <div className="form-error" role="alert">
-                      {actionError}
-                    </div>
-                  ) : null}
-
-                  <div className="inbox-action-bar">
-                    <div className="inbox-action-primary-group">
+                        {replyMode === "alternative"
+                          ? "Submit alternative"
+                          : replyMode === "changes"
+                            ? "Send change request"
+                            : "Send question"}
+                      </button>
                       <button
                         type="button"
-                        className="inbox-btn inbox-btn-primary"
+                        className="decision-btn"
+                        onClick={cancelReply}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <div className="decision-reply">
+                    {activeCard.is_unknown_outcome_hold ? (
+                      <fieldset className="decision-choices is-inline">
+                        <legend>
+                          Confirmed terminal outcome (required to reconcile
+                          hold)
+                        </legend>
+                        {TERMINAL_OUTCOME_CHOICES.map((choice) => (
+                          <label key={choice.id} className="decision-choice">
+                            <input
+                              type="radio"
+                              name={`${fieldIdBase}-outcome`}
+                              value={choice.id}
+                              checked={terminalOutcome === choice.id}
+                              onChange={() => setTerminalOutcome(choice.id)}
+                            />
+                            <span>{choice.label}</span>
+                          </label>
+                        ))}
+                      </fieldset>
+                    ) : null}
+
+                    {noteOpen ? (
+                      <div className="decision-field">
+                        <label htmlFor={`${fieldIdBase}-note`}>
+                          Note (optional)
+                        </label>
+                        <textarea
+                          id={`${fieldIdBase}-note`}
+                          className="field-textarea inbox-note-input"
+                          rows={2}
+                          autoFocus
+                          value={note}
+                          onChange={(event) => setNote(event.target.value)}
+                        />
+                      </div>
+                    ) : null}
+
+                    {actionError ? (
+                      <div className="form-error" role="alert">
+                        {actionError}
+                      </div>
+                    ) : null}
+
+                    <div className="decision-actions">
+                      <button
+                        type="button"
+                        className="decision-btn is-primary"
                         disabled={
                           resolveMutation.isPending ||
                           (activeCard.is_unknown_outcome_hold &&
@@ -914,46 +793,210 @@ export function InboxView({
                         }
                         onClick={() => submitAction("accept")}
                       >
+                        <ActionIcon name="check" />
                         {activeCard.is_unknown_outcome_hold
                           ? "Reconcile Hold"
                           : "Accept"}
                       </button>
-
                       {!activeCard.is_unknown_outcome_hold &&
                       activeCard.options.length > 0 ? (
                         <button
+                          ref={(el) => {
+                            replyTriggerRefs.current.alternative = el;
+                          }}
                           type="button"
-                          className="inbox-btn"
+                          className="decision-btn"
                           disabled={resolveMutation.isPending}
-                          onClick={() => submitAction("choose_alternative")}
+                          onClick={() => openReply("alternative")}
                         >
                           Choose alternative
                         </button>
                       ) : null}
-
                       {!activeCard.is_unknown_outcome_hold ? (
                         <button
+                          ref={(el) => {
+                            replyTriggerRefs.current.changes = el;
+                          }}
                           type="button"
-                          className="inbox-btn inbox-btn-warning"
+                          className="decision-btn"
                           disabled={resolveMutation.isPending}
-                          onClick={() => submitAction("request_changes")}
+                          onClick={() => openReply("changes")}
                         >
                           Request changes
                         </button>
                       ) : null}
+                      <button
+                        ref={(el) => {
+                          replyTriggerRefs.current.question = el;
+                        }}
+                        type="button"
+                        className="decision-btn"
+                        disabled={resolveMutation.isPending}
+                        onClick={() => openReply("question")}
+                      >
+                        Ask a question
+                      </button>
+                      <button
+                        type="button"
+                        className="decision-note-toggle"
+                        aria-expanded={noteOpen}
+                        onClick={() => setNoteOpen((open) => !open)}
+                      >
+                        {noteOpen ? "Remove note" : "Add a note"}
+                      </button>
                     </div>
-
-                    <button
-                      type="button"
-                      className="inbox-btn inbox-btn-ghost"
-                      disabled={resolveMutation.isPending}
-                      onClick={() => submitAction("ask_question")}
-                    >
-                      Ask a question
-                    </button>
                   </div>
-                </div>
-              )}
+                )}
+              </div>
+
+              <details key={activeCard.id} className="decision-details">
+                <summary>
+                  <ActionIcon name="chevron" />
+                  <span className="decision-details-title">
+                    Details and context
+                  </span>
+                  <span className="decision-details-hint">
+                    {describeCardDetails(activeCard)}
+                  </span>
+                </summary>
+                <dl className="decision-facts">
+                  <div>
+                    <dt>Impact</dt>
+                    <dd>{activeCard.impact}</dd>
+                  </div>
+                  <div>
+                    <dt>After you answer</dt>
+                    <dd>{activeCard.after_your_answer}</dd>
+                  </div>
+                  {activeCard.evidence.length > 0 ? (
+                    <div>
+                      <dt>Evidence</dt>
+                      <dd>
+                        <ul className="decision-evidence">
+                          {activeCard.evidence.map((ev, idx) => (
+                            <li key={`${ev.label}-${idx}`}>
+                              <span className="decision-evidence-label">
+                                {ev.label}
+                              </span>
+                              {isMonospaceEvidence(ev.kind) ? (
+                                <code className="mono-ref">{ev.reference}</code>
+                              ) : (
+                                <span>{ev.reference}</span>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      </dd>
+                    </div>
+                  ) : null}
+                  {activeCard.follow_up_questions &&
+                  activeCard.follow_up_questions.length > 0 ? (
+                    <div>
+                      <dt>Questions asked</dt>
+                      <dd>
+                        <ul
+                          className="decision-evidence"
+                          aria-label="Follow-up questions"
+                        >
+                          {activeCard.follow_up_questions.map((fq, idx) => (
+                            <li key={`${fq.asked_at}-${idx}`}>
+                              <span className="decision-evidence-label">
+                                {fq.asked_by}, {formatRelativeTime(fq.asked_at)}
+                              </span>
+                              <span>{fq.question}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </dd>
+                    </div>
+                  ) : null}
+                  {activeCard.ticket_id ? (
+                    <div>
+                      <dt>Ticket</dt>
+                      <dd>
+                        <button
+                          type="button"
+                          className="decision-link"
+                          onClick={() =>
+                            void navigate({
+                              to: "/board",
+                              search: { ticket: activeCard.ticket_id },
+                            })
+                          }
+                        >
+                          {activeCard.ticket_title ?? activeCard.ticket_id}
+                        </button>
+                        {activeCard.ticket_stage ? (
+                          <span className="decision-fact-aside">
+                            {formatStageLabel(activeCard.ticket_stage)}
+                          </span>
+                        ) : null}
+                      </dd>
+                    </div>
+                  ) : null}
+                  {activeCard.project_id ? (
+                    <div>
+                      <dt>Project</dt>
+                      <dd>
+                        <button
+                          type="button"
+                          className="decision-link"
+                          onClick={() =>
+                            void navigate({
+                              to: "/board",
+                              search: { projectId: activeCard.project_id },
+                            })
+                          }
+                        >
+                          {activeCard.project_title ?? activeCard.project_id}
+                        </button>
+                      </dd>
+                    </div>
+                  ) : null}
+                  <div>
+                    <dt>Product</dt>
+                    <dd>
+                      {resolveProductName(
+                        activeCard.product_id,
+                        activeCard.product_name,
+                      )}
+                    </dd>
+                  </div>
+                  {activeCard.repository ? (
+                    <div>
+                      <dt>Repository</dt>
+                      <dd>
+                        <code className="mono-ref">{activeCard.repository}</code>
+                      </dd>
+                    </div>
+                  ) : null}
+                  {activeCard.target_environment ? (
+                    <div>
+                      <dt>Environment</dt>
+                      <dd>
+                        {activeCard.target_environment.name} (
+                        {activeCard.target_environment.tier})
+                      </dd>
+                    </div>
+                  ) : null}
+                  {activeCard.plan_sha256 ? (
+                    <div>
+                      <dt>Plan SHA-256</dt>
+                      <dd>
+                        <code className="mono-ref">
+                          {activeCard.plan_sha256}
+                        </code>
+                      </dd>
+                    </div>
+                  ) : null}
+                  <div>
+                    <dt>Card ID</dt>
+                    <dd>
+                      <code className="mono-ref">{activeCard.id}</code>
+                    </dd>
+                  </div>
+                </dl>
+              </details>
             </section>
           ) : null}
         </div>
