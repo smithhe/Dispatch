@@ -12,6 +12,11 @@ import {
   formatAgentAuthStatusLabel,
 } from "../lib/agentAuth";
 import {
+  agentModelsPrefixKey,
+  agentModelsQueryKey,
+  LOCAL_HOST_ID,
+} from "../lib/agentModelsQuery";
+import {
   formatAutonomyModeLabel,
   getSupportedAutonomyModes,
   supportsAutoApproveForRuntime,
@@ -40,8 +45,6 @@ import {
   type OwnerAgentStatus,
   type RuntimeKind,
 } from "../types";
-
-const LOCAL_HOST_ID = "host_local";
 
 function isRuntimeInstalledOnHost(
   host: HostItem | undefined,
@@ -138,13 +141,7 @@ export function AgentsTeamsView({
       : null;
 
   const agentModelsQuery = useQuery({
-    queryKey: [
-      "agent-models",
-      editingAgent?.id ?? null,
-      editingAgent?.runtime ?? null,
-      editingAgent?.host_id ?? LOCAL_HOST_ID,
-      editingAgent?.harness_auth_status ?? null,
-    ],
+    queryKey: agentModelsQueryKey(editingAgent),
     queryFn: ({ signal }) =>
       api.listAgentModels(editingAgent!.id, agentsQuery.data?.org_id, signal),
     enabled: Boolean(editingAgent),
@@ -281,7 +278,7 @@ export function AgentsTeamsView({
       void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
       void queryClient.invalidateQueries({ queryKey: ["hosts"] });
       void queryClient.invalidateQueries({ queryKey: ["agent-auth"] });
-      void queryClient.invalidateQueries({ queryKey: ["agent-models"] });
+      void queryClient.invalidateQueries({ queryKey: agentModelsPrefixKey() });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       void queryClient.invalidateQueries({ queryKey: ["chat-session-detail"] });

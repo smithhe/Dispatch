@@ -1190,12 +1190,34 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     expect(
       await within(hubSidebar).findByText("Old Sprint Retro"),
     ).toBeInTheDocument();
+    // Even when a focused bucket becomes empty, the Show all button stays available.
+    const searchInput = within(hubSidebar).getByLabelText("Search threads");
+    await user.type(searchInput, "NoSuchThreadXYZ");
+    expect(
+      within(hubSidebar).getByText("No threads match this filter."),
+    ).toBeInTheDocument();
+    expect(
+      within(hubSidebar).getByRole("button", { name: "Show all threads" }),
+    ).toBeInTheDocument();
+    await user.clear(searchInput);
     await user.click(
       within(hubSidebar).getByRole("button", { name: "Show all threads" }),
     );
     expect(
       within(hubSidebar).getByLabelText("Archived threads"),
     ).toBeInTheDocument();
+
+    // Inline Focus button on Active section preserves unpinned attention/unread threads.
+    await user.click(
+      within(hubSidebar).getByRole("button", { name: "Focus Active threads" }),
+    );
+    expect(history.location.search).toContain("bucket=active");
+    expect(
+      within(hubSidebar).getByText("CLI Docs Polish"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(hubSidebar).getByRole("button", { name: "Show all threads" }),
+    );
 
     // Inline Focus button on Pinned section focuses strictly on Pinned threads.
     await user.click(
@@ -1208,7 +1230,6 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
 
     // Search input filtering on compact toolbar row highlights active matches
     // and auto-expands the capped Archived footer when archived threads match.
-    const searchInput = within(hubSidebar).getByLabelText("Search threads");
     await user.type(searchInput, "Architecture");
     const archTitle = within(hubSidebar).getByTitle("Architecture Notes");
     expect(archTitle).toBeInTheDocument();

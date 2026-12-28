@@ -2,8 +2,15 @@ import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
+import {
+  agentModelsQueryKey,
+  isRuntimeAgentModelsQuery,
+} from "../lib/agentModelsQuery";
 import { formatRuntimeLabel } from "../lib/format";
-import { parseModelCatalog } from "../lib/modelOptions";
+import {
+  parseModelCatalog,
+  parseParameterizedModelId,
+} from "../lib/modelOptions";
 import {
   ALL_RUNTIMES,
   type OwnerAgentDetail,
@@ -96,10 +103,22 @@ function RuntimePolicy({
     return parsed.baseModels.map((group) => {
       const usesBackendBaseId =
         group.optionSpecs.length > 0 ||
-        group.variants.some((v) => v.id.includes("[") || v.id === group.baseId);
+        group.variants.every(
+          (v) =>
+            v.id === group.baseId ||
+            parseParameterizedModelId(v.id).pairs.length > 0,
+        );
       const policyIds = usesBackendBaseId
         ? [group.baseId]
-        : [...new Set(group.variants.map((v) => v.id))];
+        : [
+            ...new Set(
+              group.variants.map((v) =>
+                parseParameterizedModelId(v.id).pairs.length > 0
+                  ? group.baseId
+                  : v.id,
+              ),
+            ),
+          ];
       const subtitle = usesBackendBaseId
         ? group.displayName !== group.baseId
           ? group.baseId
@@ -155,12 +174,20 @@ function RuntimePolicy({
       }
       setDraft(null);
       setCustomInput("");
-      const isRuntimeAgentModelsQuery = (query: { queryKey: readonly unknown[] }) =>
-        query.queryKey[0] === "agent-models" && query.queryKey[2] === runtime;
-      // Abort any in-flight agent-models requests for this runtime and drop stale
-      // cached lists immediately so Agent Settings never flashes pre-policy models.
-      await queryClient.cancelQueries({ predicate: isRuntimeAgentModelsQuery });
-      queryClient.removeQueries({ predicate: isRuntimeAgentModelsQuery });
+      const matchesRuntime = (query: { queryKey: readonly unknown[] }) =>
+        isRuntimeAgentModelsQuery(query, runtime);
+      // Abort any in-flight agent-models requests for this runtime, remove inactive
+      // cached entries, and reset any mounted active observers in place so Agent
+      // Settings never flashes pre-policy models or orphans an active observer.
+      await queryClient.cancelQueries({ predicate: matchesRuntime });
+      queryClient.removeQueries({
+        predicate: matchesRuntime,
+        type: "inactive",
+      });
+      void queryClient.resetQueries({
+        predicate: matchesRuntime,
+        type: "active",
+      });
       await queryClient.invalidateQueries({ queryKey: ["model-policy"] });
 
       // Warm the fresh server-filtered model catalog in the background for ready
@@ -176,13 +203,7 @@ function RuntimePolicy({
         .slice(0, 4);
       for (const agent of readyAgents) {
         void queryClient.prefetchQuery({
-          queryKey: [
-            "agent-models",
-            agent.id,
-            agent.runtime,
-            agent.host_id ?? "host_local",
-            agent.harness_auth_status ?? null,
-          ],
+          queryKey: agentModelsQueryKey(agent),
           queryFn: ({ signal }) =>
             api.listAgentModels(agent.id, effectiveOrgId, signal),
           staleTime: 30_000,

@@ -13,6 +13,7 @@ import {
   formatAgentAuthStatusLabel,
   isSafeHttpsUrl,
 } from "../lib/agentAuth";
+import { agentModelsPrefixKey } from "../lib/agentModelsQuery";
 import { formatRelativeTime } from "../lib/format";
 import type {
   AgentHarnessAuthItem,
@@ -580,7 +581,7 @@ export function AgentHarnessAuthCard({
   const refreshAll = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ["agent-auth", agent.id] });
     void queryClient.invalidateQueries({
-      queryKey: ["agent-models", agent.id],
+      queryKey: agentModelsPrefixKey(agent.id),
     });
     void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
   }, [agent.id, queryClient]);

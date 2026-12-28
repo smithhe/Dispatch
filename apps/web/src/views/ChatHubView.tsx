@@ -213,9 +213,7 @@ export function ChatHubView({
   const snoozedFooterListId = useId();
   const [snoozedFooterOpen, setSnoozedFooterOpen] = useState(false);
   const archivedFooterListId = useId();
-  const [archivedFooterOpen, setArchivedFooterOpen] = useState(
-    () => initialSearch.bucket === "archived",
-  );
+  const [archivedFooterOpen, setArchivedFooterOpen] = useState(false);
   const [archivedSearchDismissed, setArchivedSearchDismissed] = useState(false);
   const [focusComposerRequest, setFocusComposerRequest] = useState<{
     sessionId: string;
@@ -590,13 +588,14 @@ export function ChatHubView({
         } else {
           if (b === "attention") {
             counts.attention += 1;
-          } else if (b === "active") {
-            counts.active += 1;
           }
           // Explicit Pinned tab includes all active non-snoozed pinned threads,
-          // even when they also need attention or have unread messages.
+          // and Active includes all active non-snoozed unpinned threads (matching
+          // the Pinned / Active sections in All view, even when needing attention).
           if (session.pinned) {
             counts.pinned += 1;
+          } else {
+            counts.active += 1;
           }
         }
       }
@@ -633,6 +632,12 @@ export function ChatHubView({
       return entityFilteredSessions.filter(
         (s) =>
           s.status === "active" && !isSessionSnoozed(s, nowMs) && s.pinned,
+      );
+    }
+    if (bucket === "active") {
+      return entityFilteredSessions.filter(
+        (s) =>
+          s.status === "active" && !isSessionSnoozed(s, nowMs) && !s.pinned,
       );
     }
     return entityFilteredSessions.filter(
@@ -1468,11 +1473,41 @@ export function ChatHubView({
                   : "Unable to load chat threads."}
               </div>
             ) : visibleSessions.length === 0 ? (
-              <div className="agent-chat-rail-empty">
-                {archivedSessions.length > 0 && bucket === "all"
-                  ? "No active threads. Expand Archived below to view archived chats."
-                  : "No threads match this filter."}
-              </div>
+              bucket !== "all" ? (
+                <section
+                  className="chat-hub-group"
+                  aria-label={
+                    GROUP_SECTIONS.find((g) => g.id === bucket)?.label ?? bucket
+                  }
+                >
+                  <div className="chat-hub-group-head is-focused">
+                    <h2 className="chat-hub-group-label">
+                      <span>
+                        {GROUP_SECTIONS.find((g) => g.id === bucket)?.label ??
+                          bucket}
+                      </span>
+                      <span className="chat-hub-group-count">0</span>
+                    </h2>
+                    <button
+                      type="button"
+                      className="chat-hub-focus-btn is-active"
+                      aria-label="Show all threads"
+                      onClick={() => handleBucketChange("all")}
+                    >
+                      Show all
+                    </button>
+                  </div>
+                  <div className="agent-chat-rail-empty">
+                    No threads match this filter.
+                  </div>
+                </section>
+              ) : (
+                <div className="agent-chat-rail-empty">
+                  {archivedSessions.length > 0
+                    ? "No active threads. Expand Archived below to view archived chats."
+                    : "No threads match this filter."}
+                </div>
+              )
             ) : bucket === "all" ? (
               mainAllSessions.length === 0 ? (
                 <div className="agent-chat-rail-empty">

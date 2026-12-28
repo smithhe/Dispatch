@@ -16,7 +16,10 @@ describe("SensitiveText", () => {
 
     await user.click(toggle);
     expect(toggle).toHaveAttribute("aria-pressed", "true");
-    expect(toggle).toHaveAttribute("aria-label", "Hide account email");
+    expect(toggle).toHaveAttribute(
+      "aria-label",
+      "Hide account email: alice@example.com",
+    );
     expect(toggle).toHaveAttribute("title", "Click to hide");
     expect(toggle.className).toContain("is-revealed");
 

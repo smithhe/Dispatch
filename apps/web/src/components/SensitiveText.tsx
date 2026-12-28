@@ -23,10 +23,13 @@ export function SensitiveText({
       type="button"
       className={`sensitive-text-toggle${revealed ? " is-revealed" : ""}${className ? ` ${className}` : ""}`}
       aria-pressed={revealed}
-      aria-label={revealed ? `Hide ${label}` : `Reveal ${label}`}
+      aria-label={revealed ? `Hide ${label}: ${value}` : `Reveal ${label}`}
       title={revealed ? "Click to hide" : "Click to reveal"}
       onClick={(event) => {
         event.stopPropagation();
+        if (revealed && window.getSelection()?.toString()) {
+          return;
+        }
         setRevealed((prev) => !prev);
       }}
     >
