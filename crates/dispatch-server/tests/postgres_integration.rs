@@ -8940,3 +8940,270 @@ async fn postgres_migration_0014_linked_hosts_and_agent_auth_roundtrip() {
 
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn migration_0015_agent_comms_rooms_and_team_leads_postgres_parity() {
+    let Some(db) = TestDb::setup().await else {
+        return;
+    };
+    let repos = db.repos();
+    let backend = dispatch_server::owner::PostgresOwnerBackend::new(repos.clone());
+    use dispatch_server::owner::OwnerBackend as _;
+
+    let org_id = OrgId::new("org_pg_comms").unwrap();
+    let team_a = TeamId::new("team_pg_a").unwrap();
+    let team_b = TeamId::new("team_pg_b").unwrap();
+    let lead_a = AgentId::new("agent_pg_lead_a").unwrap();
+    let ic_a = AgentId::new("agent_pg_ic_a").unwrap();
+    let lead_b = AgentId::new("agent_pg_lead_b").unwrap();
+
+    repos
+        .roster()
+        .create_organization(&Organization::new(org_id.clone(), "PG Comms", "pg-comms").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_a.clone(), org_id.clone(), "Alpha", "ALP").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_team(&Team::new(team_b.clone(), org_id.clone(), "Beta", "BET").unwrap())
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_agent(
+            &Agent::new(
+                lead_a.clone(),
+                org_id.clone(),
+                team_a.clone(),
+                "Lead A",
+                "lead",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_agent(
+            &Agent::new(
+                ic_a.clone(),
+                org_id.clone(),
+                team_a.clone(),
+                "IC A",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap()
+            .with_manager(lead_a.clone())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    repos
+        .roster()
+        .create_agent(
+            &Agent::new(
+                lead_b.clone(),
+                org_id.clone(),
+                team_b.clone(),
+                "Lead B",
+                "lead",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 1. Set team leads via mutate_team and reject cross-team lead.
+    let cross_lead = backend
+        .mutate_team(
+            &org_id,
+            &team_a,
+            &dispatch_server::owner::backend::TeamMutation {
+                name: None,
+                lead_agent_id: Some(Some(lead_b.clone())),
+            },
+        )
+        .await;
+    assert!(matches!(
+        cross_lead,
+        Err(dispatch_server::owner::OwnerError::BadRequest(_))
+    ));
+
+    let updated_a = backend
+        .mutate_team(
+            &org_id,
+            &team_a,
+            &dispatch_server::owner::backend::TeamMutation {
+                name: None,
+                lead_agent_id: Some(Some(lead_a.clone())),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("team_a exists");
+    assert_eq!(updated_a.lead_agent_id(), Some(&lead_a));
+
+    // 2. Reporting cycle via mutate_agent_config is rejected.
+    let cycle_err = backend
+        .mutate_agent_config(
+            &org_id,
+            &lead_a,
+            &dispatch_server::owner::backend::AgentConfigMutation {
+                reports_to: Some(Some(ic_a.clone())),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(
+        cycle_err,
+        Err(dispatch_server::owner::OwnerError::BadRequest(_))
+    ));
+
+    // 3. Create room, append message, enqueue turns, claim turn, auto-pause at limit, continue +10, close.
+    let now = Utc::now();
+    let room_id = dispatch_core::RoomId::new("room_pg_001").unwrap();
+    let (room, parts) = backend
+        .create_comms_room(&dispatch_server::owner::backend::NewCommsRoomInput {
+            room: dispatch_server::owner::backend::CommsRoomRecord {
+                id: room_id.clone(),
+                org_id: org_id.clone(),
+                title: "PG Sync Room".to_string(),
+                topic: "Verify 0015 persistence".to_string(),
+                kind: dispatch_core::CommsRoomKind::CrossTeam,
+                status: dispatch_core::CommsRoomStatus::Active,
+                pause_reason: None,
+                created_by_agent_id: Some(lead_a.clone()),
+                created_by_owner: false,
+                parent_chat_session_id: None,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                turn_count: 0,
+                turn_limit: 1,
+                escalation_card_id: None,
+                created_at: now,
+                updated_at: now,
+                closed_at: None,
+            },
+            participants: vec![
+                dispatch_server::owner::backend::CommsParticipantRecord {
+                    room_id: room_id.clone(),
+                    agent_id: lead_a.clone(),
+                    org_id: org_id.clone(),
+                    invited_by_agent_id: None,
+                    invited_by_owner: false,
+                    joined_at: now,
+                },
+                dispatch_server::owner::backend::CommsParticipantRecord {
+                    room_id: room_id.clone(),
+                    agent_id: lead_b.clone(),
+                    org_id: org_id.clone(),
+                    invited_by_agent_id: Some(lead_a.clone()),
+                    invited_by_owner: false,
+                    joined_at: now,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+    assert_eq!(room.id, room_id);
+    assert_eq!(parts.len(), 2);
+
+    let msg_id = dispatch_core::RoomMessageId::new("rmsg_pg_001").unwrap();
+    let (_, msg) = backend
+        .append_comms_message(&dispatch_server::owner::backend::AppendCommsMessageInput {
+            id: msg_id.clone(),
+            org_id: org_id.clone(),
+            room_id: room_id.clone(),
+            sender_kind: dispatch_core::CommsMessageSenderKind::Agent,
+            sender_agent_id: Some(lead_a.clone()),
+            content: "Please review.".to_string(),
+            mentioned_agent_ids: vec![lead_b.clone()],
+            model: None,
+            tool_summary_json: None,
+            resume_from_owner_input: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(msg.seq, 1);
+
+    let turn1_id = dispatch_core::RoomTurnId::new("rturn_pg_001").unwrap();
+    let turn2_id = dispatch_core::RoomTurnId::new("rturn_pg_002").unwrap();
+    backend
+        .enqueue_comms_turns(&[
+            dispatch_server::owner::backend::EnqueueCommsTurnInput {
+                id: turn1_id.clone(),
+                org_id: org_id.clone(),
+                room_id: room_id.clone(),
+                target_agent_id: lead_b.clone(),
+                triggered_by_message_id: msg_id.clone(),
+            },
+            dispatch_server::owner::backend::EnqueueCommsTurnInput {
+                id: turn2_id.clone(),
+                org_id: org_id.clone(),
+                room_id: room_id.clone(),
+                target_agent_id: lead_a.clone(),
+                triggered_by_message_id: msg_id,
+            },
+        ])
+        .await
+        .unwrap();
+
+    // First claim succeeds (turn_count 0 -> 1 == turn_limit).
+    let claimed = backend
+        .claim_next_queued_comms_turn(&org_id, &room_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        claimed,
+        dispatch_server::owner::backend::ClaimNextCommsTurnResult::Claimed { .. }
+    ));
+
+    backend
+        .complete_comms_turn(&dispatch_server::owner::backend::CompleteCommsTurnInput {
+            org_id: org_id.clone(),
+            room_id: room_id.clone(),
+            turn_id: turn1_id,
+            status: dispatch_core::CommsTurnStatus::Completed,
+            error_message: None,
+        })
+        .await
+        .unwrap();
+
+    // Second claim hits turn_limit=1 and auto-pauses the room.
+    let limited = backend
+        .claim_next_queued_comms_turn(&org_id, &room_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        limited,
+        dispatch_server::owner::backend::ClaimNextCommsTurnResult::TurnLimitReached { .. }
+    ));
+
+    // Continue extends limit by +10 (1 -> 11) and allows claiming turn 2.
+    let continued = backend
+        .continue_comms_room(&org_id, &room_id, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(continued.turn_limit, 11);
+    assert_eq!(continued.status, dispatch_core::CommsRoomStatus::Active);
+
+    // Close cancels remaining queued turn.
+    let (closed, cancelled) = backend
+        .close_comms_room(&org_id, &room_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(closed.status, dispatch_core::CommsRoomStatus::Closed);
+    assert_eq!(cancelled, 1);
+
+    db.cleanup().await;
+}

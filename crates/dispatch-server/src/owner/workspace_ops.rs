@@ -451,6 +451,7 @@ impl OwnerService {
                 org_id: t.org_id().clone(),
                 name: t.name().to_string(),
                 key: t.key().to_string(),
+                lead_agent_id: t.lead_agent_id().cloned(),
                 agent_count: agent_count_by_team.get(t.id()).copied().unwrap_or(0),
             })
             .collect();
@@ -584,6 +585,11 @@ impl OwnerService {
                 "cannot set both host_id and clear_host_id",
             ));
         }
+        if req.clear_reports_to && req.reports_to.is_some() {
+            return Err(OwnerError::BadRequest(
+                "cannot set both reports_to and clear_reports_to",
+            ));
+        }
         if req.clear_model && req.model.is_some() {
             return Err(OwnerError::BadRequest(
                 "cannot set both model and clear_model",
@@ -675,6 +681,11 @@ impl OwnerService {
         } else {
             req.host_id.map(Some)
         };
+        let reports_to_update = if req.clear_reports_to {
+            Some(None)
+        } else {
+            req.reports_to.map(Some)
+        };
 
         let mutation = AgentConfigMutation {
             name: name_update,
@@ -682,6 +693,7 @@ impl OwnerService {
             team_id: req.team_id,
             runtime_kind: req.runtime_kind,
             host_id: host_update,
+            reports_to: reports_to_update,
             status: req.availability.map(Into::into),
             model: model_update,
             profile: profile_update,
@@ -703,6 +715,65 @@ impl OwnerService {
             .into_iter()
             .find(|a| &a.id == agent_id)
             .ok_or(OwnerError::NotFound("agent not found"))
+    }
+
+    /// `PATCH /api/v1/teams/{team_id}`
+    pub async fn update_team(
+        &self,
+        requested_org_id: Option<&str>,
+        team_id: &TeamId,
+        req: super::comms_types::UpdateTeamRequest,
+    ) -> Result<OwnerTeamItem, OwnerError> {
+        let Some((org_id, _)) = self.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("team not found"));
+        };
+        if req.clear_lead_agent_id && req.lead_agent_id.is_some() {
+            return Err(OwnerError::BadRequest(
+                "cannot set both lead_agent_id and clear_lead_agent_id",
+            ));
+        }
+        let name_update = if let Some(raw) = req.name {
+            let trimmed = validate_non_empty_bounded(
+                &raw,
+                MAX_SHORT_LABEL_LEN,
+                "team name must not be empty",
+                "team name exceeds maximum length",
+            )?;
+            if trimmed.bytes().any(|b| b.is_ascii_control()) {
+                return Err(OwnerError::BadRequest(
+                    "team name must not contain control characters",
+                ));
+            }
+            Some(trimmed)
+        } else {
+            None
+        };
+        let lead_update = if req.clear_lead_agent_id {
+            Some(None)
+        } else {
+            req.lead_agent_id.map(Some)
+        };
+        let mutation = super::backend::TeamMutation {
+            name: name_update,
+            lead_agent_id: lead_update,
+        };
+        let Some(updated) = self
+            .backend
+            .mutate_team(&org_id, team_id, &mutation)
+            .await?
+        else {
+            return Err(OwnerError::NotFound("team not found"));
+        };
+        let agents = self.backend.list_agents_for_org(&org_id).await?;
+        let agent_count = agents.iter().filter(|a| a.team_id() == team_id).count() as u64;
+        Ok(OwnerTeamItem {
+            id: updated.id().clone(),
+            org_id: updated.org_id().clone(),
+            name: updated.name().to_string(),
+            key: updated.key().to_string(),
+            lead_agent_id: updated.lead_agent_id().cloned(),
+            agent_count,
+        })
     }
 
     /// `POST /api/v1/agents/{agent_id}/tokens/rotate`
@@ -3135,6 +3206,53 @@ impl OwnerService {
             context_lines.push(format!("Agent Profile: {p}"));
         }
 
+        // Inject compact allowed-contacts summary so agents know who they can reach via
+        // `list_reachable_agents` / `open_agent_room` without leaking out-of-topology agents.
+        if let Ok(Some(org_obj)) = backend.get_organization(org_id).await
+            && let Ok(roster) =
+                super::comms_engine::build_org_roster_from_parts(&org_obj, &teams, &agents)
+            && let Ok(contacts) = roster.reachable_agents_for(agent.id())
+            && !contacts.is_empty()
+        {
+            const MAX_GROUNDED_CONTACTS: usize = 12;
+            let team_name_lookup: HashMap<&TeamId, &str> =
+                teams.iter().map(|t| (t.id(), t.name())).collect();
+            let formatted: Vec<String> = contacts
+                .iter()
+                .take(MAX_GROUNDED_CONTACTS)
+                .map(|c| {
+                    let t_name = team_name_lookup
+                        .get(c.team_id())
+                        .copied()
+                        .unwrap_or_else(|| c.team_id().as_str());
+                    let lead_tag = if roster.is_team_lead(c.id()) {
+                        " [Team Lead]"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{} ({}, {}, {}{})",
+                        c.name(),
+                        c.id(),
+                        c.role(),
+                        t_name,
+                        lead_tag
+                    )
+                })
+                .collect();
+            let extra = contacts.len().saturating_sub(MAX_GROUNDED_CONTACTS);
+            let suffix = if extra > 0 {
+                format!(" (+{extra} more via list_reachable_agents)")
+            } else {
+                String::new()
+            };
+            context_lines.push(format!(
+                "Allowed Agent Contacts (use list_reachable_agents / open_agent_room for read-only multi-agent rooms): {}{}",
+                formatted.join("; "),
+                suffix
+            ));
+        }
+
         let scope_label = match session.scope_kind {
             ChatScopeKind::Workspace => {
                 let products = backend.list_products_for_org(org_id).await?;
@@ -4045,6 +4163,8 @@ impl InboxEnrichmentContext {
             repository,
             plan_sha256,
             execution_id,
+            comms_room_id: meta_string(meta, "comms_room_id")
+                .and_then(|raw| dispatch_core::RoomId::new(raw).ok()),
             is_unknown_outcome_hold,
             follow_up_questions,
             resolution,

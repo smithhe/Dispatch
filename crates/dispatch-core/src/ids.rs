@@ -212,6 +212,21 @@ define_id!(
     ChatTurnId,
     "chat turn ID"
 );
+define_id!(
+    /// Strongly typed multi-agent communication room identifier (`room_*`).
+    RoomId,
+    "comms room ID"
+);
+define_id!(
+    /// Strongly typed multi-agent communication room message identifier (`rmsg_*`).
+    RoomMessageId,
+    "comms message ID"
+);
+define_id!(
+    /// Strongly typed multi-agent communication room turn identifier (`rturn_*`).
+    RoomTurnId,
+    "comms turn ID"
+);
 
 /// Canonical 64-character lowercase hexadecimal SHA-256 digest (used for exact-plan approvals).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, ToSchema)]

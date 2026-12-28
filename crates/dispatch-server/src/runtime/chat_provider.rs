@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use dispatch_core::{
     ActionType, AgentId, ChatAutonomyMode, ChatSessionId, ChatTurnEventKind, ChatTurnId,
-    DecisionCardId, OrgId, RuntimeKind,
+    DecisionCardId, OrgId, RoomId, RuntimeKind,
 };
 use futures_util::{SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, HeaderValue};
@@ -136,6 +136,14 @@ pub enum ChatTurnEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
     },
+    CommsRoomOpened {
+        room_id: RoomId,
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        topic: String,
+        #[serde(default)]
+        participant_agent_ids: Vec<AgentId>,
+    },
     TurnCompleted {
         final_text: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -166,6 +174,7 @@ impl ChatTurnEvent {
             Self::ContextUsageUpdated { .. } => ChatTurnEventKind::ContextUsageUpdated,
             Self::ContextCompacted { .. } => ChatTurnEventKind::ContextCompacted,
             Self::SubAgentUpdated { .. } => ChatTurnEventKind::SubAgentUpdated,
+            Self::CommsRoomOpened { .. } => ChatTurnEventKind::CommsRoomOpened,
             Self::TurnCompleted { .. } => ChatTurnEventKind::TurnCompleted,
             Self::TurnInterrupted { .. } => ChatTurnEventKind::TurnInterrupted,
             Self::TurnFailed { .. } => ChatTurnEventKind::TurnFailed,
@@ -3650,6 +3659,17 @@ pub fn sanitize_provider_event(ev: ChatTurnEvent, secrets: &[&str]) -> ChatTurnE
             role: sanitize_provider_text(&role, secrets),
             status: sanitize_provider_text(&status, secrets),
             summary: summary.map(|s| sanitize_provider_text(&s, secrets)),
+        },
+        ChatTurnEvent::CommsRoomOpened {
+            room_id,
+            title,
+            topic,
+            participant_agent_ids,
+        } => ChatTurnEvent::CommsRoomOpened {
+            room_id,
+            title: sanitize_provider_text(&title, secrets),
+            topic: sanitize_provider_text(&topic, secrets),
+            participant_agent_ids,
         },
         ChatTurnEvent::TurnCompleted { final_text, model } => ChatTurnEvent::TurnCompleted {
             final_text: sanitize_provider_text(&final_text, secrets),

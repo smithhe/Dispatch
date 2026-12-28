@@ -6,6 +6,9 @@
 pub mod ai;
 pub mod backend;
 pub mod chat_engine;
+pub mod comms_engine;
+pub mod comms_handlers;
+pub mod comms_types;
 pub mod handlers;
 pub mod memory;
 pub mod postgres;
@@ -31,6 +34,8 @@ pub use ai::{
 };
 pub use backend::OwnerBackend;
 pub use chat_engine::ChatRuntimeEngine;
+pub use comms_engine::CommsRuntimeEngine;
+pub use comms_types::*;
 pub use memory::InMemoryOwnerBackend;
 pub use postgres::PostgresOwnerBackend;
 pub use providers::{

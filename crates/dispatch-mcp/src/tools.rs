@@ -1,4 +1,4 @@
-//! Strict JSON-Schema tool input types for all 8 `dispatch-mcp` MCP tools.
+//! Strict JSON-Schema tool input types for all 14 `dispatch-mcp` MCP tools.
 //!
 //! Every struct uses `#[serde(deny_unknown_fields)]`, which causes `schemars` 1.x to emit
 //! `"additionalProperties": false` and rejects unexpected arguments at deserialization time.
@@ -238,4 +238,145 @@ pub(crate) struct ReportPrBody<'a> {
     pub head_sha: &'a str,
     pub base_branch: &'a str,
     pub pr_url: &'a str,
+}
+
+// ---------------------------------------------------------------------------
+// Structured Agent-to-Agent Communication Room MCP Tools
+// ---------------------------------------------------------------------------
+
+/// Input parameters for `list_reachable_agents` (no arguments accepted).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListReachableAgentsParams {}
+
+/// Input parameters for `open_agent_room`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAgentRoomParams {
+    /// Concise room title describing the coordination goal.
+    pub title: String,
+    /// Optional detailed topic or context for the room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    /// Active participant agent IDs to include in the room (must be authorized under the org topology).
+    pub participant_agent_ids: Vec<String>,
+    /// Initial message opening the discussion.
+    pub initial_message: String,
+    /// Optional list of up to 2 participant agent IDs to `@mention` for immediate async reply turns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentioned_agent_ids: Vec<String>,
+    /// Optional parent `/chat` session ID to link with a jump chip (defaults to `DISPATCH_CHAT_SESSION_ID` when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_chat_session_id: Option<String>,
+    /// Optional product ID for context and escalation card routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_id: Option<String>,
+    /// Optional project ID for context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Optional ticket ID for context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_id: Option<String>,
+}
+
+/// Input parameters for `post_room_message`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PostRoomMessageParams {
+    /// Communication room identifier (`room_*`).
+    pub room_id: String,
+    /// Message content to append to the room transcript.
+    pub content: String,
+    /// Optional list of up to 2 participant agent IDs to `@mention` for async follow-up turns.
+    /// Omit when wrapping up so the room does not loop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentioned_agent_ids: Vec<String>,
+}
+
+/// Input parameters for `invite_to_room`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InviteToRoomParams {
+    /// Communication room identifier (`room_*`).
+    pub room_id: String,
+    /// Active agent ID from the inviter's own team or reporting subtree to invite.
+    pub agent_id: String,
+}
+
+/// Input parameters for `escalate_to_owner`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EscalateToOwnerParams {
+    /// Communication room identifier (`room_*`).
+    pub room_id: String,
+    /// Clear explanation of why human owner input is required.
+    pub reason: String,
+    /// Optional explicit decision question displayed in the Decision Inbox card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    /// Optional suggested answer options (up to 8).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+}
+
+/// Input parameters for `close_agent_room`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CloseAgentRoomParams {
+    /// Communication room identifier (`room_*`).
+    pub room_id: String,
+    /// Optional final closing summary message appended before closing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// Request payload serialized to `POST /api/v1/worker/comms/rooms`.
+#[derive(Debug, Serialize)]
+pub(crate) struct OpenAgentRoomBody<'a> {
+    pub title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic: Option<&'a str>,
+    pub participant_agent_ids: &'a [String],
+    pub initial_message: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mentioned_agent_ids: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_chat_session_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub product_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ticket_id: Option<&'a str>,
+}
+
+/// Request payload serialized to `POST /api/v1/worker/comms/rooms/{room_id}/messages`.
+#[derive(Debug, Serialize)]
+pub(crate) struct PostRoomMessageBody<'a> {
+    pub content: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mentioned_agent_ids: &'a Vec<String>,
+}
+
+/// Request payload serialized to `POST /api/v1/worker/comms/rooms/{room_id}/invite`.
+#[derive(Debug, Serialize)]
+pub(crate) struct InviteToRoomBody<'a> {
+    pub agent_id: &'a str,
+}
+
+/// Request payload serialized to `POST /api/v1/worker/comms/rooms/{room_id}/escalate`.
+#[derive(Debug, Serialize)]
+pub(crate) struct EscalateToOwnerBody<'a> {
+    pub reason: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub options: &'a Vec<String>,
+}
+
+/// Request payload serialized to `POST /api/v1/worker/comms/rooms/{room_id}/close`.
+#[derive(Debug, Serialize)]
+pub(crate) struct CloseAgentRoomBody<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<&'a str>,
 }

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 use thiserror::Error;
 
 use crate::chat::ChatAutonomyMode;
+use crate::comms::CommsRoomKind;
 use crate::domain::{ActionType, RuntimeKind};
 use crate::ids::{AgentId, CredentialId, HostId, OrgId, TeamId};
 
@@ -96,6 +97,30 @@ pub enum RosterError {
         agent_id: AgentId,
         action: ActionType,
     },
+    #[error(
+        "agent {agent_id} cannot lead team {team_id} (must belong to the same organization and team)"
+    )]
+    InvalidTeamLead { team_id: TeamId, agent_id: AgentId },
+    #[error("communication room requires at least one other active participant")]
+    EmptyRoomParticipants,
+    #[error("cross-organization communication between {requester} and {target} is forbidden")]
+    CrossOrgCommunication { requester: AgentId, target: AgentId },
+    #[error(
+        "agent {requester} is not authorized to reach {target} under the communication topology"
+    )]
+    UnauthorizedRoomParticipant { requester: AgentId, target: AgentId },
+    #[error("agent {requester} must be a team lead or executive to open a cross-team room")]
+    CrossTeamRoomUnauthorized { requester: AgentId },
+    #[error("agent {agent_id} is not an active participant in this room")]
+    NotRoomParticipant { agent_id: AgentId },
+    #[error("agent {inviter} must be a team lead or executive to invite participants to a room")]
+    InviteUnauthorized { inviter: AgentId },
+    #[error("agent {agent_id} is already a participant in this room")]
+    AlreadyRoomParticipant { agent_id: AgentId },
+    #[error(
+        "agent {inviter} can only invite active agents from their own team or reporting subtree (rejected {invitee})"
+    )]
+    InviteeOutOfSubtree { inviter: AgentId, invitee: AgentId },
 }
 
 fn validate_non_empty(field: &'static str, value: &str) -> Result<(), RosterError> {
@@ -177,6 +202,8 @@ struct RawTeam {
     org_id: OrgId,
     name: String,
     key: String,
+    #[serde(default)]
+    lead_agent_id: Option<AgentId>,
 }
 
 /// Team within an organization, synchronized with a project tracker team key.
@@ -187,13 +214,17 @@ pub struct Team {
     org_id: OrgId,
     name: String,
     key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lead_agent_id: Option<AgentId>,
 }
 
 impl TryFrom<RawTeam> for Team {
     type Error = RosterError;
 
     fn try_from(raw: RawTeam) -> Result<Self, Self::Error> {
-        Self::new(raw.id, raw.org_id, raw.name, raw.key)
+        let mut team = Self::new(raw.id, raw.org_id, raw.name, raw.key)?;
+        team.lead_agent_id = raw.lead_agent_id;
+        Ok(team)
     }
 }
 
@@ -213,7 +244,13 @@ impl Team {
             org_id,
             name,
             key,
+            lead_agent_id: None,
         })
+    }
+
+    pub fn with_lead(mut self, lead_agent_id: AgentId) -> Self {
+        self.lead_agent_id = Some(lead_agent_id);
+        self
     }
 
     pub fn id(&self) -> &TeamId {
@@ -230,6 +267,10 @@ impl Team {
 
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    pub fn lead_agent_id(&self) -> Option<&AgentId> {
+        self.lead_agent_id.as_ref()
     }
 }
 
@@ -504,8 +545,14 @@ impl TryFrom<RawOrgRoster> for OrgRoster {
         for org in raw.organizations {
             roster.register_organization(org)?;
         }
-        for team in raw.teams {
+        let mut pending_team_leads = Vec::new();
+        for mut team in raw.teams {
+            let lead = team.lead_agent_id.take();
+            let team_id = team.id.clone();
             roster.register_team(team)?;
+            if let Some(lead_id) = lead {
+                pending_team_leads.push((team_id, lead_id));
+            }
         }
 
         // Insert agents first (stripping managers temporarily) so managers can appear in any
@@ -522,6 +569,9 @@ impl TryFrom<RawOrgRoster> for OrgRoster {
         }
         for (agent_id, manager_id) in pending_managers {
             roster.set_manager(&agent_id, Some(manager_id))?;
+        }
+        for (team_id, lead_id) in pending_team_leads {
+            roster.set_team_lead_hydrated(&team_id, Some(lead_id))?;
         }
         Ok(roster)
     }
@@ -563,6 +613,78 @@ impl OrgRoster {
             });
         }
         self.teams.insert(team.id.clone(), team);
+        Ok(())
+    }
+
+    /// Assigns or clears a team's lead agent, validating that the lead exists, belongs to the
+    /// same organization and team, and is [`AgentStatus::Active`].
+    pub fn set_team_lead(
+        &mut self,
+        team_id: &TeamId,
+        lead_agent_id: Option<AgentId>,
+    ) -> Result<(), RosterError> {
+        let team_org_id = self
+            .teams
+            .get(team_id)
+            .ok_or_else(|| RosterError::TeamNotFound(team_id.clone()))?
+            .org_id
+            .clone();
+
+        if let Some(ref agent_id) = lead_agent_id {
+            let agent = self
+                .agents
+                .get(agent_id)
+                .ok_or_else(|| RosterError::AgentNotFound(agent_id.clone()))?;
+            if agent.org_id != team_org_id || &agent.team_id != team_id {
+                return Err(RosterError::InvalidTeamLead {
+                    team_id: team_id.clone(),
+                    agent_id: agent_id.clone(),
+                });
+            }
+            if agent.status != AgentStatus::Active {
+                return Err(RosterError::AgentNotActive {
+                    agent_id: agent_id.clone(),
+                    status: agent.status,
+                });
+            }
+        }
+
+        if let Some(team) = self.teams.get_mut(team_id) {
+            team.lead_agent_id = lead_agent_id;
+        }
+        Ok(())
+    }
+
+    /// Hydrates a persisted team lead link while still enforcing same-org and same-team
+    /// membership (allows previously assigned leads that were later paused/disabled to load).
+    pub fn set_team_lead_hydrated(
+        &mut self,
+        team_id: &TeamId,
+        lead_agent_id: Option<AgentId>,
+    ) -> Result<(), RosterError> {
+        let team_org_id = self
+            .teams
+            .get(team_id)
+            .ok_or_else(|| RosterError::TeamNotFound(team_id.clone()))?
+            .org_id
+            .clone();
+
+        if let Some(ref agent_id) = lead_agent_id {
+            let agent = self
+                .agents
+                .get(agent_id)
+                .ok_or_else(|| RosterError::AgentNotFound(agent_id.clone()))?;
+            if agent.org_id != team_org_id || &agent.team_id != team_id {
+                return Err(RosterError::InvalidTeamLead {
+                    team_id: team_id.clone(),
+                    agent_id: agent_id.clone(),
+                });
+            }
+        }
+
+        if let Some(team) = self.teams.get_mut(team_id) {
+            team.lead_agent_id = lead_agent_id;
+        }
         Ok(())
     }
 
@@ -924,6 +1046,293 @@ impl OrgRoster {
                     action,
                 });
             }
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Structured Agent-to-Agent Communication Topology (fail-closed)
+    // -----------------------------------------------------------------------
+
+    /// Returns `true` if `agent_id` is an active agent currently assigned as `lead_agent_id`
+    /// of its own team.
+    pub fn is_team_lead(&self, agent_id: &AgentId) -> bool {
+        let Some(agent) = self.agents.get(agent_id) else {
+            return false;
+        };
+        if agent.status != AgentStatus::Active {
+            return false;
+        }
+        self.teams.get(&agent.team_id).is_some_and(|team| {
+            team.org_id == agent.org_id && team.lead_agent_id.as_ref() == Some(agent_id)
+        })
+    }
+
+    /// Returns `true` if `agent_id` is an active executive/manager above `team_id` within the
+    /// same organization:
+    /// - When `team_id` has an assigned `lead_agent_id`: `agent_id` is a transitive manager
+    ///   (`is_manager_of`) of `team.lead_agent_id`.
+    /// - When `team_id` has no `lead_agent_id`: `agent_id` is a transitive manager of at least
+    ///   one member of `team_id`.
+    pub fn is_executive_above(&self, agent_id: &AgentId, team_id: &TeamId) -> bool {
+        let Some(agent) = self.agents.get(agent_id) else {
+            return false;
+        };
+        if agent.status != AgentStatus::Active {
+            return false;
+        }
+        let Some(team) = self.teams.get(team_id) else {
+            return false;
+        };
+        if team.org_id != agent.org_id {
+            return false;
+        }
+        if let Some(ref lead_id) = team.lead_agent_id {
+            self.is_manager_of(agent_id, lead_id).unwrap_or(false)
+        } else {
+            self.agents.values().any(|member| {
+                member.org_id == agent.org_id
+                    && member.team_id == *team_id
+                    && self.is_manager_of(agent_id, &member.id).unwrap_or(false)
+            })
+        }
+    }
+
+    /// Returns `true` if `agent_id` is an active executive supervising at least one team lead
+    /// (or a root executive with `reports_to == None` supervising another team).
+    pub fn is_executive(&self, agent_id: &AgentId) -> bool {
+        let Some(agent) = self.agents.get(agent_id) else {
+            return false;
+        };
+        if agent.status != AgentStatus::Active {
+            return false;
+        }
+        let manages_any_team_lead = self.teams.values().any(|team| {
+            team.org_id == agent.org_id
+                && team
+                    .lead_agent_id
+                    .as_ref()
+                    .is_some_and(|lead_id| self.is_manager_of(agent_id, lead_id).unwrap_or(false))
+        });
+        if manages_any_team_lead {
+            return true;
+        }
+        agent.reports_to.is_none()
+            && self.teams.values().any(|team| {
+                team.org_id == agent.org_id
+                    && team.id != agent.team_id
+                    && self.is_executive_above(agent_id, &team.id)
+            })
+    }
+
+    /// Returns `true` if `agent_id` may bridge cross-team rooms (either a Team Lead or Executive).
+    pub fn can_bridge_cross_team(&self, agent_id: &AgentId) -> bool {
+        self.is_team_lead(agent_id) || self.is_executive(agent_id)
+    }
+
+    /// Returns all active, same-organization agents that `requester_id` is authorized to contact
+    /// under the fail-closed communication topology, deterministically ordered by [`AgentId`].
+    ///
+    /// Rules:
+    /// - Only [`AgentStatus::Active`] agents in the same `org_id` (never self, never paused/disabled).
+    /// - Intra-team: all active teammates (`target.team_id == requester.team_id`), plus
+    ///   `requester`'s direct manager (`requester.reports_to`) and direct reports.
+    /// - Cross-team (ONLY if `requester` is a Team Lead or Executive): other teams' active Team
+    ///   Leads (`other_team.lead_agent_id`), plus agents in `requester`'s reporting subtree.
+    /// - Non-lead ICs never see or initiate rooms with agents on other teams (unless direct
+    ///   manager/direct report).
+    pub fn reachable_agents_for(&self, requester_id: &AgentId) -> Result<Vec<&Agent>, RosterError> {
+        let requester = self
+            .agents
+            .get(requester_id)
+            .ok_or_else(|| RosterError::AgentNotFound(requester_id.clone()))?;
+        if requester.status != AgentStatus::Active {
+            return Err(RosterError::AgentNotActive {
+                agent_id: requester.id.clone(),
+                status: requester.status,
+            });
+        }
+
+        let cross_team_privileged = self.can_bridge_cross_team(requester_id);
+        let mut reachable = Vec::new();
+        for target in self.agents.values() {
+            if target.org_id != requester.org_id
+                || target.id == requester.id
+                || target.status != AgentStatus::Active
+            {
+                continue;
+            }
+            let same_team = target.team_id == requester.team_id;
+            let is_direct_manager = requester.reports_to.as_ref() == Some(&target.id);
+            let is_direct_report = target.reports_to.as_ref() == Some(&requester.id);
+
+            let allowed = if same_team || is_direct_manager || is_direct_report {
+                true
+            } else if cross_team_privileged {
+                self.is_team_lead(&target.id)
+                    || self
+                        .is_manager_of(requester_id, &target.id)
+                        .unwrap_or(false)
+            } else {
+                false
+            };
+
+            if allowed {
+                reachable.push(target);
+            }
+        }
+        Ok(reachable)
+    }
+
+    /// Authorizes `creator_id` opening a multi-agent room with initial `participants`
+    /// (excluding `creator_id` if redundantly supplied) and returns the resulting
+    /// [`CommsRoomKind`] (`IntraTeam` or `CrossTeam`).
+    pub fn authorize_open_room(
+        &self,
+        creator_id: &AgentId,
+        participants: &[AgentId],
+    ) -> Result<CommsRoomKind, RosterError> {
+        let creator = self
+            .agents
+            .get(creator_id)
+            .ok_or_else(|| RosterError::AgentNotFound(creator_id.clone()))?;
+        if creator.status != AgentStatus::Active {
+            return Err(RosterError::AgentNotActive {
+                agent_id: creator.id.clone(),
+                status: creator.status,
+            });
+        }
+
+        let mut other_ids = BTreeSet::new();
+        for pid in participants {
+            if pid != creator_id {
+                other_ids.insert(pid.clone());
+            }
+        }
+        if other_ids.is_empty() {
+            return Err(RosterError::EmptyRoomParticipants);
+        }
+
+        let reachable_set: BTreeSet<&AgentId> = self
+            .reachable_agents_for(creator_id)?
+            .into_iter()
+            .map(Agent::id)
+            .collect();
+
+        let mut all_same_team = true;
+        let mut all_intra_or_direct_line = true;
+
+        for target_id in &other_ids {
+            let target = self
+                .agents
+                .get(target_id)
+                .ok_or_else(|| RosterError::AgentNotFound(target_id.clone()))?;
+            if target.org_id != creator.org_id {
+                return Err(RosterError::CrossOrgCommunication {
+                    requester: creator_id.clone(),
+                    target: target_id.clone(),
+                });
+            }
+            if target.status != AgentStatus::Active {
+                return Err(RosterError::AgentNotActive {
+                    agent_id: target.id.clone(),
+                    status: target.status,
+                });
+            }
+            if !reachable_set.contains(target_id) {
+                return Err(RosterError::UnauthorizedRoomParticipant {
+                    requester: creator_id.clone(),
+                    target: target_id.clone(),
+                });
+            }
+            if target.team_id != creator.team_id {
+                all_same_team = false;
+                let direct_line = creator.reports_to.as_ref() == Some(target_id)
+                    || target.reports_to.as_ref() == Some(creator_id);
+                if !direct_line {
+                    all_intra_or_direct_line = false;
+                }
+            }
+        }
+
+        if !all_intra_or_direct_line && !self.can_bridge_cross_team(creator_id) {
+            return Err(RosterError::CrossTeamRoomUnauthorized {
+                requester: creator_id.clone(),
+            });
+        }
+
+        Ok(if all_same_team {
+            CommsRoomKind::IntraTeam
+        } else {
+            CommsRoomKind::CrossTeam
+        })
+    }
+
+    /// Authorizes `inviter_id` inviting `invitee_id` into an existing room whose current
+    /// participants are `room_participants`.
+    ///
+    /// Rules (Lead-brokered anti-telephone collaboration, fail-closed):
+    /// - `inviter_id` must be an active participant in `room_participants` AND must be a Team
+    ///   Lead or Executive (`can_bridge_cross_team`).
+    /// - `invitee_id` must be an active same-org agent not already in the room.
+    /// - `invitee_id` must belong to `inviter_id`'s own team OR `inviter_id`'s reporting subtree
+    ///   (`is_manager_of(inviter_id, invitee_id)`), preventing cross-team IC poaching.
+    pub fn authorize_invite_to_room(
+        &self,
+        inviter_id: &AgentId,
+        room_participants: &BTreeSet<AgentId>,
+        invitee_id: &AgentId,
+    ) -> Result<(), RosterError> {
+        let inviter = self
+            .agents
+            .get(inviter_id)
+            .ok_or_else(|| RosterError::AgentNotFound(inviter_id.clone()))?;
+        if inviter.status != AgentStatus::Active {
+            return Err(RosterError::AgentNotActive {
+                agent_id: inviter.id.clone(),
+                status: inviter.status,
+            });
+        }
+        if !room_participants.contains(inviter_id) {
+            return Err(RosterError::NotRoomParticipant {
+                agent_id: inviter_id.clone(),
+            });
+        }
+        if !self.can_bridge_cross_team(inviter_id) {
+            return Err(RosterError::InviteUnauthorized {
+                inviter: inviter_id.clone(),
+            });
+        }
+
+        let invitee = self
+            .agents
+            .get(invitee_id)
+            .ok_or_else(|| RosterError::AgentNotFound(invitee_id.clone()))?;
+        if invitee.org_id != inviter.org_id {
+            return Err(RosterError::CrossOrgCommunication {
+                requester: inviter_id.clone(),
+                target: invitee_id.clone(),
+            });
+        }
+        if invitee.status != AgentStatus::Active {
+            return Err(RosterError::AgentNotActive {
+                agent_id: invitee.id.clone(),
+                status: invitee.status,
+            });
+        }
+        if room_participants.contains(invitee_id) || invitee_id == inviter_id {
+            return Err(RosterError::AlreadyRoomParticipant {
+                agent_id: invitee_id.clone(),
+            });
+        }
+
+        let in_own_team = invitee.team_id == inviter.team_id;
+        let in_subtree = self.is_manager_of(inviter_id, invitee_id)?;
+        if !in_own_team && !in_subtree {
+            return Err(RosterError::InviteeOutOfSubtree {
+                inviter: inviter_id.clone(),
+                invitee: invitee_id.clone(),
+            });
         }
         Ok(())
     }
@@ -1633,5 +2042,278 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn communication_topology_enforces_team_lead_executive_and_subtree_boundaries() {
+        let mut roster = OrgRoster::new();
+        let org_id = OrgId::new("org_acme").unwrap();
+        let team_exec = TeamId::new("team_exec").unwrap();
+        let team_a = TeamId::new("team_alpha").unwrap();
+        let team_b = TeamId::new("team_beta").unwrap();
+
+        roster
+            .register_organization(Organization::new(org_id.clone(), "Acme", "acme").unwrap())
+            .unwrap();
+        roster
+            .register_team(Team::new(team_exec.clone(), org_id.clone(), "Exec", "EXEC").unwrap())
+            .unwrap();
+        roster
+            .register_team(Team::new(team_a.clone(), org_id.clone(), "Alpha", "ALP").unwrap())
+            .unwrap();
+        roster
+            .register_team(Team::new(team_b.clone(), org_id.clone(), "Beta", "BET").unwrap())
+            .unwrap();
+
+        let vp = AgentId::new("agent_vp").unwrap();
+        let lead_a = AgentId::new("agent_lead_a").unwrap();
+        let ic_a1 = AgentId::new("agent_ic_a1").unwrap();
+        let ic_a2 = AgentId::new("agent_ic_a2").unwrap();
+        let lead_b = AgentId::new("agent_lead_b").unwrap();
+        let ic_b1 = AgentId::new("agent_ic_b1").unwrap();
+        let paused_b = AgentId::new("agent_paused_b").unwrap();
+
+        roster
+            .register_agent(
+                Agent::new(
+                    vp.clone(),
+                    org_id.clone(),
+                    team_exec.clone(),
+                    "VP Eng",
+                    "vp",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        roster
+            .register_agent(
+                Agent::new(
+                    lead_a.clone(),
+                    org_id.clone(),
+                    team_a.clone(),
+                    "Lead Alpha",
+                    "lead",
+                    RuntimeKind::Codex,
+                )
+                .unwrap()
+                .with_manager(vp.clone())
+                .unwrap(),
+            )
+            .unwrap();
+        roster
+            .register_agent(
+                Agent::new(
+                    ic_a1.clone(),
+                    org_id.clone(),
+                    team_a.clone(),
+                    "IC Alpha 1",
+                    "engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap()
+                .with_manager(lead_a.clone())
+                .unwrap(),
+            )
+            .unwrap();
+        roster
+            .register_agent(
+                Agent::new(
+                    ic_a2.clone(),
+                    org_id.clone(),
+                    team_a.clone(),
+                    "IC Alpha 2",
+                    "engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap()
+                .with_manager(lead_a.clone())
+                .unwrap(),
+            )
+            .unwrap();
+        roster
+            .register_agent(
+                Agent::new(
+                    lead_b.clone(),
+                    org_id.clone(),
+                    team_b.clone(),
+                    "Lead Beta",
+                    "lead",
+                    RuntimeKind::Codex,
+                )
+                .unwrap()
+                .with_manager(vp.clone())
+                .unwrap(),
+            )
+            .unwrap();
+        roster
+            .register_agent(
+                Agent::new(
+                    ic_b1.clone(),
+                    org_id.clone(),
+                    team_b.clone(),
+                    "IC Beta 1",
+                    "engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap()
+                .with_manager(lead_b.clone())
+                .unwrap(),
+            )
+            .unwrap();
+        roster
+            .register_agent(
+                Agent::new(
+                    paused_b.clone(),
+                    org_id.clone(),
+                    team_b.clone(),
+                    "Paused Beta",
+                    "engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap()
+                .with_manager(lead_b.clone())
+                .unwrap()
+                .with_status(AgentStatus::Paused),
+            )
+            .unwrap();
+
+        // Cross-team lead assignment rejected; paused lead assignment rejected.
+        assert_eq!(
+            roster.set_team_lead(&team_a, Some(lead_b.clone())),
+            Err(RosterError::InvalidTeamLead {
+                team_id: team_a.clone(),
+                agent_id: lead_b.clone(),
+            })
+        );
+        assert_eq!(
+            roster.set_team_lead(&team_b, Some(paused_b.clone())),
+            Err(RosterError::AgentNotActive {
+                agent_id: paused_b.clone(),
+                status: AgentStatus::Paused,
+            })
+        );
+
+        roster.set_team_lead(&team_a, Some(lead_a.clone())).unwrap();
+        roster.set_team_lead(&team_b, Some(lead_b.clone())).unwrap();
+
+        assert!(roster.is_team_lead(&lead_a));
+        assert!(roster.is_team_lead(&lead_b));
+        assert!(!roster.is_team_lead(&ic_a1));
+        assert!(!roster.is_team_lead(&vp));
+        assert!(roster.is_executive_above(&vp, &team_a));
+        assert!(roster.is_executive_above(&vp, &team_b));
+        assert!(!roster.is_executive_above(&lead_a, &team_b));
+        assert!(roster.is_executive(&vp));
+        assert!(!roster.is_executive(&ic_a1));
+
+        // 1. Non-lead IC sees ONLY teammates (never other team's lead or ICs, never paused).
+        let ic_a1_contacts: BTreeSet<&AgentId> = roster
+            .reachable_agents_for(&ic_a1)
+            .unwrap()
+            .into_iter()
+            .map(Agent::id)
+            .collect();
+        assert_eq!(ic_a1_contacts, BTreeSet::from([&lead_a, &ic_a2]));
+
+        // 2. Lead A sees own teammates + direct manager VP + Lead B (NEVER IC B1 or paused B).
+        let lead_a_contacts: BTreeSet<&AgentId> = roster
+            .reachable_agents_for(&lead_a)
+            .unwrap()
+            .into_iter()
+            .map(Agent::id)
+            .collect();
+        assert_eq!(
+            lead_a_contacts,
+            BTreeSet::from([&vp, &ic_a1, &ic_a2, &lead_b])
+        );
+
+        // 3. Executive VP sees all leads and active subtree members (never paused).
+        let vp_contacts: BTreeSet<&AgentId> = roster
+            .reachable_agents_for(&vp)
+            .unwrap()
+            .into_iter()
+            .map(Agent::id)
+            .collect();
+        assert_eq!(
+            vp_contacts,
+            BTreeSet::from([&lead_a, &ic_a1, &ic_a2, &lead_b, &ic_b1])
+        );
+
+        // 4. IC can open intra-team room, CANNOT open cross-team room.
+        assert_eq!(
+            roster.authorize_open_room(&ic_a1, std::slice::from_ref(&ic_a2)),
+            Ok(CommsRoomKind::IntraTeam)
+        );
+        assert_eq!(
+            roster.authorize_open_room(&ic_a1, std::slice::from_ref(&lead_b)),
+            Err(RosterError::UnauthorizedRoomParticipant {
+                requester: ic_a1.clone(),
+                target: lead_b.clone(),
+            })
+        );
+        assert_eq!(
+            roster.authorize_open_room(&ic_a1, std::slice::from_ref(&ic_b1)),
+            Err(RosterError::UnauthorizedRoomParticipant {
+                requester: ic_a1.clone(),
+                target: ic_b1.clone(),
+            })
+        );
+
+        // 5. Lead A can open cross-team room with Lead B (+ own IC A1), CANNOT directly include IC B1.
+        assert_eq!(
+            roster.authorize_open_room(&lead_a, &[lead_b.clone(), ic_a1.clone()]),
+            Ok(CommsRoomKind::CrossTeam)
+        );
+        assert_eq!(
+            roster.authorize_open_room(&lead_a, std::slice::from_ref(&ic_b1)),
+            Err(RosterError::UnauthorizedRoomParticipant {
+                requester: lead_a.clone(),
+                target: ic_b1.clone(),
+            })
+        );
+
+        // 6. Lead-brokered invite rules:
+        //    In a room with [lead_a, lead_b, ic_a1]:
+        let room_members = BTreeSet::from([lead_a.clone(), lead_b.clone(), ic_a1.clone()]);
+        //    - Lead B can invite IC B1 (own team).
+        roster
+            .authorize_invite_to_room(&lead_b, &room_members, &ic_b1)
+            .expect("lead B may invite own teammate");
+        //    - Lead A CANNOT invite IC B1 (out of team / subtree).
+        assert_eq!(
+            roster.authorize_invite_to_room(&lead_a, &room_members, &ic_b1),
+            Err(RosterError::InviteeOutOfSubtree {
+                inviter: lead_a.clone(),
+                invitee: ic_b1.clone(),
+            })
+        );
+        //    - IC A1 CANNOT invite IC A2 (not a team lead or executive).
+        assert_eq!(
+            roster.authorize_invite_to_room(&ic_a1, &room_members, &ic_a2),
+            Err(RosterError::InviteUnauthorized {
+                inviter: ic_a1.clone(),
+            })
+        );
+        //    - VP (if in room) CAN invite IC B1 (in VP's reporting subtree).
+        let vp_room = BTreeSet::from([vp.clone(), lead_a.clone()]);
+        roster
+            .authorize_invite_to_room(&vp, &vp_room, &ic_b1)
+            .expect("executive may invite agent in reporting subtree");
+        //    - Non-participant cannot invite.
+        assert_eq!(
+            roster.authorize_invite_to_room(&vp, &room_members, &ic_b1),
+            Err(RosterError::NotRoomParticipant {
+                agent_id: vp.clone(),
+            })
+        );
+        //    - Paused agent cannot be invited.
+        assert_eq!(
+            roster.authorize_invite_to_room(&lead_b, &room_members, &paused_b),
+            Err(RosterError::AgentNotActive {
+                agent_id: paused_b,
+                status: AgentStatus::Paused,
+            })
+        );
     }
 }

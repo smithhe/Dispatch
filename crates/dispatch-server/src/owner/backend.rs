@@ -7,12 +7,13 @@ use chrono::{DateTime, Utc};
 use dispatch_core::{
     ActionType, Agent, AgentId, AgentStatus, BlockerState, ChatAutonomyMode, ChatMessageId,
     ChatMessageRole, ChatMessageStatus, ChatScopeKind, ChatSessionId, ChatSessionStatus,
-    ChatTurnId, ChatTurnMode, ChatTurnStatus, DecisionCard, DecisionCardId, DecisionCardKind,
+    ChatTurnId, ChatTurnMode, ChatTurnStatus, CommsMessageSenderKind, CommsRoomKind,
+    CommsRoomStatus, CommsTurnStatus, DecisionCard, DecisionCardId, DecisionCardKind,
     DecisionError, DecisionResolution, ExecutionGuardrails, ExecutionId, HostId, OrgId,
     Organization, PolicyScope, Product, ProductId, ProductPolicy, ProductStatus, ProjectGuardrails,
-    ProjectId, ProjectScope, RepoIdentifier, ReviewGate, RuntimeKind, StopControl,
-    TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId, TicketKind, TicketStage,
-    TicketWorkflow, WorkflowError,
+    ProjectId, ProjectScope, RepoIdentifier, ReviewGate, RoomId, RoomMessageId, RoomTurnId,
+    RuntimeKind, StopControl, TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId,
+    TicketKind, TicketStage, TicketWorkflow, WorkflowError,
 };
 use serde_json::{Value, json};
 
@@ -478,6 +479,13 @@ pub trait OwnerBackend: Send + Sync {
 
     async fn list_teams_for_org(&self, org_id: &OrgId) -> Result<Vec<Team>, OwnerError>;
 
+    async fn mutate_team(
+        &self,
+        org_id: &OrgId,
+        team_id: &TeamId,
+        mutation: &TeamMutation,
+    ) -> Result<Option<Team>, OwnerError>;
+
     async fn list_agent_metadata_for_org(
         &self,
         org_id: &OrgId,
@@ -886,6 +894,271 @@ pub trait OwnerBackend: Send + Sync {
         &self,
         record: &OrgRuntimeModelPolicyRecord,
     ) -> Result<OrgRuntimeModelPolicyRecord, OwnerError>;
+
+    // -----------------------------------------------------------------------
+    // Structured Agent-to-Agent Communication Rooms (`0015`)
+    // -----------------------------------------------------------------------
+
+    async fn list_comms_rooms_for_org(
+        &self,
+        org_id: &OrgId,
+        status: Option<CommsRoomStatus>,
+        limit: usize,
+    ) -> Result<Vec<CommsRoomRecord>, OwnerError>;
+
+    async fn get_comms_room(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Option<CommsRoomRecord>, OwnerError>;
+
+    async fn create_comms_room(
+        &self,
+        input: &NewCommsRoomInput,
+    ) -> Result<(CommsRoomRecord, Vec<CommsParticipantRecord>), OwnerError>;
+
+    async fn list_comms_participants(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Vec<CommsParticipantRecord>, OwnerError>;
+
+    async fn list_comms_participants_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<CommsParticipantRecord>, OwnerError>;
+
+    async fn add_comms_participant(
+        &self,
+        participant: &CommsParticipantRecord,
+        upgrade_to_cross_team: bool,
+    ) -> Result<CommsParticipantRecord, OwnerError>;
+
+    async fn list_comms_messages(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Vec<CommsMessageRecord>, OwnerError>;
+
+    async fn list_latest_comms_messages_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<RoomId, (CommsMessageRecord, u64)>, OwnerError>;
+
+    async fn append_comms_message(
+        &self,
+        input: &AppendCommsMessageInput,
+    ) -> Result<(CommsRoomRecord, CommsMessageRecord), OwnerError>;
+
+    async fn enqueue_comms_turns(
+        &self,
+        turns: &[EnqueueCommsTurnInput],
+    ) -> Result<Vec<CommsTurnRecord>, OwnerError>;
+
+    async fn list_comms_turns(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Vec<CommsTurnRecord>, OwnerError>;
+
+    async fn list_active_comms_turns(&self) -> Result<Vec<CommsTurnRecord>, OwnerError>;
+
+    async fn claim_next_queued_comms_turn(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<ClaimNextCommsTurnResult, OwnerError>;
+
+    async fn complete_comms_turn(
+        &self,
+        input: &CompleteCommsTurnInput,
+    ) -> Result<Option<CommsTurnRecord>, OwnerError>;
+
+    async fn pause_comms_room(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        status: CommsRoomStatus,
+        pause_reason: &str,
+        escalation_card_id: Option<&DecisionCardId>,
+    ) -> Result<Option<CommsRoomRecord>, OwnerError>;
+
+    async fn continue_comms_room(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        extend_by: i32,
+    ) -> Result<Option<CommsRoomRecord>, OwnerError>;
+
+    async fn close_comms_room(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Option<(CommsRoomRecord, u64)>, OwnerError>;
+
+    async fn append_comms_event(
+        &self,
+        input: &AppendCommsEventInput,
+    ) -> Result<CommsEventRecord, OwnerError>;
+
+    async fn list_comms_events(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        since_seq: i64,
+    ) -> Result<Vec<CommsEventRecord>, OwnerError>;
+}
+
+/// Atomic team metadata/lead update evaluated under lock.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TeamMutation {
+    pub name: Option<String>,
+    /// `None` leaves `lead_agent_id` unchanged; `Some(None)` clears; `Some(Some(id))` sets.
+    pub lead_agent_id: Option<Option<AgentId>>,
+}
+
+/// Persisted multi-agent communication room (`agent_comms_rooms`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommsRoomRecord {
+    pub id: RoomId,
+    pub org_id: OrgId,
+    pub title: String,
+    pub topic: String,
+    pub kind: CommsRoomKind,
+    pub status: CommsRoomStatus,
+    pub pause_reason: Option<String>,
+    pub created_by_agent_id: Option<AgentId>,
+    pub created_by_owner: bool,
+    pub parent_chat_session_id: Option<ChatSessionId>,
+    pub product_id: Option<ProductId>,
+    pub project_id: Option<ProjectId>,
+    pub ticket_id: Option<TicketId>,
+    pub turn_count: i32,
+    pub turn_limit: i32,
+    pub escalation_card_id: Option<DecisionCardId>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub closed_at: Option<DateTime<Utc>>,
+}
+
+/// Persisted room participant entry (`agent_comms_participants`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommsParticipantRecord {
+    pub room_id: RoomId,
+    pub agent_id: AgentId,
+    pub org_id: OrgId,
+    pub invited_by_agent_id: Option<AgentId>,
+    pub invited_by_owner: bool,
+    pub joined_at: DateTime<Utc>,
+}
+
+/// Persisted room message (`agent_comms_messages`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommsMessageRecord {
+    pub id: RoomMessageId,
+    pub org_id: OrgId,
+    pub room_id: RoomId,
+    pub seq: i64,
+    pub sender_kind: CommsMessageSenderKind,
+    pub sender_agent_id: Option<AgentId>,
+    pub content: String,
+    pub mentioned_agent_ids: Vec<AgentId>,
+    pub model: Option<String>,
+    pub tool_summary_json: Option<Value>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Persisted `@mention`-triggered room turn (`agent_comms_turns`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommsTurnRecord {
+    pub id: RoomTurnId,
+    pub org_id: OrgId,
+    pub room_id: RoomId,
+    pub target_agent_id: AgentId,
+    pub triggered_by_message_id: RoomMessageId,
+    pub status: CommsTurnStatus,
+    pub error_message: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// Persisted room stream event (`agent_comms_events`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommsEventRecord {
+    pub org_id: OrgId,
+    pub room_id: RoomId,
+    pub seq: i64,
+    pub turn_id: Option<RoomTurnId>,
+    pub event_type: String,
+    pub payload_json: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Input for atomically creating a room and its initial participants.
+#[derive(Debug, Clone)]
+pub struct NewCommsRoomInput {
+    pub room: CommsRoomRecord,
+    pub participants: Vec<CommsParticipantRecord>,
+}
+
+/// Input for appending a message to a room (optionally resuming `needs_owner_input` on owner chime-in).
+#[derive(Debug, Clone)]
+pub struct AppendCommsMessageInput {
+    pub id: RoomMessageId,
+    pub org_id: OrgId,
+    pub room_id: RoomId,
+    pub sender_kind: CommsMessageSenderKind,
+    pub sender_agent_id: Option<AgentId>,
+    pub content: String,
+    pub mentioned_agent_ids: Vec<AgentId>,
+    pub model: Option<String>,
+    pub tool_summary_json: Option<Value>,
+    pub resume_from_owner_input: bool,
+}
+
+/// Input for enqueueing a durable `@mention` turn.
+#[derive(Debug, Clone)]
+pub struct EnqueueCommsTurnInput {
+    pub id: RoomTurnId,
+    pub org_id: OrgId,
+    pub room_id: RoomId,
+    pub target_agent_id: AgentId,
+    pub triggered_by_message_id: RoomMessageId,
+}
+
+/// Outcome of atomically claiming the next queued turn for a room.
+#[derive(Debug, Clone)]
+pub enum ClaimNextCommsTurnResult {
+    Claimed {
+        room: CommsRoomRecord,
+        turn: CommsTurnRecord,
+    },
+    TurnLimitReached {
+        room: CommsRoomRecord,
+    },
+    NotActive,
+    Empty,
+}
+
+/// Input for transitioning a running/queued room turn into a terminal state.
+#[derive(Debug, Clone)]
+pub struct CompleteCommsTurnInput {
+    pub org_id: OrgId,
+    pub room_id: RoomId,
+    pub turn_id: RoomTurnId,
+    pub status: CommsTurnStatus,
+    pub error_message: Option<String>,
+}
+
+/// Input for appending an ordered room event to `agent_comms_events`.
+#[derive(Debug, Clone)]
+pub struct AppendCommsEventInput {
+    pub org_id: OrgId,
+    pub room_id: RoomId,
+    pub turn_id: Option<RoomTurnId>,
+    pub event_type: String,
+    pub payload_json: Value,
 }
 
 /// Persisted org-wide allowed-models policy for a single harness (`org_runtime_model_policies`).
@@ -1105,6 +1378,8 @@ pub struct AgentConfigMutation {
     pub runtime_kind: Option<RuntimeKind>,
     /// `None` leaves `host_id` unchanged; `Some(None)` clears; `Some(Some(id))` sets.
     pub host_id: Option<Option<HostId>>,
+    /// `None` leaves `reports_to` unchanged; `Some(None)` clears; `Some(Some(id))` sets.
+    pub reports_to: Option<Option<AgentId>>,
     pub status: Option<AgentStatus>,
     /// `None` leaves `model` unchanged; `Some(None)` clears; `Some(Some(m))` sets.
     pub model: Option<Option<String>>,

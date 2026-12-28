@@ -20,10 +20,12 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::client::{DispatchWorkerClient, WorkerClientError};
 use crate::config::McpConfig;
 use crate::tools::{
-    AskQuestionBody, AskQuestionParams, ConsultAgentBody, ConsultAgentParams,
-    CreateChildTicketBody, CreateChildTicketParams, GetTaskContextParams, ProgressBody,
-    ReportPrBody, ReportPrParams, ReportProgressParams, StatusParams, UploadArtifactBody,
-    UploadArtifactParams,
+    AskQuestionBody, AskQuestionParams, CloseAgentRoomBody, CloseAgentRoomParams, ConsultAgentBody,
+    ConsultAgentParams, CreateChildTicketBody, CreateChildTicketParams, EscalateToOwnerBody,
+    EscalateToOwnerParams, GetTaskContextParams, InviteToRoomBody, InviteToRoomParams,
+    ListReachableAgentsParams, OpenAgentRoomBody, OpenAgentRoomParams, PostRoomMessageBody,
+    PostRoomMessageParams, ProgressBody, ReportPrBody, ReportPrParams, ReportProgressParams,
+    StatusParams, UploadArtifactBody, UploadArtifactParams,
 };
 
 /// Official `rmcp` MCP server bridging stdio tool calls to Dispatch's authenticated worker API.
@@ -239,6 +241,142 @@ impl DispatchMcpServer {
             .map_err(map_client_error)?;
         ok_json_result(&response)
     }
+
+    /// Lists active same-organization agents reachable under the fail-closed communication topology.
+    #[tool(
+        name = "list_reachable_agents",
+        description = "Lists active agents in your organization that you are authorized to contact under the communication topology, along with your team lead / executive capabilities."
+    )]
+    pub async fn list_reachable_agents(
+        &self,
+        Parameters(_params): Parameters<ListReachableAgentsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let response = self
+            .client
+            .list_reachable_agents()
+            .await
+            .map_err(map_client_error)?;
+        ok_json_result(&response)
+    }
+
+    /// Opens a read-only multi-agent communication room with authorized participants and posts the opening message.
+    #[tool(
+        name = "open_agent_room",
+        description = "Opens a structured read-only multi-agent communication room with topology-authorized participants, posts the initial message, and triggers async @mention turns (max 2 mentions)."
+    )]
+    pub async fn open_agent_room(
+        &self,
+        Parameters(params): Parameters<OpenAgentRoomParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let env_parent_chat = std::env::var("DISPATCH_CHAT_SESSION_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let parent_chat = params
+            .parent_chat_session_id
+            .as_deref()
+            .or(env_parent_chat.as_deref());
+        let body = OpenAgentRoomBody {
+            title: &params.title,
+            topic: params.topic.as_deref(),
+            participant_agent_ids: &params.participant_agent_ids,
+            initial_message: &params.initial_message,
+            mentioned_agent_ids: &params.mentioned_agent_ids,
+            parent_chat_session_id: parent_chat,
+            product_id: params.product_id.as_deref(),
+            project_id: params.project_id.as_deref(),
+            ticket_id: params.ticket_id.as_deref(),
+        };
+        let response = self
+            .client
+            .open_agent_room(&body)
+            .await
+            .map_err(map_client_error)?;
+        ok_json_result(&response)
+    }
+
+    /// Posts a message to an active multi-agent room with up to 2 optional `@mentions`.
+    #[tool(
+        name = "post_room_message",
+        description = "Posts a message to an active multi-agent room. Include mentioned_agent_ids (max 2 active participants) ONLY when another participant needs to reply; omit mentions when wrapping up."
+    )]
+    pub async fn post_room_message(
+        &self,
+        Parameters(params): Parameters<PostRoomMessageParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let body = PostRoomMessageBody {
+            content: &params.content,
+            mentioned_agent_ids: &params.mentioned_agent_ids,
+        };
+        let response = self
+            .client
+            .post_room_message(&params.room_id, &body)
+            .await
+            .map_err(map_client_error)?;
+        ok_json_result(&response)
+    }
+
+    /// Invites an active agent from the inviter's own team or reporting subtree into a room (Team Lead or Executive only).
+    #[tool(
+        name = "invite_to_room",
+        description = "Invites an active agent from your own team or reporting subtree into an existing multi-agent room (Team Leads and Executives only)."
+    )]
+    pub async fn invite_to_room(
+        &self,
+        Parameters(params): Parameters<InviteToRoomParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let body = InviteToRoomBody {
+            agent_id: &params.agent_id,
+        };
+        let response = self
+            .client
+            .invite_to_room(&params.room_id, &body)
+            .await
+            .map_err(map_client_error)?;
+        ok_json_result(&response)
+    }
+
+    /// Escalates a multi-agent room to the human owner, pausing the room and creating a linked Decision Inbox card.
+    #[tool(
+        name = "escalate_to_owner",
+        description = "Pauses a multi-agent room as needs_owner_input and creates a linked Decision Inbox card when a human decision is required."
+    )]
+    pub async fn escalate_to_owner(
+        &self,
+        Parameters(params): Parameters<EscalateToOwnerParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let body = EscalateToOwnerBody {
+            reason: &params.reason,
+            question: params.question.as_deref(),
+            options: &params.options,
+        };
+        let response = self
+            .client
+            .escalate_to_owner(&params.room_id, &body)
+            .await
+            .map_err(map_client_error)?;
+        ok_json_result(&response)
+    }
+
+    /// Closes a multi-agent room once discussion or coordination is complete.
+    #[tool(
+        name = "close_agent_room",
+        description = "Closes a multi-agent communication room, optionally appending a final summary message and cancelling queued turns."
+    )]
+    pub async fn close_agent_room(
+        &self,
+        Parameters(params): Parameters<CloseAgentRoomParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let body = CloseAgentRoomBody {
+            summary: params.summary.as_deref(),
+        };
+        let response = self
+            .client
+            .close_agent_room(&params.room_id, &body)
+            .await
+            .map_err(map_client_error)?;
+        ok_json_result(&response)
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -250,7 +388,7 @@ impl ServerHandler for DispatchMcpServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Dispatch worker MCP bridge. Use these tools to read task context, report progress and observe stop directives, ask clarification questions, consult authorized agents, create bounded child tickets, upload redacted artifacts, and report pull requests.",
+                "Dispatch worker MCP bridge. Use these tools to read task context, report progress and observe stop directives, ask clarification questions, consult authorized agents, create bounded child tickets, upload redacted artifacts, report pull requests, and coordinate in read-only multi-agent communication rooms (list_reachable_agents, open_agent_room, post_room_message, invite_to_room, escalate_to_owner, close_agent_room).",
             )
     }
 }
@@ -266,6 +404,10 @@ fn map_client_error(err: WorkerClientError) -> McpError {
         WorkerClientError::InvalidTicketId => McpError::invalid_params(
             "invalid ticket_id format",
             Some(json!({ "code": "invalid_ticket_id", "retryable": false })),
+        ),
+        WorkerClientError::InvalidRoomId => McpError::invalid_params(
+            "invalid room_id format",
+            Some(json!({ "code": "invalid_room_id", "retryable": false })),
         ),
         WorkerClientError::Api {
             status,
@@ -369,11 +511,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_eight_tools_expose_strict_additional_properties_false_schemas() {
+    fn all_fourteen_tools_expose_strict_additional_properties_false_schemas() {
         let cfg = McpConfig::new("http://127.0.0.1:8080", "dsp_wrk_test_token").unwrap();
         let server = DispatchMcpServer::from_config(&cfg).unwrap();
         let tools = server.list_registered_tools();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 14);
 
         let expected = [
             "dispatch_status",
@@ -384,6 +526,12 @@ mod tests {
             "dispatch_create_child_ticket",
             "dispatch_upload_artifact",
             "dispatch_report_pr",
+            "list_reachable_agents",
+            "open_agent_room",
+            "post_room_message",
+            "invite_to_room",
+            "escalate_to_owner",
+            "close_agent_room",
         ];
         for name in expected {
             let tool = tools

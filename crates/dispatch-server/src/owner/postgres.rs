@@ -5,13 +5,16 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dispatch_core::{
-    Agent, AgentId, AgentStatus, ChatAutonomyMode, ChatMessageId, ChatMessageRole,
-    ChatMessageStatus, ChatScopeKind, ChatSessionId, ChatSessionStatus, ChatTurnId, ChatTurnMode,
-    ChatTurnStatus, DecisionCard, DecisionCardId, DecisionCardKind, HostId, OrgId, Organization,
-    Product, ProductId, ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope,
-    RepoIdentifier, ReviewGate, RuntimeKind, StopControl, Team, TeamId, TicketId, TicketStage,
-    WorkflowError, validate_chat_base_ref, validate_chat_message_content,
-    validate_chat_scope_binding, validate_chat_session_title, validate_session_autonomy_override,
+    Agent, AgentId, AgentStatus, COMMS_ROOM_CONTINUE_TURN_INCREMENT, ChatAutonomyMode,
+    ChatMessageId, ChatMessageRole, ChatMessageStatus, ChatScopeKind, ChatSessionId,
+    ChatSessionStatus, ChatTurnId, ChatTurnMode, ChatTurnStatus, CommsMessageSenderKind,
+    CommsRoomKind, CommsRoomStatus, CommsTurnStatus, DecisionCard, DecisionCardId,
+    DecisionCardKind, HostId, MAX_COMMS_ROOM_TURN_LIMIT, OrgId, OrgRoster, Organization, Product,
+    ProductId, ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope,
+    RepoIdentifier, ReviewGate, RoomId, RoomMessageId, RoomTurnId, RuntimeKind, StopControl, Team,
+    TeamId, TicketId, TicketStage, WorkflowError, validate_chat_base_ref,
+    validate_chat_message_content, validate_chat_scope_binding, validate_chat_session_title,
+    validate_session_autonomy_override,
 };
 use serde_json::{Value, json};
 
@@ -29,16 +32,20 @@ use super::OwnerError;
 use super::backend::{
     AgentChatEventRecord, AgentChatMessageRecord, AgentChatRuntimeHandleRecord,
     AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentHarnessAuthRecord,
-    AgentMetadata, AppendChatEventInput, AppendChatMessageInput, ChatSessionMutation,
-    ClaimNextChatTurnResult, CompleteChatTurnInput, ConsumeHostPairingInput,
-    DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord, DecisionCardResolutionPlan,
-    EnqueueChatTurnInput, HostPairingTokenRecord, LinkedHostRecord, NewChatSessionInput,
+    AgentMetadata, AppendChatEventInput, AppendChatMessageInput, AppendCommsEventInput,
+    AppendCommsMessageInput, ChatSessionMutation, ClaimNextChatTurnResult,
+    ClaimNextCommsTurnResult, CommsEventRecord, CommsMessageRecord, CommsParticipantRecord,
+    CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput, CompleteCommsTurnInput,
+    ConsumeHostPairingInput, DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord,
+    DecisionCardResolutionPlan, EnqueueChatTurnInput, EnqueueCommsTurnInput,
+    HostPairingTokenRecord, LinkedHostRecord, NewChatSessionInput, NewCommsRoomInput,
     OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation, ProductPolicyMutation,
     ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
-    RuntimeProviderConfigRecord, TicketMutation, UpdateLinkedHostInput,
+    RuntimeProviderConfigRecord, TeamMutation, TicketMutation, UpdateLinkedHostInput,
     UpdateLinkedHostPresenceInput, format_chat_message_preview, merge_locked_product_policy,
     resolve_locked_decision_card, resolve_locked_workflow,
 };
+use super::memory::map_roster_err_to_owner;
 
 /// PostgreSQL-backed [`OwnerBackend`] wired into `AppState::with_postgres`.
 #[derive(Debug, Clone)]
@@ -780,6 +787,94 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(map_db_err)
     }
 
+    async fn mutate_team(
+        &self,
+        org_id: &OrgId,
+        team_id: &TeamId,
+        mutation: &TeamMutation,
+    ) -> Result<Option<Team>, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        sqlx::query("SELECT id FROM organizations WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(org_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let existing_row = sqlx::query(
+            r#"
+            SELECT id, org_id, name, team_key, lead_agent_id
+            FROM teams
+            WHERE org_id = $1 AND id = $2
+            FOR NO KEY UPDATE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(team_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let Some(existing_row) = existing_row else {
+            return Ok(None);
+        };
+
+        let current_name: String = existing_row
+            .try_get("name")
+            .map_err(|e| map_db_err(e.into()))?;
+        let current_key: String = existing_row
+            .try_get("team_key")
+            .map_err(|e| map_db_err(e.into()))?;
+        let current_lead: Option<String> = existing_row
+            .try_get("lead_agent_id")
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let next_lead_id: Option<AgentId> = match &mutation.lead_agent_id {
+            Some(opt) => {
+                let mut roster = load_pg_org_roster_in_tx(&mut tx, org_id).await?;
+                roster
+                    .set_team_lead(team_id, opt.clone())
+                    .map_err(map_roster_err_to_owner)?;
+                opt.clone()
+            }
+            None => current_lead
+                .map(AgentId::new)
+                .transpose()
+                .map_err(|e| map_db_err(e.into()))?,
+        };
+
+        let next_name = mutation.name.as_deref().unwrap_or(current_name.as_str());
+
+        sqlx::query(
+            r#"
+            UPDATE teams
+            SET name = $3, lead_agent_id = $4, updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(team_id.as_str())
+        .bind(next_name)
+        .bind(next_lead_id.as_ref().map(AgentId::as_str))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+
+        let mut team = Team::new(team_id.clone(), org_id.clone(), next_name, current_key)
+            .map_err(|_| OwnerError::Internal)?;
+        if let Some(lead) = next_lead_id {
+            team = team.with_lead(lead);
+        }
+        Ok(Some(team))
+    }
+
     async fn list_agent_metadata_for_org(
         &self,
         org_id: &OrgId,
@@ -974,9 +1069,18 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
+        if mutation.reports_to.is_some() {
+            // Lock organization first in deterministic lock order matching RosterRepository::set_agent_manager.
+            sqlx::query("SELECT id FROM organizations WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(org_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(e.into()))?;
+        }
+
         let existing = sqlx::query(
             r#"
-            SELECT team_id, name, role, runtime_kind, host_id, status, model, profile, chat_autonomy_mode
+            SELECT team_id, name, role, runtime_kind, host_id, reports_to, status, model, profile, chat_autonomy_mode
             FROM agents
             WHERE org_id = $1 AND id = $2
             FOR NO KEY UPDATE
@@ -1002,6 +1106,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(|e| map_db_err(e.into()))?;
         let current_host: Option<String> = existing
             .try_get("host_id")
+            .map_err(|e| map_db_err(e.into()))?;
+        let current_reports_to: Option<String> = existing
+            .try_get("reports_to")
             .map_err(|e| map_db_err(e.into()))?;
         let current_status: String = existing
             .try_get("status")
@@ -1153,6 +1260,35 @@ impl OwnerBackend for PostgresOwnerBackend {
             }
         }
 
+        let next_reports_to: Option<String> = match &mutation.reports_to {
+            Some(opt) => {
+                let mut roster = load_pg_org_roster_in_tx(&mut tx, org_id).await?;
+                roster
+                    .set_manager(agent_id, opt.clone())
+                    .map_err(map_roster_err_to_owner)?;
+                opt.as_ref().map(|id| id.as_str().to_string())
+            }
+            None => current_reports_to,
+        };
+
+        if team_changes {
+            // Clear lead_agent_id on the previous team if this agent was leading it so the
+            // composite (org_id, team_id, lead_agent_id) FK stays valid.
+            sqlx::query(
+                r#"
+                UPDATE teams
+                SET lead_agent_id = NULL, updated_at = NOW()
+                WHERE org_id = $1 AND id = $2 AND lead_agent_id = $3
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(current_team.as_str())
+            .bind(agent_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+        }
+
         sqlx::query(
             r#"
             UPDATE agents
@@ -1162,10 +1298,11 @@ impl OwnerBackend for PostgresOwnerBackend {
                 role = $5,
                 runtime_kind = $6,
                 host_id = $7,
-                status = $8,
-                model = $9,
-                profile = $10,
-                chat_autonomy_mode = $11,
+                reports_to = $8,
+                status = $9,
+                model = $10,
+                profile = $11,
+                chat_autonomy_mode = $12,
                 updated_at = NOW()
             WHERE org_id = $1 AND id = $2
             "#,
@@ -1177,6 +1314,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(next_role)
         .bind(next_runtime_str)
         .bind(next_host)
+        .bind(next_reports_to.as_deref())
         .bind(next_status_str)
         .bind(next_model)
         .bind(next_profile)
@@ -5516,6 +5654,1363 @@ impl OwnerBackend for PostgresOwnerBackend {
 
         map_org_runtime_model_policy_row(&row).map_err(map_db_err)
     }
+
+    async fn list_comms_rooms_for_org(
+        &self,
+        org_id: &OrgId,
+        status: Option<CommsRoomStatus>,
+        limit: usize,
+    ) -> Result<Vec<CommsRoomRecord>, OwnerError> {
+        let limit_i64 = i64::try_from(limit.min(500)).unwrap_or(500);
+        let rows = if let Some(st) = status {
+            sqlx::query(
+                r#"
+                SELECT
+                    id, org_id, title, topic, kind, status, pause_reason,
+                    created_by_agent_id, created_by_owner, parent_chat_session_id,
+                    product_id, project_id, ticket_id, turn_count, turn_limit,
+                    escalation_card_id, created_at, updated_at, closed_at
+                FROM agent_comms_rooms
+                WHERE org_id = $1 AND status = $2
+                ORDER BY updated_at DESC, id ASC
+                LIMIT $3
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(st.as_str())
+            .bind(limit_i64)
+            .fetch_all(self.repos.pool())
+            .await
+            .map_err(|e| map_db_err(e.into()))?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT
+                    id, org_id, title, topic, kind, status, pause_reason,
+                    created_by_agent_id, created_by_owner, parent_chat_session_id,
+                    product_id, project_id, ticket_id, turn_count, turn_limit,
+                    escalation_card_id, created_at, updated_at, closed_at
+                FROM agent_comms_rooms
+                WHERE org_id = $1
+                ORDER BY updated_at DESC, id ASC
+                LIMIT $2
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(limit_i64)
+            .fetch_all(self.repos.pool())
+            .await
+            .map_err(|e| map_db_err(e.into()))?
+        };
+        rows.iter()
+            .map(map_comms_room_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn get_comms_room(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Option<CommsRoomRecord>, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, title, topic, kind, status, pause_reason,
+                created_by_agent_id, created_by_owner, parent_chat_session_id,
+                product_id, project_id, ticket_id, turn_count, turn_limit,
+                escalation_card_id, created_at, updated_at, closed_at
+            FROM agent_comms_rooms
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        row.as_ref()
+            .map(map_comms_room_row)
+            .transpose()
+            .map_err(map_db_err)
+    }
+
+    async fn create_comms_room(
+        &self,
+        input: &NewCommsRoomInput,
+    ) -> Result<(CommsRoomRecord, Vec<CommsParticipantRecord>), OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let r = &input.room;
+        let room_row = sqlx::query(
+            r#"
+            INSERT INTO agent_comms_rooms (
+                id, org_id, title, topic, kind, status, pause_reason,
+                created_by_agent_id, created_by_owner, parent_chat_session_id,
+                product_id, project_id, ticket_id, turn_count, turn_limit,
+                escalation_card_id, created_at, updated_at, closed_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+            RETURNING
+                id, org_id, title, topic, kind, status, pause_reason,
+                created_by_agent_id, created_by_owner, parent_chat_session_id,
+                product_id, project_id, ticket_id, turn_count, turn_limit,
+                escalation_card_id, created_at, updated_at, closed_at
+            "#,
+        )
+        .bind(r.id.as_str())
+        .bind(r.org_id.as_str())
+        .bind(&r.title)
+        .bind(&r.topic)
+        .bind(r.kind.as_str())
+        .bind(r.status.as_str())
+        .bind(r.pause_reason.as_deref())
+        .bind(r.created_by_agent_id.as_ref().map(AgentId::as_str))
+        .bind(r.created_by_owner)
+        .bind(r.parent_chat_session_id.as_ref().map(ChatSessionId::as_str))
+        .bind(r.product_id.as_ref().map(ProductId::as_str))
+        .bind(r.project_id.as_ref().map(ProjectId::as_str))
+        .bind(r.ticket_id.as_ref().map(TicketId::as_str))
+        .bind(r.turn_count)
+        .bind(r.turn_limit)
+        .bind(r.escalation_card_id.as_ref().map(DecisionCardId::as_str))
+        .bind(r.created_at)
+        .bind(r.updated_at)
+        .bind(r.closed_at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        let mut participants = Vec::with_capacity(input.participants.len());
+        for p in &input.participants {
+            let p_row = sqlx::query(
+                r#"
+                INSERT INTO agent_comms_participants (
+                    room_id, agent_id, org_id, invited_by_agent_id, invited_by_owner, joined_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6)
+                RETURNING room_id, agent_id, org_id, invited_by_agent_id, invited_by_owner, joined_at
+                "#,
+            )
+            .bind(p.room_id.as_str())
+            .bind(p.agent_id.as_str())
+            .bind(p.org_id.as_str())
+            .bind(p.invited_by_agent_id.as_ref().map(AgentId::as_str))
+            .bind(p.invited_by_owner)
+            .bind(p.joined_at)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+            participants.push(map_comms_participant_row(&p_row).map_err(map_db_err)?);
+        }
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        let room = map_comms_room_row(&room_row).map_err(map_db_err)?;
+        Ok((room, participants))
+    }
+
+    async fn list_comms_participants(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Vec<CommsParticipantRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT room_id, agent_id, org_id, invited_by_agent_id, invited_by_owner, joined_at
+            FROM agent_comms_participants
+            WHERE org_id = $1 AND room_id = $2
+            ORDER BY joined_at ASC, agent_id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        rows.iter()
+            .map(map_comms_participant_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn list_comms_participants_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<CommsParticipantRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT room_id, agent_id, org_id, invited_by_agent_id, invited_by_owner, joined_at
+            FROM agent_comms_participants
+            WHERE org_id = $1
+            ORDER BY joined_at ASC, agent_id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        rows.iter()
+            .map(map_comms_participant_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn add_comms_participant(
+        &self,
+        participant: &CommsParticipantRecord,
+        upgrade_to_cross_team: bool,
+    ) -> Result<CommsParticipantRecord, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let room_row = sqlx::query(
+            r#"
+            SELECT status
+            FROM agent_comms_rooms
+            WHERE org_id = $1 AND id = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(participant.org_id.as_str())
+        .bind(participant.room_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let Some(room_row) = room_row else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        let status_str: String = room_row
+            .try_get("status")
+            .map_err(|e| map_db_err(e.into()))?;
+        if status_str == "closed" {
+            return Err(OwnerError::Conflict(
+                "cannot invite participants to a closed room",
+            ));
+        }
+
+        let p_row = sqlx::query(
+            r#"
+            INSERT INTO agent_comms_participants (
+                room_id, agent_id, org_id, invited_by_agent_id, invited_by_owner, joined_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6)
+            RETURNING room_id, agent_id, org_id, invited_by_agent_id, invited_by_owner, joined_at
+            "#,
+        )
+        .bind(participant.room_id.as_str())
+        .bind(participant.agent_id.as_str())
+        .bind(participant.org_id.as_str())
+        .bind(
+            participant
+                .invited_by_agent_id
+                .as_ref()
+                .map(AgentId::as_str),
+        )
+        .bind(participant.invited_by_owner)
+        .bind(participant.joined_at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        if upgrade_to_cross_team {
+            sqlx::query(
+                r#"
+                UPDATE agent_comms_rooms
+                SET kind = 'cross_team', updated_at = NOW()
+                WHERE org_id = $1 AND id = $2
+                "#,
+            )
+            .bind(participant.org_id.as_str())
+            .bind(participant.room_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+        } else {
+            sqlx::query(
+                r#"
+                UPDATE agent_comms_rooms
+                SET updated_at = NOW()
+                WHERE org_id = $1 AND id = $2
+                "#,
+            )
+            .bind(participant.org_id.as_str())
+            .bind(participant.room_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+        }
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        map_comms_participant_row(&p_row).map_err(map_db_err)
+    }
+
+    async fn list_comms_messages(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Vec<CommsMessageRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, room_id, seq, sender_kind, sender_agent_id,
+                content, mentioned_agent_ids, model, tool_summary_json, created_at
+            FROM agent_comms_messages
+            WHERE org_id = $1 AND room_id = $2
+            ORDER BY seq ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        rows.iter()
+            .map(map_comms_message_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn list_latest_comms_messages_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<RoomId, (CommsMessageRecord, u64)>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                latest.id,
+                latest.org_id,
+                latest.room_id,
+                latest.seq,
+                latest.sender_kind,
+                latest.sender_agent_id,
+                latest.content,
+                latest.mentioned_agent_ids,
+                latest.model,
+                latest.tool_summary_json,
+                latest.created_at,
+                stats.msg_count
+            FROM (
+                SELECT DISTINCT ON (room_id)
+                    id, org_id, room_id, seq, sender_kind, sender_agent_id,
+                    content, mentioned_agent_ids, model, tool_summary_json, created_at
+                FROM agent_comms_messages
+                WHERE org_id = $1
+                ORDER BY room_id, seq DESC
+            ) latest
+            JOIN (
+                SELECT room_id, COUNT(*)::BIGINT AS msg_count
+                FROM agent_comms_messages
+                WHERE org_id = $1
+                GROUP BY room_id
+            ) stats ON stats.room_id = latest.room_id
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let mut out = HashMap::with_capacity(rows.len());
+        for row in &rows {
+            let msg = map_comms_message_row(row).map_err(map_db_err)?;
+            let count: i64 = row.try_get("msg_count").map_err(|e| map_db_err(e.into()))?;
+            out.insert(
+                msg.room_id.clone(),
+                (msg, u64::try_from(count).unwrap_or(0)),
+            );
+        }
+        Ok(out)
+    }
+
+    async fn append_comms_message(
+        &self,
+        input: &AppendCommsMessageInput,
+    ) -> Result<(CommsRoomRecord, CommsMessageRecord), OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let room_row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, title, topic, kind, status, pause_reason,
+                created_by_agent_id, created_by_owner, parent_chat_session_id,
+                product_id, project_id, ticket_id, turn_count, turn_limit,
+                escalation_card_id, created_at, updated_at, closed_at
+            FROM agent_comms_rooms
+            WHERE org_id = $1 AND id = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.room_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let Some(room_row) = room_row else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        let mut room = map_comms_room_row(&room_row).map_err(map_db_err)?;
+        if room.status.is_closed() {
+            return Err(OwnerError::Conflict("comms room is closed"));
+        }
+        let now = Utc::now();
+        if room.status == CommsRoomStatus::NeedsOwnerInput && input.resume_from_owner_input {
+            room.status = CommsRoomStatus::Active;
+            room.pause_reason = None;
+        } else if room.status != CommsRoomStatus::Active {
+            return Err(OwnerError::Conflict(
+                "comms room is not active; resume or continue before posting",
+            ));
+        }
+        room.updated_at = now;
+
+        let next_seq: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COALESCE(MAX(seq), 0) + 1
+            FROM agent_comms_messages
+            WHERE org_id = $1 AND room_id = $2
+            "#,
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.room_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let mentions_json =
+            serde_json::to_value(&input.mentioned_agent_ids).map_err(|_| OwnerError::Internal)?;
+
+        let msg_row = sqlx::query(
+            r#"
+            INSERT INTO agent_comms_messages (
+                id, org_id, room_id, seq, sender_kind, sender_agent_id,
+                content, mentioned_agent_ids, model, tool_summary_json, created_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            RETURNING
+                id, org_id, room_id, seq, sender_kind, sender_agent_id,
+                content, mentioned_agent_ids, model, tool_summary_json, created_at
+            "#,
+        )
+        .bind(input.id.as_str())
+        .bind(input.org_id.as_str())
+        .bind(input.room_id.as_str())
+        .bind(next_seq)
+        .bind(input.sender_kind.as_str())
+        .bind(input.sender_agent_id.as_ref().map(AgentId::as_str))
+        .bind(&input.content)
+        .bind(sqlx::types::Json(mentions_json))
+        .bind(input.model.as_deref())
+        .bind(input.tool_summary_json.as_ref().map(sqlx::types::Json))
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        sqlx::query(
+            r#"
+            UPDATE agent_comms_rooms
+            SET status = $3, pause_reason = $4, updated_at = $5
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.room_id.as_str())
+        .bind(room.status.as_str())
+        .bind(room.pause_reason.as_deref())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        let msg = map_comms_message_row(&msg_row).map_err(map_db_err)?;
+        Ok((room, msg))
+    }
+
+    async fn enqueue_comms_turns(
+        &self,
+        turns: &[EnqueueCommsTurnInput],
+    ) -> Result<Vec<CommsTurnRecord>, OwnerError> {
+        if turns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+        let now = Utc::now();
+        let mut out = Vec::with_capacity(turns.len());
+        for t in turns {
+            let row = sqlx::query(
+                r#"
+                INSERT INTO agent_comms_turns (
+                    id, org_id, room_id, target_agent_id, triggered_by_message_id,
+                    status, error_message, created_at, started_at, completed_at
+                )
+                VALUES ($1, $2, $3, $4, $5, 'queued', NULL, $6, NULL, NULL)
+                RETURNING
+                    id, org_id, room_id, target_agent_id, triggered_by_message_id,
+                    status, error_message, created_at, started_at, completed_at
+                "#,
+            )
+            .bind(t.id.as_str())
+            .bind(t.org_id.as_str())
+            .bind(t.room_id.as_str())
+            .bind(t.target_agent_id.as_str())
+            .bind(t.triggered_by_message_id.as_str())
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+            out.push(map_comms_turn_row(&row).map_err(map_db_err)?);
+        }
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(out)
+    }
+
+    async fn list_comms_turns(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Vec<CommsTurnRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, room_id, target_agent_id, triggered_by_message_id,
+                status, error_message, created_at, started_at, completed_at
+            FROM agent_comms_turns
+            WHERE org_id = $1 AND room_id = $2
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        rows.iter()
+            .map(map_comms_turn_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn list_active_comms_turns(&self) -> Result<Vec<CommsTurnRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, room_id, target_agent_id, triggered_by_message_id,
+                status, error_message, created_at, started_at, completed_at
+            FROM agent_comms_turns
+            WHERE status IN ('queued', 'running')
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        rows.iter()
+            .map(map_comms_turn_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn claim_next_queued_comms_turn(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<ClaimNextCommsTurnResult, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let room_row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, title, topic, kind, status, pause_reason,
+                created_by_agent_id, created_by_owner, parent_chat_session_id,
+                product_id, project_id, ticket_id, turn_count, turn_limit,
+                escalation_card_id, created_at, updated_at, closed_at
+            FROM agent_comms_rooms
+            WHERE org_id = $1 AND id = $2
+            FOR UPDATE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let Some(room_row) = room_row else {
+            return Ok(ClaimNextCommsTurnResult::NotActive);
+        };
+        let mut room = map_comms_room_row(&room_row).map_err(map_db_err)?;
+        if room.status != CommsRoomStatus::Active {
+            return Ok(ClaimNextCommsTurnResult::NotActive);
+        }
+
+        let has_running = sqlx::query(
+            r#"
+            SELECT 1
+            FROM agent_comms_turns
+            WHERE org_id = $1 AND room_id = $2 AND status = 'running'
+            LIMIT 1
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        if has_running.is_some() {
+            return Ok(ClaimNextCommsTurnResult::Empty);
+        }
+
+        let next_turn = sqlx::query(
+            r#"
+            SELECT id
+            FROM agent_comms_turns
+            WHERE org_id = $1 AND room_id = $2 AND status = 'queued'
+            ORDER BY created_at ASC, id ASC
+            LIMIT 1
+            FOR UPDATE
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let Some(next_turn) = next_turn else {
+            return Ok(ClaimNextCommsTurnResult::Empty);
+        };
+        let next_turn_id: String = next_turn.try_get("id").map_err(|e| map_db_err(e.into()))?;
+
+        let now = Utc::now();
+        if room.turn_count >= room.turn_limit {
+            let reason = format!(
+                "Turn limit reached ({} turns). Continue (+{} turns) or Close.",
+                room.turn_limit, COMMS_ROOM_CONTINUE_TURN_INCREMENT
+            );
+            sqlx::query(
+                r#"
+                UPDATE agent_comms_rooms
+                SET status = 'paused', pause_reason = $3, updated_at = $4
+                WHERE org_id = $1 AND id = $2
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(room_id.as_str())
+            .bind(&reason)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+            tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+            room.status = CommsRoomStatus::Paused;
+            room.pause_reason = Some(reason);
+            room.updated_at = now;
+            return Ok(ClaimNextCommsTurnResult::TurnLimitReached { room });
+        }
+
+        let updated_room_row = sqlx::query(
+            r#"
+            UPDATE agent_comms_rooms
+            SET turn_count = turn_count + 1, updated_at = $3
+            WHERE org_id = $1 AND id = $2
+            RETURNING
+                id, org_id, title, topic, kind, status, pause_reason,
+                created_by_agent_id, created_by_owner, parent_chat_session_id,
+                product_id, project_id, ticket_id, turn_count, turn_limit,
+                escalation_card_id, created_at, updated_at, closed_at
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        let claimed_turn_row = sqlx::query(
+            r#"
+            UPDATE agent_comms_turns
+            SET status = 'running', started_at = $4
+            WHERE org_id = $1 AND room_id = $2 AND id = $3
+            RETURNING
+                id, org_id, room_id, target_agent_id, triggered_by_message_id,
+                status, error_message, created_at, started_at, completed_at
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(&next_turn_id)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(ClaimNextCommsTurnResult::Claimed {
+            room: map_comms_room_row(&updated_room_row).map_err(map_db_err)?,
+            turn: map_comms_turn_row(&claimed_turn_row).map_err(map_db_err)?,
+        })
+    }
+
+    async fn complete_comms_turn(
+        &self,
+        input: &CompleteCommsTurnInput,
+    ) -> Result<Option<CommsTurnRecord>, OwnerError> {
+        let now = Utc::now();
+        let row = sqlx::query(
+            r#"
+            UPDATE agent_comms_turns
+            SET
+                status = CASE WHEN status IN ('queued', 'running') THEN $4 ELSE status END,
+                error_message = CASE WHEN status IN ('queued', 'running') THEN $5 ELSE error_message END,
+                completed_at = CASE WHEN status IN ('queued', 'running') THEN $6 ELSE completed_at END
+            WHERE org_id = $1 AND room_id = $2 AND id = $3
+            RETURNING
+                id, org_id, room_id, target_agent_id, triggered_by_message_id,
+                status, error_message, created_at, started_at, completed_at
+            "#,
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.room_id.as_str())
+        .bind(input.turn_id.as_str())
+        .bind(input.status.as_str())
+        .bind(input.error_message.as_deref())
+        .bind(now)
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+        row.as_ref()
+            .map(map_comms_turn_row)
+            .transpose()
+            .map_err(map_db_err)
+    }
+
+    async fn pause_comms_room(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        status: CommsRoomStatus,
+        pause_reason: &str,
+        escalation_card_id: Option<&DecisionCardId>,
+    ) -> Result<Option<CommsRoomRecord>, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let existing = sqlx::query(
+            "SELECT status FROM agent_comms_rooms WHERE org_id = $1 AND id = $2 FOR UPDATE",
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let Some(existing) = existing else {
+            return Ok(None);
+        };
+        let cur: String = existing
+            .try_get("status")
+            .map_err(|e| map_db_err(e.into()))?;
+        if cur == "closed" {
+            return Err(OwnerError::Conflict("closed room cannot be paused"));
+        }
+
+        let row = sqlx::query(
+            r#"
+            UPDATE agent_comms_rooms
+            SET
+                status = $3,
+                pause_reason = $4,
+                escalation_card_id = COALESCE($5, escalation_card_id),
+                updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
+            RETURNING
+                id, org_id, title, topic, kind, status, pause_reason,
+                created_by_agent_id, created_by_owner, parent_chat_session_id,
+                product_id, project_id, ticket_id, turn_count, turn_limit,
+                escalation_card_id, created_at, updated_at, closed_at
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(status.as_str())
+        .bind(pause_reason)
+        .bind(escalation_card_id.map(DecisionCardId::as_str))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(Some(map_comms_room_row(&row).map_err(map_db_err)?))
+    }
+
+    async fn continue_comms_room(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        extend_by: i32,
+    ) -> Result<Option<CommsRoomRecord>, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let existing = sqlx::query(
+            "SELECT status, turn_count, turn_limit FROM agent_comms_rooms WHERE org_id = $1 AND id = $2 FOR UPDATE",
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let Some(existing) = existing else {
+            return Ok(None);
+        };
+        let cur: String = existing
+            .try_get("status")
+            .map_err(|e| map_db_err(e.into()))?;
+        if cur == "closed" {
+            return Err(OwnerError::Conflict("closed room cannot be continued"));
+        }
+        let turn_count: i32 = existing
+            .try_get("turn_count")
+            .map_err(|e| map_db_err(e.into()))?;
+        let mut turn_limit: i32 = existing
+            .try_get("turn_limit")
+            .map_err(|e| map_db_err(e.into()))?;
+
+        if turn_count >= turn_limit {
+            if turn_limit >= MAX_COMMS_ROOM_TURN_LIMIT {
+                return Err(OwnerError::Conflict(
+                    "room has reached the maximum allowed turn limit",
+                ));
+            }
+            turn_limit = (turn_limit + extend_by).min(MAX_COMMS_ROOM_TURN_LIMIT);
+        }
+
+        let row = sqlx::query(
+            r#"
+            UPDATE agent_comms_rooms
+            SET status = 'active', pause_reason = NULL, turn_limit = $3, updated_at = NOW()
+            WHERE org_id = $1 AND id = $2
+            RETURNING
+                id, org_id, title, topic, kind, status, pause_reason,
+                created_by_agent_id, created_by_owner, parent_chat_session_id,
+                product_id, project_id, ticket_id, turn_count, turn_limit,
+                escalation_card_id, created_at, updated_at, closed_at
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(turn_limit)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(Some(map_comms_room_row(&row).map_err(map_db_err)?))
+    }
+
+    async fn close_comms_room(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Option<(CommsRoomRecord, u64)>, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let now = Utc::now();
+        let row = sqlx::query(
+            r#"
+            UPDATE agent_comms_rooms
+            SET
+                status = 'closed',
+                pause_reason = NULL,
+                closed_at = COALESCE(closed_at, $3),
+                updated_at = $3
+            WHERE org_id = $1 AND id = $2
+            RETURNING
+                id, org_id, title, topic, kind, status, pause_reason,
+                created_by_agent_id, created_by_owner, parent_chat_session_id,
+                product_id, project_id, ticket_id, turn_count, turn_limit,
+                escalation_card_id, created_at, updated_at, closed_at
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let res = sqlx::query(
+            r#"
+            UPDATE agent_comms_turns
+            SET status = 'cancelled', error_message = 'Room closed', completed_at = $3
+            WHERE org_id = $1 AND room_id = $2 AND status = 'queued'
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(Some((
+            map_comms_room_row(&row).map_err(map_db_err)?,
+            res.rows_affected(),
+        )))
+    }
+
+    async fn append_comms_event(
+        &self,
+        input: &AppendCommsEventInput,
+    ) -> Result<CommsEventRecord, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let room_exists = sqlx::query(
+            "SELECT 1 FROM agent_comms_rooms WHERE org_id = $1 AND id = $2 FOR NO KEY UPDATE",
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.room_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        if room_exists.is_none() {
+            return Err(OwnerError::NotFound("comms room not found"));
+        }
+
+        let next_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM agent_comms_events WHERE org_id = $1 AND room_id = $2",
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.room_id.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        let row = sqlx::query(
+            r#"
+            INSERT INTO agent_comms_events (org_id, room_id, seq, turn_id, event_type, payload_json)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            RETURNING org_id, room_id, seq, turn_id, event_type, payload_json, created_at
+            "#,
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.room_id.as_str())
+        .bind(next_seq)
+        .bind(input.turn_id.as_ref().map(RoomTurnId::as_str))
+        .bind(&input.event_type)
+        .bind(sqlx::types::Json(&input.payload_json))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        map_comms_event_row(&row).map_err(map_db_err)
+    }
+
+    async fn list_comms_events(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        since_seq: i64,
+    ) -> Result<Vec<CommsEventRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT org_id, room_id, seq, turn_id, event_type, payload_json, created_at
+            FROM agent_comms_events
+            WHERE org_id = $1 AND room_id = $2 AND seq > $3
+            ORDER BY seq ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(since_seq)
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        rows.iter()
+            .map(map_comms_event_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+}
+
+async fn load_pg_org_roster_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &OrgId,
+) -> Result<OrgRoster, OwnerError> {
+    let org_row = sqlx::query("SELECT id, name, slug FROM organizations WHERE id = $1")
+        .bind(org_id.as_str())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?
+        .ok_or(OwnerError::NotFound("organization not found"))?;
+    let org = Organization::new(
+        OrgId::new(
+            org_row
+                .try_get::<String, _>("id")
+                .map_err(|e| map_db_err(e.into()))?,
+        )
+        .map_err(|e| map_db_err(e.into()))?,
+        org_row
+            .try_get::<String, _>("name")
+            .map_err(|e| map_db_err(e.into()))?,
+        org_row
+            .try_get::<String, _>("slug")
+            .map_err(|e| map_db_err(e.into()))?,
+    )
+    .map_err(|_| OwnerError::Internal)?;
+
+    let agent_rows = sqlx::query(
+        r#"
+        SELECT id, org_id, team_id, name, role, runtime_kind, host_id, reports_to, status, chat_autonomy_mode
+        FROM agents
+        WHERE org_id = $1
+        ORDER BY id ASC
+        FOR NO KEY UPDATE
+        "#,
+    )
+    .bind(org_id.as_str())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| map_db_err(e.into()))?;
+
+    let team_rows = sqlx::query(
+        "SELECT id, org_id, name, team_key, lead_agent_id FROM teams WHERE org_id = $1 ORDER BY id ASC",
+    )
+    .bind(org_id.as_str())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| map_db_err(e.into()))?;
+
+    let mut roster = OrgRoster::new();
+    roster
+        .register_organization(org)
+        .map_err(|_| OwnerError::Internal)?;
+
+    let mut pending_leads = Vec::new();
+    for row in &team_rows {
+        let tid = TeamId::new(
+            row.try_get::<String, _>("id")
+                .map_err(|e| map_db_err(e.into()))?,
+        )
+        .map_err(|e| map_db_err(e.into()))?;
+        let name: String = row.try_get("name").map_err(|e| map_db_err(e.into()))?;
+        let key: String = row.try_get("team_key").map_err(|e| map_db_err(e.into()))?;
+        let lead = row
+            .try_get::<Option<String>, _>("lead_agent_id")
+            .map_err(|e| map_db_err(e.into()))?
+            .map(AgentId::new)
+            .transpose()
+            .map_err(|e| map_db_err(e.into()))?;
+        roster
+            .register_team(
+                Team::new(tid.clone(), org_id.clone(), name, key)
+                    .map_err(|_| OwnerError::Internal)?,
+            )
+            .map_err(|_| OwnerError::Internal)?;
+        if let Some(lead_id) = lead {
+            pending_leads.push((tid, lead_id));
+        }
+    }
+
+    let mut pending_managers = Vec::new();
+    for row in &agent_rows {
+        let aid = AgentId::new(
+            row.try_get::<String, _>("id")
+                .map_err(|e| map_db_err(e.into()))?,
+        )
+        .map_err(|e| map_db_err(e.into()))?;
+        let tid = TeamId::new(
+            row.try_get::<String, _>("team_id")
+                .map_err(|e| map_db_err(e.into()))?,
+        )
+        .map_err(|e| map_db_err(e.into()))?;
+        let name: String = row.try_get("name").map_err(|e| map_db_err(e.into()))?;
+        let role: String = row.try_get("role").map_err(|e| map_db_err(e.into()))?;
+        let runtime = runtime_kind_from_str(
+            &row.try_get::<String, _>("runtime_kind")
+                .map_err(|e| map_db_err(e.into()))?,
+        )
+        .map_err(map_db_err)?;
+        let host = row
+            .try_get::<Option<String>, _>("host_id")
+            .map_err(|e| map_db_err(e.into()))?
+            .map(HostId::new)
+            .transpose()
+            .map_err(|e| map_db_err(e.into()))?;
+        let mgr = row
+            .try_get::<Option<String>, _>("reports_to")
+            .map_err(|e| map_db_err(e.into()))?
+            .map(AgentId::new)
+            .transpose()
+            .map_err(|e| map_db_err(e.into()))?;
+        let status = agent_status_from_str(
+            &row.try_get::<String, _>("status")
+                .map_err(|e| map_db_err(e.into()))?,
+        )
+        .map_err(map_db_err)?;
+        let autonomy: ChatAutonomyMode = row
+            .try_get::<String, _>("chat_autonomy_mode")
+            .map_err(|e| map_db_err(e.into()))?
+            .parse()
+            .map_err(|_| OwnerError::Internal)?;
+
+        let agent = match host {
+            Some(h) => {
+                Agent::new_with_host(aid.clone(), org_id.clone(), tid, name, role, runtime, h)
+            }
+            None => Agent::new(aid.clone(), org_id.clone(), tid, name, role, runtime),
+        }
+        .map_err(|_| OwnerError::Internal)?
+        .with_status(status)
+        .with_chat_autonomy_mode(autonomy);
+
+        roster
+            .register_agent(agent)
+            .map_err(|_| OwnerError::Internal)?;
+        if let Some(m) = mgr {
+            pending_managers.push((aid, m));
+        }
+    }
+    for (aid, m) in pending_managers {
+        roster
+            .set_manager(&aid, Some(m))
+            .map_err(|_| OwnerError::Internal)?;
+    }
+    for (tid, lead) in pending_leads {
+        roster
+            .set_team_lead_hydrated(&tid, Some(lead))
+            .map_err(|_| OwnerError::Internal)?;
+    }
+    Ok(roster)
+}
+
+fn map_comms_room_row(row: &sqlx::postgres::PgRow) -> Result<CommsRoomRecord, DbError> {
+    let id = RoomId::new(row.try_get::<String, _>("id")?)?;
+    let org_id = OrgId::new(row.try_get::<String, _>("org_id")?)?;
+    let title: String = row.try_get("title")?;
+    let topic: String = row.try_get("topic")?;
+    let kind: CommsRoomKind = row
+        .try_get::<String, _>("kind")?
+        .parse()
+        .map_err(|e: dispatch_core::CommsError| DbError::InvalidData(e.to_string()))?;
+    let status: CommsRoomStatus = row
+        .try_get::<String, _>("status")?
+        .parse()
+        .map_err(|e: dispatch_core::CommsError| DbError::InvalidData(e.to_string()))?;
+    let pause_reason: Option<String> = row.try_get("pause_reason")?;
+    let created_by_agent_id = row
+        .try_get::<Option<String>, _>("created_by_agent_id")?
+        .map(AgentId::new)
+        .transpose()?;
+    let created_by_owner: bool = row.try_get("created_by_owner")?;
+    let parent_chat_session_id = row
+        .try_get::<Option<String>, _>("parent_chat_session_id")?
+        .map(ChatSessionId::new)
+        .transpose()?;
+    let product_id = row
+        .try_get::<Option<String>, _>("product_id")?
+        .map(ProductId::new)
+        .transpose()?;
+    let project_id = row
+        .try_get::<Option<String>, _>("project_id")?
+        .map(ProjectId::new)
+        .transpose()?;
+    let ticket_id = row
+        .try_get::<Option<String>, _>("ticket_id")?
+        .map(TicketId::new)
+        .transpose()?;
+    let turn_count: i32 = row.try_get("turn_count")?;
+    let turn_limit: i32 = row.try_get("turn_limit")?;
+    let escalation_card_id = row
+        .try_get::<Option<String>, _>("escalation_card_id")?
+        .map(DecisionCardId::new)
+        .transpose()?;
+    let created_at: DateTime<Utc> = row.try_get("created_at")?;
+    let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
+    let closed_at: Option<DateTime<Utc>> = row.try_get("closed_at")?;
+    Ok(CommsRoomRecord {
+        id,
+        org_id,
+        title,
+        topic,
+        kind,
+        status,
+        pause_reason,
+        created_by_agent_id,
+        created_by_owner,
+        parent_chat_session_id,
+        product_id,
+        project_id,
+        ticket_id,
+        turn_count,
+        turn_limit,
+        escalation_card_id,
+        created_at,
+        updated_at,
+        closed_at,
+    })
+}
+
+fn map_comms_participant_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<CommsParticipantRecord, DbError> {
+    let room_id = RoomId::new(row.try_get::<String, _>("room_id")?)?;
+    let agent_id = AgentId::new(row.try_get::<String, _>("agent_id")?)?;
+    let org_id = OrgId::new(row.try_get::<String, _>("org_id")?)?;
+    let invited_by_agent_id = row
+        .try_get::<Option<String>, _>("invited_by_agent_id")?
+        .map(AgentId::new)
+        .transpose()?;
+    let invited_by_owner: bool = row.try_get("invited_by_owner")?;
+    let joined_at: DateTime<Utc> = row.try_get("joined_at")?;
+    Ok(CommsParticipantRecord {
+        room_id,
+        agent_id,
+        org_id,
+        invited_by_agent_id,
+        invited_by_owner,
+        joined_at,
+    })
+}
+
+fn map_comms_message_row(row: &sqlx::postgres::PgRow) -> Result<CommsMessageRecord, DbError> {
+    let id = RoomMessageId::new(row.try_get::<String, _>("id")?)?;
+    let org_id = OrgId::new(row.try_get::<String, _>("org_id")?)?;
+    let room_id = RoomId::new(row.try_get::<String, _>("room_id")?)?;
+    let seq: i64 = row.try_get("seq")?;
+    let sender_kind: CommsMessageSenderKind = row
+        .try_get::<String, _>("sender_kind")?
+        .parse()
+        .map_err(|e: dispatch_core::CommsError| DbError::InvalidData(e.to_string()))?;
+    let sender_agent_id = row
+        .try_get::<Option<String>, _>("sender_agent_id")?
+        .map(AgentId::new)
+        .transpose()?;
+    let content: String = row.try_get("content")?;
+    let mentions_json: sqlx::types::Json<Value> = row.try_get("mentioned_agent_ids")?;
+    let mentioned_agent_ids: Vec<AgentId> = serde_json::from_value(mentions_json.0)?;
+    let model: Option<String> = row.try_get("model")?;
+    let tool_summary_json = row
+        .try_get::<Option<sqlx::types::Json<Value>>, _>("tool_summary_json")?
+        .map(|j| j.0);
+    let created_at: DateTime<Utc> = row.try_get("created_at")?;
+    Ok(CommsMessageRecord {
+        id,
+        org_id,
+        room_id,
+        seq,
+        sender_kind,
+        sender_agent_id,
+        content,
+        mentioned_agent_ids,
+        model,
+        tool_summary_json,
+        created_at,
+    })
+}
+
+fn map_comms_turn_row(row: &sqlx::postgres::PgRow) -> Result<CommsTurnRecord, DbError> {
+    let id = RoomTurnId::new(row.try_get::<String, _>("id")?)?;
+    let org_id = OrgId::new(row.try_get::<String, _>("org_id")?)?;
+    let room_id = RoomId::new(row.try_get::<String, _>("room_id")?)?;
+    let target_agent_id = AgentId::new(row.try_get::<String, _>("target_agent_id")?)?;
+    let triggered_by_message_id =
+        RoomMessageId::new(row.try_get::<String, _>("triggered_by_message_id")?)?;
+    let status: CommsTurnStatus = row
+        .try_get::<String, _>("status")?
+        .parse()
+        .map_err(|e: dispatch_core::CommsError| DbError::InvalidData(e.to_string()))?;
+    let error_message: Option<String> = row.try_get("error_message")?;
+    let created_at: DateTime<Utc> = row.try_get("created_at")?;
+    let started_at: Option<DateTime<Utc>> = row.try_get("started_at")?;
+    let completed_at: Option<DateTime<Utc>> = row.try_get("completed_at")?;
+    Ok(CommsTurnRecord {
+        id,
+        org_id,
+        room_id,
+        target_agent_id,
+        triggered_by_message_id,
+        status,
+        error_message,
+        created_at,
+        started_at,
+        completed_at,
+    })
+}
+
+fn map_comms_event_row(row: &sqlx::postgres::PgRow) -> Result<CommsEventRecord, DbError> {
+    let org_id = OrgId::new(row.try_get::<String, _>("org_id")?)?;
+    let room_id = RoomId::new(row.try_get::<String, _>("room_id")?)?;
+    let seq: i64 = row.try_get("seq")?;
+    let turn_id = row
+        .try_get::<Option<String>, _>("turn_id")?
+        .map(RoomTurnId::new)
+        .transpose()?;
+    let event_type: String = row.try_get("event_type")?;
+    let payload: sqlx::types::Json<Value> = row.try_get("payload_json")?;
+    let created_at: DateTime<Utc> = row.try_get("created_at")?;
+    Ok(CommsEventRecord {
+        org_id,
+        room_id,
+        seq,
+        turn_id,
+        event_type,
+        payload_json: payload.0,
+        created_at,
+    })
 }
 
 fn map_org_runtime_model_policy_row(
