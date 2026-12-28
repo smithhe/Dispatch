@@ -1000,7 +1000,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     // Snoozed threads live in a minimized collapsible footer at the bottom in `All` view (collapsed by default).
     const snoozedFooter = within(hubSidebar).getByLabelText("Snoozed threads");
     const snoozedToggle = within(snoozedFooter).getByRole("button", {
-      name: /Snoozed/i,
+      name: /^Snoozed\b/i,
     });
     expect(snoozedToggle).toHaveAttribute("aria-expanded", "false");
     expect(
@@ -1170,9 +1170,39 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
     expect(
       await within(archivedFooter).findByText("Old Sprint Retro"),
     ).toBeInTheDocument();
-    // Collapse back so search assertions stay scoped cleanly.
+    // Collapse back so focus & search assertions stay scoped cleanly.
     await user.click(
       within(archivedFooter).getByRole("button", { name: /^Archived\b/i }),
+    );
+
+    // Inline Focus button on Archived footer focuses exclusively on Archived threads
+    // and exposes a Show all button to return to All view.
+    await user.click(
+      within(archivedFooter).getByRole("button", {
+        name: "Focus Archived threads",
+      }),
+    );
+    expect(history.location.search).toContain("bucket=archived");
+    expect(
+      within(hubSidebar).queryByLabelText("Archived threads"),
+    ).not.toBeInTheDocument();
+    expect(
+      await within(hubSidebar).findByText("Old Sprint Retro"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(hubSidebar).getByRole("button", { name: "Show all threads" }),
+    );
+    expect(
+      within(hubSidebar).getByLabelText("Archived threads"),
+    ).toBeInTheDocument();
+
+    // Inline Focus button on Pinned section focuses strictly on Pinned threads.
+    await user.click(
+      within(hubSidebar).getByRole("button", { name: "Focus Pinned threads" }),
+    );
+    expect(history.location.search).toContain("bucket=pinned");
+    await user.click(
+      within(hubSidebar).getByRole("button", { name: "Show all threads" }),
     );
 
     // Search input filtering on compact toolbar row highlights active matches
@@ -1380,7 +1410,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       "Archived threads",
     );
     await user.click(
-      within(archivedFooter2).getByRole("button", { name: /Archived/i }),
+      within(archivedFooter2).getByRole("button", { name: /^Archived\b/i }),
     );
     await user.click(
       within(archivedFooter2).getByRole("button", {

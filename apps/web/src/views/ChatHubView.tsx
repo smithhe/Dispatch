@@ -235,10 +235,8 @@ export function ChatHubView({
   const [explicitSelection, setExplicitSelection] = useState<boolean>(() =>
     Boolean(initialSearch.session),
   );
-  const [bucket, setBucket] = useState<ChatHubBucket>(() =>
-    initialSearch.bucket && initialSearch.bucket !== "archived"
-      ? initialSearch.bucket
-      : "all",
+  const [bucket, setBucket] = useState<ChatHubBucket>(
+    initialSearch.bucket ?? "all",
   );
   const [agentFilter, setAgentFilter] = useState<string>(
     initialSearch.agentId ?? "",
@@ -396,12 +394,7 @@ export function ChatHubView({
   useEffect(() => {
     setSelectedSessionId(initialSearch.session ?? null);
     setExplicitSelection(Boolean(initialSearch.session));
-    if (initialSearch.bucket === "archived") {
-      setBucket("all");
-      setArchivedFooterOpen(true);
-    } else {
-      setBucket(initialSearch.bucket ?? "all");
-    }
+    setBucket(initialSearch.bucket ?? "all");
     setAgentFilter(initialSearch.agentId ?? "");
     setProductFilter(initialSearch.productId ?? "");
     setProjectFilter(initialSearch.projectId ?? "");
@@ -1498,19 +1491,43 @@ export function ChatHubView({
                 <>
                   {pinnedMainSessions.length > 0 ? (
                     <section className="chat-hub-group" aria-label="Pinned">
-                      <h2 className="chat-hub-group-label">
-                        <span>Pinned</span>
-                        <span>{pinnedMainSessions.length}</span>
-                      </h2>
+                      <div className="chat-hub-group-head">
+                        <h2 className="chat-hub-group-label">
+                          <span>Pinned</span>
+                          <span className="chat-hub-group-count">
+                            {pinnedMainSessions.length}
+                          </span>
+                        </h2>
+                        <button
+                          type="button"
+                          className="chat-hub-focus-btn"
+                          aria-label="Focus Pinned threads"
+                          onClick={() => handleBucketChange("pinned")}
+                        >
+                          Focus
+                        </button>
+                      </div>
                       {pinnedMainSessions.map(renderSessionRow)}
                     </section>
                   ) : null}
                   {activeMainSessions.length > 0 ? (
                     <section className="chat-hub-group" aria-label="Active">
-                      <h2 className="chat-hub-group-label">
-                        <span>Active</span>
-                        <span>{activeMainSessions.length}</span>
-                      </h2>
+                      <div className="chat-hub-group-head">
+                        <h2 className="chat-hub-group-label">
+                          <span>Active</span>
+                          <span className="chat-hub-group-count">
+                            {activeMainSessions.length}
+                          </span>
+                        </h2>
+                        <button
+                          type="button"
+                          className="chat-hub-focus-btn"
+                          aria-label="Focus Active threads"
+                          onClick={() => handleBucketChange("active")}
+                        >
+                          Focus
+                        </button>
+                      </div>
                       {activeMainSessions.map(renderSessionRow)}
                     </section>
                   ) : null}
@@ -1523,13 +1540,25 @@ export function ChatHubView({
                   GROUP_SECTIONS.find((g) => g.id === bucket)?.label ?? bucket
                 }
               >
-                <h2 className="chat-hub-group-label">
-                  <span>
-                    {GROUP_SECTIONS.find((g) => g.id === bucket)?.label ??
-                      bucket}
-                  </span>
-                  <span>{visibleSessions.length}</span>
-                </h2>
+                <div className="chat-hub-group-head is-focused">
+                  <h2 className="chat-hub-group-label">
+                    <span>
+                      {GROUP_SECTIONS.find((g) => g.id === bucket)?.label ??
+                        bucket}
+                    </span>
+                    <span className="chat-hub-group-count">
+                      {visibleSessions.length}
+                    </span>
+                  </h2>
+                  <button
+                    type="button"
+                    className="chat-hub-focus-btn is-active"
+                    aria-label="Show all threads"
+                    onClick={() => handleBucketChange("all")}
+                  >
+                    Show all
+                  </button>
+                </div>
                 {visibleSessions.map(renderSessionRow)}
               </section>
             )}
@@ -1541,36 +1570,46 @@ export function ChatHubView({
               className={`chat-hub-snoozed-footer${snoozedFooterOpen ? " is-open" : ""}`}
               aria-label="Snoozed threads"
             >
-              <button
-                type="button"
-                className="chat-hub-snoozed-toggle"
-                aria-expanded={snoozedFooterOpen}
-                aria-controls={snoozedFooterListId}
-                onClick={() => setSnoozedFooterOpen((open) => !open)}
-              >
-                <span className="chat-hub-snoozed-toggle-left">
-                  <svg
-                    className={`chat-hub-snoozed-chevron${snoozedFooterOpen ? " is-open" : ""}`}
-                    width="12"
-                    height="12"
-                    viewBox="0 0 16 16"
-                    fill="none"
-                    aria-hidden="true"
-                  >
-                    <path
-                      d="M6 4.25 10.25 8 6 11.75"
-                      stroke="currentColor"
-                      strokeWidth="1.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                  <span>Snoozed</span>
-                </span>
-                <span className="chat-hub-snoozed-count">
-                  {snoozedSessions.length}
-                </span>
-              </button>
+              <div className="chat-hub-snoozed-head">
+                <button
+                  type="button"
+                  className="chat-hub-snoozed-toggle"
+                  aria-expanded={snoozedFooterOpen}
+                  aria-controls={snoozedFooterListId}
+                  onClick={() => setSnoozedFooterOpen((open) => !open)}
+                >
+                  <span className="chat-hub-snoozed-toggle-left">
+                    <svg
+                      className={`chat-hub-snoozed-chevron${snoozedFooterOpen ? " is-open" : ""}`}
+                      width="12"
+                      height="12"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d="M6 4.25 10.25 8 6 11.75"
+                        stroke="currentColor"
+                        strokeWidth="1.5"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                    <span>Snoozed</span>
+                    <span className="chat-hub-snoozed-count">
+                      {snoozedSessions.length}
+                    </span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="chat-hub-focus-btn"
+                  aria-label="Focus Snoozed threads"
+                  onClick={() => handleBucketChange("snoozed")}
+                >
+                  Focus
+                </button>
+              </div>
               {snoozedFooterOpen ? (
                 <div
                   id={snoozedFooterListId}
@@ -1596,47 +1635,57 @@ export function ChatHubView({
                 className={`chat-hub-snoozed-footer chat-hub-archived-footer${isArchivedDrawerOpen ? " is-open" : ""}${hasActiveSearch ? " is-search-active" : ""}`}
                 aria-label="Archived threads"
               >
-                <button
-                  type="button"
-                  className="chat-hub-snoozed-toggle"
-                  aria-expanded={isArchivedDrawerOpen}
-                  aria-controls={archivedFooterListId}
-                  onClick={() => {
-                    if (hasActiveSearch) {
-                      if (isArchivedDrawerOpen) {
-                        setArchivedFooterOpen(false);
-                        setArchivedSearchDismissed(true);
+                <div className="chat-hub-snoozed-head">
+                  <button
+                    type="button"
+                    className="chat-hub-snoozed-toggle"
+                    aria-expanded={isArchivedDrawerOpen}
+                    aria-controls={archivedFooterListId}
+                    onClick={() => {
+                      if (hasActiveSearch) {
+                        if (isArchivedDrawerOpen) {
+                          setArchivedFooterOpen(false);
+                          setArchivedSearchDismissed(true);
+                        } else {
+                          setArchivedSearchDismissed(false);
+                        }
                       } else {
-                        setArchivedSearchDismissed(false);
+                        setArchivedFooterOpen((open) => !open);
                       }
-                    } else {
-                      setArchivedFooterOpen((open) => !open);
-                    }
-                  }}
-                >
-                  <span className="chat-hub-snoozed-toggle-left">
-                    <svg
-                      className={`chat-hub-snoozed-chevron${isArchivedDrawerOpen ? " is-open" : ""}`}
-                      width="12"
-                      height="12"
-                      viewBox="0 0 16 16"
-                      fill="none"
-                      aria-hidden="true"
-                    >
-                      <path
-                        d="M6 4.25 10.25 8 6 11.75"
-                        stroke="currentColor"
-                        strokeWidth="1.5"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                    <span>Archived</span>
-                  </span>
-                  <span className="chat-hub-snoozed-count">
-                    {archivedSessions.length}
-                  </span>
-                </button>
+                    }}
+                  >
+                    <span className="chat-hub-snoozed-toggle-left">
+                      <svg
+                        className={`chat-hub-snoozed-chevron${isArchivedDrawerOpen ? " is-open" : ""}`}
+                        width="12"
+                        height="12"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d="M6 4.25 10.25 8 6 11.75"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                      <span>Archived</span>
+                      <span className="chat-hub-snoozed-count">
+                        {archivedSessions.length}
+                      </span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="chat-hub-focus-btn"
+                    aria-label="Focus Archived threads"
+                    onClick={() => handleBucketChange("archived")}
+                  >
+                    Focus
+                  </button>
+                </div>
                 {isArchivedDrawerOpen ? (
                   <div
                     id={archivedFooterListId}
