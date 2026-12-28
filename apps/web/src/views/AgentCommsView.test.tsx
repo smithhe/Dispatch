@@ -1208,6 +1208,96 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     });
   });
 
+  it("gives each agent its own speaker color across roster, repeat messages, and live turns, apart from the owner", async () => {
+    const harness = createCommsMockHarness();
+    const base = harness.getRoomDetail("room_active_1")!;
+    harness.setRoomDetail("room_active_1", {
+      ...base,
+      messages: [
+        ...base.messages,
+        {
+          id: "rmsg_owner",
+          room_id: "room_active_1",
+          seq: 3,
+          sender_kind: "owner",
+          content: "Owner chiming in.",
+          mentioned_agent_ids: [],
+          created_at: "2026-12-27T18:00:30Z",
+        },
+        {
+          id: "rmsg_lead_again",
+          room_id: "room_active_1",
+          seq: 4,
+          sender_kind: "agent",
+          sender_agent_id: "agent_lead",
+          sender_name: "Lead Engineer",
+          content: "Second note from the lead.",
+          mentioned_agent_ids: [],
+          created_at: "2026-12-27T18:00:40Z",
+        },
+      ],
+    });
+    render(
+      <App
+        apiClient={harness.client}
+        history={createMemoryHistory({
+          initialEntries: ["/comms?room=room_active_1"],
+        })}
+      />,
+    );
+
+    const transcript = await screen.findByRole("log", {
+      name: "Multi-agent transcript",
+    });
+    const strip = screen.getByLabelText("Room participants");
+    const speakerOf = (el: Element | null) =>
+      el?.className.match(/comms-speaker-\d+/)?.[0];
+    const cardColor = (text: string | RegExp) =>
+      speakerOf(within(transcript).getByText(text).closest("article"));
+    const chipColor = (name: string) =>
+      speakerOf(
+        within(strip)
+          .getByText(name, { selector: ".comms-participant-name" })
+          .closest(".comms-participant-chip"),
+      );
+
+    const lead = cardColor(/Schema migration passed locally/);
+    const qa = cardColor(/Smoke suite is green/);
+    expect(lead).toBeDefined();
+    expect(qa).toBeDefined();
+    expect(qa).not.toBe(lead);
+    expect(cardColor("Second note from the lead.")).toBe(lead);
+    expect(chipColor("Lead Engineer")).toBe(lead);
+    expect(chipColor("QA Lead")).toBe(qa);
+
+    const ownerCard = within(transcript)
+      .getByText("Owner chiming in.")
+      .closest("article");
+    expect(ownerCard).toHaveClass("is-owner");
+    expect(speakerOf(ownerCard)).toBeUndefined();
+
+    act(() => {
+      harness.emitCommsEvent({
+        org_id: "org_demo",
+        room_id: "room_active_1",
+        turn_id: "rturn_color",
+        event_type: "turn_started",
+        payload_json: {
+          turn_id: "rturn_color",
+          target_agent_id: "agent_ceo",
+          target_agent_name: "Chief Executive",
+        },
+        created_at: "2026-12-27T18:01:00Z",
+      });
+    });
+    const ceo = speakerOf(
+      await screen.findByLabelText("Live response from Chief Executive"),
+    );
+    expect(ceo).toBe(chipColor("Chief Executive"));
+    expect(new Set([lead, qa, ceo]).size).toBe(3);
+    expect(cardColor("Second note from the lead.")).toBe(lead);
+  });
+
   it("supports owner controls (Pause, Continue +10 turns, Close, Invite) and human chime-in with max-2 @mention enforcement", async () => {
     const user = userEvent.setup();
     const { client } = createCommsMockHarness();

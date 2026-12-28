@@ -20,6 +20,7 @@ import {
 } from "../components/ChatComposer";
 import { ModalLayer } from "../components/ModalLayer";
 import { SafeMarkdown } from "../components/SafeMarkdown";
+import { assignSpeakerSlots } from "../lib/commsSpeakers";
 import { formatAgentInitials, formatRelativeTime } from "../lib/format";
 import { formatAgentRoleLabel } from "../lib/formatRole";
 import {
@@ -1355,6 +1356,22 @@ export function AgentCommsView({
     [detail, effectiveRoomId],
   );
 
+  // Roster first, then anyone who spoke but is no longer (or not yet) in it.
+  const speakerSlots = useMemo(
+    () =>
+      assignSpeakerSlots([
+        ...(detail?.participants ?? []).map((p) => p.agent_id),
+        ...(detail?.messages ?? []).map((m) => m.sender_agent_id),
+        ...(detail?.turns ?? []).map((t) => t.target_agent_id),
+        ...activeLiveTurns.map((t) => t.targetAgentId),
+      ]),
+    [detail, activeLiveTurns],
+  );
+  function speakerClass(agentId: string | null | undefined): string {
+    const slot = agentId ? speakerSlots.get(agentId) : undefined;
+    return slot ? ` comms-speaker-${slot}` : "";
+  }
+
   const activeDraft = activeRoom ? (draftsByRoom[activeRoom.id] ?? "") : "";
   const activeActionError = activeRoom
     ? (actionErrorByRoom[activeRoom.id] ?? null)
@@ -2313,7 +2330,7 @@ export function AgentCommsView({
                     return (
                       <div
                         key={p.agent_id}
-                        className="comms-participant-chip"
+                        className={`comms-participant-chip${speakerClass(p.agent_id)}`}
                         title={`${p.agent_name} (${formatAgentRoleLabel(p.agent_role)}, ${p.team_name}) · ${provenance}`}
                       >
                         <span
@@ -2387,7 +2404,7 @@ export function AgentCommsView({
                               ? "is-owner"
                               : isSystem
                                 ? "is-system"
-                                : "is-agent"
+                                : `is-agent${speakerClass(msg.sender_agent_id)}`
                           }`}
                         >
                           <div className="comms-msg-head">
@@ -2505,7 +2522,7 @@ export function AgentCommsView({
                         key={`turn-${turn.id}`}
                         className={`comms-msg-card is-turn-notice ${
                           isFailed ? "is-turn-failed" : "is-turn-cancelled"
-                        }`}
+                        }${speakerClass(turn.target_agent_id)}`}
                         aria-label={`${isFailed ? "Failed" : "Cancelled"} turn for ${displayName}`}
                       >
                         <div className="comms-msg-head">
@@ -2561,7 +2578,7 @@ export function AgentCommsView({
                     return (
                       <article
                         key={`live-${turn.turnId}`}
-                        className="comms-msg-card is-agent is-streaming"
+                        className={`comms-msg-card is-agent is-streaming${speakerClass(turn.targetAgentId)}`}
                         aria-label={`Live response from ${displayName}`}
                       >
                         <div className="comms-msg-head">

@@ -61,6 +61,16 @@
   --status-stopped-text: #fb7185;
   --status-stopped-surface: rgba(244, 63, 94, 0.14);
 
+  /* Agent Comms speakers. Blue stays with the owner; count matches lib/commsSpeakers.ts */
+  --comms-speaker-owner: #38bdf8;
+  --comms-speaker-1: #34d399; /* emerald */
+  --comms-speaker-2: #a78bfa; /* violet */
+  --comms-speaker-3: #fbbf24; /* amber */
+  --comms-speaker-4: #f472b6; /* pink */
+  --comms-speaker-5: #a3e635; /* lime */
+  --comms-speaker-6: #fb923c; /* orange */
+  --comms-speaker-7: #e879f9; /* fuchsia */
+
   /* Backward-compatible aliases */
   --status-success: var(--status-done);
   --status-warning: var(--status-blocked);
@@ -131,4 +141,13 @@
   --status-stopped: #be123c;
   --status-stopped-text: #be123c;
   --status-stopped-surface: rgba(190, 18, 60, 0.1);
+
+  --comms-speaker-owner: #0284c7;
+  --comms-speaker-1: #059669; /* emerald */
+  --comms-speaker-2: #7c3aed; /* violet */
+  --comms-speaker-3: #a16207; /* amber */
+  --comms-speaker-4: #db2777; /* pink */
+  --comms-speaker-5: #4d7c0f; /* lime */
+  --comms-speaker-6: #ea580c; /* orange */
+  --comms-speaker-7: #c026d3; /* fuchsia */
 }

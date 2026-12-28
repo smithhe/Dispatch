@@ -10367,6 +10367,12 @@ a {
   flex-shrink: 0;
 }
 
+[class*="comms-speaker-"] :is(.comms-participant-avatar, .comms-msg-avatar) {
+  background: color-mix(in srgb, var(--comms-speaker) 20%, var(--bg-elevated));
+  border-color: var(--comms-speaker);
+  color: var(--text-primary);
+}
+
 .comms-msg-avatar.is-owner {
   background: rgba(59, 130, 246, 0.2);
   border-color: rgba(96, 165, 250, 0.45);
@@ -10545,14 +10551,49 @@ a {
   gap: 8px;
 }
 
+.comms-speaker-1 {
+  --comms-speaker: var(--comms-speaker-1);
+}
+
+.comms-speaker-2 {
+  --comms-speaker: var(--comms-speaker-2);
+}
+
+.comms-speaker-3 {
+  --comms-speaker: var(--comms-speaker-3);
+}
+
+.comms-speaker-4 {
+  --comms-speaker: var(--comms-speaker-4);
+}
+
+.comms-speaker-5 {
+  --comms-speaker: var(--comms-speaker-5);
+}
+
+.comms-speaker-6 {
+  --comms-speaker: var(--comms-speaker-6);
+}
+
+.comms-speaker-7 {
+  --comms-speaker: var(--comms-speaker-7);
+}
+
+/* One border recipe for every speaker; senders without a slot stay neutral */
+.comms-msg-card.is-agent,
+.comms-msg-card.is-owner {
+  --comms-card-speaker: var(--comms-speaker, var(--border-strong));
+  border-color: color-mix(in srgb, var(--comms-card-speaker) 65%, var(--bg-elevated));
+  border-left: 3px solid var(--comms-card-speaker);
+}
+
 .comms-msg-card.is-agent {
-  border-left: 3px solid var(--accent-primary, #3b82f6);
+  background: color-mix(in srgb, var(--comms-card-speaker) 5%, var(--bg-elevated));
 }
 
 .comms-msg-card.is-owner {
-  border-left: 3px solid rgba(56, 189, 248, 0.85);
+  --comms-speaker: var(--comms-speaker-owner);
   background: rgba(59, 130, 246, 0.08);
-  border-color: rgba(96, 165, 250, 0.28);
 }
 
 .comms-msg-card.is-system {
@@ -10561,7 +10602,7 @@ a {
 }
 
 .comms-msg-card.is-streaming {
-  border-color: rgba(96, 165, 250, 0.42);
+  border-color: var(--comms-card-speaker);
 }
 
 .comms-msg-card.is-turn-failed {
@@ -10574,6 +10615,11 @@ a {
   border-left: 3px solid var(--border-strong);
   background: rgba(148, 163, 184, 0.06);
   border-style: dashed;
+}
+
+/* The stock running color is below 4.5:1 on light cards */
+.comms-msg-card .pill-running {
+  color: color-mix(in srgb, var(--status-running) 70%, var(--text-primary));
 }
 
 .comms-turn-error-text {
@@ -10627,7 +10673,7 @@ a {
 
 .comms-msg-time {
   font-size: 11.5px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
 
@@ -10694,7 +10740,7 @@ a {
 
 .comms-tool-card.is-failed {
   border-color: rgba(248, 113, 113, 0.4);
-  color: var(--status-stopped, #f87171);
+  color: var(--status-stopped-text);
 }
 
 .comms-tool-name {
@@ -10705,7 +10751,7 @@ a {
 
 .comms-tool-state {
   font-size: 10.5px;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 .comms-tool-summary {
