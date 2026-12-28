@@ -3900,7 +3900,7 @@ a {
 
 .inbox-split {
   display: grid;
-  grid-template-columns: minmax(240px, 0.46fr) minmax(0, 1fr);
+  grid-template-columns: clamp(260px, 28%, 340px) minmax(0, 1fr);
   gap: 18px;
   align-items: start;
 }
