@@ -1,6 +1,7 @@
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -12,11 +13,25 @@ import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { ActionIcon } from "../components/ActionIcon";
-import { ChatComposer, type SlashPaletteEntry } from "../components/ChatComposer";
+import {
+  ChatComposer,
+  type MentionPaletteEntry,
+  type SlashPaletteEntry,
+} from "../components/ChatComposer";
 import { ModalLayer } from "../components/ModalLayer";
 import { SafeMarkdown } from "../components/SafeMarkdown";
 import { formatAgentInitials, formatRelativeTime } from "../lib/format";
 import { formatAgentRoleLabel } from "../lib/formatRole";
+import {
+  MAX_MENTIONS,
+  extractMentionedAgentIds,
+  findActiveMentionQuery,
+  findMentions,
+  mentionProblem,
+  mentionText,
+  searchMentionParticipants,
+  type MentionParticipant,
+} from "../lib/mentions";
 import { formatModelDisplayLabel } from "../lib/modelOptions";
 import type {
   CommsEventItem,
@@ -38,6 +53,14 @@ export interface AgentCommsSearchParams {
   status?: CommsRoomBucket;
 }
 
+/** A mention query the owner closed, by Escape or by completing it. */
+interface MentionDismissal {
+  start: number;
+  query: string;
+  /** Completed mentions stay closed while the owner types on after them. */
+  completed: boolean;
+}
+
 interface LiveCommsToolCall {
   callId: string;
   toolName: string;
@@ -55,8 +78,6 @@ interface LiveCommsTurnOverlay {
   toolCalls: LiveCommsToolCall[];
   startedAt: string;
 }
-
-const MAX_MENTIONS = 2;
 
 const COMMS_BUILTIN_SLASH_COMMANDS: readonly SlashPaletteEntry[] = [
   {
@@ -405,11 +426,8 @@ export function AgentCommsView({
     Record<string, Record<string, CommsStreamEvent[]>>
   >({});
 
-  // Per-room composer drafts, @mentions, and action errors (strictly keyed by roomId)
+  // Per-room composer drafts and action errors (strictly keyed by roomId)
   const [draftsByRoom, setDraftsByRoom] = useState<Record<string, string>>({});
-  const [mentionsByRoom, setMentionsByRoom] = useState<
-    Record<string, string[]>
-  >({});
   const [actionErrorByRoom, setActionErrorByRoom] = useState<
     Record<string, string | null>
   >({});
@@ -423,7 +441,12 @@ export function AgentCommsView({
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const composerWrapRef = useRef<HTMLDivElement | null>(null);
-  const slashPaletteListRef = useRef<HTMLDivElement | null>(null);
+  // Caret in the room composer; null until the owner types or clicks in this room.
+  const [composerCaret, setComposerCaret] = useState<number | null>(null);
+  const pendingCaretRef = useRef<number | null>(null);
+  const [mentionDismissal, setMentionDismissal] =
+    useState<MentionDismissal | null>(null);
+  const [mentionHighlight, setMentionHighlight] = useState(0);
   const pendingFocusRoomRef = useRef<string | null>(null);
   const prevInitialRoomRef = useRef<string | undefined>(initialSearch.room);
   const prevInitialStatusRef = useRef<CommsRoomBucket | undefined>(
@@ -436,7 +459,6 @@ export function AgentCommsView({
   const [newTopic, setNewTopic] = useState("");
   const [newParticipantIds, setNewParticipantIds] = useState<string[]>([]);
   const [newInitialMessage, setNewInitialMessage] = useState("");
-  const [newInitialMentions, setNewInitialMentions] = useState<string[]>([]);
   const [newRoomError, setNewRoomError] = useState<string | null>(null);
 
   // + Invite Agent modal state
@@ -695,13 +717,15 @@ export function AgentCommsView({
     retry: false,
   });
 
-  // Reset room-scoped modal & slash-palette state when switching rooms (keep draftsByRoom & mentionsByRoom isolated per room)
+  // Reset room-scoped modal & composer palette state when switching rooms (draftsByRoom stays isolated per room)
   useEffect(() => {
     setInviteOpen(false);
     setInviteError(null);
     setSlashPaletteManualOpen(false);
     setSlashDismissedDraft(null);
     setSlashActiveIndex(0);
+    setComposerCaret(null);
+    setMentionDismissal(null);
   }, [effectiveRoomId]);
 
   // Prune any buffered SSE live turn events once detail confirms those turns reached a terminal status
@@ -952,6 +976,21 @@ export function AgentCommsView({
     };
   }, [api, orgId, queryClient]);
 
+  const newRoomParticipants = useMemo<MentionParticipant[]>(
+    () =>
+      newParticipantIds.flatMap((id) => {
+        const agent = agentsById.get(id);
+        return agent
+          ? [{ agent_id: agent.id, agent_name: agent.name, agent_role: agent.role }]
+          : [];
+      }),
+    [agentsById, newParticipantIds],
+  );
+  const newMentionProblem = mentionProblem(
+    newInitialMessage,
+    newRoomParticipants,
+  );
+
   // Mutations
   const createRoomMutation = useMutation({
     mutationFn: () =>
@@ -961,8 +1000,10 @@ export function AgentCommsView({
         topic: newTopic.trim() || undefined,
         participant_agent_ids: newParticipantIds,
         initial_message: newInitialMessage.trim() || undefined,
-        mentioned_agent_ids:
-          newInitialMessage.trim().length > 0 ? newInitialMentions : [],
+        mentioned_agent_ids: extractMentionedAgentIds(
+          newInitialMessage.trim(),
+          newRoomParticipants,
+        ),
       }),
     onSuccess: (created) => {
       setNewRoomOpen(false);
@@ -970,7 +1011,6 @@ export function AgentCommsView({
       setNewTopic("");
       setNewParticipantIds([]);
       setNewInitialMessage("");
-      setNewInitialMentions([]);
       setNewRoomError(null);
       pendingFocusRoomRef.current = created.room.id;
       setSelectedRoomId(created.room.id);
@@ -1010,12 +1050,6 @@ export function AgentCommsView({
       ),
     onSuccess: (res, vars) => {
       setDraftsByRoom((prev) => {
-        if (!(vars.roomId in prev)) return prev;
-        const next = { ...prev };
-        delete next[vars.roomId];
-        return next;
-      });
-      setMentionsByRoom((prev) => {
         if (!(vars.roomId in prev)) return prev;
         const next = { ...prev };
         delete next[vars.roomId];
@@ -1181,50 +1215,21 @@ export function AgentCommsView({
     setDraftsByRoom((prev) => ({ ...prev, [roomId]: value }));
   }
 
-  function toggleComposerMention(roomId: string, agentId: string) {
-    if (selectedRoomId !== roomId) {
-      setSelectedRoomId(roomId);
-    }
-    setMentionsByRoom((prev) => {
-      const current = prev[roomId] ?? [];
-      if (current.includes(agentId)) {
-        return { ...prev, [roomId]: current.filter((id) => id !== agentId) };
-      }
-      if (current.length >= MAX_MENTIONS) {
-        return prev;
-      }
-      return { ...prev, [roomId]: [...current, agentId] };
-    });
-  }
-
   function openNewRoomModal() {
     setNewTitle("");
     setNewTopic("");
     setNewParticipantIds([]);
     setNewInitialMessage("");
-    setNewInitialMentions([]);
     setNewRoomError(null);
     setNewRoomOpen(true);
   }
 
   function toggleNewParticipant(agentId: string) {
-    setNewParticipantIds((prev) => {
-      const next = prev.includes(agentId)
+    setNewParticipantIds((prev) =>
+      prev.includes(agentId)
         ? prev.filter((id) => id !== agentId)
-        : [...prev, agentId];
-      setNewInitialMentions((curr) => curr.filter((id) => next.includes(id)));
-      return next;
-    });
-  }
-
-  function toggleNewInitialMention(agentId: string) {
-    setNewInitialMentions((prev) => {
-      if (prev.includes(agentId)) {
-        return prev.filter((id) => id !== agentId);
-      }
-      if (prev.length >= MAX_MENTIONS) return prev;
-      return [...prev, agentId];
-    });
+        : [...prev, agentId],
+    );
   }
 
   function handleCreateRoomSubmit(e: FormEvent) {
@@ -1238,6 +1243,7 @@ export function AgentCommsView({
       setNewRoomError("Select at least one active participant.");
       return;
     }
+    if (newMentionProblem) return;
     setNewRoomError(null);
     createRoomMutation.mutate();
   }
@@ -1248,6 +1254,11 @@ export function AgentCommsView({
   const participantsById = useMemo(
     () => new Map(participants.map((p) => [p.agent_id, p])),
     [participants],
+  );
+
+  const activeParticipants = useMemo(
+    () => (detail?.participants ?? []).filter((p) => p.status === "active"),
+    [detail],
   );
 
   const invitableAgents = useMemo(() => {
@@ -1319,9 +1330,6 @@ export function AgentCommsView({
   );
 
   const activeDraft = activeRoom ? (draftsByRoom[activeRoom.id] ?? "") : "";
-  const activeMentions = activeRoom
-    ? (mentionsByRoom[activeRoom.id] ?? [])
-    : [];
   const activeActionError = activeRoom
     ? (actionErrorByRoom[activeRoom.id] ?? null)
     : null;
@@ -1357,11 +1365,26 @@ export function AgentCommsView({
     }
   }, [activeRoom?.id, activeDraft]);
 
+  // React puts the caret at the end when it sets the value; restore the intended spot.
+  useLayoutEffect(() => {
+    const caret = pendingCaretRef.current;
+    if (caret === null) return;
+    pendingCaretRef.current = null;
+    composerRef.current?.setSelectionRange(caret, caret);
+  });
+
+  const caretIndex = Math.min(
+    composerCaret ?? activeDraft.length,
+    activeDraft.length,
+  );
+
   // Slash command & skills palette computation (strictly omits /compact and context management).
   const slashTriggerMatch = useMemo(() => {
     if (composerDisabled) return null;
-    return /(?:^|\s)\/([a-zA-Z0-9_.:-]*)$/.exec(activeDraft);
-  }, [activeDraft, composerDisabled]);
+    return /(?:^|\s)\/([a-zA-Z0-9_.:-]*)$/.exec(
+      activeDraft.slice(0, caretIndex),
+    );
+  }, [activeDraft, caretIndex, composerDisabled]);
 
   const slashQuery = slashTriggerMatch ? (slashTriggerMatch[1] ?? "") : "";
   const slashPaletteOpen =
@@ -1414,15 +1437,104 @@ export function AgentCommsView({
     setSlashActiveIndex(0);
   }, [slashQuery, slashPaletteOpen]);
 
+  // Inline @mention autocomplete. The slash palette wins when both could open.
+  const mentionQuery = useMemo(
+    () =>
+      composerDisabled || composerCaret === null
+        ? null
+        : findActiveMentionQuery(activeDraft, caretIndex),
+    [activeDraft, caretIndex, composerCaret, composerDisabled],
+  );
+  const mentionResults = useMemo(
+    () =>
+      mentionQuery
+        ? searchMentionParticipants(mentionQuery.query, activeParticipants)
+        : [],
+    [activeParticipants, mentionQuery],
+  );
+  const mentionDismissed =
+    mentionQuery !== null &&
+    mentionDismissal !== null &&
+    mentionDismissal.start === mentionQuery.start &&
+    (mentionDismissal.completed
+      ? mentionQuery.query.startsWith(mentionDismissal.query)
+      : mentionQuery.query === mentionDismissal.query);
+  // A query with spaces that matches nobody is just prose, not a failed search.
+  const mentionPaletteOpen =
+    mentionQuery !== null &&
+    !slashPaletteOpen &&
+    !mentionDismissed &&
+    activeParticipants.length > 0 &&
+    (mentionResults.length > 0 || !/\s/.test(mentionQuery.query));
+
+  // The mention under the caret is being replaced, so it does not use up the cap.
+  const otherMentionedIds = new Set(
+    findMentions(activeDraft, activeParticipants)
+      .filter((m) => m.start !== mentionQuery?.start)
+      .flatMap((m) => (m.agentIds.length === 1 ? m.agentIds : [])),
+  );
+  const mentionCapReached = otherMentionedIds.size >= MAX_MENTIONS;
+  const mentionEntries = mentionResults.map<MentionPaletteEntry>((p) => ({
+    agentId: p.agent_id,
+    label: mentionText(p, activeParticipants),
+    badge: formatAgentRoleLabel(p.agent_role),
+    description: `${p.team_name}${p.is_team_lead ? " lead" : ""}${
+      otherMentionedIds.has(p.agent_id) ? " · already mentioned" : ""
+    }`,
+    disabled: mentionCapReached && !otherMentionedIds.has(p.agent_id),
+  }));
+  const selectableMentionIndexes = mentionEntries.flatMap((entry, idx) =>
+    entry.disabled ? [] : [idx],
+  );
+  const mentionActiveIndex = selectableMentionIndexes.includes(mentionHighlight)
+    ? mentionHighlight
+    : (selectableMentionIndexes[0] ?? -1);
+
   useEffect(() => {
-    if (!slashPaletteOpen) return;
-    const listEl = slashPaletteListRef.current;
-    if (!listEl) return;
-    const activeEl = listEl.querySelector<HTMLElement>(
-      `[data-slash-index="${slashActiveIndex}"]`,
+    setMentionHighlight(0);
+  }, [mentionQuery?.start, mentionQuery?.query, mentionPaletteOpen]);
+
+  function dismissMentionQuery() {
+    if (mentionQuery && !mentionDismissed) {
+      setMentionDismissal({ ...mentionQuery, completed: false });
+    }
+  }
+
+  function applyMentionEntry(entry: MentionPaletteEntry) {
+    if (!activeRoom || !mentionQuery || entry.disabled) return;
+    const { start } = mentionQuery;
+    // With the caret inside a finished mention, replace all of it.
+    const current = findMentions(activeDraft, activeParticipants).find(
+      (m) => m.start === start,
     );
-    activeEl?.scrollIntoView?.({ block: "nearest" });
-  }, [slashActiveIndex, slashPaletteOpen]);
+    const rest = activeDraft.slice(Math.max(caretIndex, current?.end ?? 0));
+    const inserted = `@${entry.label} `;
+    const caret = start + inserted.length;
+    setRoomDraft(
+      activeRoom.id,
+      activeDraft.slice(0, start) + inserted + rest.replace(/^ /, ""),
+    );
+    setMentionDismissal({ start, query: `${entry.label} `, completed: true });
+    placeComposerCaret(caret);
+  }
+
+  /** Moves the caret once the pending draft change has rendered. */
+  function placeComposerCaret(caret: number) {
+    pendingCaretRef.current = caret;
+    setComposerCaret(caret);
+    composerRef.current?.focus();
+  }
+
+  useEffect(() => {
+    if (!mentionPaletteOpen || !mentionQuery) return;
+    function onPointerDown(event: PointerEvent) {
+      if (!composerWrapRef.current?.contains(event.target as Node)) {
+        dismissMentionQuery();
+      }
+    }
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  });
 
   useEffect(() => {
     if (!slashPaletteOpen) return;
@@ -1543,14 +1655,18 @@ export function AgentCommsView({
       }
       return;
     }
-    const prev = draftsByRoom[activeRoom.id] ?? "";
-    const nextDraft = /(?:^|\s)\/[a-zA-Z0-9_.:-]*$/.test(prev)
-      ? prev.replace(/(^|\s)\/[a-zA-Z0-9_.:-]*$/, `$1/${entry.name} `)
-      : `${prev.length > 0 && !/\s$/.test(prev) ? `${prev} ` : prev}/${entry.name} `;
-    setRoomDraft(activeRoom.id, nextDraft);
+    const inserted = `/${entry.name} `;
+    // Complete the /query at the caret, or append when opened from the Commands button.
+    const head = slashTriggerMatch
+      ? activeDraft.slice(0, caretIndex - slashQuery.length - 1)
+      : activeDraft.replace(/(\S)$/, "$1 ");
+    const tail = slashTriggerMatch
+      ? activeDraft.slice(caretIndex).replace(/^ /, "")
+      : "";
+    setRoomDraft(activeRoom.id, head + inserted + tail);
     setSlashPaletteManualOpen(false);
     setSlashDismissedDraft(null);
-    composerRef.current?.focus();
+    placeComposerCaret(head.length + inserted.length);
   }
 
   function handleSendMessage(e?: FormEvent) {
@@ -1578,20 +1694,56 @@ export function AgentCommsView({
       return;
     }
 
-    if (targetRoom.status === "paused" || isSendingForRoom) {
+    if (
+      targetRoom.status === "paused" ||
+      isSendingForRoom ||
+      mentionProblem(content, activeParticipants)
+    ) {
       return;
     }
     setSlashPaletteManualOpen(false);
     setSlashDismissedDraft(null);
+    dismissMentionQuery();
     clearCommandNotice(targetRoomId);
     postMessageMutation.mutate({
       roomId: targetRoomId,
       content,
-      mentioned_agent_ids: mentionsByRoom[targetRoomId] ?? [],
+      mentioned_agent_ids: extractMentionedAgentIds(content, activeParticipants),
     });
   }
 
   function handleComposerKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (mentionPaletteOpen && !e.nativeEvent.isComposing) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        dismissMentionQuery();
+        return;
+      }
+      if (mentionEntries.length > 0) {
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          const count = selectableMentionIndexes.length;
+          if (count > 0) {
+            const step = e.key === "ArrowDown" ? 1 : count - 1;
+            const position =
+              selectableMentionIndexes.indexOf(mentionActiveIndex);
+            setMentionHighlight(
+              selectableMentionIndexes[(position + step) % count] ?? 0,
+            );
+          }
+          return;
+        }
+        if ((e.key === "Tab" || e.key === "Enter") && !e.shiftKey) {
+          // At the cap with nothing selectable, stay put rather than send a half-typed name.
+          e.preventDefault();
+          const chosen = mentionEntries[mentionActiveIndex];
+          if (chosen) {
+            applyMentionEntry(chosen);
+          }
+          return;
+        }
+      }
+    }
     if (slashPaletteOpen && filteredSlashEntries.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -2538,15 +2690,16 @@ export function AgentCommsView({
                     /^\/(pause|continue|close|help|skills)$/i.test(
                       trimmedDraft,
                     );
+                  const draftMentionProblem = mentionProblem(
+                    trimmedDraft,
+                    activeParticipants,
+                  );
                   const sendDisabled =
                     isSendingInActiveRoom ||
                     trimmedDraft.length === 0 ||
                     (activeRoom.status === "paused" && !draftIsRoomCommand) ||
-                    (draftIsRoomCommand && isBusyAction);
-
-                  const mentionableParticipants = participants.filter(
-                    (p) => p.status === "active",
-                  );
+                    (draftIsRoomCommand && isBusyAction) ||
+                    draftMentionProblem !== null;
 
                   return (
                     <ChatComposer
@@ -2557,18 +2710,32 @@ export function AgentCommsView({
                       placeholder={
                         activeRoom.status === "paused"
                           ? "Room is paused — type /continue to resume or /close to close room"
-                          : "Message this room... (Type / for commands & skills, Shift+Enter for newline)"
+                          : "Message the room — type @ to mention an agent, or / for commands"
                       }
                       value={activeDraft}
                       disabled={isSendingInActiveRoom}
-                      onValueChange={(nextVal) => {
+                      onCaretChange={setComposerCaret}
+                      onValueChange={(nextVal, caret) => {
                         setRoomDraft(activeRoom.id, nextVal);
+                        setComposerCaret(caret);
+                        // Forget a closed query once the text it covered is gone.
+                        if (
+                          mentionDismissal &&
+                          !nextVal.startsWith(
+                            `@${mentionDismissal.query}`,
+                            mentionDismissal.start,
+                          )
+                        ) {
+                          setMentionDismissal(null);
+                        }
                         if (slashDismissedDraft !== null) {
                           setSlashDismissedDraft(null);
                         }
                         if (
                           slashPaletteManualOpen &&
-                          !/(?:^|\s)\/[a-zA-Z0-9_.:-]*$/.test(nextVal)
+                          !/(?:^|\s)\/[a-zA-Z0-9_.:-]*$/.test(
+                            nextVal.slice(0, caret),
+                          )
                         ) {
                           setSlashPaletteManualOpen(false);
                         }
@@ -2580,7 +2747,6 @@ export function AgentCommsView({
                         query: slashQuery,
                         entries: filteredSlashEntries,
                         activeIndex: slashActiveIndex,
-                        listRef: slashPaletteListRef,
                         onActiveIndexChange: setSlashActiveIndex,
                         onSelect: applySlashEntry,
                         onToggle: () => {
@@ -2591,8 +2757,21 @@ export function AgentCommsView({
                             setSlashDismissedDraft(null);
                             setSlashPaletteManualOpen(true);
                           }
+                          // Commands was asked for explicitly, so a half-typed @ gives way.
+                          dismissMentionQuery();
                           composerRef.current?.focus();
                         },
+                      }}
+                      mention={{
+                        open: mentionPaletteOpen,
+                        query: mentionQuery?.query ?? "",
+                        entries: mentionEntries,
+                        activeIndex: mentionActiveIndex,
+                        note: mentionCapReached
+                          ? `Max ${MAX_MENTIONS} mentions per message`
+                          : undefined,
+                        onActiveIndexChange: setMentionHighlight,
+                        onSelect: applyMentionEntry,
                       }}
                       sendLabel={isSendingInActiveRoom ? "Sending..." : "Send"}
                       sendDisabled={sendDisabled}
@@ -2619,66 +2798,12 @@ export function AgentCommsView({
                               </button>
                             </div>
                           ) : null}
-                        </>
-                      }
-                      targeting={
-                        mentionableParticipants.length > 0 ? (
-                          <div
-                            className="comms-mention-bar"
-                            role="group"
-                            aria-label="Mention agents"
-                          >
-                            <span
-                              className={`comms-mention-bar-label${
-                                activeMentions.length >= MAX_MENTIONS
-                                  ? " is-at-limit"
-                                  : ""
-                              }`}
-                            >
-                              Mention{" "}
-                              <span className="comms-mention-bar-count">
-                                {activeMentions.length}/{MAX_MENTIONS}
-                                {activeMentions.length >= MAX_MENTIONS
-                                  ? " max"
-                                  : ""}
-                              </span>
-                            </span>
-                            <div className="comms-mention-bar-chips">
-                              {mentionableParticipants.map((p) => {
-                                  const isSelected = activeMentions.includes(
-                                    p.agent_id,
-                                  );
-                                  const isAtCap =
-                                    !isSelected &&
-                                    activeMentions.length >= MAX_MENTIONS;
-                                  return (
-                                    <button
-                                      key={p.agent_id}
-                                      type="button"
-                                      className={`comms-mention-chip-btn${
-                                        isSelected ? " is-selected" : ""
-                                      }`}
-                                      aria-pressed={isSelected}
-                                      disabled={isAtCap}
-                                      onClick={() =>
-                                        toggleComposerMention(
-                                          activeRoom.id,
-                                          p.agent_id,
-                                        )
-                                      }
-                                    >
-                                      @{p.agent_name}
-                                    </button>
-                                  );
-                                })}
+                          {draftMentionProblem ? (
+                            <div className="form-error" role="alert">
+                              {draftMentionProblem}
                             </div>
-                            <span className="sr-only" aria-live="polite">
-                              {activeMentions.length >= MAX_MENTIONS
-                                ? `Maximum ${MAX_MENTIONS} mentions per message`
-                                : ""}
-                            </span>
-                          </div>
-                        ) : null
+                          ) : null}
+                        </>
                       }
                     />
                   );
@@ -2791,43 +2916,15 @@ export function AgentCommsView({
                   id="comms-new-initial-msg"
                   className="field-input inbox-field-control"
                   rows={2}
-                  placeholder="Kick off the discussion..."
+                  placeholder="Kick off the discussion — @name mentions a participant"
                   value={newInitialMessage}
                   onChange={(e) => setNewInitialMessage(e.target.value)}
                 />
               </div>
 
-              {newInitialMessage.trim().length > 0 &&
-              newParticipantIds.length > 0 ? (
-                <div className="form-field">
-                  <label>
-                    Initial @mentions ({newInitialMentions.length}/
-                    {MAX_MENTIONS} max)
-                  </label>
-                  <div className="comms-composer-mention-chips">
-                    {newParticipantIds.map((agentId) => {
-                      const agent = agentsById.get(agentId);
-                      if (!agent) return null;
-                      const selected = newInitialMentions.includes(agentId);
-                      const disabled =
-                        !selected &&
-                        newInitialMentions.length >= MAX_MENTIONS;
-                      return (
-                        <button
-                          key={agentId}
-                          type="button"
-                          className={`comms-mention-chip-btn${
-                            selected ? " is-selected" : ""
-                          }`}
-                          aria-pressed={selected}
-                          disabled={disabled}
-                          onClick={() => toggleNewInitialMention(agentId)}
-                        >
-                          @{agent.name}
-                        </button>
-                      );
-                    })}
-                  </div>
+              {newMentionProblem ? (
+                <div className="form-error" role="alert">
+                  {newMentionProblem}
                 </div>
               ) : null}
 
@@ -2849,7 +2946,9 @@ export function AgentCommsView({
               <button
                 type="submit"
                 className="inbox-btn inbox-btn-primary"
-                disabled={createRoomMutation.isPending}
+                disabled={
+                  createRoomMutation.isPending || newMentionProblem !== null
+                }
               >
                 {createRoomMutation.isPending ? "Creating…" : "Create Room"}
               </button>

@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -20,10 +21,31 @@ export interface ChatComposerSlashPalette {
   query: string;
   entries: readonly SlashPaletteEntry[];
   activeIndex: number;
-  listRef: RefObject<HTMLDivElement | null>;
   onActiveIndexChange: (index: number) => void;
   onSelect: (entry: SlashPaletteEntry) => void;
   onToggle: () => void;
+}
+
+export interface MentionPaletteEntry {
+  agentId: string;
+  /** Text inserted after `@`. */
+  label: string;
+  description: string;
+  badge: string;
+  disabled: boolean;
+}
+
+export interface ChatComposerMentionPalette {
+  /** Never true while the slash palette is open. */
+  open: boolean;
+  query: string;
+  entries: readonly MentionPaletteEntry[];
+  /** -1 when no entry can be selected. */
+  activeIndex: number;
+  /** Replaces the keyboard hint, e.g. when the mention limit is reached. */
+  note?: string;
+  onActiveIndexChange: (index: number) => void;
+  onSelect: (entry: MentionPaletteEntry) => void;
 }
 
 export interface ChatComposerProps {
@@ -34,16 +56,18 @@ export interface ChatComposerProps {
   placeholder: string;
   value: string;
   disabled: boolean;
-  onValueChange: (value: string) => void;
+  onValueChange: (value: string, caretIndex: number) => void;
+  /** Fires when the caret moves without an edit (arrow keys, clicks). */
+  onCaretChange?: (caretIndex: number) => void;
   onKeyDown: (event: ReactKeyboardEvent<HTMLTextAreaElement>) => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   slash: ChatComposerSlashPalette;
+  /** `@` autocomplete, for composers that address more than one agent. */
+  mention?: ChatComposerMentionPalette;
   sendLabel: string;
   sendDisabled: boolean;
   /** Errors and notices stacked above the composer. */
   notices?: ReactNode;
-  /** Audience controls docked directly above (never inside) the input box. */
-  targeting?: ReactNode;
   /** Extra toolbar controls rendered after the Commands button. */
   tools?: ReactNode;
   /** Extra actions rendered before the Send button. */
@@ -114,6 +138,65 @@ function useFittedPalette(
   return paletteRef;
 }
 
+interface PaletteOption {
+  key: string;
+  name: string;
+  badge: string;
+  description: string;
+  disabled: boolean;
+  onSelect: () => void;
+}
+
+interface PaletteView {
+  kind: "slash" | "mention";
+  label: string;
+  heading: string;
+  note?: string;
+  emptyText: string;
+  options: PaletteOption[];
+  activeIndex: number;
+  onActiveIndexChange: (index: number) => void;
+}
+
+function slashView(slash: ChatComposerSlashPalette): PaletteView {
+  return {
+    kind: "slash",
+    label: "Slash commands and skills",
+    heading: "Commands & Skills",
+    emptyText: `No matching commands or skills for “/${slash.query}”.`,
+    options: slash.entries.map((entry) => ({
+      key: `${entry.kind}:${entry.name}`,
+      name: `/${entry.name}`,
+      badge: entry.badge,
+      description: entry.description,
+      disabled: false,
+      onSelect: () => slash.onSelect(entry),
+    })),
+    activeIndex: slash.activeIndex,
+    onActiveIndexChange: slash.onActiveIndexChange,
+  };
+}
+
+function mentionView(mention: ChatComposerMentionPalette): PaletteView {
+  return {
+    kind: "mention",
+    label: "Mention an agent",
+    heading: "Agents",
+    note: mention.note,
+    emptyText: `No agents in this room match “@${mention.query}”.`,
+    options: mention.entries.map((entry) => ({
+      key: entry.agentId,
+      name: `@${entry.label}`,
+      badge: entry.badge,
+      description: entry.description,
+      disabled: entry.disabled,
+      onSelect: () => mention.onSelect(entry),
+    })),
+    activeIndex: mention.activeIndex,
+    onActiveIndexChange: mention.onActiveIndexChange,
+  };
+}
+
 /**
  * The one message composer. Personal chat and Agent Comms rooms both render it,
  * so input box, Commands palette, and Send button cannot drift apart.
@@ -127,77 +210,103 @@ export function ChatComposer({
   value,
   disabled,
   onValueChange,
+  onCaretChange,
   onKeyDown,
   onSubmit,
   slash,
+  mention,
   sendLabel,
   sendDisabled,
   notices,
-  targeting,
   tools,
   secondaryActions,
 }: ChatComposerProps) {
-  const paletteId = `${useId()}-slash-palette`;
-  const paletteRef = useFittedPalette(slash.open, wrapRef);
-  const activeEntry = slash.open ? slash.entries[slash.activeIndex] : undefined;
+  const baseId = useId();
+  const palette = slash.open
+    ? slashView(slash)
+    : mention?.open
+      ? mentionView(mention)
+      : null;
+  const paletteId = palette ? `${baseId}-${palette.kind}-palette` : undefined;
+  const noteId = palette?.note ? `${paletteId}-note` : undefined;
+  const paletteRef = useFittedPalette(palette !== null, wrapRef);
 
   // Names are part of the id so filtering to a new option is announced as a change.
-  function optionId(entry: SlashPaletteEntry, index: number): string {
-    return `${paletteId}-${index}-${entry.name.replace(/[^\w-]/g, "_")}`;
+  function optionId(option: PaletteOption, index: number): string {
+    return `${paletteId}-${index}-${option.key.replace(/[^\w-]/g, "_")}`;
   }
+
+  const activeOption = palette?.options[palette.activeIndex];
+  const activeOptionId =
+    palette && activeOption
+      ? optionId(activeOption, palette.activeIndex)
+      : undefined;
+
+  useEffect(() => {
+    if (!activeOptionId) return;
+    document
+      .getElementById(activeOptionId)
+      ?.scrollIntoView?.({ block: "nearest" });
+  }, [activeOptionId]);
 
   return (
     <div ref={wrapRef} className="agent-chat-composer-wrap">
       {notices}
 
-      {slash.open ? (
+      {palette ? (
         <div
           ref={paletteRef}
           id={paletteId}
           className="chat-slash-palette"
           role="listbox"
-          aria-label="Slash commands and skills"
+          aria-label={palette.label}
+          // Any mouse button would otherwise move focus out of the textarea and
+          // break arrow keys and Escape. Selection itself waits for click.
+          onMouseDown={(event) => event.preventDefault()}
         >
           <div className="chat-slash-palette-head">
-            <span>Commands &amp; Skills ({slash.entries.length})</span>
-            <span className="chat-slash-palette-hint">
-              ↑↓ navigate · Enter/Tab select · Esc close
+            <span>
+              {palette.heading} ({palette.options.length})
             </span>
+            {palette.note ? (
+              <span id={noteId} className="chat-slash-palette-note">
+                {palette.note}
+              </span>
+            ) : (
+              <span className="chat-slash-palette-hint">
+                ↑↓ navigate · Enter/Tab select · Esc close
+              </span>
+            )}
           </div>
-          {slash.entries.length === 0 ? (
-            <div className="chat-slash-empty">
-              No matching commands or skills for &ldquo;/{slash.query}&rdquo;.
-            </div>
+          {palette.options.length === 0 ? (
+            <div className="chat-slash-empty">{palette.emptyText}</div>
           ) : (
-            <div
-              ref={slash.listRef}
-              className="chat-slash-items chat-slash-palette-list"
-            >
-              {slash.entries.map((entry, idx) => (
+            <div className="chat-slash-items chat-slash-palette-list">
+              {palette.options.map((option, idx) => (
                 <button
-                  key={`${entry.kind}:${entry.name}`}
-                  id={optionId(entry, idx)}
+                  key={option.key}
+                  id={optionId(option, idx)}
                   type="button"
                   role="option"
                   tabIndex={-1}
-                  data-slash-index={idx}
-                  aria-selected={idx === slash.activeIndex}
-                  className={`chat-slash-item${idx === slash.activeIndex ? " is-active" : ""}`}
-                  onMouseEnter={() => slash.onActiveIndexChange(idx)}
-                  onMouseDown={(event) => {
-                    // Keep focus in the textarea; selection itself waits for click.
-                    if (event.button === 0) {
-                      event.preventDefault();
-                    }
+                  aria-selected={idx === palette.activeIndex}
+                  aria-disabled={option.disabled || undefined}
+                  className={`chat-slash-item${idx === palette.activeIndex ? " is-active" : ""}`}
+                  onMouseEnter={() => {
+                    if (!option.disabled) palette.onActiveIndexChange(idx);
                   }}
-                  onClick={() => slash.onSelect(entry)}
+                  onClick={() => {
+                    if (!option.disabled) option.onSelect();
+                  }}
                 >
                   <div className="chat-slash-item-top">
-                    <span className="chat-slash-item-name">/{entry.name}</span>
-                    <span className="chat-slash-item-badge">{entry.badge}</span>
+                    <span className="chat-slash-item-name">{option.name}</span>
+                    <span className="chat-slash-item-badge">
+                      {option.badge}
+                    </span>
                   </div>
                   <span className="chat-slash-item-desc">
-                    {entry.description}
+                    {option.description}
                   </span>
                 </button>
               ))}
@@ -211,7 +320,6 @@ export function ChatComposer({
         aria-label={formLabel}
         onSubmit={onSubmit}
       >
-        {targeting}
         <div
           className={`agent-chat-composer-box${disabled ? " is-disabled" : ""}`}
         >
@@ -220,18 +328,20 @@ export function ChatComposer({
             className="agent-chat-textarea"
             aria-label={textareaLabel}
             aria-autocomplete="list"
-            aria-controls={slash.open ? paletteId : undefined}
-            aria-activedescendant={
-              activeEntry
-                ? optionId(activeEntry, slash.activeIndex)
-                : undefined
-            }
+            aria-controls={paletteId}
+            aria-activedescendant={activeOptionId}
+            aria-describedby={noteId}
             rows={2}
             maxLength={8192}
             placeholder={placeholder}
             value={value}
             disabled={disabled}
-            onChange={(event) => onValueChange(event.target.value)}
+            onChange={(event) =>
+              onValueChange(event.target.value, event.target.selectionStart)
+            }
+            onSelect={(event) =>
+              onCaretChange?.(event.currentTarget.selectionStart)
+            }
             onKeyDown={onKeyDown}
           />
           <div className="agent-chat-composer-footer">

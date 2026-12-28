@@ -756,7 +756,6 @@ export function AgentChatPanel({
   const [messageDraft, setMessageDraft] = useState("");
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composerWrapRef = useRef<HTMLDivElement | null>(null);
-  const slashPaletteListRef = useRef<HTMLDivElement | null>(null);
   const [slashPaletteManualOpen, setSlashPaletteManualOpen] = useState(false);
   const [slashDismissedDraft, setSlashDismissedDraft] = useState<string | null>(
     null,
@@ -3106,17 +3105,6 @@ export function AgentChatPanel({
     setSlashActiveIndex(0);
   }, [slashQuery, slashPaletteOpen]);
 
-  // Keep the highlighted slash palette option scrolled into view on keyboard navigation.
-  useEffect(() => {
-    if (!slashPaletteOpen) return;
-    const listEl = slashPaletteListRef.current;
-    if (!listEl) return;
-    const activeEl = listEl.querySelector<HTMLElement>(
-      `[data-slash-index="${slashActiveIndex}"]`,
-    );
-    activeEl?.scrollIntoView?.({ block: "nearest" });
-  }, [slashActiveIndex, slashPaletteOpen]);
-
   // Dismiss slash palette on outside pointerdown.
   useEffect(() => {
     if (!slashPaletteOpen) return;
@@ -5404,7 +5392,6 @@ export function AgentChatPanel({
                   query: slashQuery,
                   entries: filteredSlashEntries,
                   activeIndex: slashActiveIndex,
-                  listRef: slashPaletteListRef,
                   onActiveIndexChange: setSlashActiveIndex,
                   onSelect: applySlashEntry,
                   onToggle: () => {

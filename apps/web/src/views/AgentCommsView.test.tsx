@@ -1021,6 +1021,13 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     await user.click(within(dialog).getByText("Lead Engineer"));
     await user.click(within(dialog).getByText("QA Lead"));
     expect(within(dialog).getByText("Cross-Team")).toBeInTheDocument();
+    await user.type(
+      within(dialog).getByLabelText("Opening Message (optional)"),
+      "@QA Lead kick us off",
+    );
+    expect(
+      within(dialog).queryByRole("button", { name: /^@/ }),
+    ).not.toBeInTheDocument();
 
     await user.click(
       within(dialog).getByRole("button", { name: "Create Room" }),
@@ -1032,6 +1039,8 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
           title: "Deployment Handshake",
           topic: "Align on deployment checklist",
           participant_agent_ids: ["agent_lead", "agent_qa_lead"],
+          initial_message: "@QA Lead kick us off",
+          mentioned_agent_ids: ["agent_qa_lead"],
         }),
       );
     });
@@ -1214,37 +1223,34 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
 
     // Max-2 @mention enforcement in human chime-in composer
     const composer = screen.getByRole("form", { name: "Chime in to room" });
-    const leadMentionBtn = within(composer).getByRole("button", {
-      name: "@Lead Engineer",
-    });
-    const qaMentionBtn = within(composer).getByRole("button", {
-      name: "@QA Lead",
-    });
-    const ceoMentionBtn = within(composer).getByRole("button", {
-      name: "@Chief Executive",
-    });
-
-    await user.click(leadMentionBtn);
-    await user.click(qaMentionBtn);
-    expect(leadMentionBtn).toHaveAttribute("aria-pressed", "true");
-    expect(qaMentionBtn).toHaveAttribute("aria-pressed", "true");
-    expect(ceoMentionBtn).toBeDisabled();
-    expect(
-      within(composer).getByText("Maximum 2 mentions per message"),
-    ).toBeInTheDocument();
-    expect(within(composer).getByText("2/2 max")).toBeVisible();
-
+    const send = within(composer).getByRole("button", { name: "Send" });
+    const input = within(composer).getByLabelText("Room message");
     await user.type(
-      within(composer).getByLabelText("Room message"),
-      "Please run the final checklist.",
+      input,
+      "@Lead Engineer, @qa lead and @Chief Executive: please run the final checklist.",
     );
+    expect(
+      screen.getByText("Mention at most 2 agents per message"),
+    ).toBeVisible();
+    expect(send).toBeDisabled();
+    await user.keyboard("{Enter}");
+    expect(client.postCommsRoomMessage).not.toHaveBeenCalled();
+
+    await user.clear(input);
+    await user.type(
+      input,
+      "@Lead Engineer, @qa lead: please run the final checklist.",
+    );
+    expect(
+      screen.queryByText("Mention at most 2 agents per message"),
+    ).not.toBeInTheDocument();
     await user.click(within(composer).getByRole("button", { name: "Send" }));
 
     await waitFor(() => {
       expect(client.postCommsRoomMessage).toHaveBeenCalledWith(
         "room_active_1",
         {
-          content: "Please run the final checklist.",
+          content: "@Lead Engineer, @qa lead: please run the final checklist.",
           mentioned_agent_ids: ["agent_lead", "agent_qa_lead"],
         },
         { orgId: "org_demo" },
@@ -1530,14 +1536,11 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       await screen.findByRole("heading", { name: "Release Readiness Sync" }),
     ).toBeInTheDocument();
 
-    // Type draft and select @mention in Room A
+    // Type a draft with an inline @mention in Room A
     const composerA = screen.getByRole("form", { name: "Chime in to room" });
-    await user.click(
-      within(composerA).getByRole("button", { name: "@Lead Engineer" }),
-    );
     const inputA = within(composerA).getByLabelText("Room message");
-    await user.type(inputA, "Draft strictly for Room A");
-    expect(inputA).toHaveValue("Draft strictly for Room A");
+    await user.type(inputA, "@Lead Engineer draft strictly for Room A");
+    expect(inputA).toHaveValue("@Lead Engineer draft strictly for Room A");
 
     // IME composition Enter must NOT submit
     fireEvent.keyDown(inputA, { key: "Enter", isComposing: true });
@@ -1562,7 +1565,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       screen.getByRole("heading", { name: "Release Readiness Sync" }),
     ).toBeInTheDocument();
     expect(screen.getByLabelText("Room message")).toHaveValue(
-      "Draft strictly for Room A",
+      "@Lead Engineer draft strictly for Room A",
     );
 
     // Switch to Room B: draft and mentions must be empty, and pressing Enter must NOT send Room A's draft!
@@ -1573,9 +1576,6 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     const composerB = screen.getByRole("form", { name: "Chime in to room" });
     const inputB = within(composerB).getByLabelText("Room message");
     expect(inputB).toHaveValue("");
-    expect(
-      within(composerB).getByRole("button", { name: "@Lead Engineer" }),
-    ).toHaveAttribute("aria-pressed", "false");
     await user.click(inputB);
     await user.keyboard("{Enter}");
     expect(harness.client.postCommsRoomMessage).not.toHaveBeenCalled();
@@ -1587,14 +1587,8 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       await screen.findByRole("heading", { name: "Release Readiness Sync" }),
     ).toBeInTheDocument();
     expect(screen.getByLabelText("Room message")).toHaveValue(
-      "Draft strictly for Room A",
+      "@Lead Engineer draft strictly for Room A",
     );
-    expect(
-      within(screen.getByRole("form", { name: "Chime in to room" })).getByRole(
-        "button",
-        { name: "@Lead Engineer" },
-      ),
-    ).toHaveAttribute("aria-pressed", "true");
 
     // In-flight send error in Room A stays scoped to Room A after switching to Room B
     let rejectRoomASend!: (err: Error) => void;
@@ -1605,6 +1599,14 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         }),
     );
     await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(harness.client.postCommsRoomMessage).toHaveBeenCalledWith(
+      "room_active_1",
+      {
+        content: "@Lead Engineer draft strictly for Room A",
+        mentioned_agent_ids: ["agent_lead"],
+      },
+      { orgId: "org_demo" },
+    );
     await user.click(screen.getByText("Storage Migration Sync"));
     expect(
       await screen.findByRole("heading", { name: "Storage Migration Sync" }),
@@ -2398,15 +2400,244 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     expect(client.closeCommsRoom).not.toHaveBeenCalled();
     expect(palette).toBeInTheDocument();
 
-    // Primary press keeps the draft focused, and waits for the click to select.
-    textarea.focus();
-    expect(fireEvent.mouseDown(close, { button: 0 })).toBe(false);
-    expect(fireEvent.mouseDown(close, { button: 2 })).toBe(true);
+    // Every button keeps the draft focused, and selection waits for the click.
+    expect(textarea).toHaveFocus();
+    for (const button of [0, 1, 2]) {
+      expect(fireEvent.mouseDown(close, { button })).toBe(false);
+    }
     expect(client.closeCommsRoom).not.toHaveBeenCalled();
     act(() => close.click());
     await waitFor(() =>
       expect(client.closeCommsRoom).toHaveBeenCalledTimes(1),
     );
+  });
+
+  describe("inline @mention autocomplete", () => {
+    async function openRoom(
+      harness = createCommsMockHarness(),
+      roomId = "room_active_1",
+    ) {
+      const user = userEvent.setup();
+      render(
+        <App
+          apiClient={harness.client}
+          history={createMemoryHistory({
+            initialEntries: [`/comms?room=${roomId}`],
+          })}
+        />,
+      );
+      const input = await screen.findByLabelText<HTMLTextAreaElement>(
+        "Room message",
+      );
+      return { user, input, client: harness.client };
+    }
+    const popover = () =>
+      screen.queryByRole("listbox", { name: "Mention an agent" });
+    const optionNames = () =>
+      within(popover()!)
+        .queryAllByRole("option")
+        .map((o) => o.querySelector(".chat-slash-item-name")!.textContent);
+    const activeOption = (input: HTMLElement) =>
+      document.getElementById(input.getAttribute("aria-activedescendant")!);
+
+    it("opens on @, filters by name, role and ID, and inserts with the keyboard", async () => {
+      const { user, input, client } = await openRoom();
+      expect(input).toHaveAttribute(
+        "placeholder",
+        "Message the room — type @ to mention an agent, or / for commands",
+      );
+      await user.type(input, "Hi @");
+      expect(optionNames()).toEqual([
+        "@Lead Engineer",
+        "@QA Lead",
+        "@Chief Executive",
+      ]);
+      expect(input).toHaveAttribute("aria-controls", popover()!.id);
+      expect(activeOption(input)).toHaveTextContent("@Lead Engineer");
+
+      await user.keyboard("lead eng");
+      expect(optionNames()).toEqual(["@Lead Engineer"]);
+      await user.clear(input);
+      await user.type(input, "@ceo");
+      expect(optionNames()).toEqual(["@Chief Executive"]);
+      await user.clear(input);
+      await user.type(input, "@agent_qa");
+      expect(optionNames()).toEqual(["@QA Lead"]);
+
+      await user.clear(input);
+      await user.type(input, "@lead");
+      expect(optionNames()).toEqual(["@Lead Engineer", "@QA Lead"]);
+      await user.keyboard("{ArrowDown}");
+      expect(activeOption(input)).toHaveTextContent("@QA Lead");
+      await user.keyboard("{ArrowUp}{ArrowUp}{Enter}");
+      expect(input).toHaveValue("@QA Lead ");
+      expect(input.selectionStart).toBe("@QA Lead ".length);
+      expect(popover()).toBeNull();
+      expect(input).not.toHaveAttribute("aria-controls");
+      expect(client.postCommsRoomMessage).not.toHaveBeenCalled();
+
+      await user.keyboard("please check{Enter}");
+      await waitFor(() =>
+        expect(client.postCommsRoomMessage).toHaveBeenCalledWith(
+          "room_active_1",
+          {
+            content: "@QA Lead please check",
+            mentioned_agent_ids: ["agent_qa_lead"],
+          },
+          { orgId: "org_demo" },
+        ),
+      );
+    });
+
+    it("completes at the caret with Tab and leaves the rest of the draft alone", async () => {
+      const { user, input } = await openRoom();
+      await user.type(input, "Ask  about the release");
+      await user.type(input, "@chi", {
+        initialSelectionStart: 4,
+        initialSelectionEnd: 4,
+      });
+      await user.keyboard("{Tab}");
+      expect(input).toHaveValue("Ask @Chief Executive about the release");
+      expect(input).toHaveFocus();
+      expect(input.selectionStart).toBe("Ask @Chief Executive ".length);
+      await user.keyboard("now ");
+      expect(input).toHaveValue("Ask @Chief Executive now about the release");
+    });
+
+    it("closes on Escape for that query only, and stays shut for prose and emails", async () => {
+      const { user, input } = await openRoom();
+      await user.type(input, "@le");
+      await user.keyboard("{Escape}");
+      expect(popover()).toBeNull();
+      expect(input).toHaveValue("@le");
+      await user.keyboard("a");
+      expect(popover()).not.toBeNull();
+
+      await user.clear(input);
+      await user.type(input, "foo@");
+      expect(popover()).toBeNull();
+      await user.clear(input);
+      await user.type(input, "@Lead Engineer demo");
+      expect(popover()).toBeNull();
+    });
+
+    it("submits typed mentions without using the popover", async () => {
+      const { input, client } = await openRoom();
+      fireEvent.change(input, {
+        target: { value: "@Lead Engineer demo handoff" },
+      });
+      fireEvent.keyDown(input, { key: "Enter" });
+      await waitFor(() =>
+        expect(client.postCommsRoomMessage).toHaveBeenCalledWith(
+          "room_active_1",
+          {
+            content: "@Lead Engineer demo handoff",
+            mentioned_agent_ids: ["agent_lead"],
+          },
+          { orgId: "org_demo" },
+        ),
+      );
+    });
+
+    it("blocks a third agent but lets a mentioned one be repeated", async () => {
+      const { user, input } = await openRoom();
+      await user.type(input, "@Lead Engineer and @QA Lead, @");
+      expect(
+        within(popover()!).getByText("Max 2 mentions per message"),
+      ).toBeVisible();
+      const ceo = within(popover()!).getByRole("option", {
+        name: /@Chief Executive/,
+      });
+      expect(ceo).toHaveAttribute("aria-disabled", "true");
+      await user.click(ceo);
+      expect(input).toHaveValue("@Lead Engineer and @QA Lead, @");
+
+      // Arrow keys skip the unavailable agent.
+      await user.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}");
+      expect(activeOption(input)).toHaveTextContent("@QA Lead");
+      await user.keyboard("{Enter}");
+      expect(input).toHaveValue("@Lead Engineer and @QA Lead, @QA Lead ");
+      expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+    });
+
+    it("keeps focus on any mouse press and selects on primary click only", async () => {
+      const { user, input } = await openRoom();
+      await user.type(input, "@");
+      const qa = within(popover()!).getByRole("option", { name: /@QA Lead/ });
+      await user.pointer({ keys: "[MouseRight]", target: qa });
+      await user.pointer({ keys: "[MouseMiddle]", target: qa });
+      expect(input).toHaveFocus();
+      expect(input).toHaveValue("@");
+      await user.keyboard("{Escape}");
+      expect(popover()).toBeNull();
+
+      await user.clear(input);
+      await user.type(input, "@");
+      await user.click(
+        within(popover()!).getByRole("option", { name: /@QA Lead/ }),
+      );
+      expect(input).toHaveValue("@QA Lead ");
+      expect(input).toHaveFocus();
+    });
+
+    it("shows one palette at a time, following the trigger at the caret", async () => {
+      const { user, input } = await openRoom();
+      const slash = () =>
+        screen.queryByRole("listbox", { name: "Slash commands and skills" });
+      await user.type(input, "/pa @le");
+      expect(slash()).toBeNull();
+      expect(popover()).not.toBeNull();
+
+      input.setSelectionRange(3, 3);
+      fireEvent.select(input);
+      expect(popover()).toBeNull();
+      expect(slash()).not.toBeNull();
+      expect(input).toHaveAttribute("aria-controls", slash()!.id);
+
+      input.setSelectionRange(7, 7);
+      fireEvent.select(input);
+      expect(popover()).not.toBeNull();
+      await user.click(
+        screen.getByRole("button", { name: "Commands and skills" }),
+      );
+      expect(popover()).toBeNull();
+      expect(slash()).not.toBeNull();
+    });
+
+    it("targets one of two participants who share a name", async () => {
+      const harness = createCommsMockHarness();
+      const detail = harness.getRoomDetail("room_active_1")!;
+      harness.setRoomDetail("room_active_1", {
+        ...detail,
+        participants: detail.participants.map((p) =>
+          p.agent_id === "agent_ceo" ? { ...p, agent_name: "QA Lead" } : p,
+        ),
+      });
+      const { user, input } = await openRoom(harness);
+      await user.type(input, "@QA Lead status?");
+      expect(
+        screen.getByText(/More than one agent is named QA Lead/),
+      ).toBeVisible();
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+
+      await user.clear(input);
+      await user.type(input, "@qa");
+      expect(optionNames()).toEqual([
+        "@QA Lead (agent_qa_lead)",
+        "@QA Lead (agent_ceo)",
+      ]);
+      await user.keyboard("{ArrowDown}{Enter}status?{Enter}");
+      await waitFor(() =>
+        expect(harness.client.postCommsRoomMessage).toHaveBeenCalledWith(
+          "room_active_1",
+          {
+            content: "@QA Lead (agent_ceo) status?",
+            mentioned_agent_ids: ["agent_ceo"],
+          },
+          { orgId: "org_demo" },
+        ),
+      );
+    });
   });
 
   it("invalidates open room detail on SSE room_snapshot lag recovery so missed messages are fetched", async () => {
@@ -2508,7 +2739,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     expect(history.location.search).toContain("room_active_1");
   });
 
-  it("renders the same composer in /comms and /chat, with mentions outside the input box and no context controls in rooms", async () => {
+  it("renders the same composer in /comms and /chat, with no mention chips and no context controls in rooms", async () => {
     const { client } = createCommsMockHarness();
 
     // Structural fingerprint of the input box, minus the controls only /chat has.
@@ -2529,13 +2760,11 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     );
     const form = await screen.findByRole("form", { name: "Chime in to room" });
     const box = form.querySelector<HTMLElement>(".agent-chat-composer-box")!;
-    const mentions = within(form).getByRole("group", {
-      name: "Mention agents",
-    });
-    expect(box).not.toContainElement(mentions);
+    // The form is the input box and nothing else: no mention chips above it.
+    expect(Array.from(form.children)).toEqual([box]);
     expect(
-      mentions.compareDocumentPosition(box) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+      within(form).queryByRole("button", { name: /^@/ }),
+    ).not.toBeInTheDocument();
     // Commands stays available while the attention banner is showing.
     expect(screen.getByLabelText("Room attention banner")).toBeVisible();
     const commands = within(box).getByRole("button", {
