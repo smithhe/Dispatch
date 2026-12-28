@@ -11756,7 +11756,7 @@
                 }
               }
             },
-            "description": "Invalid host name, concurrency limit, or attempted rename of host_local"
+            "description": "Invalid host name or concurrency limit"
           },
           "401": {
             "content": {

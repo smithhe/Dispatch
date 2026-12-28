@@ -4,6 +4,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { ModalLayer } from "../components/ModalLayer";
+import { SensitiveText } from "../components/SensitiveText";
 import { AgentChatPanel } from "../components/AgentChatPanel";
 import { AgentHarnessAuthCard } from "../components/AgentHarnessAuthCard";
 import {
@@ -1631,8 +1632,11 @@ export function AgentsTeamsView({
                             {agent.harness_account_hint ? (
                               <div className="roster-prop-row">
                                 <dt>Account</dt>
-                                <dd title={agent.harness_account_hint}>
-                                  {agent.harness_account_hint}
+                                <dd>
+                                  <SensitiveText
+                                    value={agent.harness_account_hint}
+                                    label={`${agent.name} account`}
+                                  />
                                 </dd>
                               </div>
                             ) : null}

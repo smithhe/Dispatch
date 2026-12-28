@@ -22,6 +22,7 @@ import type {
 } from "../types";
 
 import { ModalLayer } from "./ModalLayer";
+import { SensitiveText } from "./SensitiveText";
 
 export { agentAuthStatusPillClass, formatAgentAuthStatusLabel };
 
@@ -820,9 +821,11 @@ export function AgentHarnessAuthCard({
 
       <div className="provider-meta-row">
         {authItem.account_hint ? (
-          <span className="provider-account-hint" title={authItem.account_hint}>
-            {authItem.account_hint}
-          </span>
+          <SensitiveText
+            value={authItem.account_hint}
+            label="account"
+            className="provider-account-hint"
+          />
         ) : null}
         {authItem.last_verified_at ? (
           <span className="provider-verified-meta">

@@ -807,7 +807,7 @@ async fn run_host_tunnel_connection(
     request_body = UpdateHostRequest,
     responses(
         (status = 200, description = "Updated host", body = HostItem),
-        (status = 400, description = "Invalid host name, concurrency limit, or attempted rename of host_local", body = ErrorResponse),
+        (status = 400, description = "Invalid host name or concurrency limit", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
         (status = 404, description = "Linked host not found", body = ErrorResponse)

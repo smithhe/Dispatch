@@ -8087,6 +8087,43 @@ a {
   margin-bottom: 8px;
 }
 
+.sensitive-text-toggle {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 1px 5px;
+  margin: -1px -5px;
+  border-radius: 5px;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  text-align: left;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.sensitive-text-toggle:hover,
+.sensitive-text-toggle:focus-visible {
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
+  outline: none;
+}
+
+.sensitive-text-value {
+  filter: blur(5px);
+  user-select: none;
+  transition: filter 140ms ease;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sensitive-text-toggle.is-revealed .sensitive-text-value {
+  filter: none;
+  user-select: text;
+}
+
 .host-card.is-highlighted {
   border-color: var(--accent-primary);
   box-shadow: 0 0 0 1px var(--accent-primary-surface);

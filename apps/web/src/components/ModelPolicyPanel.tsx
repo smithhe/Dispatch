@@ -3,10 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { formatRuntimeLabel } from "../lib/format";
-import {
-  formatModelDisplayLabel,
-  parseModelCatalog,
-} from "../lib/modelOptions";
+import { parseModelCatalog } from "../lib/modelOptions";
 import {
   ALL_RUNTIMES,
   type OwnerAgentDetail,
@@ -41,8 +38,12 @@ function pickDiscoveryAgentForRuntime(
 }
 
 interface SelectableCatalogModel {
-  id: string;
+  key: string;
+  /** Exact allowlist ID(s) toggled by this row. Bracket/option-backed families use `[baseId]`;
+   *  hyphen effort-suffixed legacy families (e.g. Antigravity) toggle all concrete variant IDs. */
+  policyIds: string[];
   displayName: string;
+  subtitle: string | null;
   isDefault: boolean;
 }
 
@@ -52,12 +53,16 @@ function RuntimePolicy({
   runtime,
   saved,
   sourceAgent,
+  agentsLoading,
+  agentsError,
 }: {
   orgId: string;
   queryOrgId?: string;
   runtime: RuntimeKind;
   saved: string[];
   sourceAgent: OwnerAgentDetail | null;
+  agentsLoading: boolean;
+  agentsError: unknown;
 }) {
   const api = useWorkspaceApi();
   const queryClient = useQueryClient();
@@ -86,20 +91,39 @@ function RuntimePolicy({
     const raw = catalogQuery.data?.models ?? [];
     if (!raw.length) return [];
     const parsed = parseModelCatalog(raw);
-    return parsed.baseModels.map((group) => ({
-      id: group.baseId,
-      displayName: group.displayName,
-      isDefault: group.isDefault,
-    }));
+    return parsed.baseModels.map((group) => {
+      const usesBackendBaseId =
+        group.optionSpecs.length > 0 ||
+        group.variants.some((v) => v.id.includes("[") || v.id === group.baseId);
+      const policyIds = usesBackendBaseId
+        ? [group.baseId]
+        : [...new Set(group.variants.map((v) => v.id))];
+      const subtitle = usesBackendBaseId
+        ? group.displayName !== group.baseId
+          ? group.baseId
+          : null
+        : policyIds.length > 1
+          ? `${policyIds.length} variants (${group.baseId}-*)`
+          : policyIds[0] !== group.displayName
+            ? (policyIds[0] ?? null)
+            : null;
+      return {
+        key: group.baseId,
+        policyIds,
+        displayName: group.displayName,
+        subtitle,
+        isDefault: group.isDefault,
+      };
+    });
   }, [catalogQuery.data]);
 
   const discoveredIdSet = useMemo(
-    () => new Set(discoveredModels.map((m) => m.id)),
+    () => new Set(discoveredModels.flatMap((m) => m.policyIds)),
     [discoveredModels],
   );
 
-  // Preserve any already-configured policy entries not matching a discovered base ID
-  // (e.g. exact variant rules or models from an offline host).
+  // Preserve any already-configured policy entries not matching a discovered checkbox ID
+  // (e.g. exact variant rules like `grok-4.6[fast=false]` or models from an offline host).
   const extraSelectedIds = useMemo(
     () => models.filter((id) => !discoveredIdSet.has(id)),
     [models, discoveredIdSet],
@@ -110,8 +134,9 @@ function RuntimePolicy({
     if (!q) return discoveredModels;
     return discoveredModels.filter(
       (item) =>
-        item.id.toLowerCase().includes(q) ||
-        item.displayName.toLowerCase().includes(q),
+        item.key.toLowerCase().includes(q) ||
+        item.displayName.toLowerCase().includes(q) ||
+        item.policyIds.some((id) => id.toLowerCase().includes(q)),
     );
   }, [discoveredModels, search]);
 
@@ -135,12 +160,14 @@ function RuntimePolicy({
     },
   });
 
-  const toggleModel = (modelId: string) => {
+  const toggleItem = (item: SelectableCatalogModel) => {
     update.reset();
-    if (selectedSet.has(modelId)) {
-      setDraft(models.filter((item) => item !== modelId));
+    const allSelected = item.policyIds.every((id) => selectedSet.has(id));
+    if (allSelected) {
+      const removeSet = new Set(item.policyIds);
+      setDraft(models.filter((id) => !removeSet.has(id)));
     } else {
-      setDraft([...models, modelId]);
+      setDraft([...new Set([...models, ...item.policyIds])]);
     }
   };
 
@@ -179,7 +206,7 @@ function RuntimePolicy({
                 setDraft([
                   ...new Set([
                     ...extraSelectedIds,
-                    ...discoveredModels.map((m) => m.id),
+                    ...discoveredModels.flatMap((m) => m.policyIds),
                   ]),
                 ]);
               }}
@@ -213,25 +240,35 @@ function RuntimePolicy({
           >
             {filteredDiscovered.length > 0 ? (
               filteredDiscovered.map((item) => {
-                const checked = selectedSet.has(item.id);
+                const selectedCount = item.policyIds.filter((id) =>
+                  selectedSet.has(id),
+                ).length;
+                const checked = selectedCount === item.policyIds.length;
+                const partial =
+                  selectedCount > 0 && selectedCount < item.policyIds.length;
                 return (
                   <label
-                    key={item.id}
-                    className={`policy-model-item${checked ? " is-selected" : ""}`}
+                    key={item.key}
+                    className={`policy-model-item${checked || partial ? " is-selected" : ""}`}
                   >
                     <input
                       type="checkbox"
                       checked={checked}
+                      ref={(el) => {
+                        if (el) el.indeterminate = partial;
+                      }}
                       disabled={update.isPending}
-                      onChange={() => toggleModel(item.id)}
+                      onChange={() => toggleItem(item)}
                     />
                     <span className="policy-model-item-text">
                       <span className="policy-model-item-name">
                         {item.displayName}
                         {item.isDefault ? " (default)" : ""}
                       </span>
-                      {item.displayName !== item.id ? (
-                        <span className="policy-model-item-id">{item.id}</span>
+                      {item.subtitle ? (
+                        <span className="policy-model-item-id">
+                          {item.subtitle}
+                        </span>
                       ) : null}
                     </span>
                   </label>
@@ -244,21 +281,29 @@ function RuntimePolicy({
             )}
           </div>
         </>
-      ) : sourceAgent && catalogQuery.isPending ? (
+      ) : agentsLoading || (sourceAgent && catalogQuery.isPending) ? (
         <p className="pref-toggle-hint" role="status">
-          Discovering live {label} models from {sourceAgent.name}…
+          {sourceAgent
+            ? `Discovering live ${label} models from ${sourceAgent.name}…`
+            : `Loading ${label} agents…`}
+        </p>
+      ) : agentsError ? (
+        <p className="form-error" role="alert">
+          {policyError(agentsError)}
         </p>
       ) : (
         <div className="provider-card-actions">
           <span className="pref-toggle-hint">
             {!sourceAgent
               ? `Hire and authenticate a ${label} agent to load a selectable model list.`
-              : catalogStatus === "auth_required"
-                ? `Authenticate ${sourceAgent.name} in Agents to load the selectable ${label} model list.`
-                : catalogStatus === "host_offline"
-                  ? `${sourceAgent.host_name ?? "Assigned host"} is offline — bring it online to load ${label} models.`
-                  : (catalogQuery.data?.error ??
-                    `No live ${label} models were returned yet.`)}
+              : catalogQuery.isError
+                ? policyError(catalogQuery.error)
+                : catalogStatus === "auth_required"
+                  ? `Authenticate ${sourceAgent.name} in Agents to load the selectable ${label} model list.`
+                  : catalogStatus === "host_offline"
+                    ? `${sourceAgent.host_name ?? "Assigned host"} is offline — bring it online to load ${label} models.`
+                    : (catalogQuery.data?.error ??
+                      `No live ${label} models were returned yet.`)}
           </span>
           {sourceAgent ? (
             <button
@@ -287,7 +332,7 @@ function RuntimePolicy({
                 setDraft(models.filter((model) => model !== id));
               }}
             >
-              {formatModelDisplayLabel(id)} <span aria-hidden="true">×</span>
+              {id} <span aria-hidden="true">×</span>
             </button>
           ))}
         </div>
@@ -399,6 +444,8 @@ export function ModelPolicyPanel({ orgId }: { orgId?: string }) {
             queryOrgId={orgId}
             runtime={runtime}
             sourceAgent={pickDiscoveryAgentForRuntime(allAgents, runtime)}
+            agentsLoading={agentsQuery.isPending}
+            agentsError={agentsQuery.isError ? agentsQuery.error : null}
             saved={
               query.data.policies.find((item) => item.runtime_kind === runtime)
                 ?.allowed_models ?? []

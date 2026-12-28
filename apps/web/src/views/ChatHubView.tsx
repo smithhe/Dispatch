@@ -66,7 +66,6 @@ const BUCKET_OPTIONS: readonly {
   { id: "pinned", label: "Pinned" },
   { id: "active", label: "Active" },
   { id: "snoozed", label: "Snoozed" },
-  { id: "archived", label: "Archived" },
 ];
 
 const GROUP_SECTIONS: readonly {
@@ -201,6 +200,10 @@ export function ChatHubView({
     useGlobalChatStream();
   const snoozedFooterListId = useId();
   const [snoozedFooterOpen, setSnoozedFooterOpen] = useState(false);
+  const archivedFooterListId = useId();
+  const [archivedFooterOpen, setArchivedFooterOpen] = useState(
+    () => initialSearch.bucket === "archived",
+  );
 
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
     initialSearch.session ?? null,
@@ -208,8 +211,10 @@ export function ChatHubView({
   const [explicitSelection, setExplicitSelection] = useState<boolean>(() =>
     Boolean(initialSearch.session),
   );
-  const [bucket, setBucket] = useState<ChatHubBucket>(
-    initialSearch.bucket ?? "all",
+  const [bucket, setBucket] = useState<ChatHubBucket>(() =>
+    initialSearch.bucket && initialSearch.bucket !== "archived"
+      ? initialSearch.bucket
+      : "all",
   );
   const [agentFilter, setAgentFilter] = useState<string>(
     initialSearch.agentId ?? "",
@@ -367,7 +372,12 @@ export function ChatHubView({
   useEffect(() => {
     setSelectedSessionId(initialSearch.session ?? null);
     setExplicitSelection(Boolean(initialSearch.session));
-    setBucket(initialSearch.bucket ?? "all");
+    if (initialSearch.bucket === "archived") {
+      setBucket("all");
+      setArchivedFooterOpen(true);
+    } else {
+      setBucket(initialSearch.bucket ?? "all");
+    }
     setAgentFilter(initialSearch.agentId ?? "");
     setProductFilter(initialSearch.productId ?? "");
     setProjectFilter(initialSearch.projectId ?? "");
@@ -590,6 +600,11 @@ export function ChatHubView({
         (s) => classifySessionBucket(s, nowMs) === "snoozed",
       ),
     [entityFilteredSessions, nowMs],
+  );
+
+  const archivedSessions = useMemo(
+    () => entityFilteredSessions.filter((s) => s.status === "archived"),
+    [entityFilteredSessions],
   );
 
   const mainAllSessions = useMemo(
@@ -1429,7 +1444,9 @@ export function ChatHubView({
               </div>
             ) : visibleSessions.length === 0 ? (
               <div className="agent-chat-rail-empty">
-                No threads match this filter.
+                {archivedSessions.length > 0 && bucket === "all"
+                  ? "No active threads. Expand Archived below to view archived chats."
+                  : "No threads match this filter."}
               </div>
             ) : bucket === "all" ? (
               mainAllSessions.length === 0 ? (
@@ -1521,6 +1538,53 @@ export function ChatHubView({
                   className="chat-hub-snoozed-list"
                 >
                   {snoozedSessions.map(renderSessionRow)}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* Minimized collapsible Archived footer — always visible whenever archived threads exist */}
+          {bucket !== "archived" && archivedSessions.length > 0 ? (
+            <div
+              className={`chat-hub-snoozed-footer${archivedFooterOpen ? " is-open" : ""}`}
+              aria-label="Archived threads"
+            >
+              <button
+                type="button"
+                className="chat-hub-snoozed-toggle"
+                aria-expanded={archivedFooterOpen}
+                aria-controls={archivedFooterListId}
+                onClick={() => setArchivedFooterOpen((open) => !open)}
+              >
+                <span className="chat-hub-snoozed-toggle-left">
+                  <svg
+                    className={`chat-hub-snoozed-chevron${archivedFooterOpen ? " is-open" : ""}`}
+                    width="12"
+                    height="12"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M6 4.25 10.25 8 6 11.75"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  <span>Archived</span>
+                </span>
+                <span className="chat-hub-snoozed-count">
+                  {archivedSessions.length}
+                </span>
+              </button>
+              {archivedFooterOpen ? (
+                <div
+                  id={archivedFooterListId}
+                  className="chat-hub-snoozed-list"
+                >
+                  {archivedSessions.map(renderSessionRow)}
                 </div>
               ) : null}
             </div>
@@ -1702,7 +1766,7 @@ export function ChatHubView({
                   })
                 }
               >
-                {openMenuSession.status === "archived" ? "Restore" : "Archive"}
+                {openMenuSession.status === "archived" ? "Unarchive" : "Archive"}
               </button>
             </div>,
             document.body,

@@ -1111,7 +1111,7 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       name: "Filter threads",
     });
     await user.click(filterToggle);
-    const filterPopover = within(hubSidebar).getByRole("dialog", {
+    let filterPopover = within(hubSidebar).getByRole("dialog", {
       name: "Thread filters",
     });
 
@@ -1153,14 +1153,27 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       within(hubSidebar).queryByLabelText("Snoozed threads"),
     ).not.toBeInTheDocument();
 
-    await user.click(
-      within(filterPopover).getByRole("tab", { name: /Archived/i }),
-    );
+    // Archived is NOT hidden inside the filter popover; it lives in a dedicated collapsible
+    // footer at the bottom of the thread list.
     expect(
-      await within(hubSidebar).findByText("Old Sprint Retro"),
-    ).toBeInTheDocument();
+      within(filterPopover).queryByRole("tab", { name: /Archived/i }),
+    ).not.toBeInTheDocument();
 
     await user.click(within(filterPopover).getByRole("tab", { name: /All/i }));
+
+    const archivedFooter = within(hubSidebar).getByLabelText(
+      "Archived threads",
+    );
+    await user.click(
+      within(archivedFooter).getByRole("button", { name: /^Archived\b/i }),
+    );
+    expect(
+      await within(archivedFooter).findByText("Old Sprint Retro"),
+    ).toBeInTheDocument();
+    // Collapse back so search assertions stay scoped cleanly.
+    await user.click(
+      within(archivedFooter).getByRole("button", { name: /^Archived\b/i }),
+    );
 
     // Search input filtering on compact toolbar row.
     const searchInput = within(hubSidebar).getByLabelText("Search threads");
@@ -1172,6 +1185,13 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       within(hubSidebar).queryByText("Live Build & Review"),
     ).not.toBeInTheDocument();
     await user.clear(searchInput);
+
+    // Re-open filter popover (clicking the Archived footer outside dismissed it)
+    // before testing entity filters inside the popover.
+    await user.click(filterToggle);
+    filterPopover = within(hubSidebar).getByRole("dialog", {
+      name: "Thread filters",
+    });
 
     // Filter by Agent -> Product -> Project -> Ticket -> Clear filters inside popover.
     await user.selectOptions(
@@ -1337,23 +1357,19 @@ describe("Unified Chat Hub (/chat) & Live Turn Streaming", () => {
       );
     });
 
-    // Archive & Restore (via Filter popover -> Archived tab)
-    await user.click(
-      within(hubSidebar).getByRole("button", { name: "Filter threads" }),
+    // Expand Archived footer down below & Unarchive
+    const archivedFooter2 = within(hubSidebar).getByLabelText(
+      "Archived threads",
     );
-    const filterDialog2 = within(hubSidebar).getByRole("dialog", {
-      name: "Thread filters",
-    });
     await user.click(
-      within(filterDialog2).getByRole("tab", { name: /Archived/i }),
+      within(archivedFooter2).getByRole("button", { name: /Archived/i }),
     );
-    await user.keyboard("{Escape}");
     await user.click(
-      within(hubSidebar).getByRole("button", {
+      within(archivedFooter2).getByRole("button", {
         name: "Thread actions for Old Sprint Retro",
       }),
     );
-    await user.click(screen.getByRole("menuitem", { name: "Restore" }));
+    await user.click(screen.getByRole("menuitem", { name: "Unarchive" }));
     await waitFor(() => {
       expect(mock.client.updateChatSession).toHaveBeenCalledWith(
         "chat_archived_5",

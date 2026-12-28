@@ -6831,7 +6831,7 @@ export interface operations {
                     "application/json": components["schemas"]["HostItem"];
                 };
             };
-            /** @description Invalid host name, concurrency limit, or attempted rename of host_local */
+            /** @description Invalid host name or concurrency limit */
             400: {
                 headers: {
                     [name: string]: unknown;

@@ -905,15 +905,17 @@ async fn full_loopback_dispatch_host_tunnel_e2e_lifecycle() {
         .unwrap();
     assert_eq!(clear_model.status(), reqwest::StatusCode::OK);
 
-    // Test `host_local` rename & unlink rejection (`400`) and expired pairing token rejection (`401`).
+    // Test `host_local` rename (`200`), unlink rejection (`400`), and expired pairing token rejection (`401`).
     let rename_local = http
         .patch(format!("{base_url}/api/v1/hosts/host_local"))
         .bearer_auth(&owner_token)
-        .json(&json!({ "name": "Cannot Rename Local" }))
+        .json(&json!({ "name": "Primary Control Plane" }))
         .send()
         .await
         .unwrap();
-    assert_eq!(rename_local.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(rename_local.status(), reqwest::StatusCode::OK);
+    let renamed_body: serde_json::Value = rename_local.json().await.unwrap();
+    assert_eq!(renamed_body["name"], "Primary Control Plane");
 
     let delete_local = http
         .delete(format!("{base_url}/api/v1/hosts/host_local"))
