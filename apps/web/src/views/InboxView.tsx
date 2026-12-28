@@ -524,43 +524,66 @@ export function InboxView({
                       </span>
                     ) : null}
                   </div>
-                  <span
-                    className="inbox-viewer-time"
-                    title={`Card ID: ${activeCard.id}`}
-                  >
-                    {formatRelativeTime(activeCard.created_at)}
-                  </span>
+                  <div className="inbox-viewer-header-actions">
+                    <span
+                      className="inbox-viewer-time"
+                      title={`Card ID: ${activeCard.id}`}
+                    >
+                      {formatRelativeTime(activeCard.created_at)}
+                    </span>
+                    {activeCard.comms_room_id ? (
+                      <button
+                        type="button"
+                        className="inbox-open-room-cta"
+                        onClick={() =>
+                          void navigate({
+                            to: "/comms",
+                            search: { room: activeCard.comms_room_id },
+                          })
+                        }
+                      >
+                        <svg
+                          width="13"
+                          height="13"
+                          viewBox="0 0 16 16"
+                          fill="none"
+                          aria-hidden="true"
+                        >
+                          <path
+                            d="M2.5 3.75A1.75 1.75 0 0 1 4.25 2h7.5A1.75 1.75 0 0 1 13.5 3.75v5.5A1.75 1.75 0 0 1 11.75 11H6.2l-2.8 2.4c-.36.3-.9.05-.9-.42V3.75Z"
+                            stroke="currentColor"
+                            strokeWidth="1.35"
+                            strokeLinejoin="round"
+                          />
+                        </svg>
+                        <span>Open Agent Room</span>
+                        <span className="inbox-open-room-arrow" aria-hidden="true">
+                          →
+                        </span>
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
 
                 <h2 className="inbox-viewer-title">{activeCard.title}</h2>
 
-                {/* Linked context strip */}
-                <div className="inbox-context-strip">
+                {/* Single-row metadata strip */}
+                <div className="inbox-context-strip" aria-label="Decision metadata">
                   {activeCard.requested_by_name ? (
-                    <span className="inbox-ctx-chip" title="Requested by">
+                    <span className="inbox-meta-item" title="Requested by">
                       <span className="inbox-monogram" aria-hidden="true">
                         {formatAgentInitials(activeCard.requested_by_name)}
                       </span>
-                      <span>{activeCard.requested_by_name}</span>
+                      <span className="inbox-meta-label">Requested by</span>
+                      <span className="inbox-meta-val">
+                        {activeCard.requested_by_name}
+                      </span>
                     </span>
                   ) : null}
 
-                  <span className="inbox-ctx-chip" title="Product">
-                    <svg
-                      width="12"
-                      height="12"
-                      viewBox="0 0 16 16"
-                      fill="none"
-                      aria-hidden="true"
-                    >
-                      <path
-                        d="M8 1.8l5.5 3.1v6.2L8 14.2l-5.5-3.1V4.9L8 1.8z"
-                        stroke="currentColor"
-                        strokeWidth="1.35"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                    <span>
+                  <span className="inbox-meta-item" title="Product">
+                    <span className="inbox-meta-label">Product</span>
+                    <span className="inbox-meta-val">
                       {resolveProductName(
                         activeCard.product_id,
                         activeCard.product_name,
@@ -571,7 +594,7 @@ export function InboxView({
                   {activeCard.project_id ? (
                     <button
                       type="button"
-                      className="inbox-ctx-link"
+                      className="inbox-meta-link"
                       onClick={() =>
                         void navigate({
                           to: "/board",
@@ -579,8 +602,8 @@ export function InboxView({
                         })
                       }
                     >
-                      <span className="inbox-ctx-key">Project</span>
-                      <span className="inbox-ctx-val">
+                      <span className="inbox-meta-label">Project</span>
+                      <span className="inbox-meta-val">
                         {activeCard.project_title ?? activeCard.project_id}
                       </span>
                       <span className="inbox-ctx-arrow" aria-hidden="true">
@@ -592,7 +615,7 @@ export function InboxView({
                   {activeCard.ticket_id ? (
                     <button
                       type="button"
-                      className="inbox-ctx-link"
+                      className="inbox-meta-link"
                       onClick={() =>
                         void navigate({
                           to: "/board",
@@ -600,8 +623,8 @@ export function InboxView({
                         })
                       }
                     >
-                      <span className="inbox-ctx-key">Ticket</span>
-                      <span className="inbox-ctx-val">
+                      <span className="inbox-meta-label">Ticket</span>
+                      <span className="inbox-meta-val">
                         {activeCard.ticket_title ?? activeCard.ticket_id}
                       </span>
                       {activeCard.ticket_stage ? (
@@ -615,94 +638,25 @@ export function InboxView({
                     </button>
                   ) : null}
 
-                  {activeCard.comms_room_id ? (
-                    <button
-                      type="button"
-                      className="inbox-ctx-link inbox-ctx-comms-link"
-                      onClick={() =>
-                        void navigate({
-                          to: "/comms",
-                          search: { room: activeCard.comms_room_id },
-                        })
-                      }
-                    >
-                      <span className="inbox-ctx-val">Open Agent Room</span>
-                      <span className="inbox-ctx-arrow" aria-hidden="true">
-                        →
-                      </span>
-                    </button>
-                  ) : null}
-
                   {activeCard.repository ? (
-                    <span className="inbox-ctx-chip inbox-ctx-mono" title="Repository">
-                      <svg
-                        width="12"
-                        height="12"
-                        viewBox="0 0 16 16"
-                        fill="none"
-                        aria-hidden="true"
-                      >
-                        <circle
-                          cx="5"
-                          cy="3.5"
-                          r="1.5"
-                          stroke="currentColor"
-                          strokeWidth="1.3"
-                        />
-                        <circle
-                          cx="11"
-                          cy="5.5"
-                          r="1.5"
-                          stroke="currentColor"
-                          strokeWidth="1.3"
-                        />
-                        <circle
-                          cx="5"
-                          cy="12.5"
-                          r="1.5"
-                          stroke="currentColor"
-                          strokeWidth="1.3"
-                        />
-                        <path
-                          d="M5 5v6M11 7v1.5a2 2 0 0 1-2 2H5"
-                          stroke="currentColor"
-                          strokeWidth="1.3"
-                          strokeLinecap="round"
-                        />
-                      </svg>
-                      <span>{activeCard.repository}</span>
+                    <span
+                      className="inbox-meta-item inbox-ctx-mono"
+                      title="Repository"
+                    >
+                      <span className="inbox-meta-label">Repo</span>
+                      <span className="inbox-meta-val">
+                        {activeCard.repository}
+                      </span>
                     </span>
                   ) : null}
 
                   {activeCard.target_environment ? (
-                    <span className="inbox-ctx-chip" title="Target environment">
-                      <svg
-                        width="12"
-                        height="12"
-                        viewBox="0 0 16 16"
-                        fill="none"
-                        aria-hidden="true"
-                      >
-                        <rect
-                          x="2.2"
-                          y="3"
-                          width="11.6"
-                          height="4.2"
-                          rx="1"
-                          stroke="currentColor"
-                          strokeWidth="1.3"
-                        />
-                        <rect
-                          x="2.2"
-                          y="8.8"
-                          width="11.6"
-                          height="4.2"
-                          rx="1"
-                          stroke="currentColor"
-                          strokeWidth="1.3"
-                        />
-                      </svg>
-                      <span>
+                    <span
+                      className="inbox-meta-item"
+                      title="Target environment"
+                    >
+                      <span className="inbox-meta-label">Env</span>
+                      <span className="inbox-meta-val">
                         {activeCard.target_environment.name} (
                         {activeCard.target_environment.tier})
                       </span>
@@ -712,27 +666,37 @@ export function InboxView({
               </header>
 
               {/* Structured decision brief */}
-              <div className="inbox-sections">
+              <div className="inbox-brief">
                 <div
-                  className={`inbox-section-box inbox-section-highlight${
+                  className={`inbox-recommendation-hero${
                     activeCard.is_unknown_outcome_hold
-                      ? " inbox-section-hold"
+                      ? " inbox-recommendation-hold"
                       : ""
                   }`}
                 >
                   <h3 className="inbox-section-label">Recommendation</h3>
-                  <p className="inbox-section-lead">
+                  <p className="inbox-recommendation-body">
                     {activeCard.recommendation}
                   </p>
                 </div>
 
-                <div className="inbox-section-box">
-                  <h3 className="inbox-section-label">Why you</h3>
-                  <p>{activeCard.why_you}</p>
+                <div className="inbox-details-grid" aria-label="Decision details">
+                  <div className="inbox-detail-col">
+                    <h3 className="inbox-section-label">Why you</h3>
+                    <p>{activeCard.why_you}</p>
+                  </div>
+                  <div className="inbox-detail-col">
+                    <h3 className="inbox-section-label">Impact</h3>
+                    <p>{activeCard.impact}</p>
+                  </div>
+                  <div className="inbox-detail-col">
+                    <h3 className="inbox-section-label">After your answer</h3>
+                    <p>{activeCard.after_your_answer}</p>
+                  </div>
                 </div>
 
                 {activeCard.evidence.length > 0 ? (
-                  <div className="inbox-section-box">
+                  <div className="inbox-evidence-section">
                     <h3 className="inbox-section-label">Evidence</h3>
                     <ul className="evidence-list">
                       {activeCard.evidence.map((ev, idx) => (
@@ -755,23 +719,12 @@ export function InboxView({
                     </ul>
                   </div>
                 ) : null}
-
-                <div className="inbox-two-col">
-                  <div className="inbox-section-box">
-                    <h3 className="inbox-section-label">Impact</h3>
-                    <p>{activeCard.impact}</p>
-                  </div>
-                  <div className="inbox-section-box">
-                    <h3 className="inbox-section-label">After your answer</h3>
-                    <p>{activeCard.after_your_answer}</p>
-                  </div>
-                </div>
               </div>
 
               {activeCard.follow_up_questions &&
               activeCard.follow_up_questions.length > 0 ? (
                 <div
-                  className="inbox-section-box"
+                  className="inbox-evidence-section"
                   aria-label="Follow-up questions"
                 >
                   <h3 className="inbox-section-label">Follow-up questions</h3>
@@ -846,24 +799,57 @@ export function InboxView({
                   </div>
 
                   {activeCard.options.length > 0 ? (
-                    <div className="form-field">
-                      <label htmlFor="inbox-alt-option">
-                        Alternative options
-                      </label>
-                      <select
-                        id="inbox-alt-option"
-                        className="field-select inbox-field-control"
-                        value={selectedOption}
-                        onChange={(event) =>
-                          setSelectedOption(event.target.value)
-                        }
+                    <div className="inbox-options-block">
+                      <div className="inbox-options-head">
+                        <label
+                          htmlFor="inbox-alt-option"
+                          className="inbox-options-label"
+                        >
+                          Alternative options
+                        </label>
+                        <select
+                          id="inbox-alt-option"
+                          aria-label="Alternative options"
+                          className="field-select inbox-field-control inbox-alt-select-inline"
+                          value={selectedOption}
+                          onChange={(event) =>
+                            setSelectedOption(event.target.value)
+                          }
+                        >
+                          {activeCard.options.map((opt) => (
+                            <option key={opt} value={opt}>
+                              {opt}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div
+                        className="inbox-option-cards"
+                        role="radiogroup"
+                        aria-label="Alternative option choices"
                       >
-                        {activeCard.options.map((opt) => (
-                          <option key={opt} value={opt}>
-                            {opt}
-                          </option>
-                        ))}
-                      </select>
+                        {activeCard.options.map((opt) => {
+                          const isSelected = selectedOption === opt;
+                          return (
+                            <button
+                              key={opt}
+                              type="button"
+                              role="radio"
+                              aria-checked={isSelected}
+                              className={`inbox-option-card${
+                                isSelected ? " is-selected" : ""
+                              }`}
+                              onClick={() => setSelectedOption(opt)}
+                            >
+                              <span
+                                className="inbox-option-dot"
+                                aria-hidden="true"
+                              />
+                              <span className="inbox-option-text">{opt}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
                   ) : null}
 

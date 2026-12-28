@@ -2221,4 +2221,237 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       await screen.findByRole("alert"),
     ).toHaveTextContent("Team lead must be an active member of this team");
   });
+
+  it("renders the pause/attention banner below the transcript (above composer) and shows Limit Hit badges on turn-limit-paused rooms", async () => {
+    const { client } = createCommsMockHarness();
+    const history = createMemoryHistory({
+      initialEntries: ["/comms?room=room_paused_limit"],
+    });
+
+    render(<App apiClient={client} history={history} />);
+
+    // Left sidebar row shows distinct "Limit Hit" badge instead of generic "Paused"
+    const needsGroup = await screen.findByRole("region", {
+      name: "Needs Input / Paused",
+    });
+    expect(within(needsGroup).getByText("Limit Hit")).toBeInTheDocument();
+    expect(within(needsGroup).queryByText("Paused")).not.toBeInTheDocument();
+
+    // Room header shows "Limit Hit" pill next to "Turn 20 / 20"
+    const roomPane = screen.getByRole("region", {
+      name: "Agent communication room",
+    });
+    expect(
+      await within(roomPane).findByRole("heading", {
+        name: "Architecture Budget Review",
+      }),
+    ).toBeInTheDocument();
+    const headerEl = roomPane.querySelector("header.comms-room-header")!;
+    expect(within(headerEl as HTMLElement).getByText("Turn 20 / 20")).toBeInTheDocument();
+    expect(within(headerEl as HTMLElement).getByText("Limit Hit")).toBeInTheDocument();
+
+    // Pause / attention banner renders AFTER .comms-transcript and BEFORE the composer in DOM order
+    const transcriptEl = roomPane.querySelector(".comms-transcript")!;
+    const bannerEl = within(roomPane).getByLabelText("Room attention banner");
+    const composerWrapEl = roomPane.querySelector(".agent-chat-composer-wrap")!;
+
+    expect(
+      transcriptEl.compareDocumentPosition(bannerEl) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      bannerEl.compareDocumentPosition(composerWrapEl) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("uses the unified personal-chat composer box with slash commands (/pause, /continue, /help, skills) and strictly omits context management", async () => {
+    const user = userEvent.setup();
+    const { client } = createCommsMockHarness();
+    vi.mocked(client.listChatSkills).mockResolvedValue({
+      commands: [
+        {
+          name: "compact",
+          description: "Compact conversation context window",
+        },
+      ],
+      skills: [
+        {
+          name: "release-check",
+          description: "Run release readiness checklist",
+          source: "workspace",
+        },
+      ],
+    });
+
+    const history = createMemoryHistory({
+      initialEntries: ["/comms?room=room_active_1"],
+    });
+    render(<App apiClient={client} history={history} />);
+
+    expect(
+      await screen.findByRole("heading", { name: "Release Readiness Sync" }),
+    ).toBeInTheDocument();
+
+    const roomPane = screen.getByRole("region", {
+      name: "Agent communication room",
+    });
+    expect(roomPane.querySelector(".agent-chat-composer-box")).toBeInTheDocument();
+    expect(roomPane.querySelector(".agent-chat-textarea")).toBeInTheDocument();
+    // Strictly no context usage meter or Compact button
+    expect(roomPane.querySelector(".chat-context-meter")).not.toBeInTheDocument();
+    expect(
+      within(roomPane).queryByRole("button", { name: /^Compact$/i }),
+    ).not.toBeInTheDocument();
+
+    // Open slash palette via "/" Commands button — includes room commands & discovered skills, omits /compact
+    const slashBtn = within(roomPane).getByRole("button", {
+      name: "Commands and skills",
+    });
+    await user.click(slashBtn);
+
+    const palette = await screen.findByRole("listbox", {
+      name: "Slash commands and skills",
+    });
+    expect(within(palette).getByText("/pause")).toBeInTheDocument();
+    expect(within(palette).getByText("/continue")).toBeInTheDocument();
+    expect(within(palette).getByText("/close")).toBeInTheDocument();
+    expect(within(palette).getByText("/help")).toBeInTheDocument();
+    expect(within(palette).getByText("/skills")).toBeInTheDocument();
+    expect(within(palette).getByText("/release-check")).toBeInTheDocument();
+    expect(within(palette).queryByText("/compact")).not.toBeInTheDocument();
+
+    // Escape closes palette
+    const textarea = screen.getByLabelText("Room message");
+    await user.keyboard("{Escape}");
+    expect(
+      screen.queryByRole("listbox", { name: "Slash commands and skills" }),
+    ).not.toBeInTheDocument();
+
+    // Executing /pause on submit runs pauseCommsRoom directly and clears draft
+    await user.type(textarea, "/pause");
+    await user.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(client.pauseCommsRoom).toHaveBeenCalledWith("room_active_1", {
+        orgId: "org_demo",
+      });
+    });
+    expect(textarea).toHaveValue("");
+    expect(client.postCommsRoomMessage).not.toHaveBeenCalled();
+
+    // Executing /continue on the now-paused room runs continueCommsRoom directly and clears draft
+    await waitFor(() => {
+      expect(screen.getByLabelText("Room attention banner")).toBeInTheDocument();
+    });
+    await user.type(textarea, "/continue");
+    await user.keyboard("{Enter}");
+    await waitFor(() => {
+      expect(client.continueCommsRoom).toHaveBeenCalledWith("room_active_1", {
+        orgId: "org_demo",
+      });
+    });
+    expect(textarea).toHaveValue("");
+
+    // Executing /help displays command hint notice cleanly
+    await user.type(textarea, "/help");
+    await user.keyboard("{Enter}");
+    expect(
+      await screen.findByText(/Room slash commands: \/pause/i),
+    ).toBeInTheDocument();
+    expect(textarea).toHaveValue("");
+  });
+
+  it("invalidates open room detail on SSE room_snapshot lag recovery so missed messages are fetched", async () => {
+    const harness = createCommsMockHarness();
+    const history = createMemoryHistory({
+      initialEntries: ["/comms?room=room_active_1"],
+    });
+    render(<App apiClient={harness.client} history={history} />);
+
+    expect(
+      await screen.findByRole("heading", { name: "Release Readiness Sync" }),
+    ).toBeInTheDocument();
+
+    const base = harness.getRoomDetail("room_active_1")!;
+    const recoveredMsg: CommsMessageItem = {
+      id: "rmsg_recovered_lag",
+      room_id: "room_active_1",
+      seq: 3,
+      sender_kind: "agent",
+      sender_agent_id: "agent_ceo",
+      sender_name: "Chief Executive",
+      content: "Recovered message after SSE broadcast lag.",
+      mentioned_agent_ids: [],
+      created_at: "2026-12-27T18:10:00Z",
+    };
+    const updatedSummary: CommsRoomSummary = {
+      ...base.room,
+      turn_count: base.room.turn_count + 1,
+      message_count: base.room.message_count + 1,
+      active_turn_count: 0,
+      updated_at: "2026-12-27T18:10:00Z",
+    };
+    harness.setRoomDetail("room_active_1", {
+      ...base,
+      room: updatedSummary,
+      messages: [...base.messages, recoveredMsg],
+    });
+
+    vi.mocked(harness.client.getCommsRoomDetail).mockClear();
+
+    // Emit SSE room_snapshot (as emitted after RecvError::Lagged) for the currently open room
+    act(() => {
+      harness.emitCommsEvent({
+        org_id: "org_demo",
+        room_id: "room_active_1",
+        event_type: "room_snapshot",
+        payload_json: {
+          room: updatedSummary,
+        },
+        created_at: "2026-12-27T18:10:00Z",
+      });
+    });
+
+    await waitFor(() => {
+      expect(harness.client.getCommsRoomDetail).toHaveBeenCalledWith(
+        "room_active_1",
+        "org_demo",
+        expect.any(AbortSignal),
+      );
+    });
+    expect(
+      await screen.findByText("Recovered message after SSE broadcast lag."),
+    ).toBeInTheDocument();
+  });
+
+  it("renders redesigned Decision Card header Open Agent Room CTA and clickable option cards synced with Alternative options select", async () => {
+    const user = userEvent.setup();
+    const { client } = createCommsMockHarness();
+    const history = createMemoryHistory({ initialEntries: ["/inbox"] });
+
+    render(<App apiClient={client} history={history} />);
+
+    const cardViewer = await screen.findByRole("region", {
+      name: "Decision Card: Approve rollout window from Release Readiness Sync",
+    });
+    const viewerHead = cardViewer.querySelector("header.inbox-viewer-head")!;
+    expect(
+      within(viewerHead as HTMLElement).getByRole("button", {
+        name: /Open Agent Room/i,
+      }),
+    ).toBeInTheDocument();
+
+    // Clicking an option card syncs with the accessible select
+    const altSelect = within(cardViewer).getByLabelText(
+      "Alternative options",
+    ) as HTMLSelectElement;
+    expect(altSelect.value).toBe("Approve window");
+
+    const deferOptionCard = within(cardViewer).getByRole("radio", {
+      name: "Defer until tomorrow",
+    });
+    await user.click(deferOptionCard);
+    expect(deferOptionCard).toHaveAttribute("aria-checked", "true");
+    expect(altSelect.value).toBe("Defer until tomorrow");
+  });
 });

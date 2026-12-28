@@ -54,7 +54,54 @@ interface LiveCommsTurnOverlay {
   startedAt: string;
 }
 
+interface CommsSlashPaletteEntry {
+  kind: "command" | "skill";
+  name: string;
+  description: string;
+  badge: string;
+}
+
 const MAX_MENTIONS = 2;
+
+const COMMS_BUILTIN_SLASH_COMMANDS: readonly CommsSlashPaletteEntry[] = [
+  {
+    kind: "command",
+    name: "pause",
+    description: "Pause automated agent turns in this room",
+    badge: "Room",
+  },
+  {
+    kind: "command",
+    name: "continue",
+    description: "Resume room or extend turn budget (+10 turns)",
+    badge: "Room",
+  },
+  {
+    kind: "command",
+    name: "close",
+    description: "Close this room and archive its transcript",
+    badge: "Room",
+  },
+  {
+    kind: "command",
+    name: "help",
+    description: "Show available room slash commands",
+    badge: "Command",
+  },
+  {
+    kind: "command",
+    name: "skills",
+    description: "Browse available skills and slash commands",
+    badge: "Command",
+  },
+];
+
+const COMMS_HELP_HINT_TEXT =
+  "Room slash commands: /pause (pause turns), /continue (resume or extend +10 turns), /close (close room), /skills (browse skills), /help (show this hint).";
+
+function isRoomTurnLimitHit(room: CommsRoomSummary): boolean {
+  return room.status === "paused" && room.turn_count >= room.turn_limit;
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -371,7 +418,17 @@ export function AgentCommsView({
   const [actionErrorByRoom, setActionErrorByRoom] = useState<
     Record<string, string | null>
   >({});
+  const [commandNoticeByRoom, setCommandNoticeByRoom] = useState<
+    Record<string, string | null>
+  >({});
+  const [slashPaletteManualOpen, setSlashPaletteManualOpen] = useState(false);
+  const [slashDismissedDraft, setSlashDismissedDraft] = useState<string | null>(
+    null,
+  );
+  const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerWrapRef = useRef<HTMLDivElement | null>(null);
+  const slashPaletteListRef = useRef<HTMLDivElement | null>(null);
   const pendingFocusRoomRef = useRef<string | null>(null);
   const prevInitialRoomRef = useRef<string | undefined>(initialSearch.room);
   const prevInitialStatusRef = useRef<CommsRoomBucket | undefined>(
@@ -520,6 +577,16 @@ export function AgentCommsView({
   });
 
   const orgId = roomsQuery.data?.org_id ?? agentsQuery.data?.org_id;
+
+  const skillsQuery = useQuery({
+    queryKey: ["comms-chat-skills", orgId ?? null] as const,
+    queryFn: ({ signal }) =>
+      typeof api.listChatSkills === "function"
+        ? api.listChatSkills({ orgId, signal })
+        : Promise.resolve({ commands: [], skills: [] }),
+    staleTime: 60_000,
+    retry: false,
+  });
   const allAgents = useMemo(
     () => agentsQuery.data?.agents ?? [],
     [agentsQuery.data?.agents],
@@ -621,6 +688,8 @@ export function AgentCommsView({
   }, [fallbackRoomId, selectedRoomId]);
 
   const effectiveRoomId = selectedRoomId ?? fallbackRoomId;
+  const selectedRoomIdRef = useRef<string | null>(effectiveRoomId);
+  selectedRoomIdRef.current = effectiveRoomId;
 
   const detailQuery = useQuery({
     queryKey: ["comms-room-detail", effectiveRoomId],
@@ -631,10 +700,13 @@ export function AgentCommsView({
     retry: false,
   });
 
-  // Reset room-scoped modal state when switching rooms (keep draftsByRoom & mentionsByRoom isolated per room)
+  // Reset room-scoped modal & slash-palette state when switching rooms (keep draftsByRoom & mentionsByRoom isolated per room)
   useEffect(() => {
     setInviteOpen(false);
     setInviteError(null);
+    setSlashPaletteManualOpen(false);
+    setSlashDismissedDraft(null);
+    setSlashActiveIndex(0);
   }, [effectiveRoomId]);
 
   // Prune any buffered SSE live turn events once detail confirms those turns reached a terminal status
@@ -679,6 +751,7 @@ export function AgentCommsView({
   useEffect(() => {
     let sawDisconnect = false;
     let invalidateRoomsTimer: number | null = null;
+    const seenSnapshotRoomIds = new Set<string>();
     const scheduleRoomsRefresh = () => {
       if (invalidateRoomsTimer !== null) return;
       invalidateRoomsTimer = window.setTimeout(() => {
@@ -758,6 +831,29 @@ export function AgentCommsView({
                 ...prev,
                 [roomSnap.id]: roomSnap,
               }));
+              if (roomSnap.id === selectedRoomIdRef.current) {
+                const cachedDetail =
+                  queryClient.getQueryData<CommsRoomDetailResponse>([
+                    "comms-room-detail",
+                    roomSnap.id,
+                  ]);
+                const hasSeenSnapshot = seenSnapshotRoomIds.has(roomSnap.id);
+                seenSnapshotRoomIds.add(roomSnap.id);
+                const cachedRoom = cachedDetail?.room;
+                const snapshotDiffersFromDetail =
+                  Boolean(cachedRoom) &&
+                  (cachedRoom!.updated_at !== roomSnap.updated_at ||
+                    cachedRoom!.status !== roomSnap.status ||
+                    cachedRoom!.turn_count !== roomSnap.turn_count ||
+                    cachedRoom!.active_turn_count !==
+                      roomSnap.active_turn_count ||
+                    cachedRoom!.message_count !== roomSnap.message_count);
+                if (hasSeenSnapshot || snapshotDiffersFromDetail) {
+                  void queryClient.invalidateQueries({
+                    queryKey: ["comms-room-detail", roomSnap.id],
+                  });
+                }
+              }
             }
             break;
           }
@@ -1106,36 +1202,6 @@ export function AgentCommsView({
     });
   }
 
-  function handleSendMessage(e?: FormEvent) {
-    e?.preventDefault();
-    if (
-      !detail ||
-      detail.room.id !== effectiveRoomId ||
-      detail.room.status === "closed" ||
-      detail.room.status === "paused"
-    ) {
-      return;
-    }
-    const targetRoomId = detail.room.id;
-    const isSendingForRoom =
-      postMessageMutation.isPending &&
-      postMessageMutation.variables?.roomId === targetRoomId;
-    const content = (draftsByRoom[targetRoomId] ?? "").trim();
-    if (!content || isSendingForRoom) return;
-    postMessageMutation.mutate({
-      roomId: targetRoomId,
-      content,
-      mentioned_agent_ids: mentionsByRoom[targetRoomId] ?? [],
-    });
-  }
-
-  function handleComposerKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-      e.preventDefault();
-      handleSendMessage();
-    }
-  }
-
   function openNewRoomModal() {
     setNewTitle("");
     setNewTopic("");
@@ -1264,22 +1330,312 @@ export function AgentCommsView({
   const activeActionError = activeRoom
     ? (actionErrorByRoom[activeRoom.id] ?? null)
     : null;
+  const activeCommandNotice = activeRoom
+    ? (commandNoticeByRoom[activeRoom.id] ?? null)
+    : null;
   const isSendingInActiveRoom = Boolean(
     activeRoom &&
       postMessageMutation.isPending &&
       postMessageMutation.variables?.roomId === activeRoom.id,
   );
 
-  const isTurnLimitPaused = Boolean(
-    activeRoom &&
-      activeRoom.status === "paused" &&
-      activeRoom.turn_count >= activeRoom.turn_limit,
-  );
+  const isTurnLimitPaused = Boolean(activeRoom && isRoomTurnLimitHit(activeRoom));
 
   const isBusyAction =
     pauseMutation.isPending ||
     continueMutation.isPending ||
     closeMutation.isPending;
+
+  const composerDisabled = Boolean(
+    !activeRoom ||
+      activeRoom.status === "closed" ||
+      isSendingInActiveRoom,
+  );
+
+  // Auto-grow room composer textarea smoothly between 68px and 220px (matching personal /chat).
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    if (el.scrollHeight > 0) {
+      el.style.height = `${Math.min(Math.max(el.scrollHeight, 68), 220)}px`;
+    }
+  }, [activeRoom?.id, activeDraft]);
+
+  // Slash command & skills palette computation (strictly omits /compact and context management).
+  const slashTriggerMatch = useMemo(() => {
+    if (composerDisabled) return null;
+    return /(?:^|\s)\/([a-zA-Z0-9_.:-]*)$/.exec(activeDraft);
+  }, [activeDraft, composerDisabled]);
+
+  const slashQuery = slashTriggerMatch ? (slashTriggerMatch[1] ?? "") : "";
+  const slashPaletteOpen =
+    !composerDisabled &&
+    (slashPaletteManualOpen ||
+      (slashTriggerMatch !== null && slashDismissedDraft !== activeDraft));
+
+  const slashCatalogEntries = useMemo<CommsSlashPaletteEntry[]>(() => {
+    const entries: CommsSlashPaletteEntry[] = [...COMMS_BUILTIN_SLASH_COMMANDS];
+    const seenNames = new Set(entries.map((entry) => entry.name.toLowerCase()));
+    const catalog = skillsQuery.data;
+    if (catalog) {
+      for (const cmd of catalog.commands) {
+        const lower = cmd.name.toLowerCase();
+        if (lower === "compact" || seenNames.has(lower)) continue;
+        seenNames.add(lower);
+        entries.push({
+          kind: "command",
+          name: cmd.name,
+          description: cmd.description,
+          badge: "Command",
+        });
+      }
+      for (const skill of catalog.skills) {
+        const lower = skill.name.toLowerCase();
+        if (lower === "compact" || seenNames.has(lower)) continue;
+        seenNames.add(lower);
+        entries.push({
+          kind: "skill",
+          name: skill.name,
+          description: skill.description,
+          badge: skill.source,
+        });
+      }
+    }
+    return entries;
+  }, [skillsQuery.data]);
+
+  const filteredSlashEntries = useMemo(() => {
+    const q = slashQuery.trim().toLowerCase();
+    if (!q) return slashCatalogEntries;
+    return slashCatalogEntries.filter(
+      (entry) =>
+        entry.name.toLowerCase().includes(q) ||
+        entry.description.toLowerCase().includes(q),
+    );
+  }, [slashCatalogEntries, slashQuery]);
+
+  useEffect(() => {
+    setSlashActiveIndex(0);
+  }, [slashQuery, slashPaletteOpen]);
+
+  useEffect(() => {
+    if (!slashPaletteOpen) return;
+    const listEl = slashPaletteListRef.current;
+    if (!listEl) return;
+    const activeEl = listEl.querySelector<HTMLElement>(
+      `[data-slash-index="${slashActiveIndex}"]`,
+    );
+    activeEl?.scrollIntoView?.({ block: "nearest" });
+  }, [slashActiveIndex, slashPaletteOpen]);
+
+  useEffect(() => {
+    if (!slashPaletteOpen) return;
+    function onPointerDown(event: PointerEvent) {
+      if (
+        composerWrapRef.current &&
+        !composerWrapRef.current.contains(event.target as Node)
+      ) {
+        setSlashPaletteManualOpen(false);
+        setSlashDismissedDraft(activeDraft);
+      }
+    }
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [activeDraft, slashPaletteOpen]);
+
+  function clearRoomDraft(roomId: string) {
+    setDraftsByRoom((prev) => {
+      if (!(roomId in prev)) return prev;
+      const next = { ...prev };
+      delete next[roomId];
+      return next;
+    });
+  }
+
+  function clearCommandNotice(roomId: string) {
+    setCommandNoticeByRoom((prev) => {
+      if (!prev[roomId]) return prev;
+      const next = { ...prev };
+      delete next[roomId];
+      return next;
+    });
+  }
+
+  function executeRoomSlashCommand(
+    commandName: string,
+    room: CommsRoomSummary,
+  ): boolean {
+    const normalized = commandName.toLowerCase();
+    switch (normalized) {
+      case "pause": {
+        clearRoomDraft(room.id);
+        setSlashPaletteManualOpen(false);
+        setSlashDismissedDraft(null);
+        if (room.status === "active") {
+          clearCommandNotice(room.id);
+          if (!isBusyAction) {
+            pauseMutation.mutate(room.id);
+          }
+        } else {
+          setCommandNoticeByRoom((prev) => ({
+            ...prev,
+            [room.id]:
+              room.status === "paused"
+                ? "Room is already paused."
+                : "Only active rooms can be paused.",
+          }));
+        }
+        return true;
+      }
+      case "continue": {
+        clearRoomDraft(room.id);
+        setSlashPaletteManualOpen(false);
+        setSlashDismissedDraft(null);
+        if (room.status === "paused" || room.status === "needs_owner_input") {
+          clearCommandNotice(room.id);
+          if (!isBusyAction) {
+            continueMutation.mutate(room.id);
+          }
+        } else {
+          setCommandNoticeByRoom((prev) => ({
+            ...prev,
+            [room.id]: "Room is already active.",
+          }));
+        }
+        return true;
+      }
+      case "close": {
+        clearRoomDraft(room.id);
+        setSlashPaletteManualOpen(false);
+        setSlashDismissedDraft(null);
+        clearCommandNotice(room.id);
+        if (room.status !== "closed" && !isBusyAction) {
+          closeMutation.mutate(room.id);
+        }
+        return true;
+      }
+      case "help": {
+        clearRoomDraft(room.id);
+        setSlashPaletteManualOpen(false);
+        setSlashDismissedDraft(null);
+        setCommandNoticeByRoom((prev) => ({
+          ...prev,
+          [room.id]: COMMS_HELP_HINT_TEXT,
+        }));
+        return true;
+      }
+      case "skills": {
+        clearRoomDraft(room.id);
+        setSlashDismissedDraft(null);
+        setSlashPaletteManualOpen(true);
+        composerRef.current?.focus();
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  function applySlashEntry(entry: CommsSlashPaletteEntry) {
+    if (!activeRoom || activeRoom.status === "closed") return;
+    if (
+      entry.kind === "command" &&
+      executeRoomSlashCommand(entry.name, activeRoom)
+    ) {
+      if (entry.name.toLowerCase() !== "close") {
+        composerRef.current?.focus();
+      }
+      return;
+    }
+    const prev = draftsByRoom[activeRoom.id] ?? "";
+    const nextDraft = /(?:^|\s)\/[a-zA-Z0-9_.:-]*$/.test(prev)
+      ? prev.replace(/(^|\s)\/[a-zA-Z0-9_.:-]*$/, `$1/${entry.name} `)
+      : `${prev.length > 0 && !/\s$/.test(prev) ? `${prev} ` : prev}/${entry.name} `;
+    setRoomDraft(activeRoom.id, nextDraft);
+    setSlashPaletteManualOpen(false);
+    setSlashDismissedDraft(null);
+    composerRef.current?.focus();
+  }
+
+  function handleSendMessage(e?: FormEvent) {
+    e?.preventDefault();
+    if (
+      !detail ||
+      detail.room.id !== effectiveRoomId ||
+      detail.room.status === "closed"
+    ) {
+      return;
+    }
+    const targetRoom = detail.room;
+    const targetRoomId = targetRoom.id;
+    const isSendingForRoom =
+      postMessageMutation.isPending &&
+      postMessageMutation.variables?.roomId === targetRoomId;
+    const content = (draftsByRoom[targetRoomId] ?? "").trim();
+    if (!content) return;
+
+    const commandMatch = /^\/(pause|continue|close|help|skills)$/i.exec(
+      content,
+    );
+    if (commandMatch?.[1]) {
+      executeRoomSlashCommand(commandMatch[1], targetRoom);
+      return;
+    }
+
+    if (targetRoom.status === "paused" || isSendingForRoom) {
+      return;
+    }
+    setSlashPaletteManualOpen(false);
+    setSlashDismissedDraft(null);
+    clearCommandNotice(targetRoomId);
+    postMessageMutation.mutate({
+      roomId: targetRoomId,
+      content,
+      mentioned_agent_ids: mentionsByRoom[targetRoomId] ?? [],
+    });
+  }
+
+  function handleComposerKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (slashPaletteOpen && filteredSlashEntries.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSlashActiveIndex((idx) => (idx + 1) % filteredSlashEntries.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSlashActiveIndex(
+          (idx) =>
+            (idx - 1 + filteredSlashEntries.length) %
+            filteredSlashEntries.length,
+        );
+        return;
+      }
+      if (
+        e.key === "Tab" ||
+        (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing)
+      ) {
+        e.preventDefault();
+        const chosen =
+          filteredSlashEntries[slashActiveIndex] ?? filteredSlashEntries[0];
+        if (chosen) {
+          applySlashEntry(chosen);
+        }
+        return;
+      }
+    }
+    if (e.key === "Escape" && slashPaletteOpen) {
+      e.preventDefault();
+      setSlashPaletteManualOpen(false);
+      setSlashDismissedDraft(activeDraft);
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      handleSendMessage();
+    }
+  }
 
   function renderRoomRow(room: CommsRoomSummary) {
     const isSelected = effectiveRoomId === room.id;
@@ -1359,6 +1715,14 @@ export function AgentCommsView({
                     aria-hidden="true"
                   />
                   Needs input
+                </span>
+              ) : isRoomTurnLimitHit(room) ? (
+                <span className="chat-hub-row-status is-limit-hit">
+                  <span
+                    className="chat-hub-row-status-dot"
+                    aria-hidden="true"
+                  />
+                  Limit Hit
                 </span>
               ) : room.status === "paused" ? (
                 <span className="chat-hub-row-status is-attention">
@@ -1677,9 +2041,18 @@ export function AgentCommsView({
                     <span className={roomStatusPillClass(activeRoom.status)}>
                       {formatRoomStatusLabel(activeRoom.status)}
                     </span>
-                    <span className="pill comms-turn-budget-pill">
+                    <span
+                      className={`pill comms-turn-budget-pill${
+                        isTurnLimitPaused ? " is-limit-hit" : ""
+                      }`}
+                    >
                       Turn {activeRoom.turn_count} / {activeRoom.turn_limit}
                     </span>
+                    {isTurnLimitPaused ? (
+                      <span className="pill comms-limit-hit-pill">
+                        Limit Hit
+                      </span>
+                    ) : null}
                   </div>
                   {activeRoom.topic ? (
                     <p className="comms-room-topic">{activeRoom.topic}</p>
@@ -1775,75 +2148,6 @@ export function AgentCommsView({
                   );
                 })}
               </div>
-
-              {/* Pause / Escalation Banner */}
-              {activeRoom.status === "paused" ||
-              activeRoom.status === "needs_owner_input" ? (
-                <div
-                  className="comms-pause-banner"
-                  role="status"
-                  aria-label="Room attention banner"
-                >
-                  <div className="comms-pause-banner-copy">
-                    <strong>
-                      {activeRoom.status === "needs_owner_input"
-                        ? "Owner input requested"
-                        : isTurnLimitPaused
-                          ? "Auto-paused at turn limit"
-                          : "Room paused"}
-                    </strong>
-                    <p>
-                      {activeRoom.pause_reason ??
-                        (activeRoom.status === "needs_owner_input"
-                          ? "An agent escalated this discussion for your input."
-                          : "Automated agent turns are currently paused.")}
-                    </p>
-                    {activeRoom.status === "needs_owner_input" ? (
-                      <span className="comms-pause-banner-hint">
-                        Posting a message below also resumes this room.
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="comms-pause-banner-actions">
-                    {activeRoom.escalation_card_id ? (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() =>
-                          void navigate({
-                            to: "/inbox",
-                            search: { card: activeRoom.escalation_card_id },
-                          })
-                        }
-                      >
-                        View Decision Card →
-                      </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      disabled={isBusyAction}
-                      onClick={() => continueMutation.mutate(activeRoom.id)}
-                    >
-                      {isTurnLimitPaused ? "Continue (+10 turns)" : "Resume"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={isBusyAction}
-                      onClick={() => closeMutation.mutate(activeRoom.id)}
-                    >
-                      Close Room
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-
-              {activeActionError ? (
-                <div className="form-error comms-room-error" role="alert">
-                  {activeActionError}
-                </div>
-              ) : null}
 
               {/* Live Multi-Agent Transcript */}
               <div
@@ -2169,89 +2473,310 @@ export function AgentCommsView({
                 ) : null}
               </div>
 
-              {/* Optional Human Chime-In Composer */}
-              {activeRoom.status !== "closed" ? (
-                <form
-                  className="comms-composer"
-                  onSubmit={handleSendMessage}
-                  aria-label="Chime in to room"
+              {/* Pause / Escalation Banner — docked directly below transcript and above composer */}
+              {activeRoom.status === "paused" ||
+              activeRoom.status === "needs_owner_input" ? (
+                <div
+                  className={`comms-pause-banner${
+                    activeRoom.status === "needs_owner_input"
+                      ? " is-needs-input"
+                      : isTurnLimitPaused
+                        ? " is-limit-hit"
+                        : ""
+                  }`}
+                  role="status"
+                  aria-label="Room attention banner"
                 >
-                  <div className="comms-composer-mentions">
-                    <span className="comms-composer-mentions-label">
-                      @mention ({activeMentions.length}/{MAX_MENTIONS} max):
-                    </span>
-                    <div className="comms-composer-mention-chips">
-                      {participants
-                        .filter((p) => p.status === "active")
-                        .map((p) => {
-                          const isSelected = activeMentions.includes(
-                            p.agent_id,
-                          );
-                          const isAtCap =
-                            !isSelected &&
-                            activeMentions.length >= MAX_MENTIONS;
-                          return (
-                            <button
-                              key={p.agent_id}
-                              type="button"
-                              className={`comms-mention-chip-btn${
-                                isSelected ? " is-selected" : ""
-                              }`}
-                              aria-pressed={isSelected}
-                              disabled={isAtCap}
-                              onClick={() =>
-                                toggleComposerMention(activeRoom.id, p.agent_id)
-                              }
-                            >
-                              @{p.agent_name}
-                            </button>
-                          );
-                        })}
+                  <div className="comms-pause-banner-copy">
+                    <div className="comms-pause-banner-title-row">
+                      <strong>
+                        {activeRoom.status === "needs_owner_input"
+                          ? "Owner input requested"
+                          : isTurnLimitPaused
+                            ? "Auto-paused at turn limit"
+                            : "Room paused"}
+                      </strong>
+                      {activeRoom.status === "needs_owner_input" ? (
+                        <span className="comms-pause-banner-hint">
+                          Posting below also resumes this room.
+                        </span>
+                      ) : null}
                     </div>
-                    {activeMentions.length >= MAX_MENTIONS ? (
-                      <span className="comms-mention-limit-hint">
-                        Maximum 2 mentions per message
-                      </span>
-                    ) : null}
+                    <p>
+                      {activeRoom.pause_reason ??
+                        (activeRoom.status === "needs_owner_input"
+                          ? "An agent escalated this discussion for your input."
+                          : "Automated agent turns are currently paused.")}
+                    </p>
                   </div>
-
-                  {activeRoom.status === "paused" ? (
-                    <div className="comms-composer-paused-note">
-                      Room is paused — click{" "}
-                      {isTurnLimitPaused ? "Continue (+10 turns)" : "Resume"}{" "}
-                      above before posting a message.
-                    </div>
-                  ) : null}
-
-                  <div className="comms-composer-row">
-                    <textarea
-                      ref={composerRef}
-                      className="field-input comms-composer-input"
-                      rows={2}
-                      aria-label="Room message"
-                      placeholder="Message room or @mention an agent..."
-                      disabled={
-                        activeRoom.status === "paused" || isSendingInActiveRoom
-                      }
-                      value={activeDraft}
-                      onChange={(e) =>
-                        setRoomDraft(activeRoom.id, e.target.value)
-                      }
-                      onKeyDown={handleComposerKeyDown}
-                    />
+                  <div className="comms-pause-banner-actions">
+                    {activeRoom.escalation_card_id ? (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() =>
+                          void navigate({
+                            to: "/inbox",
+                            search: { card: activeRoom.escalation_card_id },
+                          })
+                        }
+                      >
+                        View Decision Card →
+                      </button>
+                    ) : null}
                     <button
-                      type="submit"
-                      className="btn btn-primary comms-composer-send"
-                      disabled={
-                        activeRoom.status === "paused" ||
-                        isSendingInActiveRoom ||
-                        activeDraft.trim().length === 0
-                      }
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={isBusyAction}
+                      onClick={() => continueMutation.mutate(activeRoom.id)}
                     >
-                      {isSendingInActiveRoom ? "Sending…" : "Send"}
+                      {isTurnLimitPaused ? "Continue (+10 turns)" : "Resume"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={isBusyAction}
+                      onClick={() => closeMutation.mutate(activeRoom.id)}
+                    >
+                      Close Room
                     </button>
                   </div>
-                </form>
+                </div>
+              ) : null}
+
+              {/* Unified Chime-In Composer (matches personal /chat without context management) */}
+              {activeRoom.status !== "closed" ? (
+                (() => {
+                  const trimmedDraft = activeDraft.trim();
+                  const draftIsRoomCommand =
+                    /^\/(pause|continue|close|help|skills)$/i.test(
+                      trimmedDraft,
+                    );
+                  const sendDisabled =
+                    isSendingInActiveRoom ||
+                    trimmedDraft.length === 0 ||
+                    (activeRoom.status === "paused" && !draftIsRoomCommand) ||
+                    (draftIsRoomCommand && isBusyAction);
+
+                  return (
+                    <div
+                      ref={composerWrapRef}
+                      className="agent-chat-composer-wrap comms-composer-wrap"
+                    >
+                      {activeActionError ? (
+                        <div className="form-error" role="alert">
+                          {activeActionError}
+                        </div>
+                      ) : null}
+                      {activeCommandNotice ? (
+                        <div
+                          className="agent-chat-notice comms-command-notice"
+                          role="status"
+                        >
+                          <span>{activeCommandNotice}</span>
+                          <button
+                            type="button"
+                            className="inbox-banner-dismiss"
+                            aria-label="Dismiss command notice"
+                            onClick={() => clearCommandNotice(activeRoom.id)}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      ) : null}
+
+                      {slashPaletteOpen ? (
+                        <div
+                          className="chat-slash-palette"
+                          role="listbox"
+                          aria-label="Slash commands and skills"
+                        >
+                          <div className="chat-slash-palette-head">
+                            <span>
+                              Commands &amp; Skills (
+                              {filteredSlashEntries.length})
+                            </span>
+                            <span className="chat-slash-palette-hint">
+                              ↑↓ navigate · Enter/Tab select · Esc close
+                            </span>
+                          </div>
+                          {filteredSlashEntries.length === 0 ? (
+                            <div className="chat-slash-empty">
+                              No matching commands or skills for &ldquo;/
+                              {slashQuery}&rdquo;.
+                            </div>
+                          ) : (
+                            <div
+                              ref={slashPaletteListRef}
+                              className="chat-slash-items chat-slash-palette-list"
+                            >
+                              {filteredSlashEntries.map((entry, idx) => (
+                                <button
+                                  key={`${entry.kind}:${entry.name}`}
+                                  type="button"
+                                  role="option"
+                                  data-slash-index={idx}
+                                  aria-selected={idx === slashActiveIndex}
+                                  className={`chat-slash-item${
+                                    idx === slashActiveIndex ? " is-active" : ""
+                                  }`}
+                                  onMouseEnter={() => setSlashActiveIndex(idx)}
+                                  onMouseDown={(e) => {
+                                    e.preventDefault();
+                                    applySlashEntry(entry);
+                                  }}
+                                >
+                                  <div className="chat-slash-item-top">
+                                    <span className="chat-slash-item-name">
+                                      /{entry.name}
+                                    </span>
+                                    <span className="chat-slash-item-badge">
+                                      {entry.badge}
+                                    </span>
+                                  </div>
+                                  <span className="chat-slash-item-desc">
+                                    {entry.description}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ) : null}
+
+                      <form
+                        className="agent-chat-composer"
+                        onSubmit={handleSendMessage}
+                        aria-label="Chime in to room"
+                      >
+                        <div
+                          className={`agent-chat-composer-box${
+                            isSendingInActiveRoom ? " is-disabled" : ""
+                          }`}
+                        >
+                          <div className="comms-composer-mentions-strip">
+                            <span className="comms-composer-mentions-label">
+                              @mention ({activeMentions.length}/{MAX_MENTIONS}{" "}
+                              max):
+                            </span>
+                            <div className="comms-composer-mention-chips">
+                              {participants
+                                .filter((p) => p.status === "active")
+                                .map((p) => {
+                                  const isSelected = activeMentions.includes(
+                                    p.agent_id,
+                                  );
+                                  const isAtCap =
+                                    !isSelected &&
+                                    activeMentions.length >= MAX_MENTIONS;
+                                  return (
+                                    <button
+                                      key={p.agent_id}
+                                      type="button"
+                                      className={`comms-mention-chip-btn${
+                                        isSelected ? " is-selected" : ""
+                                      }`}
+                                      aria-pressed={isSelected}
+                                      disabled={isAtCap}
+                                      onClick={() =>
+                                        toggleComposerMention(
+                                          activeRoom.id,
+                                          p.agent_id,
+                                        )
+                                      }
+                                    >
+                                      @{p.agent_name}
+                                    </button>
+                                  );
+                                })}
+                            </div>
+                            {activeMentions.length >= MAX_MENTIONS ? (
+                              <span className="comms-mention-limit-hint">
+                                Maximum 2 mentions per message
+                              </span>
+                            ) : null}
+                          </div>
+
+                          <textarea
+                            ref={composerRef}
+                            className="agent-chat-textarea"
+                            aria-label="Room message"
+                            rows={2}
+                            maxLength={8192}
+                            placeholder={
+                              activeRoom.status === "paused"
+                                ? "Room is paused — type /continue to resume or /close to close room"
+                                : "Message room or @mention an agent... (Type / for commands & skills, Shift+Enter for newline)"
+                            }
+                            disabled={isSendingInActiveRoom}
+                            value={activeDraft}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setRoomDraft(activeRoom.id, nextVal);
+                              if (slashDismissedDraft !== null) {
+                                setSlashDismissedDraft(null);
+                              }
+                              if (
+                                slashPaletteManualOpen &&
+                                !/(?:^|\s)\/[a-zA-Z0-9_.:-]*$/.test(nextVal)
+                              ) {
+                                setSlashPaletteManualOpen(false);
+                              }
+                            }}
+                            onKeyDown={handleComposerKeyDown}
+                          />
+
+                          <div className="agent-chat-composer-footer">
+                            <div className="agent-chat-composer-meta">
+                              <button
+                                type="button"
+                                className={`chat-composer-tool-btn${
+                                  slashPaletteOpen ? " is-active" : ""
+                                }`}
+                                aria-haspopup="listbox"
+                                aria-expanded={slashPaletteOpen}
+                                aria-label="Commands and skills"
+                                title="Slash commands & skills (/)"
+                                disabled={isSendingInActiveRoom}
+                                onClick={() => {
+                                  if (slashPaletteOpen) {
+                                    setSlashPaletteManualOpen(false);
+                                    setSlashDismissedDraft(activeDraft);
+                                  } else {
+                                    setSlashDismissedDraft(null);
+                                    setSlashPaletteManualOpen(true);
+                                  }
+                                  composerRef.current?.focus();
+                                }}
+                              >
+                                <span className="chat-composer-slash-glyph">
+                                  /
+                                </span>
+                                <span>Commands</span>
+                              </button>
+
+                              {activeRoom.status === "paused" ? (
+                                <span className="comms-composer-paused-note">
+                                  Room paused · run /continue to resume
+                                </span>
+                              ) : null}
+                            </div>
+
+                            <div className="agent-chat-composer-btns">
+                              <button
+                                type="submit"
+                                className="inbox-btn inbox-btn-primary roster-btn-sm"
+                                disabled={sendDisabled}
+                              >
+                                {isSendingInActiveRoom ? "Sending…" : "Send"}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </form>
+                    </div>
+                  );
+                })()
               ) : (
                 <div className="comms-closed-footer-note">
                   This room is closed. Transcript is read-only.
