@@ -1942,14 +1942,17 @@ fn collect_acp_target_paths_and_cwds(
     collect_object_values(tc_val, &mut tool_calls);
     let mut normalized_raw_inputs: Vec<Value> = Vec::new();
     for tc in &tool_calls {
-        let (raw_input_objs, raw_input_err) = normalize_acp_raw_input_objects(tc.get("rawInput"));
-        had_error |= raw_input_err;
-        for raw in raw_input_objs {
-            if contains_whitespace_padded_key(&raw) {
-                had_error = true;
-                normalized_raw_inputs.push(trim_json_keys_merging_collisions(&raw));
-            } else {
-                normalized_raw_inputs.push(raw);
+        for input_key in ["rawInput", "args"] {
+            let (raw_input_objs, raw_input_err) =
+                normalize_acp_raw_input_objects(tc.get(input_key));
+            had_error |= raw_input_err;
+            for raw in raw_input_objs {
+                if contains_whitespace_padded_key(&raw) {
+                    had_error = true;
+                    normalized_raw_inputs.push(trim_json_keys_merging_collisions(&raw));
+                } else {
+                    normalized_raw_inputs.push(raw);
+                }
             }
         }
     }
@@ -3980,20 +3983,22 @@ fn classify_acp_permission_request(
     for tc in &tool_calls {
         collect_non_empty_strings(tc.get("kind"), &mut kind_strings);
         collect_non_empty_strings(tc.get("title"), &mut titles);
-        if let Some(ri) = tc.get("rawInput") {
-            let hint = match ri.as_str() {
-                Some(s) => s.to_string(),
-                None => ri.to_string(),
-            };
-            if !hint.is_empty() && !raw_input_hints.contains(&hint) {
-                raw_input_hints.push(hint);
-            }
-            let (raw_input_objs, _) = normalize_acp_raw_input_objects(Some(ri));
-            for raw in raw_input_objs {
-                if contains_whitespace_padded_key(&raw) {
-                    normalized_raw_inputs.push(trim_json_keys_merging_collisions(&raw));
-                } else {
-                    normalized_raw_inputs.push(raw);
+        for input_key in ["rawInput", "args"] {
+            if let Some(ri) = tc.get(input_key) {
+                let hint = match ri.as_str() {
+                    Some(s) => s.to_string(),
+                    None => ri.to_string(),
+                };
+                if !hint.is_empty() && !raw_input_hints.contains(&hint) {
+                    raw_input_hints.push(hint);
+                }
+                let (raw_input_objs, _) = normalize_acp_raw_input_objects(Some(ri));
+                for raw in raw_input_objs {
+                    if contains_whitespace_padded_key(&raw) {
+                        normalized_raw_inputs.push(trim_json_keys_merging_collisions(&raw));
+                    } else {
+                        normalized_raw_inputs.push(raw);
+                    }
                 }
             }
         }
@@ -4200,15 +4205,33 @@ fn parse_verified_dispatch_mcp_tool_name(
         .or_else(|| normalized.strip_prefix("mcp: "))
         .map(str::trim_start)
         .unwrap_or(normalized.as_str());
-    let candidate = after_label
-        .strip_prefix("mcp__dispatch__")
-        .or_else(|| after_label.strip_prefix("dispatch__"))
-        .or_else(|| after_label.strip_prefix("dispatch:").map(str::trim_start))
-        .or_else(|| after_label.strip_prefix("dispatch/"))
-        .or_else(|| after_label.strip_prefix("dispatch."))
-        .or_else(|| after_label.strip_prefix("mcp:dispatch:"))
-        .or_else(|| after_label.strip_prefix("mcp/dispatch/"))
-        .unwrap_or(after_label);
+    let candidate = if let Some((left, right)) = after_label.split_once(": ") {
+        let left_trimmed = left.trim();
+        let right_trimmed = right.trim();
+        if let Some(left_tool) = left_trimmed.strip_prefix("dispatch-") {
+            if left_tool == right_trimmed {
+                right_trimmed
+            } else {
+                return None;
+            }
+        } else if left_trimmed == "dispatch" {
+            right_trimmed
+        } else {
+            return None;
+        }
+    } else {
+        after_label
+            .strip_prefix("mcp__dispatch__")
+            .or_else(|| after_label.strip_prefix("mcp_dispatch_"))
+            .or_else(|| after_label.strip_prefix("dispatch__"))
+            .or_else(|| after_label.strip_prefix("dispatch-"))
+            .or_else(|| after_label.strip_prefix("dispatch:").map(str::trim_start))
+            .or_else(|| after_label.strip_prefix("dispatch/"))
+            .or_else(|| after_label.strip_prefix("dispatch."))
+            .or_else(|| after_label.strip_prefix("mcp:dispatch:"))
+            .or_else(|| after_label.strip_prefix("mcp/dispatch/"))
+            .unwrap_or(after_label)
+    };
     allowed_tools
         .iter()
         .copied()
@@ -4239,6 +4262,7 @@ fn is_conflicting_dispatch_tool_ident(ident: &str) -> bool {
     ];
     ident.starts_with("dispatch_")
         || ident.starts_with("mcp__")
+        || ident.starts_with("mcp_dispatch_")
         || CONFLICTING_DISPATCH_TOOLS.contains(&ident)
 }
 
@@ -4558,6 +4582,7 @@ fn title_conflicts_with_dispatch_mcp_tool(
     ];
     const NAMESPACED_TOOL_PREFIXES: &[&str] = &[
         "mcp__",
+        "mcp_dispatch_",
         "mcp:",
         "mcp/",
         "dispatch__",
@@ -4613,11 +4638,21 @@ fn title_conflicts_with_dispatch_mcp_tool(
         {
             return true;
         }
-        // Reject non-dispatch dot-namespaced tool identifiers (e.g. `other.post_room_message`,
-        // `other.open_agent_room`, `github.create_issue`), since `dispatch.<tool>` already
-        // matched above.
+        // Reject non-dispatch dot-namespaced or hyphen-namespaced tool identifiers (e.g.
+        // `other.post_room_message`, `other-post_room_message`, `dispatch-run_command`,
+        // `github.create_issue`), since valid `dispatch.<tool>` and `dispatch-<tool>` tokens
+        // already matched above.
         if has_interior_sep(&token_core, '.')
             && token_core.split('.').skip(1).any(|seg| {
+                parse_verified_dispatch_mcp_tool_name(seg, allowed_tools).is_some()
+                    || is_conflicting_dispatch_tool_ident(seg)
+                    || seg.contains('_')
+            })
+        {
+            return true;
+        }
+        if has_interior_sep(&token_core, '-')
+            && token_core.split('-').skip(1).any(|seg| {
                 parse_verified_dispatch_mcp_tool_name(seg, allowed_tools).is_some()
                     || is_conflicting_dispatch_tool_ident(seg)
                     || seg.contains('_')
@@ -4757,6 +4792,7 @@ fn is_verified_dispatch_mcp_permission_request_inner(
     allowed_tools: &[&'static str],
     expected_room_id: Option<&str>,
     comms_room_only: bool,
+    runtime_kind: RuntimeKind,
 ) -> bool {
     if contains_whitespace_padded_key(params) {
         return false;
@@ -4771,6 +4807,33 @@ fn is_verified_dispatch_mcp_permission_request_inner(
         return false;
     };
 
+    // Antigravity ACP emits `kind: "execute"` for MCP tool calls alongside a structured `name`
+    // (e.g. `mcp_dispatch_<tool>` or `<tool>`) and `"MCP Tool <tool>"` title. Permit `"execute"`
+    // ONLY when the runtime is Antigravity AND both `title` (prefixed with `"MCP Tool "`) and
+    // non-empty `name` resolve to the exact same allowlisted Dispatch MCP tool.
+    let allow_execute_kind = runtime_kind == RuntimeKind::Antigravity
+        && tool_call
+            .get("title")
+            .and_then(Value::as_str)
+            .and_then(|title| {
+                let trimmed = title.trim();
+                let starts_with_mcp_tool = trimmed
+                    .get(.."mcp tool ".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mcp tool "));
+                starts_with_mcp_tool
+                    .then(|| parse_verified_dispatch_mcp_tool_name(trimmed, allowed_tools))
+                    .flatten()
+            })
+            .zip(
+                tool_call
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .and_then(|name| parse_verified_dispatch_mcp_tool_name(name, allowed_tools)),
+            )
+            .is_some_and(|(title_tool, name_tool)| title_tool == name_tool);
+
     for container in [params_obj, tool_call] {
         if let Some(kind_val) = container.get("kind")
             && !kind_val.is_null()
@@ -4779,10 +4842,11 @@ fn is_verified_dispatch_mcp_permission_request_inner(
                 return false;
             };
             let normalized_kind = kind_str.trim().to_ascii_lowercase();
-            if !matches!(
+            let is_allowed_kind = matches!(
                 normalized_kind.as_str(),
                 "" | "other" | "mcp" | "tool" | "mcp_tool"
-            ) {
+            ) || (normalized_kind == "execute" && allow_execute_kind);
+            if !is_allowed_kind {
                 return false;
             }
         }
@@ -4818,28 +4882,32 @@ fn is_verified_dispatch_mcp_permission_request_inner(
         return false;
     }
 
-    if let Some(raw_input) = tool_call.get("rawInput")
-        && !raw_input.is_null()
-    {
-        let valid_raw_input_shape = raw_input.is_object()
-            || raw_input.as_str().is_some_and(|s| {
-                serde_json::from_str::<Value>(s)
-                    .map(|v| v.is_object())
-                    .unwrap_or(false)
-            });
-        if !valid_raw_input_shape {
+    let mut input_objs: Vec<Value> = Vec::new();
+    for input_key in ["rawInput", "args"] {
+        if let Some(raw_input) = tool_call.get(input_key)
+            && !raw_input.is_null()
+        {
+            let valid_raw_input_shape = raw_input.is_object()
+                || raw_input.as_str().is_some_and(|s| {
+                    serde_json::from_str::<Value>(s)
+                        .map(|v| v.is_object())
+                        .unwrap_or(false)
+                });
+            if !valid_raw_input_shape {
+                return false;
+            }
+        }
+
+        let (objs, input_err) = normalize_acp_raw_input_objects(tool_call.get(input_key));
+        if input_err || objs.iter().any(contains_whitespace_padded_key) {
             return false;
         }
+        input_objs.extend(objs);
     }
 
-    let (raw_input_objs, raw_input_err) =
-        normalize_acp_raw_input_objects(tool_call.get("rawInput"));
-    if raw_input_err || raw_input_objs.iter().any(contains_whitespace_padded_key) {
-        return false;
-    }
     for container in std::iter::once(params)
         .chain(std::iter::once(tool_call_val))
-        .chain(raw_input_objs.iter())
+        .chain(input_objs.iter())
     {
         for forbidden_key in [
             "command",
@@ -4903,7 +4971,7 @@ fn is_verified_dispatch_mcp_permission_request_inner(
         .map(str::trim)
         .filter(|rid| !rid.is_empty());
     if let Some(expected_rid) = normalized_expected_room_id {
-        for obj in &raw_input_objs {
+        for obj in &input_objs {
             if let Some(room_id_val) = obj.as_object().and_then(|map| map.get("room_id"))
                 && !room_id_val.is_null()
                 && room_id_val.as_str() != Some(expected_rid)
@@ -4925,7 +4993,7 @@ fn is_verified_dispatch_mcp_permission_request_inner(
                     let conflicts = if comms_room_only {
                         let allowed_arg_values = collect_verified_comms_room_arg_values(
                             structured_tool,
-                            &raw_input_objs,
+                            &input_objs,
                             normalized_expected_room_id,
                         );
                         title_conflicts_with_comms_room_tool(
@@ -4934,10 +5002,8 @@ fn is_verified_dispatch_mcp_permission_request_inner(
                             &allowed_arg_values,
                         )
                     } else {
-                        let allowed_arg_values = collect_verified_dispatch_chat_arg_values(
-                            structured_tool,
-                            &raw_input_objs,
-                        );
+                        let allowed_arg_values =
+                            collect_verified_dispatch_chat_arg_values(structured_tool, &input_objs);
                         title_conflicts_with_dispatch_chat_tool(
                             title_str,
                             structured_tool,
@@ -4969,16 +5035,30 @@ fn is_verified_dispatch_mcp_permission_request_inner(
 /// Permits ONLY verified Dispatch room MCP tools (`list_reachable_agents`, `post_room_message`,
 /// `invite_to_room`, `escalate_to_owner`, `close_agent_room`). Strictly rejects `open_agent_room`,
 /// filesystem, terminal, command, edit, write, read, non-`dispatch` MCP servers, whitespace-padded
-/// keys, non-object rawInput, or any unknown/ambiguous request.
-fn is_verified_comms_room_mcp_permission_request(
+/// keys, non-object rawInput/args, or any unknown/ambiguous request.
+fn is_verified_comms_room_mcp_permission_request_for_runtime(
     params: &Value,
     expected_room_id: Option<&str>,
+    runtime_kind: RuntimeKind,
 ) -> bool {
     is_verified_dispatch_mcp_permission_request_inner(
         params,
         ALLOWED_COMMS_ROOM_MCP_TOOLS,
         expected_room_id,
         true,
+        runtime_kind,
+    )
+}
+
+#[cfg(test)]
+fn is_verified_comms_room_mcp_permission_request(
+    params: &Value,
+    expected_room_id: Option<&str>,
+) -> bool {
+    is_verified_comms_room_mcp_permission_request_for_runtime(
+        params,
+        expected_room_id,
+        RuntimeKind::CursorCloud,
     )
 }
 
@@ -4987,15 +5067,88 @@ fn is_verified_comms_room_mcp_permission_request(
 ///
 /// Permits ONLY verified Dispatch MCP tools registered in `crates/dispatch-mcp/src/server.rs`.
 /// Strictly rejects non-MCP/privileged `kind` values, non-`dispatch` MCP servers, whitespace-padded
-/// keys, filesystem/command fields, non-object `rawInput`, mismatched identifiers, conflicting
-/// titles, or any unknown/ambiguous request.
-fn is_verified_dispatch_chat_mcp_permission_request(params: &Value) -> bool {
+/// keys, filesystem/command fields, non-object `rawInput`/`args`, mismatched identifiers,
+/// conflicting titles, or any unknown/ambiguous request.
+fn is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+    params: &Value,
+    runtime_kind: RuntimeKind,
+) -> bool {
     is_verified_dispatch_mcp_permission_request_inner(
         params,
         ALLOWED_DISPATCH_CHAT_MCP_TOOLS,
         None,
         false,
+        runtime_kind,
     )
+}
+
+#[cfg(test)]
+fn is_verified_dispatch_chat_mcp_permission_request(params: &Value) -> bool {
+    is_verified_dispatch_chat_mcp_permission_request_for_runtime(params, RuntimeKind::CursorCloud)
+}
+
+fn acp_permission_looks_like_mcp(params: &Value, tool_kind: &str) -> bool {
+    let lower_kind = tool_kind.trim().to_ascii_lowercase();
+    if matches!(lower_kind.as_str(), "mcp" | "mcp_tool" | "tool" | "other") {
+        return true;
+    }
+    let Some(tc) = params.get("toolCall").and_then(Value::as_object) else {
+        return false;
+    };
+    if [
+        "serverName",
+        "server",
+        "mcpServer",
+        "server_name",
+        "mcp_server",
+    ]
+    .iter()
+    .any(|key| tc.get(*key).is_some_and(|v| !v.is_null()))
+    {
+        return true;
+    }
+    for key in ["title", "toolName", "name", "tool"] {
+        if let Some(s) = tc.get(key).and_then(Value::as_str) {
+            let lower = s.to_ascii_lowercase();
+            if lower.contains("mcp") || lower.contains("dispatch") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn redacted_acp_permission_log_fields<'a>(
+    params: &'a Value,
+    secret_refs: &[&str],
+) -> (Vec<&'a str>, String, String) {
+    let tool_call = params.get("toolCall").and_then(Value::as_object);
+    let mut tool_call_keys: Vec<&'a str> = tool_call
+        .map(|obj| obj.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    tool_call_keys.sort_unstable();
+    let raw_tool_name = tool_call
+        .and_then(|tc| {
+            ["toolName", "name", "tool"]
+                .into_iter()
+                .filter_map(|k| tc.get(k).and_then(Value::as_str))
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+    let safe_tool_name: String = sanitize_provider_text(raw_tool_name, secret_refs)
+        .chars()
+        .take(80)
+        .collect();
+    let raw_title = tool_call
+        .and_then(|tc| tc.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let safe_title: String = sanitize_provider_text(raw_title, secret_refs)
+        .chars()
+        .take(120)
+        .collect();
+    (tool_call_keys, safe_tool_name, safe_title)
 }
 
 /// Reusable persistent streaming ACP v1 stdio chat harness provider shared by
@@ -6615,9 +6768,10 @@ impl HarnessProvider for AcpChatProvider {
                     let allow = match req.effective_autonomy {
                         ChatAutonomyMode::PlanReadOnly
                             if is_comms_room_scoped_mcp
-                                && is_verified_comms_room_mcp_permission_request(
+                                && is_verified_comms_room_mcp_permission_request_for_runtime(
                                     &params,
                                     expected_comms_room_id,
+                                    self.runtime_kind,
                                 ) =>
                         {
                             let _ = event_tx
@@ -6634,26 +6788,13 @@ impl HarnessProvider for AcpChatProvider {
                             true
                         }
                         ChatAutonomyMode::PlanReadOnly => {
-                            let mut tool_call_keys: Vec<&str> = params
-                                .get("toolCall")
-                                .and_then(Value::as_object)
-                                .map(|obj| obj.keys().map(String::as_str).collect())
-                                .unwrap_or_default();
-                            tool_call_keys.sort_unstable();
-                            let raw_title = params
-                                .get("toolCall")
-                                .and_then(|tc| tc.get("title"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let safe_title: String =
-                                sanitize_provider_text(raw_title, &secret_refs)
-                                    .chars()
-                                    .take(120)
-                                    .collect();
+                            let (tool_call_keys, safe_tool_name, safe_title) =
+                                redacted_acp_permission_log_fields(&params, &secret_refs);
                             tracing::warn!(
                                 runtime = %self.diagnostic_label,
                                 comms_room_scoped = is_comms_room_scoped_mcp,
                                 tool_kind = %tool_kind,
+                                tool_name = %safe_tool_name,
                                 tool_call_keys = ?tool_call_keys,
                                 title = %safe_title,
                                 "declined ACP permission request under plan_read_only"
@@ -6673,7 +6814,10 @@ impl HarnessProvider for AcpChatProvider {
                         }
                         _ if effective_mcp_bridge.is_some_and(|b| !b.comms_room_scoped)
                             && !is_comms_room_scoped_mcp
-                            && is_verified_dispatch_chat_mcp_permission_request(&params) =>
+                            && is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                                &params,
+                                self.runtime_kind,
+                            ) =>
                         {
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
@@ -6724,6 +6868,22 @@ impl HarnessProvider for AcpChatProvider {
                             true
                         }
                         _ => {
+                            if effective_mcp_bridge.is_some()
+                                && acp_permission_looks_like_mcp(&params, &tool_kind)
+                            {
+                                let (tool_call_keys, safe_tool_name, safe_title) =
+                                    redacted_acp_permission_log_fields(&params, &secret_refs);
+                                tracing::warn!(
+                                    runtime = %self.diagnostic_label,
+                                    autonomy = %req.effective_autonomy.as_str(),
+                                    comms_room_scoped = is_comms_room_scoped_mcp,
+                                    tool_kind = %tool_kind,
+                                    tool_name = %safe_tool_name,
+                                    tool_call_keys = ?tool_call_keys,
+                                    title = %safe_title,
+                                    "ACP MCP-like permission request fell through to approval bridge"
+                                );
+                            }
                             if let Some(ref bridge) = req.approval_bridge {
                                 match bridge
                                     .request_approval(ChatApprovalRequest {
@@ -21840,6 +22000,640 @@ done
             ),
             "expected mismatched rawInput.room_id to be rejected"
         );
+    }
+
+    #[test]
+    fn antigravity_and_cursor_real_wire_mcp_permission_formats_are_strictly_fail_closed() {
+        // 1. Antigravity ACP (`RuntimeKind::Antigravity`) accepted real wire payloads.
+        for name in ["mcp_dispatch_post_room_message", "post_room_message"] {
+            let payload = json!({
+                "toolCall": {
+                    "toolCallId": "tc_agy_1",
+                    "sessionUpdate": "tool_call",
+                    "status": "pending",
+                    "kind": "execute",
+                    "name": name,
+                    "title": "MCP Tool post_room_message",
+                    "args": { "room_id": "room_1", "content": "hi" },
+                    "rawInput": { "room_id": "room_1", "content": "hi" }
+                }
+            });
+            assert!(
+                is_verified_comms_room_mcp_permission_request_for_runtime(
+                    &payload,
+                    Some("room_1"),
+                    RuntimeKind::Antigravity,
+                ),
+                "expected Antigravity execute MCP payload with name `{name}` to be accepted in /comms"
+            );
+            assert!(
+                is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                    &payload,
+                    RuntimeKind::Antigravity,
+                ),
+                "expected Antigravity execute MCP payload with name `{name}` to be accepted in /chat"
+            );
+            // Same payload on non-Antigravity runtime MUST be rejected fail-closed.
+            assert!(
+                !is_verified_comms_room_mcp_permission_request_for_runtime(
+                    &payload,
+                    Some("room_1"),
+                    RuntimeKind::CursorCloud,
+                ),
+                "expected execute MCP payload to be rejected on CursorCloud in /comms"
+            );
+            assert!(
+                !is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                    &payload,
+                    RuntimeKind::CursorCloud,
+                ),
+                "expected execute MCP payload to be rejected on CursorCloud in /chat"
+            );
+        }
+
+        let agy_list_agents = json!({
+            "toolCall": {
+                "toolCallId": "tc_agy_2",
+                "sessionUpdate": "tool_call",
+                "status": "pending",
+                "kind": "execute",
+                "name": "mcp_dispatch_list_reachable_agents",
+                "title": "MCP Tool list_reachable_agents",
+                "args": {},
+                "rawInput": {}
+            }
+        });
+        assert!(is_verified_comms_room_mcp_permission_request_for_runtime(
+            &agy_list_agents,
+            Some("room_1"),
+            RuntimeKind::Antigravity,
+        ));
+        assert!(
+            is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                &agy_list_agents,
+                RuntimeKind::Antigravity,
+            )
+        );
+
+        let agy_open_room = json!({
+            "toolCall": {
+                "toolCallId": "tc_agy_3",
+                "sessionUpdate": "tool_call",
+                "status": "pending",
+                "kind": "execute",
+                "name": "mcp_dispatch_open_agent_room",
+                "title": "MCP Tool open_agent_room",
+                "args": {},
+                "rawInput": {}
+            }
+        });
+        assert!(
+            is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                &agy_open_room,
+                RuntimeKind::Antigravity,
+            ),
+            "expected Antigravity open_agent_room to be accepted in /chat"
+        );
+        assert!(
+            !is_verified_comms_room_mcp_permission_request_for_runtime(
+                &agy_open_room,
+                Some("room_1"),
+                RuntimeKind::Antigravity,
+            ),
+            "expected Antigravity open_agent_room to be rejected in /comms"
+        );
+
+        // 2. Antigravity ACP (`RuntimeKind::Antigravity`) fail-closed rejections.
+        let agy_denied_cases = [
+            // Spoofed `kind: "execute"` without structured `name` or `"MCP Tool "` title.
+            json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "title": "post_room_message"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "serverName": "dispatch",
+                    "toolName": "open_agent_room",
+                    "title": "Open agent room"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "name": "mcp_dispatch_post_room_message",
+                    "title": "post_room_message"
+                }
+            }),
+            // Non-allowlisted `name` with spoofed MCP title.
+            json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "name": "run_command",
+                    "title": "MCP Tool post_room_message"
+                }
+            }),
+            // Mismatched `name` vs `title`.
+            json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "name": "mcp_dispatch_list_reachable_agents",
+                    "title": "MCP Tool post_room_message"
+                }
+            }),
+            // Forbidden `params.kind`.
+            json!({
+                "kind": "terminal",
+                "toolCall": {
+                    "kind": "execute",
+                    "name": "mcp_dispatch_post_room_message",
+                    "title": "MCP Tool post_room_message"
+                }
+            }),
+            // Forbidden command key in `args`.
+            json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "name": "mcp_dispatch_post_room_message",
+                    "title": "MCP Tool post_room_message",
+                    "args": { "command": "ls -la" },
+                    "rawInput": { "room_id": "room_1", "content": "hi" }
+                }
+            }),
+            // Filesystem path in `args`.
+            json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "name": "mcp_dispatch_post_room_message",
+                    "title": "MCP Tool post_room_message",
+                    "args": { "path": "/etc/passwd" },
+                    "rawInput": { "room_id": "room_1", "content": "hi" }
+                }
+            }),
+            // `cwd` in `args`.
+            json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "name": "mcp_dispatch_post_room_message",
+                    "title": "MCP Tool post_room_message",
+                    "args": { "cwd": "/tmp" },
+                    "rawInput": { "room_id": "room_1", "content": "hi" }
+                }
+            }),
+            // Non-object `args`.
+            json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "name": "mcp_dispatch_post_room_message",
+                    "title": "MCP Tool post_room_message",
+                    "args": "rm -rf /",
+                    "rawInput": { "room_id": "room_1", "content": "hi" }
+                }
+            }),
+            // Whitespace-padded key in stringified `args`.
+            json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "name": "mcp_dispatch_post_room_message",
+                    "title": "MCP Tool post_room_message",
+                    "args": "{\" command \": \"ls\"}",
+                    "rawInput": { "room_id": "room_1", "content": "hi" }
+                }
+            }),
+        ];
+        for (i, payload) in agy_denied_cases.iter().enumerate() {
+            assert!(
+                !is_verified_comms_room_mcp_permission_request_for_runtime(
+                    payload,
+                    Some("room_1"),
+                    RuntimeKind::Antigravity,
+                ),
+                "expected agy_denied_cases[{i}] to be rejected in /comms: {payload}"
+            );
+            assert!(
+                !is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                    payload,
+                    RuntimeKind::Antigravity,
+                ),
+                "expected agy_denied_cases[{i}] to be rejected in /chat: {payload}"
+            );
+        }
+
+        // Mismatched `args.room_id` when expecting `room_1`.
+        let agy_mismatched_args_room = json!({
+            "toolCall": {
+                "kind": "execute",
+                "name": "mcp_dispatch_post_room_message",
+                "title": "MCP Tool post_room_message",
+                "args": { "room_id": "room_other" },
+                "rawInput": { "room_id": "room_1", "content": "hi" }
+            }
+        });
+        assert!(
+            !is_verified_comms_room_mcp_permission_request_for_runtime(
+                &agy_mismatched_args_room,
+                Some("room_1"),
+                RuntimeKind::Antigravity,
+            ),
+            "expected mismatched args.room_id to be rejected in /comms"
+        );
+
+        // 3. Cursor Local ACP (`RuntimeKind::CursorCloud`) accepted & rejected real wire payloads.
+        for payload in [
+            json!({
+                "toolCall": {
+                    "toolCallId": "tc_cur_1",
+                    "status": "pending",
+                    "kind": "other",
+                    "title": "dispatch-post_room_message: post_room_message",
+                    "content": []
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "toolCallId": "tc_cur_2",
+                    "status": "pending",
+                    "kind": "other",
+                    "title": "dispatch-list_reachable_agents: list_reachable_agents",
+                    "content": []
+                }
+            }),
+            // Bare `dispatch-<tool>` format.
+            json!({
+                "toolCall": {
+                    "kind": "other",
+                    "title": "dispatch-post_room_message",
+                    "content": []
+                }
+            }),
+            // Structured `name` paired with Cursor title must not trigger a false conflict.
+            json!({
+                "toolCall": {
+                    "kind": "other",
+                    "name": "post_room_message",
+                    "title": "dispatch-post_room_message: post_room_message",
+                    "content": []
+                }
+            }),
+        ] {
+            assert!(
+                is_verified_comms_room_mcp_permission_request_for_runtime(
+                    &payload,
+                    Some("room_1"),
+                    RuntimeKind::CursorCloud,
+                ),
+                "expected Cursor MCP payload to be accepted in /comms: {payload}"
+            );
+            assert!(
+                is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                    &payload,
+                    RuntimeKind::CursorCloud,
+                ),
+                "expected Cursor MCP payload to be accepted in /chat: {payload}"
+            );
+        }
+
+        let cursor_open_room = json!({
+            "toolCall": {
+                "toolCallId": "tc_cur_3",
+                "status": "pending",
+                "kind": "other",
+                "title": "dispatch-open_agent_room: open_agent_room",
+                "content": []
+            }
+        });
+        assert!(
+            is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                &cursor_open_room,
+                RuntimeKind::CursorCloud,
+            ),
+            "expected Cursor open_agent_room to be accepted in /chat"
+        );
+        assert!(
+            !is_verified_comms_room_mcp_permission_request_for_runtime(
+                &cursor_open_room,
+                Some("room_1"),
+                RuntimeKind::CursorCloud,
+            ),
+            "expected Cursor open_agent_room to be rejected in /comms"
+        );
+
+        for rejected in [
+            json!({
+                "toolCall": {
+                    "kind": "other",
+                    "title": "dispatch-post_room_message: run_command",
+                    "content": []
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "other",
+                    "title": "other-post_room_message: post_room_message",
+                    "content": []
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "other",
+                    "title": "dispatch-post_room_message: list_reachable_agents",
+                    "content": []
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "other",
+                    "title": "dispatch-run_command",
+                    "content": []
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "other",
+                    "name": "post_room_message",
+                    "title": "other-post_room_message: post_room_message",
+                    "content": []
+                }
+            }),
+        ] {
+            assert!(
+                !is_verified_comms_room_mcp_permission_request_for_runtime(
+                    &rejected,
+                    Some("room_1"),
+                    RuntimeKind::CursorCloud,
+                ),
+                "expected invalid Cursor MCP payload to be rejected in /comms: {rejected}"
+            );
+            assert!(
+                !is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                    &rejected,
+                    RuntimeKind::CursorCloud,
+                ),
+                "expected invalid Cursor MCP payload to be rejected in /chat: {rejected}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_run_turn_routes_runtime_kind_for_antigravity_and_cursor_real_wire_mcp_payloads() {
+        // Antigravity ACP: real `kind: "execute"` MCP tool call auto-approves in room-scoped
+        // `PlanReadOnly` while spoofed `kind: "execute"` and `open_agent_room` stay denied.
+        {
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            let outcomes: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                async move {
+                    let init = rx.recv().await.expect("initialize");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": init["id"],
+                        "result": { "protocolVersion": 1 }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let snew = rx.recv().await.expect("session/new");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": snew["id"],
+                        "result": { "sessionId": "acp_agy_wire_1" }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let prompt = rx.recv().await.expect("session/prompt");
+
+                    let perm_requests = vec![
+                        (
+                            5001,
+                            json!({
+                                "toolCall": {
+                                    "toolCallId": "tc_1",
+                                    "sessionUpdate": "tool_call",
+                                    "status": "pending",
+                                    "kind": "execute",
+                                    "name": "mcp_dispatch_post_room_message",
+                                    "title": "MCP Tool post_room_message",
+                                    "args": { "room_id": "room_1", "content": "hi" },
+                                    "rawInput": { "room_id": "room_1", "content": "hi" }
+                                },
+                                "options": [
+                                    { "optionId": "allow_1", "kind": "allow_once" },
+                                    { "optionId": "reject_1", "kind": "reject_once" }
+                                ]
+                            }),
+                        ),
+                        (
+                            5002,
+                            json!({
+                                "toolCall": {
+                                    "toolCallId": "tc_2",
+                                    "sessionUpdate": "tool_call",
+                                    "status": "pending",
+                                    "kind": "execute",
+                                    "name": "run_command",
+                                    "title": "MCP Tool post_room_message",
+                                    "args": {},
+                                    "rawInput": {}
+                                },
+                                "options": [
+                                    { "optionId": "allow_2", "kind": "allow_once" },
+                                    { "optionId": "reject_2", "kind": "reject_once" }
+                                ]
+                            }),
+                        ),
+                        (
+                            5003,
+                            json!({
+                                "toolCall": {
+                                    "toolCallId": "tc_3",
+                                    "sessionUpdate": "tool_call",
+                                    "status": "pending",
+                                    "kind": "execute",
+                                    "name": "mcp_dispatch_open_agent_room",
+                                    "title": "MCP Tool open_agent_room",
+                                    "args": {},
+                                    "rawInput": {}
+                                },
+                                "options": [
+                                    { "optionId": "allow_3", "kind": "allow_once" },
+                                    { "optionId": "reject_3", "kind": "reject_once" }
+                                ]
+                            }),
+                        ),
+                    ];
+
+                    for (id, params) in perm_requests {
+                        tx.send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "method": "session/request_permission",
+                            "params": params
+                        }))
+                        .await
+                        .unwrap();
+                        let reply = rx.recv().await.expect("permission reply");
+                        outcomes_c
+                            .lock()
+                            .unwrap()
+                            .push(reply["result"]["outcome"].clone());
+                    }
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "done" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::antigravity_with_transport(
+                AcpHarnessConfig::default(),
+                Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+            );
+            let mut req = sample_turn_request("t_agy_wire", 1, ChatAutonomyMode::PlanReadOnly);
+            let mut bridge =
+                McpBridgeConfig::new("http://127.0.0.1:8080", RuntimeSecret::new("tok_agy_wire"));
+            bridge.comms_room_scoped = true;
+            bridge
+                .extra_env
+                .insert("DISPATCH_COMMS_ROOM_ID".to_string(), "room_1".to_string());
+            req.mcp_bridge = Some(bridge);
+            let (ev_tx, _ev_rx) = mpsc::channel(32);
+            provider.run_turn(req, ev_tx).await.expect("turn succeeds");
+
+            let recorded = outcomes.lock().unwrap();
+            assert_eq!(
+                *recorded,
+                vec![
+                    json!({ "outcome": "selected", "optionId": "allow_1" }),
+                    json!({ "outcome": "selected", "optionId": "reject_2" }),
+                    json!({ "outcome": "selected", "optionId": "reject_3" }),
+                ]
+            );
+        }
+
+        // Cursor Local ACP: real `dispatch-<tool>: <tool>` auto-approves in `/chat` while
+        // Antigravity-style `kind: "execute"` MUST still be rejected on Cursor.
+        {
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            let outcomes: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                async move {
+                    let init = rx.recv().await.expect("initialize");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": init["id"],
+                        "result": { "protocolVersion": 1 }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let snew = rx.recv().await.expect("session/new");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": snew["id"],
+                        "result": { "sessionId": "acp_cur_wire_1" }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let prompt = rx.recv().await.expect("session/prompt");
+
+                    let perm_requests = vec![
+                        (
+                            6001,
+                            json!({
+                                "toolCall": {
+                                    "toolCallId": "tc_cur_1",
+                                    "status": "pending",
+                                    "kind": "other",
+                                    "title": "dispatch-open_agent_room: open_agent_room",
+                                    "content": []
+                                },
+                                "options": [
+                                    { "optionId": "allow_1", "kind": "allow_once" },
+                                    { "optionId": "reject_1", "kind": "reject_once" }
+                                ]
+                            }),
+                        ),
+                        (
+                            6002,
+                            json!({
+                                "toolCall": {
+                                    "toolCallId": "tc_cur_2",
+                                    "status": "pending",
+                                    "kind": "execute",
+                                    "name": "mcp_dispatch_open_agent_room",
+                                    "title": "MCP Tool open_agent_room",
+                                    "args": {},
+                                    "rawInput": {}
+                                },
+                                "options": [
+                                    { "optionId": "allow_2", "kind": "allow_once" },
+                                    { "optionId": "reject_2", "kind": "reject_once" }
+                                ]
+                            }),
+                        ),
+                    ];
+
+                    for (id, params) in perm_requests {
+                        tx.send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "method": "session/request_permission",
+                            "params": params
+                        }))
+                        .await
+                        .unwrap();
+                        let reply = rx.recv().await.expect("permission reply");
+                        outcomes_c
+                            .lock()
+                            .unwrap()
+                            .push(reply["result"]["outcome"].clone());
+                    }
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "done" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::cursor_local_with_transport(
+                AcpHarnessConfig::default(),
+                Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+            );
+            let mut req = sample_turn_request("t_cur_wire", 1, ChatAutonomyMode::ApprovalRequired);
+            req.mcp_bridge = Some(McpBridgeConfig::new(
+                "http://127.0.0.1:8080",
+                RuntimeSecret::new("tok_cur_wire"),
+            ));
+            let (ev_tx, _ev_rx) = mpsc::channel(32);
+            provider.run_turn(req, ev_tx).await.expect("turn succeeds");
+
+            let recorded = outcomes.lock().unwrap();
+            assert_eq!(
+                *recorded,
+                vec![
+                    json!({ "outcome": "selected", "optionId": "allow_1" }),
+                    json!({ "outcome": "selected", "optionId": "reject_2" }),
+                ]
+            );
+        }
     }
 
     #[tokio::test]
