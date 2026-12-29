@@ -109,6 +109,16 @@ function promotedQuestions(card: InboxCardItem): string[] {
   return questions;
 }
 
+/** Accepting an infrastructure plan binds to these, so they are shown beside the buttons. */
+function isInfraPlanCard(card: InboxCardItem): boolean {
+  return card.kind === "infra_exact_plan_approval";
+}
+
+function formatTargetEnvironment(card: InboxCardItem): string | null {
+  const environment = card.target_environment;
+  return environment ? `${environment.name} (${environment.tier})` : null;
+}
+
 /** Names what the collapsed section holds so nothing is hidden silently. */
 function describeCardDetails(
   card: InboxCardItem,
@@ -124,6 +134,10 @@ function describeCardDetails(
   }
   if (card.ticket_id) {
     parts.push("linked ticket");
+  }
+  if (!isInfraPlanCard(card)) {
+    if (card.target_environment) parts.push("environment");
+    if (card.plan_sha256) parts.push("plan digest");
   }
   return parts.join(", ");
 }
@@ -686,6 +700,32 @@ export function InboxView({
                   <p>{activeCard.recommendation}</p>
                 </div>
 
+                {isInfraPlanCard(activeCard) ? (
+                  <dl
+                    className="decision-facts decision-plan-target"
+                    aria-label="Plan being approved"
+                  >
+                    <div>
+                      <dt>Environment</dt>
+                      <dd>
+                        {formatTargetEnvironment(activeCard) ?? "Not specified"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Plan SHA-256</dt>
+                      <dd>
+                        {activeCard.plan_sha256 ? (
+                          <code className="mono-ref">
+                            {activeCard.plan_sha256}
+                          </code>
+                        ) : (
+                          "Not specified"
+                        )}
+                      </dd>
+                    </div>
+                  </dl>
+                ) : null}
+
                 {activeCard.status === "resolved" && activeCard.resolution ? (
                   <div
                     className="decision-resolution"
@@ -1028,16 +1068,14 @@ export function InboxView({
                       </dd>
                     </div>
                   ) : null}
-                  {activeCard.target_environment ? (
+                  {!isInfraPlanCard(activeCard) &&
+                  activeCard.target_environment ? (
                     <div>
                       <dt>Environment</dt>
-                      <dd>
-                        {activeCard.target_environment.name} (
-                        {activeCard.target_environment.tier})
-                      </dd>
+                      <dd>{formatTargetEnvironment(activeCard)}</dd>
                     </div>
                   ) : null}
-                  {activeCard.plan_sha256 ? (
+                  {!isInfraPlanCard(activeCard) && activeCard.plan_sha256 ? (
                     <div>
                       <dt>Plan SHA-256</dt>
                       <dd>

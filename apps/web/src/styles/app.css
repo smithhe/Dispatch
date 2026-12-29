@@ -411,6 +411,15 @@ a {
   outline-offset: 2px;
 }
 
+/* Focusable so arrow keys can scroll them. Inset, as their edges are clipped. */
+.comms-participant-strip:focus-visible,
+.comms-room-topic:focus-visible,
+.comms-pause-banner-copy p:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -2px;
+  border-radius: 4px;
+}
+
 .header-action:disabled {
   opacity: 0.5;
   box-shadow: none;
@@ -4380,6 +4389,11 @@ a {
   overflow-wrap: anywhere;
 }
 
+.decision-plan-target {
+  padding: 14px 20px;
+  border-top: 1px solid var(--border-subtle);
+}
+
 .decision-link {
   padding: 0;
   font-size: inherit;
@@ -4426,6 +4440,7 @@ a {
   }
 
   .decision-recommendation,
+  .decision-plan-target,
   .decision-reply,
   .decision-resolution {
     padding-inline: 16px;
@@ -8789,6 +8804,7 @@ a {
   .chat-snooze-menu {
     left: 0;
     right: auto;
+    min-width: min(210px, 100%);
     max-width: 100%;
     box-sizing: border-box;
   }
@@ -10180,11 +10196,14 @@ a {
   overflow: hidden;
 }
 
-/* If the pane is still too short the room scrolls, with the composer pinned in view. */
-.comms-room-surface > .agent-chat-composer-wrap {
+/* If the pane is still too short the room scrolls, with banner and composer pinned in view. */
+.comms-bottom-dock {
   position: sticky;
   bottom: 0;
   z-index: 2;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
   background: var(--bg-surface);
 }
 
@@ -10512,7 +10531,7 @@ a {
     flex-basis: 96px;
   }
 
-  .comms-room-surface:has(> .comms-pause-banner) .agent-chat-textarea {
+  .comms-bottom-dock:has(> .comms-pause-banner) .agent-chat-textarea {
     max-height: 14vh;
   }
 }

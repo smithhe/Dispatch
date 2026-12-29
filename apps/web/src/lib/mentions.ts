@@ -19,6 +19,8 @@ export interface MentionMatch {
    * none when `staleQualifier` is set.
    */
   agentIds: string[];
+  /** Set for a valid `@Name (agent_id)`, whose qualifier is part of the mention. */
+  qualified?: true;
   /** The ID in `@Name (agent_id)` when no participant has both that name and that ID. */
   staleQualifier?: string;
   /**
@@ -88,16 +90,26 @@ function matchFoldedAt(draft: string, from: number, folded: string): number {
 }
 
 const QUALIFIER = /[^\S\n]*\([^\S\n]*([^\s()]+)[^\S\n]*\)/y;
-const GENERATED_ID = /^agent[_-]/i;
+/** Unknown IDs need the underscore, so that prose like `(agent-based)` is left alone. */
+const GENERATED_ID = /^agent_./i;
 const WORD = String.raw`[^\s@()[\]{},;:!?]+`;
 const GAP = String.raw`[^\S\n]`;
-/** The rest of `@Lead Engineer (agent_id)` after `@Lead`. Anything longer is prose. */
-const EXTRA_WORDS = new RegExp(`(?:${GAP}+${WORD}){1,2}(?=${GAP}*\\()`, "y");
-/** A former name of up to three words, before its qualifier. */
-const FORMER_NAME = new RegExp(
-  `${WORD}(?:${GAP}+${WORD}){0,2}(?=${GAP}*\\()`,
+/** Most words a former name can have. Anything longer before a qualifier is prose. */
+const MAX_NAME_WORDS = 3;
+/** The rest of `@Lead Engineer (agent_id)` after `@Lead`. */
+const EXTRA_WORDS = new RegExp(
+  `(?:${GAP}+${WORD}){1,${MAX_NAME_WORDS - 1}}(?=${GAP}*\\()`,
   "y",
 );
+/** All of a former name that starts with nobody's current name. */
+const FORMER_NAME = new RegExp(
+  `${WORD}(?:${GAP}+${WORD}){0,${MAX_NAME_WORDS - 1}}(?=${GAP}*\\()`,
+  "y",
+);
+
+function foldedWords(text: string): string[] {
+  return fold(text).split(/\s+/).filter(Boolean);
+}
 
 /** Index just past a match of the sticky `pattern` at `from`, or -1. */
 function matchPatternAt(pattern: RegExp, draft: string, from: number): number {
@@ -145,31 +157,50 @@ function createMentionMatcher(
   }
 
   /**
+   * True for "ask Bob" before `(agent_bob)`: the agent's own name after at least one
+   * other word. "Engineer" alone may still be the end of a former "Lead Engineer".
+   */
+  function endsWithOwnName(words: readonly string[], id: string): boolean {
+    return everyone.some((p) => {
+      if (fold(p.agent_id) !== fold(id)) return false;
+      const own = foldedWords(p.agent_name);
+      return (
+        own.length > 0 &&
+        words.length > own.length &&
+        own.every((word, i) => word === words[words.length - own.length + i])
+      );
+    });
+  }
+
+  /**
    * The qualifier of `@Former Name (agent_id)`, for an agent since renamed or removed.
    * Prose can look the same, as in `@everyone ask Bob (agent_bob)`, so this only accepts
-   * a few words, and only when they start with a participant's name or the ID is known.
+   * a few words that do not lead up to the agent's current name, and only when they start
+   * with a participant's name or the ID is known.
    */
   function formerNameQualifierAt(
     draft: string,
     nameStart: number,
     activeNameEnd: number | null,
   ) {
-    if (activeNameEnd !== null) {
-      // Reading this as prose would mention the shorter name, maybe the wrong agent.
-      const nameEnd = matchPatternAt(EXTRA_WORDS, draft, activeNameEnd);
-      return nameEnd === -1 ? null : qualifierAt(draft, nameEnd);
-    }
-
-    const nameEnd = matchPatternAt(FORMER_NAME, draft, nameStart);
+    const nameEnd =
+      activeNameEnd === null
+        ? matchPatternAt(FORMER_NAME, draft, nameStart)
+        : matchPatternAt(EXTRA_WORDS, draft, activeNameEnd);
     const qualifier = nameEnd === -1 ? null : qualifierAt(draft, nameEnd);
-    if (!qualifier || !knownIds.has(fold(qualifier.id))) return null;
-    const written = fold(draft.slice(nameStart, nameEnd));
-    const endsWithOwnName = everyone.some(
-      (p) =>
-        fold(p.agent_id) === fold(qualifier.id) &&
-        written.endsWith(` ${mentionNameKey(p.agent_name)}`),
-    );
-    return endsWithOwnName ? null : qualifier;
+    if (!qualifier) return null;
+    // Without a participant's name to start from, only a known ID tells it from prose.
+    if (activeNameEnd === null && !knownIds.has(fold(qualifier.id))) return null;
+
+    const words = foldedWords(draft.slice(nameStart, nameEnd));
+    if (words.length > MAX_NAME_WORDS) return null;
+    const leadingWords =
+      activeNameEnd === null
+        ? 1
+        : foldedWords(draft.slice(nameStart, activeNameEnd)).length;
+    return endsWithOwnName(words.slice(leadingWords), qualifier.id)
+      ? null
+      : qualifier;
   }
 
   return (
@@ -187,7 +218,7 @@ function createMentionMatcher(
           fold(p.agent_id) === fold(id) && mentionNameKey(p.agent_name) === name,
       );
       return agent
-        ? { end, agentIds: [agent.agent_id] }
+        ? { end, agentIds: [agent.agent_id], qualified: true }
         : { end, agentIds: [], staleQualifier: id };
     }
 
@@ -375,10 +406,11 @@ export function completeMention(
   );
   // With the caret inside a finished mention, replace all of it. The exceptions are text
   // that may just be prose, and a fully typed name that only reads as a longer one
-  // because of the text after it.
+  // because of the text after it. A valid qualifier leaves no such doubt.
   const typedInFull =
     mentionNameKey(query) === mentionNameKey(participant.agent_name) &&
     current?.staleQualifier === undefined &&
+    !current?.qualified &&
     !current?.agentIds.includes(participant.agent_id);
   const end =
     !current || current.unknownName || typedInFull

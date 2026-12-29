@@ -214,6 +214,57 @@ describe("qualified mentions", () => {
     expect(mentionProblem("@Old Name (agent_gone) go", room)).toBeNull();
   });
 
+  it("reports a former name that ends in the new one when nobody has a shorter name", () => {
+    const engineer = { ...leadEng, agent_name: "Engineer" };
+    const draft = "@Lead Engineer (agent_eng) status?";
+    expect(stale(draft, [engineer], [])).toBe(
+      "@Lead Engineer (agent_eng) does not match that agent’s name. Use @Engineer (agent_eng)",
+    );
+    // Another word before the agent's own name makes it prose.
+    expect(
+      mentionProblem("@everyone ask Engineer (agent_eng)", [engineer]),
+    ).toBeNull();
+  });
+
+  it("reads words that lead up to an agent's own name as prose", () => {
+    const bob = { ...lead, agent_id: "agent_bob", agent_name: "Bob" };
+    const draft = "@Lead ask Bob (agent_bob)";
+    for (const [people, known] of [
+      [[lead, bob], []],
+      [[lead], [bob]],
+    ] as const) {
+      expect(extractMentionedAgentIds(draft, people, known)).toEqual([
+        "agent_lead",
+      ]);
+      expect(mentionProblem(draft, people, known)).toBeNull();
+    }
+  });
+
+  it("counts the words of the current name toward the longest former name", () => {
+    const chief = { agent_id: "agent_ceo", agent_name: "Chief" };
+    const draft = "@Lead Engineer please check (agent_ceo)";
+    for (const [people, id] of [
+      [[lead], "agent_lead"],
+      [room, "agent_eng"],
+    ] as const) {
+      expect(extractMentionedAgentIds(draft, people, [chief])).toEqual([id]);
+      expect(mentionProblem(draft, people, [chief])).toBeNull();
+    }
+  });
+
+  it("never takes hyphenated prose for an ID", () => {
+    for (const draft of [
+      "@Lead (agent-based) design",
+      "@Lead review this (agent-based) design",
+    ]) {
+      expect(extractMentionedAgentIds(draft, room)).toEqual(["agent_lead"]);
+      expect(mentionProblem(draft, room)).toBeNull();
+    }
+    // A known ID counts whatever its format.
+    const old = { agent_id: "agent-7", agent_name: "Old" };
+    expect(stale("@Lead (agent-7) go", room, [old])).not.toBeNull();
+  });
+
   it("reports a stale mention alongside valid ones", () => {
     const draft = "@Lead and @QA Lead (agent_ceo)";
     expect(extractMentionedAgentIds(draft, room)).toEqual(["agent_lead"]);
@@ -321,6 +372,15 @@ describe("completeMention", () => {
   it("replaces a finished or stale mention but never plain text", () => {
     expect(complete("@Lead| Engineer hi", qa)).toBe("@QA Lead |hi");
     expect(complete("@Lead| (agent_lead) hi", lead)).toBe("@Lead |hi");
+    // Also when the text before the caret is the chosen agent's whole name.
+    expect(complete("@Lead| Engineer (agent_eng) hi", lead)).toBe("@Lead |hi");
+    const twins = [
+      { ...lead, ...twinA },
+      { ...lead, ...twinB },
+    ];
+    expect(complete("@Builder| (agent_b) hi", twins[0]!, twins)).toBe(
+      "@Builder (agent_a) |hi",
+    );
     expect(complete("@QA| Lead (agent_ceo) hi", qa)).toBe("@QA Lead |hi");
     expect(complete("@l| please ask Bob (agent_bob)", lead)).toBe(
       "@Lead |please ask Bob (agent_bob)",

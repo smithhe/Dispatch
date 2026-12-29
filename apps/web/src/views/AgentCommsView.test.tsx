@@ -2776,6 +2776,25 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       },
     );
 
+    it("replaces the whole token when Commands is opened inside one", async () => {
+      const { user, input, setDraft } = await openRoom();
+      const button = screen.getByRole("button", { name: "Commands and skills" });
+      for (const [marked, completed] of [
+        ["/cle|an", "/clean-build "],
+        ["Then /cle|an after", "Then /clean-build after"],
+        // A path is not a token to replace.
+        ["See /cle|an/up", "See /clean/up /clean-build "],
+      ] as const) {
+        await setDraft(marked);
+        expect(palette()).toBeNull();
+        await user.click(button);
+        await user.click(
+          within(palette()!).getByRole("option", { name: /^\/clean-build/ }),
+        );
+        expect(input).toHaveValue(completed);
+      }
+    });
+
     it("omits room commands from the Commands button while there is prose", async () => {
       const { user, input, client, setDraft } = await openRoom();
       const button = screen.getByRole("button", { name: "Commands and skills" });
@@ -2852,6 +2871,41 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     );
   });
 
+  it("tells same-named agents apart in Invite Agent", async () => {
+    const user = userEvent.setup();
+    const { client } = createCommsMockHarness();
+    const roster = await client.listAgentsAndTeams();
+    vi.mocked(client.listAgentsAndTeams).mockResolvedValue({
+      ...roster,
+      agents: roster.agents.map((a) =>
+        a.id === "agent_qa_lead" ? { ...a, name: "Chief Executive" } : a,
+      ),
+    });
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({
+          initialEntries: ["/comms?room=room_closed_1"],
+        })}
+      />,
+    );
+    await user.click(await screen.findByText("Architecture Budget Review"));
+    const invite = await screen.findByRole("button", { name: "Invite Agent" });
+    await waitFor(() => expect(invite).toBeEnabled());
+    await user.click(invite);
+    const labels = within(screen.getByLabelText("Active Agent"))
+      .getAllByRole("option")
+      .map((o) => o.textContent!);
+    expect(labels.filter((l) => l.startsWith("Chief Executive"))).toEqual([
+      expect.stringMatching(/ · agent_(ceo|qa_lead)$/),
+      expect.stringMatching(/ · agent_(ceo|qa_lead)$/),
+    ]);
+    // Unique names stay free of IDs.
+    for (const label of labels.filter((l) => !l.startsWith("Chief"))) {
+      expect(label).not.toContain("agent_");
+    }
+  });
+
   describe("inline @mention autocomplete", () => {
     async function openRoom(
       harness = createCommsMockHarness(),
@@ -2870,6 +2924,18 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         "Room message",
       );
       return { user, input, client: harness.client };
+    }
+    /** The default room, with one agent renamed to the single word "Lead". */
+    function roomWithLead() {
+      const harness = createCommsMockHarness();
+      const detail = harness.getRoomDetail("room_active_1")!;
+      harness.setRoomDetail("room_active_1", {
+        ...detail,
+        participants: detail.participants.map((p) =>
+          p.agent_id === "agent_ceo" ? { ...p, agent_name: "Lead" } : p,
+        ),
+      });
+      return harness;
     }
     const popover = () =>
       screen.queryByRole("listbox", { name: "Mention an agent" });
@@ -2959,6 +3025,41 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       await user.clear(input);
       await user.type(input, "@Lead Engineer demo");
       expect(popover()).toBeNull();
+    });
+
+    it("closes once punctuation follows a finished mention", async () => {
+      const { input } = await openRoom(roomWithLead());
+      for (const draft of ["@Lead,", "Ping @Lead?", "(@Lead)", "@Lead's"]) {
+        fireEvent.change(input, { target: { value: draft } });
+        expect(popover()).toBeNull();
+      }
+      // Still being typed, or nobody's name at all.
+      fireEvent.change(input, { target: { value: "@Lead" } });
+      expect(optionNames()).toContain("@Lead");
+      fireEvent.change(input, { target: { value: "@Nobody," } });
+      expect(popover()).toHaveTextContent("No agents in this room match");
+    });
+
+    it("forgets a closed query once its draft is sent", async () => {
+      const { user, input, client } = await openRoom();
+      await user.type(input, "@le");
+      await user.keyboard("{Escape}{Enter}");
+      await waitFor(() => expect(input).toHaveValue(""));
+      expect(client.postCommsRoomMessage).toHaveBeenCalledTimes(1);
+
+      fireEvent.change(input, { target: { value: "@le" } });
+      expect(popover()).not.toBeNull();
+    });
+
+    it("closes on a press outside the composer until the query changes", async () => {
+      const { user, input } = await openRoom();
+      await user.type(input, "@l");
+      fireEvent.pointerDown(input);
+      expect(popover()).not.toBeNull();
+      fireEvent.pointerDown(document.body);
+      expect(popover()).toBeNull();
+      await user.type(input, "e");
+      expect(popover()).not.toBeNull();
     });
 
     it("submits typed mentions without using the popover", async () => {
@@ -3167,15 +3268,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     });
 
     it("qualifies a name that would merge with the text after it", async () => {
-      const harness = createCommsMockHarness();
-      const detail = harness.getRoomDetail("room_active_1")!;
-      harness.setRoomDetail("room_active_1", {
-        ...detail,
-        participants: detail.participants.map((p) =>
-          p.agent_id === "agent_ceo" ? { ...p, agent_name: "Lead" } : p,
-        ),
-      });
-      const { user, input, client } = await openRoom(harness);
+      const { user, input, client } = await openRoom(roomWithLead());
       await user.type(input, "Engineer about this");
       await user.type(input, "@", {
         initialSelectionStart: 0,
@@ -3260,6 +3353,116 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     expect(
       await screen.findByText("Recovered message after SSE broadcast lag."),
     ).toBeInTheDocument();
+  });
+
+  it("refetches a cached room on opening it after its snapshot arrived elsewhere", async () => {
+    const user = userEvent.setup();
+    const harness = createCommsMockHarness();
+    render(
+      <App
+        apiClient={harness.client}
+        history={createMemoryHistory({
+          initialEntries: ["/comms?room=room_active_1"],
+        })}
+      />,
+    );
+    const openRoom = async (title: string) => {
+      await user.click(
+        within(
+          await screen.findByRole("complementary", { name: /rooms/i }),
+        ).getByText(title),
+      );
+      await screen.findByRole("heading", { name: title });
+    };
+    await screen.findByRole("heading", { name: "Release Readiness Sync" });
+    const base = harness.getRoomDetail("room_active_1")!;
+    const emitSnapshot = () =>
+      act(() =>
+        harness.emitCommsEvent({
+          org_id: "org_demo",
+          room_id: "room_active_1",
+          event_type: "room_snapshot",
+          payload_json: { room: base.room },
+          created_at: base.room.updated_at,
+        }),
+      );
+    // The stream's first snapshot arrives while the room is open, the next one after
+    // switching away. Neither differs from the cached room.
+    emitSnapshot();
+    await openRoom("Architecture Budget Review");
+    harness.setRoomDetail("room_active_1", {
+      ...base,
+      messages: [
+        ...base.messages,
+        {
+          ...base.messages[0]!,
+          id: "rmsg_missed",
+          seq: 99,
+          content: "Missed while another room was open.",
+        },
+      ],
+    });
+    vi.mocked(harness.client.getCommsRoomDetail).mockClear();
+    emitSnapshot();
+    // Only marked stale until it is opened.
+    expect(harness.client.getCommsRoomDetail).not.toHaveBeenCalled();
+
+    await openRoom("Release Readiness Sync");
+    expect(
+      await screen.findByText("Missed while another room was open."),
+    ).toBeInTheDocument();
+  });
+
+  it("shows an infrastructure plan's environment and digest beside Accept", async () => {
+    const harness = createCommsMockHarness();
+    const [base] = (await harness.client.listInbox()).cards;
+    const digest = "ab".repeat(32);
+    const plan: InboxCardItem = {
+      ...base!,
+      id: "card_infra",
+      kind: "infra_exact_plan_approval",
+      title: "Apply network plan",
+      target_environment: { name: "prod-primary", tier: "production" },
+      plan_sha256: digest,
+    };
+    harness.setInboxCards([
+      plan,
+      {
+        ...plan,
+        id: "card_action",
+        kind: "plan_action_approval",
+        title: "Restart workers",
+      },
+    ]);
+    const user = userEvent.setup();
+    render(
+      <App
+        apiClient={harness.client}
+        history={createMemoryHistory({ initialEntries: ["/inbox"] })}
+      />,
+    );
+    const card = await screen.findByRole("region", {
+      name: "Decision Card: Apply network plan",
+    });
+    const target = within(card).getByLabelText("Plan being approved");
+    expect(target).toHaveTextContent("prod-primary (production)");
+    expect(target).toHaveTextContent(digest);
+    expect(target.closest("details")).toBeNull();
+    expect(
+      target.compareDocumentPosition(
+        within(card).getByRole("button", { name: "Accept" }),
+      ) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // Other cards keep both in the collapsed section, which says so.
+    await user.click(screen.getByRole("option", { name: /Restart workers/ }));
+    const other = screen.getByRole("region", {
+      name: "Decision Card: Restart workers",
+    });
+    expect(within(other).queryByLabelText("Plan being approved")).toBeNull();
+    expect(other.querySelector("summary")).toHaveTextContent(
+      "environment, plan digest",
+    );
   });
 
   it("never preselects a Decision Card alternative and opens the source room from the card header", async () => {

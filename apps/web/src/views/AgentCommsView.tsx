@@ -880,28 +880,28 @@ export function AgentCommsView({
                 ...prev,
                 [roomSnap.id]: roomSnap,
               }));
-              if (roomSnap.id === selectedRoomIdRef.current) {
-                const cachedDetail =
-                  queryClient.getQueryData<CommsRoomDetailResponse>([
-                    "comms-room-detail",
-                    roomSnap.id,
-                  ]);
-                const hasSeenSnapshot = seenSnapshotRoomIds.has(roomSnap.id);
-                seenSnapshotRoomIds.add(roomSnap.id);
-                const cachedRoom = cachedDetail?.room;
-                const snapshotDiffersFromDetail =
-                  Boolean(cachedRoom) &&
-                  (cachedRoom!.updated_at !== roomSnap.updated_at ||
-                    cachedRoom!.status !== roomSnap.status ||
-                    cachedRoom!.turn_count !== roomSnap.turn_count ||
-                    cachedRoom!.active_turn_count !==
-                      roomSnap.active_turn_count ||
-                    cachedRoom!.message_count !== roomSnap.message_count);
-                if (hasSeenSnapshot || snapshotDiffersFromDetail) {
-                  void queryClient.invalidateQueries({
-                    queryKey: ["comms-room-detail", roomSnap.id],
-                  });
-                }
+              // The first snapshot per room is the stream's greeting; later ones mean
+              // events were dropped, whichever room is open at the time.
+              const hasSeenSnapshot = seenSnapshotRoomIds.has(roomSnap.id);
+              seenSnapshotRoomIds.add(roomSnap.id);
+              const cachedRoom =
+                queryClient.getQueryData<CommsRoomDetailResponse>([
+                  "comms-room-detail",
+                  roomSnap.id,
+                ])?.room;
+              const snapshotDiffersFromDetail =
+                cachedRoom !== undefined &&
+                (cachedRoom.updated_at !== roomSnap.updated_at ||
+                  cachedRoom.status !== roomSnap.status ||
+                  cachedRoom.turn_count !== roomSnap.turn_count ||
+                  cachedRoom.active_turn_count !== roomSnap.active_turn_count ||
+                  cachedRoom.message_count !== roomSnap.message_count);
+              if (hasSeenSnapshot || snapshotDiffersFromDetail) {
+                // Rooms that are not open are only marked stale, and refetch when opened.
+                void queryClient.invalidateQueries({
+                  queryKey: ["comms-room-detail", roomSnap.id],
+                  refetchType: "active",
+                });
               }
             }
             break;
@@ -1081,12 +1081,7 @@ export function AgentCommsView({
         { orgId },
       ),
     onSuccess: (res, vars) => {
-      setDraftsByRoom((prev) => {
-        if (!(vars.roomId in prev)) return prev;
-        const next = { ...prev };
-        delete next[vars.roomId];
-        return next;
-      });
+      clearRoomDraft(vars.roomId);
       setActionErrorByRoom((prev) => {
         if (!prev[vars.roomId]) return prev;
         const next = { ...prev };
@@ -1482,12 +1477,17 @@ export function AgentCommsView({
   // Slash command & skills palette computation (strictly omits /compact and context management).
   const slashTriggerMatch = useMemo(() => {
     if (composerDisabled) return null;
-    // Inside a word, as in `/cl|ient`, the slash belongs to a path rather than a query.
-    if (/^[a-zA-Z0-9_.:/-]/.test(activeDraft.slice(caretIndex))) return null;
+    const afterCaret = activeDraft.slice(caretIndex);
+    if (/^[a-zA-Z0-9_.:-]*\//.test(afterCaret)) return null;
+    // Inside a word, as in `/cl|ient`, the slash belongs to a path rather than a query,
+    // unless the Commands button asks for a replacement.
+    if (!slashPaletteManualOpen && /^[a-zA-Z0-9_.:-]/.test(afterCaret)) {
+      return null;
+    }
     return /(?:^|\s)\/([a-zA-Z0-9_.:-]*)$/.exec(
       activeDraft.slice(0, caretIndex),
     );
-  }, [activeDraft, caretIndex, composerDisabled]);
+  }, [activeDraft, caretIndex, composerDisabled, slashPaletteManualOpen]);
 
   const slashQuery = slashTriggerMatch ? (slashTriggerMatch[1] ?? "") : "";
   // Room commands act at once and clear the draft, so any other text rules them out.
@@ -1575,17 +1575,27 @@ export function AgentCommsView({
     (mentionDismissal.completed
       ? mentionQuery.query.startsWith(mentionDismissal.query)
       : mentionQuery.query === mentionDismissal.query);
+  const roomMentions = findMentions(
+    activeDraft,
+    activeParticipants,
+    knownRoomMentionAgents,
+  );
+  // As in `@Lead,` or `@Lead's`: the text after the mention is not a search.
+  const hasFinishedMention = roomMentions.some(
+    (m) => m.start === mentionQuery?.start && m.end < caretIndex,
+  );
   // A query with spaces that matches nobody is just prose, not a failed search.
   const mentionPaletteOpen =
     mentionQuery !== null &&
     !slashPaletteOpen &&
     !mentionDismissed &&
     activeParticipants.length > 0 &&
-    (mentionResults.length > 0 || !/\s/.test(mentionQuery.query));
+    (mentionResults.length > 0 ||
+      (!/\s/.test(mentionQuery.query) && !hasFinishedMention));
 
   // The mention under the caret is being replaced, so it does not use up the cap.
   const otherMentionedIds = new Set(
-    findMentions(activeDraft, activeParticipants, knownRoomMentionAgents)
+    roomMentions
       .filter((m) => m.start !== mentionQuery?.start)
       .flatMap((m) => (m.agentIds.length === 1 ? m.agentIds : [])),
   );
@@ -1651,13 +1661,16 @@ export function AgentCommsView({
   useEffect(() => {
     if (!mentionPaletteOpen || !mentionQuery) return;
     function onPointerDown(event: PointerEvent) {
-      if (!composerWrapRef.current?.contains(event.target as Node)) {
-        dismissMentionQuery();
+      if (
+        mentionQuery &&
+        !composerWrapRef.current?.contains(event.target as Node)
+      ) {
+        setMentionDismissal({ ...mentionQuery, completed: false });
       }
     }
     document.addEventListener("pointerdown", onPointerDown);
     return () => document.removeEventListener("pointerdown", onPointerDown);
-  });
+  }, [mentionPaletteOpen, mentionQuery]);
 
   useEffect(() => {
     if (!slashPaletteOpen) return;
@@ -1681,6 +1694,11 @@ export function AgentCommsView({
       delete next[roomId];
       return next;
     });
+    // Caret and closed @query describe the open room's draft, which may be another one.
+    if (roomId === selectedRoomIdRef.current) {
+      setComposerCaret(null);
+      setMentionDismissal(null);
+    }
   }
 
   function clearCommandNotice(roomId: string) {
@@ -1780,12 +1798,12 @@ export function AgentCommsView({
       return;
     }
     const inserted = `/${entry.name} `;
-    // Complete the /query at the caret, or append when opened from the Commands button.
+    // Replace the whole /token at the caret, or append when there is none.
     const head = slashTriggerMatch
       ? activeDraft.slice(0, caretIndex - slashQuery.length - 1)
       : activeDraft.replace(/(\S)$/, "$1 ");
     const tail = slashTriggerMatch
-      ? activeDraft.slice(caretIndex).replace(/^ /, "")
+      ? activeDraft.slice(caretIndex).replace(/^[a-zA-Z0-9_.:-]* ?/, "")
       : "";
     setRoomDraft(activeRoom.id, head + inserted + tail);
     setSlashPaletteManualOpen(false);
@@ -2318,7 +2336,13 @@ export function AgentCommsView({
                     ) : null}
                   </div>
                   {activeRoom.topic ? (
-                    <p className="comms-room-topic" title={activeRoom.topic}>
+                    <p
+                      className="comms-room-topic"
+                      title={activeRoom.topic}
+                      role="group"
+                      aria-label="Room topic"
+                      tabIndex={0}
+                    >
                       {activeRoom.topic}
                     </p>
                   ) : null}
@@ -2382,7 +2406,9 @@ export function AgentCommsView({
                 {/* Participant Strip */}
                 <div
                   className="comms-participant-strip"
+                  role="region"
                   aria-label="Room participants"
+                  tabIndex={0}
                 >
                   {participants.map((p) => {
                     const provenance = formatInviteProvenance(p);
@@ -2755,201 +2781,204 @@ export function AgentCommsView({
 
               </div>
 
-              {/* Pause / Escalation Banner — docked directly below transcript and above composer */}
-              {activeRoom.status === "paused" ||
-              activeRoom.status === "needs_owner_input" ? (
-                <div
-                  className={`comms-pause-banner${
-                    activeRoom.status === "needs_owner_input"
-                      ? " is-needs-input"
-                      : isTurnLimitPaused
-                        ? " is-limit-hit"
-                        : ""
-                  }`}
-                  role="status"
-                  aria-label="Room attention banner"
-                >
-                  <div className="comms-pause-banner-copy">
-                    <div className="comms-pause-banner-title-row">
-                      <strong>
-                        {activeRoom.status === "needs_owner_input"
-                          ? "Owner input requested"
-                          : isTurnLimitPaused
-                            ? "Auto-paused at turn limit"
-                            : "Room paused"}
-                      </strong>
-                      {activeRoom.status === "needs_owner_input" ? (
-                        <span className="comms-pause-banner-hint">
-                          Posting below also resumes this room.
-                        </span>
-                      ) : null}
+              {/* Pinned as one block, so the composer can never cover the banner's buttons */}
+              <div className="comms-bottom-dock">
+                {/* Pause / Escalation Banner — docked directly below transcript and above composer */}
+                {activeRoom.status === "paused" ||
+                activeRoom.status === "needs_owner_input" ? (
+                  <div
+                    className={`comms-pause-banner${
+                      activeRoom.status === "needs_owner_input"
+                        ? " is-needs-input"
+                        : isTurnLimitPaused
+                          ? " is-limit-hit"
+                          : ""
+                    }`}
+                    role="status"
+                    aria-label="Room attention banner"
+                  >
+                    <div className="comms-pause-banner-copy">
+                      <div className="comms-pause-banner-title-row">
+                        <strong>
+                          {activeRoom.status === "needs_owner_input"
+                            ? "Owner input requested"
+                            : isTurnLimitPaused
+                              ? "Auto-paused at turn limit"
+                              : "Room paused"}
+                        </strong>
+                        {activeRoom.status === "needs_owner_input" ? (
+                          <span className="comms-pause-banner-hint">
+                            Posting below also resumes this room.
+                          </span>
+                        ) : null}
+                      </div>
+                      <p role="group" aria-label="Pause reason" tabIndex={0}>
+                        {activeRoom.pause_reason ??
+                          (activeRoom.status === "needs_owner_input"
+                            ? "An agent escalated this discussion for your input."
+                            : "Automated agent turns are currently paused.")}
+                      </p>
                     </div>
-                    <p>
-                      {activeRoom.pause_reason ??
-                        (activeRoom.status === "needs_owner_input"
-                          ? "An agent escalated this discussion for your input."
-                          : "Automated agent turns are currently paused.")}
-                    </p>
-                  </div>
-                  <div className="comms-pause-banner-actions">
-                    {activeRoom.escalation_card_id ? (
+                    <div className="comms-pause-banner-actions">
+                      {activeRoom.escalation_card_id ? (
+                        <button
+                          type="button"
+                          className="header-action is-accent"
+                          onClick={() =>
+                            void navigate({
+                              to: "/inbox",
+                              search: { card: activeRoom.escalation_card_id },
+                            })
+                          }
+                        >
+                          View Decision Card
+                        </button>
+                      ) : null}
                       <button
                         type="button"
-                        className="header-action is-accent"
-                        onClick={() =>
-                          void navigate({
-                            to: "/inbox",
-                            search: { card: activeRoom.escalation_card_id },
-                          })
-                        }
+                        className="header-action"
+                        disabled={isBusyAction}
+                        onClick={() => continueMutation.mutate(activeRoom.id)}
                       >
-                        View Decision Card
+                        {isTurnLimitPaused ? "Continue (+10 turns)" : "Resume"}
                       </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="header-action"
-                      disabled={isBusyAction}
-                      onClick={() => continueMutation.mutate(activeRoom.id)}
-                    >
-                      {isTurnLimitPaused ? "Continue (+10 turns)" : "Resume"}
-                    </button>
+                    </div>
                   </div>
-                </div>
-              ) : null}
+                ) : null}
 
-              {/* Unified Chime-In Composer (matches personal /chat without context management) */}
-              {activeRoom.status !== "closed" ? (
-                (() => {
-                  const trimmedDraft = activeDraft.trim();
-                  const draftIsRoomCommand =
-                    /^\/(pause|continue|close|help|skills)$/i.test(
+                {/* Unified Chime-In Composer (matches personal /chat without context management) */}
+                {activeRoom.status !== "closed" ? (
+                  (() => {
+                    const trimmedDraft = activeDraft.trim();
+                    const draftIsRoomCommand =
+                      /^\/(pause|continue|close|help|skills)$/i.test(
+                        trimmedDraft,
+                      );
+                    const draftMentionProblem = mentionProblem(
                       trimmedDraft,
+                      activeParticipants,
+                      knownRoomMentionAgents,
                     );
-                  const draftMentionProblem = mentionProblem(
-                    trimmedDraft,
-                    activeParticipants,
-                    knownRoomMentionAgents,
-                  );
-                  const sendDisabled =
-                    isSendingInActiveRoom ||
-                    trimmedDraft.length === 0 ||
-                    (activeRoom.status === "paused" && !draftIsRoomCommand) ||
-                    (draftIsRoomCommand && isBusyAction) ||
-                    draftMentionProblem !== null;
+                    const sendDisabled =
+                      isSendingInActiveRoom ||
+                      trimmedDraft.length === 0 ||
+                      (activeRoom.status === "paused" && !draftIsRoomCommand) ||
+                      (draftIsRoomCommand && isBusyAction) ||
+                      draftMentionProblem !== null;
 
-                  return (
-                    <ChatComposer
-                      wrapRef={composerWrapRef}
-                      textareaRef={composerRef}
-                      formLabel="Chime in to room"
-                      textareaLabel="Room message"
-                      placeholder={
-                        activeRoom.status === "paused"
-                          ? "Room is paused — type /continue to resume or /close to close room"
-                          : "Message the room — type @ to mention an agent, or / for commands"
-                      }
-                      value={activeDraft}
-                      disabled={isSendingInActiveRoom}
-                      onCaretChange={setComposerCaret}
-                      onValueChange={(nextVal, caret) => {
-                        setRoomDraft(activeRoom.id, nextVal);
-                        setComposerCaret(caret);
-                        // Forget a closed query once the text it covered is gone.
-                        if (
-                          mentionDismissal &&
-                          !nextVal.startsWith(
-                            `@${mentionDismissal.query}`,
-                            mentionDismissal.start,
-                          )
-                        ) {
-                          setMentionDismissal(null);
+                    return (
+                      <ChatComposer
+                        wrapRef={composerWrapRef}
+                        textareaRef={composerRef}
+                        formLabel="Chime in to room"
+                        textareaLabel="Room message"
+                        placeholder={
+                          activeRoom.status === "paused"
+                            ? "Room is paused — type /continue to resume or /close to close room"
+                            : "Message the room — type @ to mention an agent, or / for commands"
                         }
-                        if (slashDismissedDraft !== null) {
-                          setSlashDismissedDraft(null);
-                        }
-                        if (
-                          slashPaletteManualOpen &&
-                          !/(?:^|\s)\/[a-zA-Z0-9_.:-]*$/.test(
-                            nextVal.slice(0, caret),
-                          )
-                        ) {
-                          setSlashPaletteManualOpen(false);
-                        }
-                      }}
-                      onKeyDown={handleComposerKeyDown}
-                      onSubmit={handleSendMessage}
-                      slash={{
-                        open: slashPaletteOpen,
-                        query: slashQuery,
-                        entries: filteredSlashEntries,
-                        activeIndex: slashActiveIndex,
-                        onActiveIndexChange: setSlashActiveIndex,
-                        onSelect: applySlashEntry,
-                        onToggle: () => {
-                          if (slashPaletteOpen) {
-                            setSlashPaletteManualOpen(false);
-                            setSlashDismissedDraft(activeDraft);
-                          } else {
-                            setSlashDismissedDraft(null);
-                            setSlashPaletteManualOpen(true);
+                        value={activeDraft}
+                        disabled={isSendingInActiveRoom}
+                        onCaretChange={setComposerCaret}
+                        onValueChange={(nextVal, caret) => {
+                          setRoomDraft(activeRoom.id, nextVal);
+                          setComposerCaret(caret);
+                          // Forget a closed query once the text it covered is gone.
+                          if (
+                            mentionDismissal &&
+                            !nextVal.startsWith(
+                              `@${mentionDismissal.query}`,
+                              mentionDismissal.start,
+                            )
+                          ) {
+                            setMentionDismissal(null);
                           }
-                          // Commands was asked for explicitly, so a half-typed @ gives way.
-                          dismissMentionQuery();
-                          composerRef.current?.focus();
-                        },
-                      }}
-                      mention={{
-                        open: mentionPaletteOpen,
-                        query: mentionQuery?.query ?? "",
-                        entries: mentionEntries,
-                        activeIndex: mentionActiveIndex,
-                        note: mentionCapReached
-                          ? `Max ${MAX_MENTIONS} mentions per message`
-                          : undefined,
-                        onActiveIndexChange: setMentionHighlight,
-                        onSelect: applyMentionEntry,
-                      }}
-                      sendLabel={isSendingInActiveRoom ? "Sending..." : "Send"}
-                      sendDisabled={sendDisabled}
-                      notices={
-                        <>
-                          {activeActionError ? (
-                            <div className="form-error" role="alert">
-                              {activeActionError}
-                            </div>
-                          ) : null}
-                          {activeCommandNotice ? (
-                            <div
-                              className="agent-chat-notice comms-command-notice"
-                              role="status"
-                            >
-                              <span>{activeCommandNotice}</span>
-                              <button
-                                type="button"
-                                className="inbox-banner-dismiss"
-                                aria-label="Dismiss command notice"
-                                onClick={() => clearCommandNotice(activeRoom.id)}
+                          if (slashDismissedDraft !== null) {
+                            setSlashDismissedDraft(null);
+                          }
+                          if (
+                            slashPaletteManualOpen &&
+                            !/(?:^|\s)\/[a-zA-Z0-9_.:-]*$/.test(
+                              nextVal.slice(0, caret),
+                            )
+                          ) {
+                            setSlashPaletteManualOpen(false);
+                          }
+                        }}
+                        onKeyDown={handleComposerKeyDown}
+                        onSubmit={handleSendMessage}
+                        slash={{
+                          open: slashPaletteOpen,
+                          query: slashQuery,
+                          entries: filteredSlashEntries,
+                          activeIndex: slashActiveIndex,
+                          onActiveIndexChange: setSlashActiveIndex,
+                          onSelect: applySlashEntry,
+                          onToggle: () => {
+                            if (slashPaletteOpen) {
+                              setSlashPaletteManualOpen(false);
+                              setSlashDismissedDraft(activeDraft);
+                            } else {
+                              setSlashDismissedDraft(null);
+                              setSlashPaletteManualOpen(true);
+                            }
+                            // Commands was asked for explicitly, so a half-typed @ gives way.
+                            dismissMentionQuery();
+                            composerRef.current?.focus();
+                          },
+                        }}
+                        mention={{
+                          open: mentionPaletteOpen,
+                          query: mentionQuery?.query ?? "",
+                          entries: mentionEntries,
+                          activeIndex: mentionActiveIndex,
+                          note: mentionCapReached
+                            ? `Max ${MAX_MENTIONS} mentions per message`
+                            : undefined,
+                          onActiveIndexChange: setMentionHighlight,
+                          onSelect: applyMentionEntry,
+                        }}
+                        sendLabel={isSendingInActiveRoom ? "Sending..." : "Send"}
+                        sendDisabled={sendDisabled}
+                        notices={
+                          <>
+                            {activeActionError ? (
+                              <div className="form-error" role="alert">
+                                {activeActionError}
+                              </div>
+                            ) : null}
+                            {activeCommandNotice ? (
+                              <div
+                                className="agent-chat-notice comms-command-notice"
+                                role="status"
                               >
-                                ×
-                              </button>
-                            </div>
-                          ) : null}
-                          {draftMentionProblem ? (
-                            <div className="form-error" role="alert">
-                              {draftMentionProblem}
-                            </div>
-                          ) : null}
-                        </>
-                      }
-                    />
-                  );
-                })()
-              ) : (
-                <div className="comms-closed-footer-note">
-                  This room is closed. Transcript is read-only.
-                </div>
-              )}
+                                <span>{activeCommandNotice}</span>
+                                <button
+                                  type="button"
+                                  className="inbox-banner-dismiss"
+                                  aria-label="Dismiss command notice"
+                                  onClick={() => clearCommandNotice(activeRoom.id)}
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            ) : null}
+                            {draftMentionProblem ? (
+                              <div className="form-error" role="alert">
+                                {draftMentionProblem}
+                              </div>
+                            ) : null}
+                          </>
+                        }
+                      />
+                    );
+                  })()
+                ) : (
+                  <div className="comms-closed-footer-note">
+                    This room is closed. Transcript is read-only.
+                  </div>
+                )}
+              </div>
             </div>
           ) : null}
         </section>
@@ -3141,6 +3170,9 @@ export function AgentCommsView({
                   {invitableAgents.map((a) => (
                     <option key={a.id} value={a.id}>
                       {a.name} — {formatAgentRoleLabel(a.role)} ({a.team_name})
+                      {sharedAgentNames.has(mentionNameKey(a.name))
+                        ? ` · ${a.id}`
+                        : ""}
                     </option>
                   ))}
                 </select>

@@ -97,6 +97,7 @@ function visibleTopEdge(element: HTMLElement): number {
  */
 function useFittedPalette(
   open: boolean,
+  entryCount: number,
   wrapRef: RefObject<HTMLDivElement | null>,
 ) {
   const paletteRef = useRef<HTMLDivElement | null>(null);
@@ -116,9 +117,25 @@ function useFittedPalette(
         PALETTE_MAX_HEIGHT,
         Math.max(space, PALETTE_MIN_HEIGHT),
       );
-      const overlap = Math.max(0, height - space);
       palette.style.maxHeight = `${height}px`;
+      // A short list needs less than its limit, and may already fit above the composer.
+      const needed = Math.min(height, palette.scrollHeight || height);
+      // Scrolled out of view, `space` can be negative; never slide out below the composer.
+      const maxOverlap = Math.max(0, wrap.offsetHeight - PALETTE_EDGE_GAP);
+      const overlap = Math.min(Math.max(0, needed - space), maxOverlap);
       palette.style.marginBottom = `${-overlap}px`;
+    }
+
+    /** Only scrolling around the composer moves it, not scrolling the palette or draft. */
+    function onScroll(event: Event) {
+      const { target, currentTarget } = event;
+      // `currentTarget` is the window, which can also scroll itself.
+      if (
+        target === currentTarget ||
+        (target instanceof Node && target.contains(wrap))
+      ) {
+        fit();
+      }
     }
 
     fit();
@@ -126,14 +143,15 @@ function useFittedPalette(
     const observer =
       typeof ResizeObserver === "undefined" ? null : new ResizeObserver(fit);
     observer?.observe(wrap);
+    observer?.observe(palette);
     window.addEventListener("resize", fit);
-    window.addEventListener("scroll", fit, true);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
       observer?.disconnect();
       window.removeEventListener("resize", fit);
-      window.removeEventListener("scroll", fit, true);
+      window.removeEventListener("scroll", onScroll, true);
     };
-  }, [open, wrapRef]);
+  }, [open, entryCount, wrapRef]);
 
   return paletteRef;
 }
@@ -229,7 +247,11 @@ export function ChatComposer({
       : null;
   const paletteId = palette ? `${baseId}-${palette.kind}-palette` : undefined;
   const noteId = palette?.note ? `${paletteId}-note` : undefined;
-  const paletteRef = useFittedPalette(palette !== null, wrapRef);
+  const paletteRef = useFittedPalette(
+    palette !== null,
+    palette?.options.length ?? 0,
+    wrapRef,
+  );
 
   // Names are part of the id so filtering to a new option is announced as a change.
   function optionId(option: PaletteOption, index: number): string {
