@@ -7411,7 +7411,11 @@ where
         })
 }
 
-fn build_codex_mcp_config(cfg: &CodexAdapterConfig, bridge: &McpBridgeConfig) -> Value {
+fn build_codex_mcp_config(
+    cfg: &CodexAdapterConfig,
+    bridge: &McpBridgeConfig,
+    effective_autonomy: ChatAutonomyMode,
+) -> Value {
     let mut env_obj = serde_json::Map::new();
     for (k, v) in &bridge.extra_env {
         if !k.eq_ignore_ascii_case("DISPATCH_MCP_BIN")
@@ -7431,13 +7435,36 @@ fn build_codex_mcp_config(cfg: &CodexAdapterConfig, bridge: &McpBridgeConfig) ->
         "DISPATCH_WORKER_TOKEN".to_string(),
         Value::String(bridge.worker_token.expose().to_string()),
     );
+
+    let enabled_tools = if bridge.comms_room_scoped {
+        ALLOWED_COMMS_ROOM_MCP_TOOLS
+    } else {
+        ALLOWED_DISPATCH_CHAT_MCP_TOOLS
+    };
+    let auto_approve_tools = if bridge.comms_room_scoped {
+        comms_room_scoped_bridge_room_id(bridge).is_some()
+    } else {
+        effective_autonomy != ChatAutonomyMode::PlanReadOnly
+    };
+
+    let mut dispatch_server = serde_json::Map::new();
+    dispatch_server.insert(
+        "command".to_string(),
+        Value::String(cfg.mcp_bin.trim().to_string()),
+    );
+    dispatch_server.insert("args".to_string(), json!([]));
+    dispatch_server.insert("env".to_string(), Value::Object(env_obj));
+    dispatch_server.insert("enabled_tools".to_string(), json!(enabled_tools));
+    if auto_approve_tools {
+        dispatch_server.insert(
+            "default_tools_approval_mode".to_string(),
+            Value::String("approve".to_string()),
+        );
+    }
+
     json!({
         "mcp_servers": {
-            "dispatch": {
-                "command": cfg.mcp_bin.trim(),
-                "args": [],
-                "env": Value::Object(env_obj),
-            }
+            "dispatch": Value::Object(dispatch_server),
         }
     })
 }
@@ -7890,7 +7917,7 @@ impl HarnessProvider for CodexChatProvider {
         let mcp_config = req
             .mcp_bridge
             .as_ref()
-            .map(|bridge| build_codex_mcp_config(&cfg, bridge));
+            .map(|bridge| build_codex_mcp_config(&cfg, bridge, req.effective_autonomy));
         let thread_config = {
             let mut merged = match mcp_config {
                 Some(Value::Object(map)) => map,
@@ -20563,6 +20590,106 @@ done
             json!([]),
             "comms_room_scoped bridge without non-empty DISPATCH_COMMS_ROOM_ID must be stripped under PlanReadOnly"
         );
+    }
+
+    #[test]
+    fn build_codex_mcp_config_sets_enabled_tools_and_fail_closed_approval_mode() {
+        let cfg = CodexAdapterConfig::new("ws://127.0.0.1:4500");
+        let unrestricted = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_unrestricted"),
+        );
+        let mut room_scoped = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_room_scoped"),
+        )
+        .with_comms_room_scoped(true);
+        room_scoped
+            .extra_env
+            .insert("DISPATCH_COMMS_ROOM_ID".to_string(), "room_42".to_string());
+        let room_scoped_no_id = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_room_no_id"),
+        )
+        .with_comms_room_scoped(true);
+        let mut room_scoped_blank_id = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_room_blank_id"),
+        )
+        .with_comms_room_scoped(true);
+        room_scoped_blank_id
+            .extra_env
+            .insert("DISPATCH_COMMS_ROOM_ID".to_string(), "  \t ".to_string());
+
+        // 1. Non-comms /chat under non-PlanReadOnly modes sets default_tools_approval_mode = "approve"
+        //    and enabled_tools = ALLOWED_DISPATCH_CHAT_MCP_TOOLS.
+        for autonomy in [
+            ChatAutonomyMode::ApprovalRequired,
+            ChatAutonomyMode::AutoEdit,
+            ChatAutonomyMode::AutoApprove,
+            ChatAutonomyMode::FullAccess,
+        ] {
+            let built = build_codex_mcp_config(&cfg, &unrestricted, autonomy);
+            let dispatch = &built["mcp_servers"]["dispatch"];
+            assert_eq!(
+                dispatch.get("default_tools_approval_mode"),
+                Some(&json!("approve")),
+                "expected approve mode for non-comms /chat under {autonomy:?}"
+            );
+            assert_eq!(
+                dispatch.get("enabled_tools"),
+                Some(&json!(ALLOWED_DISPATCH_CHAT_MCP_TOOLS)),
+                "expected full chat MCP allowlist under {autonomy:?}"
+            );
+        }
+
+        // 2. Non-comms /chat under PlanReadOnly omits default_tools_approval_mode (fail-closed)
+        //    while still scoping enabled_tools to ALLOWED_DISPATCH_CHAT_MCP_TOOLS.
+        let plan_unrestricted =
+            build_codex_mcp_config(&cfg, &unrestricted, ChatAutonomyMode::PlanReadOnly);
+        let plan_dispatch = &plan_unrestricted["mcp_servers"]["dispatch"];
+        assert!(
+            plan_dispatch.get("default_tools_approval_mode").is_none(),
+            "non-comms PlanReadOnly must not set default_tools_approval_mode"
+        );
+        assert_eq!(
+            plan_dispatch.get("enabled_tools"),
+            Some(&json!(ALLOWED_DISPATCH_CHAT_MCP_TOOLS))
+        );
+
+        // 3. Room-scoped comms turn under PlanReadOnly with valid DISPATCH_COMMS_ROOM_ID sets
+        //    default_tools_approval_mode = "approve" and enabled_tools = ALLOWED_COMMS_ROOM_MCP_TOOLS.
+        let plan_room = build_codex_mcp_config(&cfg, &room_scoped, ChatAutonomyMode::PlanReadOnly);
+        let plan_room_dispatch = &plan_room["mcp_servers"]["dispatch"];
+        assert_eq!(
+            plan_room_dispatch.get("default_tools_approval_mode"),
+            Some(&json!("approve"))
+        );
+        assert_eq!(
+            plan_room_dispatch.get("enabled_tools"),
+            Some(&json!(ALLOWED_COMMS_ROOM_MCP_TOOLS))
+        );
+
+        // 4. Room-scoped comms turn missing or blank DISPATCH_COMMS_ROOM_ID stays fail-closed
+        //    across both PlanReadOnly and non-PlanReadOnly modes.
+        for bad_bridge in [&room_scoped_no_id, &room_scoped_blank_id] {
+            for autonomy in [
+                ChatAutonomyMode::PlanReadOnly,
+                ChatAutonomyMode::AutoApprove,
+                ChatAutonomyMode::FullAccess,
+            ] {
+                let built = build_codex_mcp_config(&cfg, bad_bridge, autonomy);
+                let dispatch = &built["mcp_servers"]["dispatch"];
+                assert!(
+                    dispatch.get("default_tools_approval_mode").is_none(),
+                    "comms_room_scoped without valid DISPATCH_COMMS_ROOM_ID must stay fail-closed under {autonomy:?}"
+                );
+                assert_eq!(
+                    dispatch.get("enabled_tools"),
+                    Some(&json!(ALLOWED_COMMS_ROOM_MCP_TOOLS))
+                );
+            }
+        }
     }
 
     #[test]
