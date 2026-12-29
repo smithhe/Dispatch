@@ -4178,18 +4178,100 @@ fn is_conflicting_dispatch_tool_ident(ident: &str) -> bool {
         || CONFLICTING_DISPATCH_TOOLS.contains(&ident)
 }
 
+fn has_camel_case_boundary(ident: &str) -> bool {
+    let bytes = ident.as_bytes();
+    for i in 1..bytes.len() {
+        let prev = bytes[i - 1];
+        let curr = bytes[i];
+        if prev.is_ascii_lowercase() && curr.is_ascii_uppercase() {
+            return true;
+        }
+        if prev.is_ascii_uppercase()
+            && curr.is_ascii_uppercase()
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_lowercase()
+            && !(i + 2 == bytes.len() && bytes[i + 1] == b's')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_camel_case_words_lowercase(ident: &str) -> Vec<String> {
+    let bytes = ident.as_bytes();
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut words = Vec::new();
+    let mut start = 0usize;
+    for i in 1..bytes.len() {
+        let prev = bytes[i - 1];
+        let curr = bytes[i];
+        let is_boundary = (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
+            || (prev.is_ascii_uppercase()
+                && curr.is_ascii_uppercase()
+                && i + 1 < bytes.len()
+                && bytes[i + 1].is_ascii_lowercase()
+                && !(i + 2 == bytes.len() && bytes[i + 1] == b's'));
+        if is_boundary {
+            words.push(ident[start..i].to_ascii_lowercase());
+            start = i;
+        }
+    }
+    words.push(ident[start..].to_ascii_lowercase());
+    words
+}
+
+fn collect_verified_comms_room_arg_values(raw_input_objs: &[Value]) -> Vec<&str> {
+    let mut values = Vec::new();
+    for obj in raw_input_objs {
+        let Some(map) = obj.as_object() else {
+            continue;
+        };
+        if let Some(room_id) = map.get("room_id").and_then(Value::as_str)
+            && RoomId::new(room_id).is_ok()
+            && !values.contains(&room_id)
+        {
+            values.push(room_id);
+        }
+        if let Some(agent_id) = map.get("agent_id").and_then(Value::as_str)
+            && AgentId::new(agent_id).is_ok()
+            && !values.contains(&agent_id)
+        {
+            values.push(agent_id);
+        }
+        if let Some(mentioned) = map.get("mentioned_agent_ids").and_then(Value::as_array) {
+            for item in mentioned {
+                if let Some(agent_id) = item.as_str()
+                    && AgentId::new(agent_id).is_ok()
+                    && !values.contains(&agent_id)
+                {
+                    values.push(agent_id);
+                }
+            }
+        }
+    }
+    values
+}
+
 /// Returns `true` when a non-empty `toolCall.title` conflicts with an already-verified structured
 /// room MCP tool identifier (`matched_tool`).
 ///
 /// Human-readable labels and Dispatch MCP descriptions (including an explicit allowlist of
 /// recognized room MCP `snake_case` parameter/status names such as `room_id`,
-/// `mentioned_agent_ids`, and `needs_owner_input`, and label prefixes like
-/// `"Dispatch: Post message to room"`) are allowed, while titles that identify a different tool
-/// (single-token non-matching identifiers, other Dispatch tools, any unrecognized `_`-containing
-/// identifier, `mcp__*` / non-`dispatch` namespaced tools, interior namespace/path separators like
-/// `/bin/bash`, `Edit/Write`, `github:delete`, or shell/filesystem/edit keywords) are rejected
-/// fail-closed.
-fn title_conflicts_with_comms_room_tool(title: &str, matched_tool: &str) -> bool {
+/// `mentioned_agent_ids`, and `needs_owner_input`, exact validated `room_id`/`agent_id`/
+/// `mentioned_agent_ids` argument values extracted from `rawInput`, literal `room_*` schema globs,
+/// and label prefixes like `"Dispatch: Post message to room"`) are allowed, while titles that
+/// identify a different tool (single-token non-matching identifiers, other Dispatch tools, any
+/// unrecognized `_`-containing or camelCase/PascalCase identifier outside `allowed_arg_values`,
+/// `mcp__*` / non-`dispatch` namespaced tools, interior namespace/path separators like `/bin/bash`,
+/// `Edit/Write`, `github:delete`, or shell/filesystem/edit keywords) are rejected fail-closed.
+fn title_conflicts_with_comms_room_tool(
+    title: &str,
+    matched_tool: &str,
+    allowed_arg_values: &[&str],
+) -> bool {
     let trimmed = title.trim();
     if trimmed.is_empty() {
         return false;
@@ -4257,12 +4339,14 @@ fn title_conflicts_with_comms_room_tool(title: &str, matched_tool: &str) -> bool
         if cleaned.is_empty() {
             continue;
         }
-        let lower = cleaned.to_ascii_lowercase();
-        let token_core = lower.trim_end_matches([':', '.']).trim_matches(is_wrapper);
-        if token_core.is_empty() {
+        let raw_token_core = cleaned
+            .trim_end_matches([':', '.'])
+            .trim_matches(is_wrapper);
+        if raw_token_core.is_empty() {
             continue;
         }
-        if let Some(parsed) = parse_verified_comms_room_mcp_tool_name(token_core) {
+        let token_core = raw_token_core.to_ascii_lowercase();
+        if let Some(parsed) = parse_verified_comms_room_mcp_tool_name(&token_core) {
             if parsed != matched_tool {
                 return true;
             }
@@ -4279,8 +4363,8 @@ fn title_conflicts_with_comms_room_tool(title: &str, matched_tool: &str) -> bool
         // segments, e.g. `/bin/bash`, `Edit/Write`, `github:delete`, `other:post_room_message`)
         // and double-underscore MCP separators (`other__post_room_message`), while allowing
         // trailing label colons (`"Dispatch:"`) and standalone `"/"` (`"lead / executive"`).
-        if has_interior_sep(token_core, ':')
-            || has_interior_sep(token_core, '/')
+        if has_interior_sep(&token_core, ':')
+            || has_interior_sep(&token_core, '/')
             || token_core.contains("__")
         {
             return true;
@@ -4288,7 +4372,7 @@ fn title_conflicts_with_comms_room_tool(title: &str, matched_tool: &str) -> bool
         // Reject non-dispatch dot-namespaced tool identifiers (e.g. `other.post_room_message`,
         // `other.open_agent_room`, `github.create_issue`), since `dispatch.<room_tool>` already
         // matched above.
-        if has_interior_sep(token_core, '.')
+        if has_interior_sep(&token_core, '.')
             && token_core.split('.').skip(1).any(|seg| {
                 parse_verified_comms_room_mcp_tool_name(seg).is_some()
                     || is_conflicting_dispatch_tool_ident(seg)
@@ -4297,30 +4381,48 @@ fn title_conflicts_with_comms_room_tool(title: &str, matched_tool: &str) -> bool
         {
             return true;
         }
+        // Permit literal `room_*` schema glob text (e.g. "Communication room identifier (room_*)").
+        if token_core == "room_*" {
+            continue;
+        }
 
-        // Split on non-alphanumeric separators (preserving `_` for identifier matching) so
-        // separator-joined forbidden keywords (`shell-exec`, `'bash':`) and conflicting Dispatch
-        // tool identifiers (`open_agent_room`, `dispatch_report_pr`) cannot slip through.
-        for ident in token_core.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-            if ident.is_empty() {
+        let token_is_exact_allowed_arg = allowed_arg_values.contains(&raw_token_core);
+
+        // Split on non-alphanumeric separators (preserving `_` and original case for identifier
+        // and camelCase matching) so separator-joined forbidden keywords (`shell-exec`, `'bash':`),
+        // conflicting Dispatch tool identifiers (`open_agent_room`, `dispatch_report_pr`), and
+        // camelCase/PascalCase tool identifiers (`runCommand`, `writeFile`, `execShell`) cannot
+        // slip through.
+        for raw_ident in raw_token_core.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if raw_ident.is_empty() {
                 continue;
             }
-            if let Some(parsed) = parse_verified_comms_room_mcp_tool_name(ident) {
+            let ident = raw_ident.to_ascii_lowercase();
+            if let Some(parsed) = parse_verified_comms_room_mcp_tool_name(&ident) {
                 if parsed != matched_tool {
                     return true;
                 }
                 continue;
             }
-            if is_conflicting_dispatch_tool_ident(ident) {
+            if is_conflicting_dispatch_tool_ident(&ident) {
                 return true;
             }
-            if ident.contains('_') && !ALLOWED_COMMS_TITLE_SNAKE_IDENTIFIERS.contains(&ident) {
+            if raw_ident.split('_').any(|segment| {
+                split_camel_case_words_lowercase(segment)
+                    .iter()
+                    .any(|word| FORBIDDEN_TITLE_TOOL_KEYWORDS.contains(&word.as_str()))
+            }) {
                 return true;
             }
-            if ident
-                .split('_')
-                .any(|word| FORBIDDEN_TITLE_TOOL_KEYWORDS.contains(&word))
+            let is_exact_allowed_arg =
+                token_is_exact_allowed_arg || allowed_arg_values.contains(&raw_ident);
+            if ident.contains('_')
+                && !ALLOWED_COMMS_TITLE_SNAKE_IDENTIFIERS.contains(&ident.as_str())
+                && !is_exact_allowed_arg
             {
+                return true;
+            }
+            if has_camel_case_boundary(raw_ident) && !is_exact_allowed_arg {
                 return true;
             }
         }
@@ -4477,6 +4579,8 @@ fn is_verified_comms_room_mcp_permission_request(params: &Value) -> bool {
     }
     drop(check_ident);
 
+    let allowed_arg_values = collect_verified_comms_room_arg_values(&raw_input_objs);
+
     if let Some(title_val) = tool_call.get("title")
         && !title_val.is_null()
     {
@@ -4486,7 +4590,11 @@ fn is_verified_comms_room_mcp_permission_request(params: &Value) -> bool {
         if !title_str.trim().is_empty() {
             match matched_tool {
                 Some(structured_tool) => {
-                    if title_conflicts_with_comms_room_tool(title_str, structured_tool) {
+                    if title_conflicts_with_comms_room_tool(
+                        title_str,
+                        structured_tool,
+                        &allowed_arg_values,
+                    ) {
                         return false;
                     }
                 }
@@ -18596,6 +18704,53 @@ done
                 "title": "Post reply to room_id with mentioned_agent_ids (status: needs_owner_input)"
             }
         })));
+        // Allowed: titles interpolating exact validated `room_id`, `agent_id`, and
+        // `mentioned_agent_ids` values present in `rawInput`, as well as literal `room_*` glob.
+        assert!(is_verified_comms_room_mcp_permission_request(&json!({
+            "toolCall": {
+                "kind": "mcp",
+                "serverName": "dispatch",
+                "toolName": "post_room_message",
+                "title": "Post message to room_01j12345",
+                "rawInput": {
+                    "room_id": "room_01j12345",
+                    "content": "hello"
+                }
+            }
+        })));
+        assert!(is_verified_comms_room_mcp_permission_request(&json!({
+            "toolCall": {
+                "kind": "mcp",
+                "serverName": "dispatch",
+                "toolName": "invite_to_room",
+                "title": "Invite agent_abc to room_01j12345",
+                "rawInput": {
+                    "room_id": "room_01j12345",
+                    "agent_id": "agent_abc"
+                }
+            }
+        })));
+        assert!(is_verified_comms_room_mcp_permission_request(&json!({
+            "toolCall": {
+                "kind": "mcp",
+                "serverName": "dispatch",
+                "toolName": "post_room_message",
+                "title": "Post message to room_01j12345 mentioning agent_one and agent_two",
+                "rawInput": {
+                    "room_id": "room_01j12345",
+                    "content": "checking in",
+                    "mentioned_agent_ids": ["agent_one", "agent_two"]
+                }
+            }
+        })));
+        assert!(is_verified_comms_room_mcp_permission_request(&json!({
+            "toolCall": {
+                "kind": "mcp",
+                "serverName": "dispatch",
+                "toolName": "post_room_message",
+                "title": "Communication room identifier (room_*)"
+            }
+        })));
 
         // Allowed: all 5 actual `#[tool(description = ...)]` strings from `dispatch-mcp/src/server.rs`
         // paired with their verified `toolName`.
@@ -18797,6 +18952,84 @@ done
                     "serverName": "dispatch",
                     "toolName": "post_room_message",
                     "title": "Call run_command now"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call run_command now",
+                    "rawInput": {
+                        "room_id": "room_01j12345",
+                        "content": "hello"
+                    }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Post message to room_other",
+                    "rawInput": {
+                        "room_id": "room_01j12345",
+                        "content": "hello"
+                    }
+                }
+            }),
+            // Forbidden keywords remain denied even if crafted inside `rawInput.room_id`.
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Post message to room_exec",
+                    "rawInput": {
+                        "room_id": "room_exec",
+                        "content": "hello"
+                    }
+                }
+            }),
+            // camelCase / PascalCase tool identifiers in multi-word titles must be rejected fail-closed.
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call runCommand now"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call writeFile now"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call execShell now"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call RunCommand now"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call WriteFile now"
                 }
             }),
             json!({

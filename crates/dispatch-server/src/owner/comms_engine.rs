@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
@@ -213,6 +213,13 @@ enum RecheckOutcome {
     Exit,
 }
 
+struct PendingLeaseWake {
+    deadline: tokio::time::Instant,
+    generation: u64,
+    cancel: Arc<Notify>,
+    claim_retry_attempt: u8,
+}
+
 /// Async multi-agent room coordinator driving `@mention` turns, read-only `PlanReadOnly`
 /// harness execution, turn-budget auto-pausing, Decision Inbox escalations, and SSE fan-out.
 #[derive(Clone)]
@@ -220,7 +227,8 @@ pub struct CommsRuntimeEngine {
     org_buses: Arc<StdMutex<OrgCommsBusMap>>,
     stream_permits: Arc<Semaphore>,
     room_slots: Arc<StdMutex<HashSet<(OrgId, RoomId)>>>,
-    pending_lease_wakes: Arc<StdMutex<HashSet<(OrgId, RoomId)>>>,
+    pending_lease_wakes: Arc<StdMutex<HashMap<(OrgId, RoomId), PendingLeaseWake>>>,
+    next_lease_wake_generation: Arc<AtomicU64>,
     active_turns: Arc<StdMutex<HashMap<(OrgId, RoomId), ActiveRoomTurnControl>>>,
     room_event_locks: RoomEventLocks,
     shutting_down: Arc<AtomicBool>,
@@ -233,9 +241,13 @@ pub struct CommsRuntimeEngine {
     #[cfg(test)]
     test_fail_wake_list_comms_turns_remaining: Arc<StdMutex<usize>>,
     #[cfg(test)]
+    test_fail_claim_next_turn_remaining: Arc<StdMutex<usize>>,
+    #[cfg(test)]
     test_wake_get_comms_room_calls: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     test_wake_list_comms_turns_calls: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    test_claim_next_turn_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl fmt::Debug for CommsRuntimeEngine {
@@ -263,7 +275,8 @@ impl CommsRuntimeEngine {
             org_buses: Arc::new(StdMutex::new(HashMap::new())),
             stream_permits: Arc::new(Semaphore::new(DEFAULT_MAX_COMMS_STREAMS)),
             room_slots: Arc::new(StdMutex::new(HashSet::new())),
-            pending_lease_wakes: Arc::new(StdMutex::new(HashSet::new())),
+            pending_lease_wakes: Arc::new(StdMutex::new(HashMap::new())),
+            next_lease_wake_generation: Arc::new(AtomicU64::new(0)),
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
             room_event_locks: Arc::new(StdMutex::new(HashMap::new())),
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -276,9 +289,13 @@ impl CommsRuntimeEngine {
             #[cfg(test)]
             test_fail_wake_list_comms_turns_remaining: Arc::new(StdMutex::new(0)),
             #[cfg(test)]
+            test_fail_claim_next_turn_remaining: Arc::new(StdMutex::new(0)),
+            #[cfg(test)]
             test_wake_get_comms_room_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             test_wake_list_comms_turns_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_claim_next_turn_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -352,6 +369,28 @@ impl CommsRuntimeEngine {
             }
         }
         backend.list_comms_turns(org_id, room_id).await
+    }
+
+    async fn claim_next_queued_comms_turn_for_worker(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<ClaimNextCommsTurnResult, OwnerError> {
+        #[cfg(test)]
+        {
+            self.test_claim_next_turn_calls
+                .fetch_add(1, Ordering::SeqCst);
+            let mut rem = self
+                .test_fail_claim_next_turn_remaining
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *rem > 0 {
+                *rem -= 1;
+                return Err(OwnerError::Conflict("simulated transient claim conflict"));
+            }
+        }
+        backend.claim_next_queued_comms_turn(org_id, room_id).await
     }
 
     pub fn subscribe_org(&self, org_id: &OrgId) -> CommsOrgBusSubscription {
@@ -1942,6 +1981,30 @@ impl CommsRuntimeEngine {
         org_id: OrgId,
         room_id: RoomId,
     ) {
+        self.ensure_room_worker_with_claim_retry(
+            owner,
+            auth,
+            ai_service,
+            chat_runtime,
+            hosts,
+            org_id,
+            room_id,
+            0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_room_worker_with_claim_retry(
+        &self,
+        owner: OwnerService,
+        auth: AuthService,
+        ai_service: WorkspaceAiService,
+        chat_runtime: ChatRuntimeEngine,
+        hosts: HostService,
+        org_id: OrgId,
+        room_id: RoomId,
+        claim_retry_attempt: u8,
+    ) {
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
@@ -1969,6 +2032,7 @@ impl CommsRuntimeEngine {
                     org_id,
                     room_id,
                     slot_guard,
+                    claim_retry_attempt,
                 )
                 .await;
         });
@@ -1978,8 +2042,9 @@ impl CommsRuntimeEngine {
     /// replica holding a fresh `Running` turn crashes before completion, this replica wakes once
     /// the turn's lease expires, recovers the orphaned turn, and drains any `Queued` turns.
     ///
-    /// Returns `true` if a new delayed wake was scheduled, or `false` if one is already pending
-    /// for the room (or the engine is shutting down).
+    /// Returns `true` if a new delayed wake was scheduled (including superseding a strictly later
+    /// pending wake), or `false` if an equal-or-earlier wake is already pending for the room (or
+    /// the engine is shutting down).
     #[allow(clippy::too_many_arguments)]
     pub fn schedule_lease_expiry_wake(
         &self,
@@ -2002,6 +2067,7 @@ impl CommsRuntimeEngine {
             room_id,
             delay,
             0,
+            0,
         )
     }
 
@@ -2017,21 +2083,12 @@ impl CommsRuntimeEngine {
         room_id: RoomId,
         delay: Duration,
         retry_attempt: u8,
+        claim_retry_attempt: u8,
     ) -> bool {
         if self.shutting_down.load(Ordering::SeqCst) {
             return false;
         }
-        let key = (org_id.clone(), room_id.clone());
-        {
-            let mut wakes = self
-                .pending_lease_wakes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if !wakes.insert(key.clone()) {
-                return false;
-            }
-        }
-        let bounded_delay = if retry_attempt == 0 {
+        let bounded_delay = if retry_attempt == 0 && claim_retry_attempt == 0 {
             let max_delay = self
                 .lease_duration()
                 .saturating_add(LEASE_WAKE_SAFETY_BUFFER);
@@ -2039,31 +2096,85 @@ impl CommsRuntimeEngine {
         } else {
             delay.clamp(Duration::from_millis(10), MAX_LEASE_WAKE_RETRY_DELAY)
         };
+        let new_deadline = tokio::time::Instant::now() + bounded_delay;
+        let key = (org_id.clone(), room_id.clone());
+        let (generation, cancel) = {
+            let mut wakes = self
+                .pending_lease_wakes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = wakes.get_mut(&key) {
+                if new_deadline < existing.deadline {
+                    existing.cancel.notify_one();
+                    let generation = self
+                        .next_lease_wake_generation
+                        .fetch_add(1, Ordering::Relaxed)
+                        .wrapping_add(1);
+                    let cancel = Arc::new(Notify::new());
+                    *existing = PendingLeaseWake {
+                        deadline: new_deadline,
+                        generation,
+                        cancel: Arc::clone(&cancel),
+                        claim_retry_attempt,
+                    };
+                    (generation, cancel)
+                } else {
+                    if claim_retry_attempt > existing.claim_retry_attempt {
+                        existing.claim_retry_attempt = claim_retry_attempt;
+                    }
+                    return false;
+                }
+            } else {
+                let generation = self
+                    .next_lease_wake_generation
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1);
+                let cancel = Arc::new(Notify::new());
+                wakes.insert(
+                    key.clone(),
+                    PendingLeaseWake {
+                        deadline: new_deadline,
+                        generation,
+                        cancel: Arc::clone(&cancel),
+                        claim_retry_attempt,
+                    },
+                );
+                (generation, cancel)
+            }
+        };
         let engine = self.clone();
         tokio::spawn(async move {
             struct PendingLeaseWakeGuard {
-                wakes: Arc<StdMutex<HashSet<(OrgId, RoomId)>>>,
+                wakes: Arc<StdMutex<HashMap<(OrgId, RoomId), PendingLeaseWake>>>,
                 key: (OrgId, RoomId),
+                generation: u64,
                 evicted: bool,
             }
             impl PendingLeaseWakeGuard {
-                fn evict(&mut self) {
+                fn evict(&mut self) -> Option<PendingLeaseWake> {
                     if !self.evicted {
                         let mut wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
-                        wakes.remove(&self.key);
                         self.evicted = true;
+                        if wakes
+                            .get(&self.key)
+                            .is_some_and(|entry| entry.generation == self.generation)
+                        {
+                            return wakes.remove(&self.key);
+                        }
                     }
+                    None
                 }
             }
             impl Drop for PendingLeaseWakeGuard {
                 fn drop(&mut self) {
-                    self.evict();
+                    let _ = self.evict();
                 }
             }
 
             let mut wake_guard = PendingLeaseWakeGuard {
                 wakes: Arc::clone(&engine.pending_lease_wakes),
                 key,
+                generation,
                 evicted: false,
             };
 
@@ -2074,15 +2185,24 @@ impl CommsRuntimeEngine {
                 return;
             }
             tokio::select! {
-                _ = tokio::time::sleep(bounded_delay) => {}
+                biased;
                 _ = &mut shutdown_fut => {
                     return;
                 }
+                _ = cancel.notified() => {
+                    return;
+                }
+                _ = tokio::time::sleep_until(new_deadline) => {}
             }
 
             // Evict right before checking/waking so idle/closed rooms never leak entries and a
-            // newly scheduled wake or bounded retry can register cleanly.
-            wake_guard.evict();
+            // newly scheduled wake or bounded retry can register cleanly. If a strictly earlier
+            // wake superseded this generation at the same instant, `evict()` returns `None` and
+            // we exit without running a duplicate wake check.
+            let Some(evicted) = wake_guard.evict() else {
+                return;
+            };
+            let effective_claim_retry_attempt = evicted.claim_retry_attempt;
 
             if engine.shutting_down.load(Ordering::SeqCst) {
                 return;
@@ -2117,7 +2237,7 @@ impl CommsRuntimeEngine {
             };
             match check {
                 WakeCheckOutcome::Wake => {
-                    engine.ensure_room_worker(
+                    engine.ensure_room_worker_with_claim_retry(
                         owner,
                         auth,
                         ai_service,
@@ -2125,6 +2245,7 @@ impl CommsRuntimeEngine {
                         hosts,
                         org_id,
                         room_id,
+                        effective_claim_retry_attempt,
                     );
                 }
                 WakeCheckOutcome::Noop => {}
@@ -2151,6 +2272,7 @@ impl CommsRuntimeEngine {
                             room_id,
                             retry_delay,
                             next_attempt,
+                            effective_claim_retry_attempt,
                         );
                     } else {
                         tracing::warn!(
@@ -2207,6 +2329,7 @@ impl CommsRuntimeEngine {
         org_id: OrgId,
         room_id: RoomId,
         mut slot_guard: RoomSlotGuard,
+        mut claim_retry_attempt: u8,
     ) {
         let backend = owner.backend();
         let key = (org_id.clone(), room_id.clone());
@@ -2214,11 +2337,12 @@ impl CommsRuntimeEngine {
             if self.shutting_down.load(Ordering::SeqCst) {
                 break;
             }
-            match backend
-                .claim_next_queued_comms_turn(&org_id, &room_id)
+            match self
+                .claim_next_queued_comms_turn_for_worker(backend.as_ref(), &org_id, &room_id)
                 .await
             {
                 Ok(ClaimNextCommsTurnResult::Claimed { room, turn }) => {
+                    claim_retry_attempt = 0;
                     self.execute_claimed_turn(
                         &owner,
                         &auth,
@@ -2231,6 +2355,7 @@ impl CommsRuntimeEngine {
                     .await;
                 }
                 Ok(ClaimNextCommsTurnResult::TurnLimitReached { room }) => {
+                    claim_retry_attempt = 0;
                     let _ = self
                         .record_and_publish_event(
                             backend.as_ref(),
@@ -2282,6 +2407,7 @@ impl CommsRuntimeEngine {
                                 room_id,
                                 retry_delay,
                                 1,
+                                0,
                             );
                             break;
                         }
@@ -2289,6 +2415,7 @@ impl CommsRuntimeEngine {
                     }
                 }
                 Ok(ClaimNextCommsTurnResult::NotActive) => {
+                    claim_retry_attempt = 0;
                     match self
                         .release_slot_and_recheck_queued(
                             backend.as_ref(),
@@ -2324,6 +2451,7 @@ impl CommsRuntimeEngine {
                                 room_id,
                                 retry_delay,
                                 1,
+                                0,
                             );
                             break;
                         }
@@ -2331,6 +2459,7 @@ impl CommsRuntimeEngine {
                     }
                 }
                 Ok(ClaimNextCommsTurnResult::Empty) => {
+                    claim_retry_attempt = 0;
                     // Only recover a `running` turn absent from local `active_turns` if its
                     // runtime exceeds `turn_timeout + orphan_running_grace`, so in a
                     // multi-replica PostgreSQL deployment one replica never kills another
@@ -2411,6 +2540,7 @@ impl CommsRuntimeEngine {
                                 room_id,
                                 retry_delay,
                                 1,
+                                0,
                             );
                             break;
                         }
@@ -2418,12 +2548,44 @@ impl CommsRuntimeEngine {
                     }
                 }
                 Err(err) => {
-                    tracing::warn!(
-                        org_id = %org_id,
-                        room_id = %room_id,
-                        error = ?err,
-                        "comms room worker failed claiming next queued turn"
-                    );
+                    slot_guard.release();
+                    if self.shutting_down.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if claim_retry_attempt < MAX_LEASE_WAKE_RETRIES {
+                        let next_attempt = claim_retry_attempt + 1;
+                        let retry_delay = self.lease_wake_retry_delay(next_attempt);
+                        tracing::warn!(
+                            org_id = %org_id,
+                            room_id = %room_id,
+                            claim_retry_attempt = next_attempt,
+                            max_retries = MAX_LEASE_WAKE_RETRIES,
+                            retry_delay_ms = retry_delay.as_millis() as u64,
+                            error = ?err,
+                            "comms room worker failed claiming next queued turn; scheduling bounded retry wake"
+                        );
+                        self.schedule_lease_expiry_wake_attempt(
+                            owner,
+                            auth,
+                            ai_service,
+                            chat_runtime,
+                            hosts,
+                            org_id,
+                            room_id,
+                            retry_delay,
+                            0,
+                            next_attempt,
+                        );
+                    } else {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            room_id = %room_id,
+                            claim_retry_attempt,
+                            max_retries = MAX_LEASE_WAKE_RETRIES,
+                            error = ?err,
+                            "comms room worker exhausted claim retries after persistent claim errors"
+                        );
+                    }
                     break;
                 }
             }
@@ -4760,5 +4922,205 @@ mod tests {
                 .status
                 .is_active()
         );
+    }
+
+    #[tokio::test]
+    async fn drain_room_turns_retries_transient_claim_error_and_recovers_queued_turn() {
+        let f = setup_wake_test_fixture(false).await;
+        let engine = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_millis(120))
+            .with_orphan_running_grace(Duration::ZERO)
+            .with_lease_wake_retry_base_delay(Duration::from_millis(15));
+
+        // Simulate 2 transient `claim_next_queued_comms_turn` conflicts (e.g. Postgres row-lock
+        // contention) before succeeding.
+        *engine.test_fail_claim_next_turn_remaining.lock().unwrap() = 2;
+
+        engine.ensure_room_worker(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+        );
+
+        let turns = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let turns = f
+                    .backend
+                    .list_comms_turns(&f.org_id, &f.room_id)
+                    .await
+                    .unwrap();
+                let all_terminal = turns.iter().all(|t| !t.status.is_active());
+                if all_terminal
+                    && engine.active_room_slot_count() == 0
+                    && engine.pending_lease_wake_count() == 0
+                {
+                    break turns;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect(
+            "transient claim_next_queued_comms_turn errors must reschedule and drain queued turns",
+        );
+
+        assert_eq!(
+            *engine.test_fail_claim_next_turn_remaining.lock().unwrap(),
+            0
+        );
+        assert!(
+            engine.test_claim_next_turn_calls.load(Ordering::SeqCst) >= 4,
+            "expected 2 failed claims plus successful claims for both turns"
+        );
+        assert!(turns.iter().all(|t| !t.status.is_active()));
+        assert_eq!(engine.active_room_slot_count(), 0);
+        assert_eq!(engine.pending_lease_wake_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn drain_room_turns_stops_cleanly_at_retry_bound_on_persistent_claim_error() {
+        let expected_calls = 1 + usize::from(MAX_LEASE_WAKE_RETRIES);
+        let f = setup_wake_test_fixture(false).await;
+        let engine = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_millis(100))
+            .with_orphan_running_grace(Duration::ZERO)
+            .with_lease_wake_retry_base_delay(Duration::from_millis(10));
+
+        // Read checks (`get_comms_room` / `list_comms_turns`) succeed, while every claim write
+        // fails persistently. Retries must still terminate cleanly at MAX_LEASE_WAKE_RETRIES.
+        *engine.test_fail_claim_next_turn_remaining.lock().unwrap() = 100;
+
+        engine.ensure_room_worker(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if engine.test_claim_next_turn_calls.load(Ordering::SeqCst) == expected_calls
+                    && engine.active_room_slot_count() == 0
+                    && engine.pending_lease_wake_count() == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("persistent claim_next_queued_comms_turn failure must stop after MAX_LEASE_WAKE_RETRIES");
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            engine.test_claim_next_turn_calls.load(Ordering::SeqCst),
+            expected_calls,
+            "exhausted claim retries must not ping-pong when wake read checks succeed"
+        );
+        assert_eq!(engine.active_room_slot_count(), 0);
+        assert_eq!(engine.pending_lease_wake_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn earlier_retry_wake_supersedes_later_pending_lease_wake() {
+        let f = setup_wake_test_fixture(false).await;
+        let engine = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_secs(60))
+            .with_orphan_running_grace(Duration::ZERO)
+            .with_lease_wake_retry_base_delay(Duration::from_millis(50));
+
+        // 1. Register a 60s lease-expiry wake for the room.
+        assert!(engine.schedule_lease_expiry_wake(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+            Duration::from_secs(60),
+        ));
+        assert_eq!(engine.pending_lease_wake_count(), 1);
+
+        // 2. Schedule a strictly earlier 50ms retry wake for the same room; it must cancel and
+        //    supersede the 60s wake while preserving at-most-one pending wake entry.
+        let started = std::time::Instant::now();
+        assert!(engine.schedule_lease_expiry_wake_attempt(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+            Duration::from_millis(50),
+            1,
+            0,
+        ));
+        assert_eq!(engine.pending_lease_wake_count(), 1);
+
+        // 3. A subsequent later wake must NOT supersede the active 50ms wake.
+        assert!(!engine.schedule_lease_expiry_wake(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+            Duration::from_secs(30),
+        ));
+        assert_eq!(engine.pending_lease_wake_count(), 1);
+
+        // 4. Yield briefly so the cancelled 60s task drops its RAII guard, and confirm it does
+        //    NOT evict the newer 50ms replacement entry.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            engine.pending_lease_wake_count(),
+            1,
+            "cancelled superseded wake guard must never evict the replacement wake"
+        );
+
+        // 5. Wait for the 50ms wake to fire and drain the queued turns well before 60s.
+        let turns = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let turns = f
+                    .backend
+                    .list_comms_turns(&f.org_id, &f.room_id)
+                    .await
+                    .unwrap();
+                if turns.iter().all(|t| !t.status.is_active())
+                    && engine.active_room_slot_count() == 0
+                    && engine.pending_lease_wake_count() == 0
+                {
+                    break turns;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("50ms retry wake must supersede existing 60s lease wake and run promptly");
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "superseded wake took unexpectedly long: {elapsed:?}"
+        );
+        assert!(turns.iter().all(|t| !t.status.is_active()));
+        // 1 call from the superseding 50ms wake check + 1 call from `release_slot_and_recheck_queued`
+        // when the woken worker finishes draining.
+        assert_eq!(
+            engine.test_wake_get_comms_room_calls.load(Ordering::SeqCst),
+            2,
+            "expected exactly one wake check plus one worker-exit recheck"
+        );
+        assert_eq!(engine.pending_lease_wake_count(), 0);
     }
 }

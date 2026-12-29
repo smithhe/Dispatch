@@ -3565,8 +3565,8 @@ async fn remote_running_turn_schedules_deduplicated_lease_expiry_wake_and_auto_d
         "drain_room_turns must exit cleanly and schedule a lease-expiry wake when a remote fresh running turn blocks a queued turn"
     );
 
-    // 1. Deduplication: attempting to schedule another wake for the same room must be a no-op
-    //    and keep exactly one pending wake entry.
+    // 1. Deduplication: attempting to schedule an equal-or-later duplicate wake for the same room
+    //    must be a no-op and keep exactly one pending wake entry.
     let duplicate_scheduled = replica_b.schedule_lease_expiry_wake(
         h.state.owner.clone(),
         h.state.auth.clone(),
@@ -3575,7 +3575,7 @@ async fn remote_running_turn_schedules_deduplicated_lease_expiry_wake_and_auto_d
         h.state.hosts.clone(),
         h.org_id.clone(),
         room_id.clone(),
-        Duration::from_millis(150),
+        Duration::from_secs(5),
     );
     assert!(
         !duplicate_scheduled,
