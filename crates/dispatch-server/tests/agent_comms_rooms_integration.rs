@@ -3535,7 +3535,7 @@ async fn remote_running_turn_schedules_deduplicated_lease_expiry_wake_and_auto_d
     // Use a short bounded lease window on this replica so the scheduled one-shot wake fires
     // quickly and deterministically without waiting for the 180s production default.
     let replica_b = CommsRuntimeEngine::new()
-        .with_turn_timeout(Duration::from_millis(200))
+        .with_turn_timeout(Duration::from_millis(800))
         .with_orphan_running_grace(Duration::ZERO);
 
     replica_b.ensure_room_worker(
@@ -3610,7 +3610,7 @@ async fn remote_running_turn_schedules_deduplicated_lease_expiry_wake_and_auto_d
 
     // 2. Without sending any new message or calling `recover_stale_turns`, wait for the
     //    scheduled wake to fire automatically once the remote turn's lease expires.
-    let auto_recovered = tokio::time::timeout(Duration::from_secs(3), async {
+    let auto_recovered = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let turns = h
                 .state

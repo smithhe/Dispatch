@@ -63,6 +63,9 @@ const DEFAULT_ROOM_TURN_TIMEOUT: Duration = Duration::from_secs(120);
 const ORPHAN_RUNNING_TURN_GRACE: Duration = Duration::from_secs(60);
 const MIN_LEASE_WAKE_DELAY: Duration = Duration::from_millis(50);
 const LEASE_WAKE_SAFETY_BUFFER: Duration = Duration::from_millis(25);
+const MAX_LEASE_WAKE_RETRIES: u8 = 5;
+const DEFAULT_LEASE_WAKE_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+const MAX_LEASE_WAKE_RETRY_DELAY: Duration = Duration::from_secs(30);
 const COMMS_DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(120);
 const COMMS_DELTA_FLUSH_MAX_BYTES: usize = 2048;
 const MAX_ROOM_DETAIL_EVENTS: usize = 200;
@@ -206,6 +209,7 @@ impl Drop for RoomEventLockGuard {
 enum RecheckOutcome {
     Resume,
     ScheduleLeaseWake(Duration),
+    ScheduleRetryWake,
     Exit,
 }
 
@@ -223,6 +227,15 @@ pub struct CommsRuntimeEngine {
     shutdown_notify: Arc<Notify>,
     turn_timeout: Duration,
     orphan_running_grace: Duration,
+    lease_wake_retry_base_delay: Duration,
+    #[cfg(test)]
+    test_fail_wake_get_comms_room_remaining: Arc<StdMutex<usize>>,
+    #[cfg(test)]
+    test_fail_wake_list_comms_turns_remaining: Arc<StdMutex<usize>>,
+    #[cfg(test)]
+    test_wake_get_comms_room_calls: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    test_wake_list_comms_turns_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl fmt::Debug for CommsRuntimeEngine {
@@ -230,6 +243,10 @@ impl fmt::Debug for CommsRuntimeEngine {
         f.debug_struct("CommsRuntimeEngine")
             .field("turn_timeout", &self.turn_timeout)
             .field("orphan_running_grace", &self.orphan_running_grace)
+            .field(
+                "lease_wake_retry_base_delay",
+                &self.lease_wake_retry_base_delay,
+            )
             .finish()
     }
 }
@@ -253,6 +270,15 @@ impl CommsRuntimeEngine {
             shutdown_notify: Arc::new(Notify::new()),
             turn_timeout: DEFAULT_ROOM_TURN_TIMEOUT,
             orphan_running_grace: ORPHAN_RUNNING_TURN_GRACE,
+            lease_wake_retry_base_delay: DEFAULT_LEASE_WAKE_RETRY_BASE_DELAY,
+            #[cfg(test)]
+            test_fail_wake_get_comms_room_remaining: Arc::new(StdMutex::new(0)),
+            #[cfg(test)]
+            test_fail_wake_list_comms_turns_remaining: Arc::new(StdMutex::new(0)),
+            #[cfg(test)]
+            test_wake_get_comms_room_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_wake_list_comms_turns_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -266,8 +292,66 @@ impl CommsRuntimeEngine {
         self
     }
 
+    pub fn with_lease_wake_retry_base_delay(mut self, base_delay: Duration) -> Self {
+        self.lease_wake_retry_base_delay =
+            base_delay.clamp(Duration::from_millis(10), MAX_LEASE_WAKE_RETRY_DELAY);
+        self
+    }
+
     fn lease_duration(&self) -> Duration {
         self.turn_timeout.saturating_add(self.orphan_running_grace)
+    }
+
+    fn lease_wake_retry_delay(&self, retry_attempt: u8) -> Duration {
+        let shift = retry_attempt.saturating_sub(1).min(5);
+        let factor = 1u32 << shift;
+        self.lease_wake_retry_base_delay
+            .saturating_mul(factor)
+            .min(MAX_LEASE_WAKE_RETRY_DELAY)
+    }
+
+    async fn load_comms_room_for_wake(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Option<CommsRoomRecord>, OwnerError> {
+        #[cfg(test)]
+        {
+            self.test_wake_get_comms_room_calls
+                .fetch_add(1, Ordering::SeqCst);
+            let mut rem = self
+                .test_fail_wake_get_comms_room_remaining
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *rem > 0 {
+                *rem -= 1;
+                return Err(OwnerError::Internal);
+            }
+        }
+        backend.get_comms_room(org_id, room_id).await
+    }
+
+    async fn list_comms_turns_for_wake(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Vec<CommsTurnRecord>, OwnerError> {
+        #[cfg(test)]
+        {
+            self.test_wake_list_comms_turns_calls
+                .fetch_add(1, Ordering::SeqCst);
+            let mut rem = self
+                .test_fail_wake_list_comms_turns_remaining
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *rem > 0 {
+                *rem -= 1;
+                return Err(OwnerError::Internal);
+            }
+        }
+        backend.list_comms_turns(org_id, room_id).await
     }
 
     pub fn subscribe_org(&self, org_id: &OrgId) -> CommsOrgBusSubscription {
@@ -1908,6 +1992,32 @@ impl CommsRuntimeEngine {
         room_id: RoomId,
         delay: Duration,
     ) -> bool {
+        self.schedule_lease_expiry_wake_attempt(
+            owner,
+            auth,
+            ai_service,
+            chat_runtime,
+            hosts,
+            org_id,
+            room_id,
+            delay,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_lease_expiry_wake_attempt(
+        &self,
+        owner: OwnerService,
+        auth: AuthService,
+        ai_service: WorkspaceAiService,
+        chat_runtime: ChatRuntimeEngine,
+        hosts: HostService,
+        org_id: OrgId,
+        room_id: RoomId,
+        delay: Duration,
+        retry_attempt: u8,
+    ) -> bool {
         if self.shutting_down.load(Ordering::SeqCst) {
             return false;
         }
@@ -1921,10 +2031,14 @@ impl CommsRuntimeEngine {
                 return false;
             }
         }
-        let max_delay = self
-            .lease_duration()
-            .saturating_add(LEASE_WAKE_SAFETY_BUFFER);
-        let bounded_delay = delay.clamp(MIN_LEASE_WAKE_DELAY, max_delay.max(MIN_LEASE_WAKE_DELAY));
+        let bounded_delay = if retry_attempt == 0 {
+            let max_delay = self
+                .lease_duration()
+                .saturating_add(LEASE_WAKE_SAFETY_BUFFER);
+            delay.clamp(MIN_LEASE_WAKE_DELAY, max_delay.max(MIN_LEASE_WAKE_DELAY))
+        } else {
+            delay.clamp(Duration::from_millis(10), MAX_LEASE_WAKE_RETRY_DELAY)
+        };
         let engine = self.clone();
         tokio::spawn(async move {
             struct PendingLeaseWakeGuard {
@@ -1967,31 +2081,88 @@ impl CommsRuntimeEngine {
             }
 
             // Evict right before checking/waking so idle/closed rooms never leak entries and a
-            // newly scheduled wake for a subsequent turn can register cleanly.
+            // newly scheduled wake or bounded retry can register cleanly.
             wake_guard.evict();
 
             if engine.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
+            enum WakeCheckOutcome {
+                Wake,
+                Noop,
+                BackendErr(OwnerError),
+            }
             let backend = owner.backend();
-            let should_wake = match backend.get_comms_room(&org_id, &room_id).await {
-                Ok(Some(room)) if room.status == CommsRoomStatus::Active => backend
-                    .list_comms_turns(&org_id, &room_id)
-                    .await
-                    .map(|turns| turns.iter().any(|t| t.status == CommsTurnStatus::Queued))
-                    .unwrap_or(false),
-                _ => false,
+            let check = match engine
+                .load_comms_room_for_wake(backend.as_ref(), &org_id, &room_id)
+                .await
+            {
+                Ok(Some(room)) if room.status == CommsRoomStatus::Active => {
+                    match engine
+                        .list_comms_turns_for_wake(backend.as_ref(), &org_id, &room_id)
+                        .await
+                    {
+                        Ok(turns) => {
+                            if turns.iter().any(|t| t.status == CommsTurnStatus::Queued) {
+                                WakeCheckOutcome::Wake
+                            } else {
+                                WakeCheckOutcome::Noop
+                            }
+                        }
+                        Err(err) => WakeCheckOutcome::BackendErr(err),
+                    }
+                }
+                Ok(_) => WakeCheckOutcome::Noop,
+                Err(err) => WakeCheckOutcome::BackendErr(err),
             };
-            if should_wake {
-                engine.ensure_room_worker(
-                    owner,
-                    auth,
-                    ai_service,
-                    chat_runtime,
-                    hosts,
-                    org_id,
-                    room_id,
-                );
+            match check {
+                WakeCheckOutcome::Wake => {
+                    engine.ensure_room_worker(
+                        owner,
+                        auth,
+                        ai_service,
+                        chat_runtime,
+                        hosts,
+                        org_id,
+                        room_id,
+                    );
+                }
+                WakeCheckOutcome::Noop => {}
+                WakeCheckOutcome::BackendErr(err) => {
+                    if retry_attempt < MAX_LEASE_WAKE_RETRIES {
+                        let next_attempt = retry_attempt + 1;
+                        let retry_delay = engine.lease_wake_retry_delay(next_attempt);
+                        tracing::warn!(
+                            org_id = %org_id,
+                            room_id = %room_id,
+                            retry_attempt = next_attempt,
+                            max_retries = MAX_LEASE_WAKE_RETRIES,
+                            retry_delay_ms = retry_delay.as_millis() as u64,
+                            error = ?err,
+                            "comms room lease-expiry wake check failed; rescheduling bounded retry"
+                        );
+                        engine.schedule_lease_expiry_wake_attempt(
+                            owner,
+                            auth,
+                            ai_service,
+                            chat_runtime,
+                            hosts,
+                            org_id,
+                            room_id,
+                            retry_delay,
+                            next_attempt,
+                        );
+                    } else {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            room_id = %room_id,
+                            retry_attempt,
+                            max_retries = MAX_LEASE_WAKE_RETRIES,
+                            error = ?err,
+                            "comms room lease-expiry wake check exhausted retries after backend errors"
+                        );
+                    }
+                }
             }
         });
         true
@@ -2099,6 +2270,21 @@ impl CommsRuntimeEngine {
                             );
                             break;
                         }
+                        RecheckOutcome::ScheduleRetryWake => {
+                            let retry_delay = self.lease_wake_retry_delay(1);
+                            self.schedule_lease_expiry_wake_attempt(
+                                owner,
+                                auth,
+                                ai_service,
+                                chat_runtime,
+                                hosts,
+                                org_id,
+                                room_id,
+                                retry_delay,
+                                1,
+                            );
+                            break;
+                        }
                         RecheckOutcome::Exit => break,
                     }
                 }
@@ -2123,6 +2309,21 @@ impl CommsRuntimeEngine {
                                 org_id,
                                 room_id,
                                 delay,
+                            );
+                            break;
+                        }
+                        RecheckOutcome::ScheduleRetryWake => {
+                            let retry_delay = self.lease_wake_retry_delay(1);
+                            self.schedule_lease_expiry_wake_attempt(
+                                owner,
+                                auth,
+                                ai_service,
+                                chat_runtime,
+                                hosts,
+                                org_id,
+                                room_id,
+                                retry_delay,
+                                1,
                             );
                             break;
                         }
@@ -2195,6 +2396,21 @@ impl CommsRuntimeEngine {
                                 org_id,
                                 room_id,
                                 delay,
+                            );
+                            break;
+                        }
+                        RecheckOutcome::ScheduleRetryWake => {
+                            let retry_delay = self.lease_wake_retry_delay(1);
+                            self.schedule_lease_expiry_wake_attempt(
+                                owner,
+                                auth,
+                                ai_service,
+                                chat_runtime,
+                                hosts,
+                                org_id,
+                                room_id,
+                                retry_delay,
+                                1,
                             );
                             break;
                         }
@@ -3308,6 +3524,9 @@ impl CommsRuntimeEngine {
     /// - If a remote replica holds a `Running` turn while queued turns remain, returns
     ///   `RecheckOutcome::ScheduleLeaseWake(delay)` so a single bounded delayed wake recovers
     ///   the room automatically if the peer replica crashes before completing its turn.
+    /// - If a transient backend error occurs during the recheck, returns
+    ///   `RecheckOutcome::ScheduleRetryWake` so a bounded retry wake prevents dropping queued
+    ///   turns.
     async fn release_slot_and_recheck_queued(
         &self,
         backend: &dyn OwnerBackend,
@@ -3320,9 +3539,15 @@ impl CommsRuntimeEngine {
             return RecheckOutcome::Exit;
         }
         let key = (org_id.clone(), room_id.clone());
-        let outcome = match backend.get_comms_room(org_id, room_id).await {
+        let outcome = match self
+            .load_comms_room_for_wake(backend, org_id, room_id)
+            .await
+        {
             Ok(Some(room)) if room.status == CommsRoomStatus::Active => {
-                match backend.list_comms_turns(org_id, room_id).await {
+                match self
+                    .list_comms_turns_for_wake(backend, org_id, room_id)
+                    .await
+                {
                     Ok(turns) => {
                         let has_queued = turns.iter().any(|t| t.status == CommsTurnStatus::Queued);
                         if !has_queued {
@@ -3341,10 +3566,27 @@ impl CommsRuntimeEngine {
                             RecheckOutcome::Resume
                         }
                     }
-                    Err(_) => RecheckOutcome::Exit,
+                    Err(err) => {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            room_id = %room_id,
+                            error = ?err,
+                            "comms room recheck failed listing turns; scheduling bounded retry wake"
+                        );
+                        RecheckOutcome::ScheduleRetryWake
+                    }
                 }
             }
-            _ => RecheckOutcome::Exit,
+            Ok(_) => RecheckOutcome::Exit,
+            Err(err) => {
+                tracing::warn!(
+                    org_id = %org_id,
+                    room_id = %room_id,
+                    error = ?err,
+                    "comms room recheck failed loading room; scheduling bounded retry wake"
+                );
+                RecheckOutcome::ScheduleRetryWake
+            }
         };
         if !matches!(outcome, RecheckOutcome::Resume) {
             return outcome;
@@ -4038,4 +4280,485 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     input[..end].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ServerConfig;
+    use crate::owner::NoopChatWorktreeManager;
+    use crate::owner::backend::ClaimNextCommsTurnResult;
+    use crate::owner::memory::InMemoryOwnerBackend;
+    use crate::owner::providers::ProviderSetupService;
+    use crate::runtime::HarnessProviderRegistry;
+    use dispatch_core::RuntimeKind;
+
+    struct WakeTestFixture {
+        backend: Arc<InMemoryOwnerBackend>,
+        owner: OwnerService,
+        auth: AuthService,
+        ai_service: WorkspaceAiService,
+        chat_runtime: ChatRuntimeEngine,
+        hosts: HostService,
+        org_id: OrgId,
+        room_id: RoomId,
+        remote_turn_id: RoomTurnId,
+        queued_turn_id: RoomTurnId,
+    }
+
+    async fn setup_wake_test_fixture(claim_first_turn_as_remote: bool) -> WakeTestFixture {
+        let backend = Arc::new(InMemoryOwnerBackend::new());
+        let org_id = OrgId::new("org_wake_retry").unwrap();
+        let team_id = TeamId::new("team_wake_retry").unwrap();
+        let agent_a = AgentId::new("agent_wake_a").unwrap();
+        let agent_b = AgentId::new("agent_wake_b").unwrap();
+
+        backend
+            .seed_organization(
+                Organization::new(org_id.clone(), "Wake Retry Org", "wake-retry-org").unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "CORE").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_a.clone(),
+                    org_id.clone(),
+                    team_id.clone(),
+                    "Agent A",
+                    "Lead",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_b.clone(),
+                    org_id.clone(),
+                    team_id.clone(),
+                    "Agent B",
+                    "Engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let room_id = RoomId::new("room_wake_retry_1").unwrap();
+        let now = Utc::now();
+        backend
+            .create_comms_room(&NewCommsRoomInput {
+                room: CommsRoomRecord {
+                    id: room_id.clone(),
+                    org_id: org_id.clone(),
+                    title: "Wake Retry Room".to_string(),
+                    topic: String::new(),
+                    kind: CommsRoomKind::IntraTeam,
+                    status: CommsRoomStatus::Active,
+                    pause_reason: None,
+                    created_by_agent_id: None,
+                    created_by_owner: true,
+                    parent_chat_session_id: None,
+                    product_id: None,
+                    project_id: None,
+                    ticket_id: None,
+                    turn_count: 0,
+                    turn_limit: DEFAULT_COMMS_ROOM_TURN_LIMIT,
+                    escalation_card_id: None,
+                    created_at: now,
+                    updated_at: now,
+                    closed_at: None,
+                },
+                participants: vec![
+                    CommsParticipantRecord {
+                        room_id: room_id.clone(),
+                        agent_id: agent_a.clone(),
+                        org_id: org_id.clone(),
+                        invited_by_agent_id: None,
+                        invited_by_owner: true,
+                        joined_at: now,
+                    },
+                    CommsParticipantRecord {
+                        room_id: room_id.clone(),
+                        agent_id: agent_b.clone(),
+                        org_id: org_id.clone(),
+                        invited_by_agent_id: None,
+                        invited_by_owner: true,
+                        joined_at: now,
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+
+        let msg_id = RoomMessageId::new("rmsg_wake_retry_1").unwrap();
+        let remote_turn_id = RoomTurnId::new("rturn_wake_remote").unwrap();
+        let queued_turn_id = RoomTurnId::new("rturn_wake_queued").unwrap();
+        backend
+            .append_comms_message_and_enqueue_turns(
+                &AppendCommsMessageInput {
+                    id: msg_id.clone(),
+                    org_id: org_id.clone(),
+                    room_id: room_id.clone(),
+                    sender_kind: CommsMessageSenderKind::Owner,
+                    sender_agent_id: None,
+                    turn_id: None,
+                    content: "Check transient wake retry".to_string(),
+                    mentioned_agent_ids: vec![agent_a.clone(), agent_b.clone()],
+                    model: None,
+                    tool_summary_json: None,
+                    resume_from_owner_input: false,
+                    allow_non_active_for_close: false,
+                },
+                &[
+                    EnqueueCommsTurnInput {
+                        id: remote_turn_id.clone(),
+                        org_id: org_id.clone(),
+                        room_id: room_id.clone(),
+                        target_agent_id: agent_a,
+                        triggered_by_message_id: msg_id.clone(),
+                    },
+                    EnqueueCommsTurnInput {
+                        id: queued_turn_id.clone(),
+                        org_id: org_id.clone(),
+                        room_id: room_id.clone(),
+                        target_agent_id: agent_b,
+                        triggered_by_message_id: msg_id,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        if claim_first_turn_as_remote {
+            let claimed = backend
+                .claim_next_queued_comms_turn(&org_id, &room_id)
+                .await
+                .unwrap();
+            assert!(matches!(claimed, ClaimNextCommsTurnResult::Claimed { .. }));
+        }
+
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend.clone(), Arc::clone(&cfg));
+        let auth = AuthService::in_memory(cfg);
+        let ai_service = WorkspaceAiService::unconfigured();
+        let providers = ProviderSetupService::in_memory_default();
+        let hosts = providers.build_host_service();
+        let chat_runtime = ChatRuntimeEngine::new(
+            HarnessProviderRegistry::default_unconfigured(),
+            Arc::new(NoopChatWorktreeManager),
+        )
+        .with_host_service(hosts.clone());
+
+        WakeTestFixture {
+            backend,
+            owner,
+            auth,
+            ai_service,
+            chat_runtime,
+            hosts,
+            org_id,
+            room_id,
+            remote_turn_id,
+            queued_turn_id,
+        }
+    }
+
+    #[tokio::test]
+    async fn lease_expiry_wake_retries_transient_backend_errors_and_recovers_queued_turn() {
+        let f = setup_wake_test_fixture(true).await;
+        let engine = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_millis(80))
+            .with_orphan_running_grace(Duration::ZERO)
+            .with_lease_wake_retry_base_delay(Duration::from_millis(15));
+
+        // Inject 1 transient `get_comms_room` failure followed by 1 transient `list_comms_turns`
+        // failure during wake verification.
+        *engine
+            .test_fail_wake_get_comms_room_remaining
+            .lock()
+            .unwrap() = 1;
+        *engine
+            .test_fail_wake_list_comms_turns_remaining
+            .lock()
+            .unwrap() = 1;
+
+        assert!(engine.schedule_lease_expiry_wake(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+            Duration::from_millis(90),
+        ));
+
+        let turns = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let turns = f
+                    .backend
+                    .list_comms_turns(&f.org_id, &f.room_id)
+                    .await
+                    .unwrap();
+                let remote = turns.iter().find(|t| t.id == f.remote_turn_id).unwrap();
+                let queued = turns.iter().find(|t| t.id == f.queued_turn_id).unwrap();
+                if remote.status == CommsTurnStatus::Interrupted
+                    && !queued.status.is_active()
+                    && engine.active_room_slot_count() == 0
+                    && engine.pending_lease_wake_count() == 0
+                {
+                    break turns;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("transient backend errors during lease-expiry wake must reschedule and recover");
+
+        assert_eq!(
+            *engine
+                .test_fail_wake_get_comms_room_remaining
+                .lock()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            *engine
+                .test_fail_wake_list_comms_turns_remaining
+                .lock()
+                .unwrap(),
+            0
+        );
+        let remote = turns.iter().find(|t| t.id == f.remote_turn_id).unwrap();
+        assert_eq!(remote.status, CommsTurnStatus::Interrupted);
+        assert_eq!(
+            remote.error_message.as_deref(),
+            Some("Recovered stale running turn")
+        );
+        let queued = turns.iter().find(|t| t.id == f.queued_turn_id).unwrap();
+        assert!(!queued.status.is_active());
+        assert_eq!(engine.pending_lease_wake_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn lease_expiry_wake_stops_cleanly_at_retry_bound_on_persistent_backend_error() {
+        let expected_calls = 1 + usize::from(MAX_LEASE_WAKE_RETRIES);
+
+        // 1. Persistent `get_comms_room` failure stops after MAX_LEASE_WAKE_RETRIES retries.
+        let f1 = setup_wake_test_fixture(true).await;
+        let engine1 = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_millis(60))
+            .with_orphan_running_grace(Duration::ZERO)
+            .with_lease_wake_retry_base_delay(Duration::from_millis(10));
+        *engine1
+            .test_fail_wake_get_comms_room_remaining
+            .lock()
+            .unwrap() = 100;
+
+        assert!(engine1.schedule_lease_expiry_wake(
+            f1.owner.clone(),
+            f1.auth.clone(),
+            f1.ai_service.clone(),
+            f1.chat_runtime.clone(),
+            f1.hosts.clone(),
+            f1.org_id.clone(),
+            f1.room_id.clone(),
+            Duration::from_millis(50),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if engine1
+                    .test_wake_get_comms_room_calls
+                    .load(Ordering::SeqCst)
+                    == expected_calls
+                    && engine1.pending_lease_wake_count() == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("persistent get_comms_room failure must stop after MAX_LEASE_WAKE_RETRIES");
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            engine1
+                .test_wake_get_comms_room_calls
+                .load(Ordering::SeqCst),
+            expected_calls,
+            "exhausted retries must not schedule additional wake attempts"
+        );
+        assert_eq!(engine1.pending_lease_wake_count(), 0);
+
+        // 2. Persistent `list_comms_turns` failure stops after MAX_LEASE_WAKE_RETRIES retries.
+        let f2 = setup_wake_test_fixture(true).await;
+        let engine2 = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_millis(60))
+            .with_orphan_running_grace(Duration::ZERO)
+            .with_lease_wake_retry_base_delay(Duration::from_millis(10));
+        *engine2
+            .test_fail_wake_list_comms_turns_remaining
+            .lock()
+            .unwrap() = 100;
+
+        assert!(engine2.schedule_lease_expiry_wake(
+            f2.owner.clone(),
+            f2.auth.clone(),
+            f2.ai_service.clone(),
+            f2.chat_runtime.clone(),
+            f2.hosts.clone(),
+            f2.org_id.clone(),
+            f2.room_id.clone(),
+            Duration::from_millis(50),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if engine2
+                    .test_wake_list_comms_turns_calls
+                    .load(Ordering::SeqCst)
+                    == expected_calls
+                    && engine2.pending_lease_wake_count() == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("persistent list_comms_turns failure must stop after MAX_LEASE_WAKE_RETRIES");
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            engine2
+                .test_wake_list_comms_turns_calls
+                .load(Ordering::SeqCst),
+            expected_calls
+        );
+        assert_eq!(engine2.pending_lease_wake_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn release_slot_and_recheck_queued_schedules_retry_wake_on_transient_backend_error() {
+        let f = setup_wake_test_fixture(true).await;
+        let engine = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_millis(100))
+            .with_orphan_running_grace(Duration::ZERO)
+            .with_lease_wake_retry_base_delay(Duration::from_millis(20));
+
+        // Direct unit check: both `get_comms_room` and `list_comms_turns` errors return
+        // `RecheckOutcome::ScheduleRetryWake` instead of `RecheckOutcome::Exit`.
+        let key = (f.org_id.clone(), f.room_id.clone());
+        {
+            engine.room_slots.lock().unwrap().insert(key.clone());
+            let mut guard = RoomSlotGuard {
+                slots: Arc::clone(&engine.room_slots),
+                key: key.clone(),
+                released: false,
+            };
+            *engine
+                .test_fail_wake_get_comms_room_remaining
+                .lock()
+                .unwrap() = 1;
+            let outcome = engine
+                .release_slot_and_recheck_queued(
+                    f.backend.as_ref(),
+                    &f.org_id,
+                    &f.room_id,
+                    &mut guard,
+                )
+                .await;
+            assert!(matches!(outcome, RecheckOutcome::ScheduleRetryWake));
+            assert_eq!(engine.active_room_slot_count(), 0);
+        }
+        {
+            engine.room_slots.lock().unwrap().insert(key.clone());
+            let mut guard = RoomSlotGuard {
+                slots: Arc::clone(&engine.room_slots),
+                key,
+                released: false,
+            };
+            *engine
+                .test_fail_wake_list_comms_turns_remaining
+                .lock()
+                .unwrap() = 1;
+            let outcome = engine
+                .release_slot_and_recheck_queued(
+                    f.backend.as_ref(),
+                    &f.org_id,
+                    &f.room_id,
+                    &mut guard,
+                )
+                .await;
+            assert!(matches!(outcome, RecheckOutcome::ScheduleRetryWake));
+            assert_eq!(engine.active_room_slot_count(), 0);
+        }
+
+        // End-to-end check: a transient backend error during `drain_room_turns`'s
+        // `release_slot_and_recheck_queued` schedules a bounded retry wake rather than dropping
+        // the queued turn, and recovers once the transient error clears and the lease expires.
+        *engine
+            .test_fail_wake_get_comms_room_remaining
+            .lock()
+            .unwrap() = 1;
+        engine.ensure_room_worker(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+        );
+
+        let turns = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let turns = f
+                    .backend
+                    .list_comms_turns(&f.org_id, &f.room_id)
+                    .await
+                    .unwrap();
+                let remote = turns.iter().find(|t| t.id == f.remote_turn_id).unwrap();
+                let queued = turns.iter().find(|t| t.id == f.queued_turn_id).unwrap();
+                if remote.status == CommsTurnStatus::Interrupted
+                    && !queued.status.is_active()
+                    && engine.active_room_slot_count() == 0
+                    && engine.pending_lease_wake_count() == 0
+                {
+                    break turns;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("transient backend error in release_slot_and_recheck_queued must reschedule and recover queued turns");
+
+        assert_eq!(
+            turns
+                .iter()
+                .find(|t| t.id == f.remote_turn_id)
+                .unwrap()
+                .status,
+            CommsTurnStatus::Interrupted
+        );
+        assert!(
+            !turns
+                .iter()
+                .find(|t| t.id == f.queued_turn_id)
+                .unwrap()
+                .status
+                .is_active()
+        );
+    }
 }

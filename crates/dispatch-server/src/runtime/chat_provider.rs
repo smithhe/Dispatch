@@ -4181,12 +4181,14 @@ fn is_conflicting_dispatch_tool_ident(ident: &str) -> bool {
 /// Returns `true` when a non-empty `toolCall.title` conflicts with an already-verified structured
 /// room MCP tool identifier (`matched_tool`).
 ///
-/// Human-readable labels and Dispatch MCP descriptions (including snake_case parameter/status
-/// names such as `room_id`, `mentioned_agent_ids`, `needs_owner_input`, and label prefixes like
+/// Human-readable labels and Dispatch MCP descriptions (including an explicit allowlist of
+/// recognized room MCP `snake_case` parameter/status names such as `room_id`,
+/// `mentioned_agent_ids`, and `needs_owner_input`, and label prefixes like
 /// `"Dispatch: Post message to room"`) are allowed, while titles that identify a different tool
-/// (single-token non-matching identifiers, other Dispatch tools, `mcp__*` / non-`dispatch`
-/// namespaced tools, interior namespace/path separators like `/bin/bash`, `Edit/Write`,
-/// `github:delete`, or shell/filesystem/edit keywords) are rejected fail-closed.
+/// (single-token non-matching identifiers, other Dispatch tools, any unrecognized `_`-containing
+/// identifier, `mcp__*` / non-`dispatch` namespaced tools, interior namespace/path separators like
+/// `/bin/bash`, `Edit/Write`, `github:delete`, or shell/filesystem/edit keywords) are rejected
+/// fail-closed.
 fn title_conflicts_with_comms_room_tool(title: &str, matched_tool: &str) -> bool {
     let trimmed = title.trim();
     if trimmed.is_empty() {
@@ -4202,6 +4204,18 @@ fn title_conflicts_with_comms_room_tool(title: &str, matched_tool: &str) -> bool
         return true;
     }
 
+    const ALLOWED_COMMS_TITLE_SNAKE_IDENTIFIERS: &[&str] = &[
+        "room_id",
+        "mentioned_agent_ids",
+        "needs_owner_input",
+        "agent_id",
+        "turn_id",
+        "turn_count",
+        "turn_limit",
+        "pause_reason",
+        "recommended_option",
+        "comms_room_id",
+    ];
     const FORBIDDEN_TITLE_TOOL_KEYWORDS: &[&str] = &[
         "bash",
         "sh",
@@ -4298,6 +4312,9 @@ fn title_conflicts_with_comms_room_tool(title: &str, matched_tool: &str) -> bool
                 continue;
             }
             if is_conflicting_dispatch_tool_ident(ident) {
+                return true;
+            }
+            if ident.contains('_') && !ALLOWED_COMMS_TITLE_SNAKE_IDENTIFIERS.contains(&ident) {
                 return true;
             }
             if ident
@@ -18771,6 +18788,31 @@ done
                     "serverName": "dispatch",
                     "toolName": "post_room_message",
                     "title": "Call dispatch:open_agent_room"
+                }
+            }),
+            // Unrecognized snake_case tool identifiers in multi-word titles must be rejected fail-closed.
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call run_command now"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call read_file now"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Use list_dir"
                 }
             }),
             // open_agent_room is forbidden inside room turns.
