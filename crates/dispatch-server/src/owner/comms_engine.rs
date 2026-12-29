@@ -2098,7 +2098,7 @@ impl CommsRuntimeEngine {
         };
         let new_deadline = tokio::time::Instant::now() + bounded_delay;
         let key = (org_id.clone(), room_id.clone());
-        let (generation, cancel) = {
+        let (generation, cancel, scheduled_claim_retry) = {
             let mut wakes = self
                 .pending_lease_wakes
                 .lock()
@@ -2111,13 +2111,15 @@ impl CommsRuntimeEngine {
                         .fetch_add(1, Ordering::Relaxed)
                         .wrapping_add(1);
                     let cancel = Arc::new(Notify::new());
+                    let effective_claim_retry =
+                        existing.claim_retry_attempt.max(claim_retry_attempt);
                     *existing = PendingLeaseWake {
                         deadline: new_deadline,
                         generation,
                         cancel: Arc::clone(&cancel),
-                        claim_retry_attempt,
+                        claim_retry_attempt: effective_claim_retry,
                     };
-                    (generation, cancel)
+                    (generation, cancel, effective_claim_retry)
                 } else {
                     if claim_retry_attempt > existing.claim_retry_attempt {
                         existing.claim_retry_attempt = claim_retry_attempt;
@@ -2139,7 +2141,7 @@ impl CommsRuntimeEngine {
                         claim_retry_attempt,
                     },
                 );
-                (generation, cancel)
+                (generation, cancel, claim_retry_attempt)
             }
         };
         let engine = self.clone();
@@ -2202,7 +2204,8 @@ impl CommsRuntimeEngine {
             let Some(evicted) = wake_guard.evict() else {
                 return;
             };
-            let effective_claim_retry_attempt = evicted.claim_retry_attempt;
+            let effective_claim_retry_attempt =
+                evicted.claim_retry_attempt.max(scheduled_claim_retry);
 
             if engine.shutting_down.load(Ordering::SeqCst) {
                 return;
@@ -5049,7 +5052,7 @@ mod tests {
         ));
         assert_eq!(engine.pending_lease_wake_count(), 1);
 
-        // 2. Schedule a strictly earlier 50ms retry wake for the same room; it must cancel and
+        // 2. Schedule a strictly earlier 200ms retry wake for the same room; it must cancel and
         //    supersede the 60s wake while preserving at-most-one pending wake entry.
         let started = std::time::Instant::now();
         assert!(engine.schedule_lease_expiry_wake_attempt(
@@ -5060,13 +5063,13 @@ mod tests {
             f.hosts.clone(),
             f.org_id.clone(),
             f.room_id.clone(),
-            Duration::from_millis(50),
+            Duration::from_millis(200),
             1,
             0,
         ));
         assert_eq!(engine.pending_lease_wake_count(), 1);
 
-        // 3. A subsequent later wake must NOT supersede the active 50ms wake.
+        // 3. A subsequent later wake must NOT supersede the active 200ms wake.
         assert!(!engine.schedule_lease_expiry_wake(
             f.owner.clone(),
             f.auth.clone(),
@@ -5080,7 +5083,7 @@ mod tests {
         assert_eq!(engine.pending_lease_wake_count(), 1);
 
         // 4. Yield briefly so the cancelled 60s task drops its RAII guard, and confirm it does
-        //    NOT evict the newer 50ms replacement entry.
+        //    NOT evict the newer 200ms replacement entry.
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(
             engine.pending_lease_wake_count(),
@@ -5088,7 +5091,7 @@ mod tests {
             "cancelled superseded wake guard must never evict the replacement wake"
         );
 
-        // 5. Wait for the 50ms wake to fire and drain the queued turns well before 60s.
+        // 5. Wait for the 200ms wake to fire and drain the queued turns well before 60s.
         let turns = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let turns = f
@@ -5106,7 +5109,7 @@ mod tests {
             }
         })
         .await
-        .expect("50ms retry wake must supersede existing 60s lease wake and run promptly");
+        .expect("200ms retry wake must supersede existing 60s lease wake and run promptly");
 
         let elapsed = started.elapsed();
         assert!(
@@ -5114,12 +5117,82 @@ mod tests {
             "superseded wake took unexpectedly long: {elapsed:?}"
         );
         assert!(turns.iter().all(|t| !t.status.is_active()));
-        // 1 call from the superseding 50ms wake check + 1 call from `release_slot_and_recheck_queued`
+        // 1 call from the superseding 200ms wake check + 1 call from `release_slot_and_recheck_queued`
         // when the woken worker finishes draining.
         assert_eq!(
             engine.test_wake_get_comms_room_calls.load(Ordering::SeqCst),
             2,
             "expected exactly one wake check plus one worker-exit recheck"
+        );
+        assert_eq!(engine.pending_lease_wake_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn superseding_wake_preserves_monotonic_claim_retry_attempt() {
+        let f = setup_wake_test_fixture(false).await;
+        let engine = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_secs(60))
+            .with_orphan_running_grace(Duration::ZERO)
+            .with_lease_wake_retry_base_delay(Duration::from_millis(50));
+
+        // 1. Register a later wake carrying an exhausted claim_retry_attempt.
+        assert!(engine.schedule_lease_expiry_wake_attempt(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+            Duration::from_secs(60),
+            0,
+            MAX_LEASE_WAKE_RETRIES,
+        ));
+
+        // 2. Supersede it with an earlier wake carrying claim_retry_attempt == 0.
+        //    The stored claim_retry_attempt must remain monotonic (MAX_LEASE_WAKE_RETRIES).
+        *engine.test_fail_claim_next_turn_remaining.lock().unwrap() = 10;
+        assert!(engine.schedule_lease_expiry_wake_attempt(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+            Duration::from_millis(200),
+            1,
+            0,
+        ));
+        {
+            let wakes = engine.pending_lease_wakes.lock().unwrap();
+            let entry = wakes
+                .get(&(f.org_id.clone(), f.room_id.clone()))
+                .expect("replacement wake must be registered");
+            assert_eq!(entry.claim_retry_attempt, MAX_LEASE_WAKE_RETRIES);
+        }
+
+        // 3. When the superseding wake fires and fails to claim, it must stop after 1 claim
+        //    attempt because claim_retry_attempt was already at MAX_LEASE_WAKE_RETRIES.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if engine.test_claim_next_turn_calls.load(Ordering::SeqCst) == 1
+                    && engine.active_room_slot_count() == 0
+                    && engine.pending_lease_wake_count() == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("superseding wake must fire and stop at preserved claim retry bound");
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            engine.test_claim_next_turn_calls.load(Ordering::SeqCst),
+            1,
+            "superseding wake must not reset claim_retry_attempt below the superseded entry"
         );
         assert_eq!(engine.pending_lease_wake_count(), 0);
     }

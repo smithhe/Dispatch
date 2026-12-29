@@ -4223,28 +4223,75 @@ fn split_camel_case_words_lowercase(ident: &str) -> Vec<String> {
     words
 }
 
-fn collect_verified_comms_room_arg_values(raw_input_objs: &[Value]) -> Vec<&str> {
+fn is_canonical_comms_arg_id(value: &str, prefix: &str) -> bool {
+    let Some(suffix) = value.strip_prefix(prefix) else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn collect_verified_comms_room_arg_values<'a>(
+    matched_tool: &str,
+    raw_input_objs: &'a [Value],
+    expected_room_id: Option<&'a str>,
+) -> Vec<&'a str> {
+    let allows_room_id = matches!(
+        matched_tool,
+        "post_room_message" | "invite_to_room" | "escalate_to_owner" | "close_agent_room"
+    );
+    let allows_agent_id = matched_tool == "invite_to_room";
+    let allows_mentioned_agent_ids = matched_tool == "post_room_message";
+
+    let expected_room_id = expected_room_id
+        .map(str::trim)
+        .filter(|rid| !rid.is_empty());
+
     let mut values = Vec::new();
+    let mut saw_raw_room_id = false;
+    let mut raw_room_id_mismatch = false;
+
     for obj in raw_input_objs {
         let Some(map) = obj.as_object() else {
             continue;
         };
-        if let Some(room_id) = map.get("room_id").and_then(Value::as_str)
-            && RoomId::new(room_id).is_ok()
-            && !values.contains(&room_id)
+        if allows_room_id
+            && let Some(room_id_val) = map.get("room_id")
+            && !room_id_val.is_null()
         {
-            values.push(room_id);
+            saw_raw_room_id = true;
+            match room_id_val.as_str() {
+                Some(room_id)
+                    if expected_room_id.is_none_or(|expected| room_id == expected)
+                        && RoomId::new(room_id).is_ok()
+                        && is_canonical_comms_arg_id(room_id, "room_") =>
+                {
+                    if !values.contains(&room_id) {
+                        values.push(room_id);
+                    }
+                }
+                _ => {
+                    raw_room_id_mismatch = true;
+                }
+            }
         }
-        if let Some(agent_id) = map.get("agent_id").and_then(Value::as_str)
+        if allows_agent_id
+            && let Some(agent_id) = map.get("agent_id").and_then(Value::as_str)
             && AgentId::new(agent_id).is_ok()
+            && is_canonical_comms_arg_id(agent_id, "agent_")
             && !values.contains(&agent_id)
         {
             values.push(agent_id);
         }
-        if let Some(mentioned) = map.get("mentioned_agent_ids").and_then(Value::as_array) {
+        if allows_mentioned_agent_ids
+            && let Some(mentioned) = map.get("mentioned_agent_ids").and_then(Value::as_array)
+        {
             for item in mentioned {
                 if let Some(agent_id) = item.as_str()
                     && AgentId::new(agent_id).is_ok()
+                    && is_canonical_comms_arg_id(agent_id, "agent_")
                     && !values.contains(&agent_id)
                 {
                     values.push(agent_id);
@@ -4252,6 +4299,18 @@ fn collect_verified_comms_room_arg_values(raw_input_objs: &[Value]) -> Vec<&str>
             }
         }
     }
+
+    if allows_room_id
+        && !saw_raw_room_id
+        && !raw_room_id_mismatch
+        && let Some(expected) = expected_room_id
+        && RoomId::new(expected).is_ok()
+        && is_canonical_comms_arg_id(expected, "room_")
+        && !values.contains(&expected)
+    {
+        values.push(expected);
+    }
+
     values
 }
 
@@ -4260,13 +4319,14 @@ fn collect_verified_comms_room_arg_values(raw_input_objs: &[Value]) -> Vec<&str>
 ///
 /// Human-readable labels and Dispatch MCP descriptions (including an explicit allowlist of
 /// recognized room MCP `snake_case` parameter/status names such as `room_id`,
-/// `mentioned_agent_ids`, and `needs_owner_input`, exact validated `room_id`/`agent_id`/
-/// `mentioned_agent_ids` argument values extracted from `rawInput`, literal `room_*` schema globs,
-/// and label prefixes like `"Dispatch: Post message to room"`) are allowed, while titles that
-/// identify a different tool (single-token non-matching identifiers, other Dispatch tools, any
-/// unrecognized `_`-containing or camelCase/PascalCase identifier outside `allowed_arg_values`,
-/// `mcp__*` / non-`dispatch` namespaced tools, interior namespace/path separators like `/bin/bash`,
-/// `Edit/Write`, `github:delete`, or shell/filesystem/edit keywords) are rejected fail-closed.
+/// `mentioned_agent_ids`, and `needs_owner_input`, exact canonical lowercase `room_*`/`agent_*`
+/// argument values scoped to `matched_tool`'s parameters and the trusted active room ID, literal
+/// `room_*` schema globs, and label prefixes like `"Dispatch: Post message to room"`) are allowed,
+/// while titles that identify a different tool (single-token non-matching identifiers, other
+/// Dispatch tools, any unrecognized `_`-containing identifier outside `allowed_arg_values`, any
+/// camelCase/PascalCase identifier, `mcp__*` / non-`dispatch` namespaced tools, interior
+/// namespace/path separators like `/bin/bash`, `Edit/Write`, `github:delete`, or shell/filesystem/
+/// edit keywords) are rejected fail-closed.
 fn title_conflicts_with_comms_room_tool(
     title: &str,
     matched_tool: &str,
@@ -4386,8 +4446,6 @@ fn title_conflicts_with_comms_room_tool(
             continue;
         }
 
-        let token_is_exact_allowed_arg = allowed_arg_values.contains(&raw_token_core);
-
         // Split on non-alphanumeric separators (preserving `_` and original case for identifier
         // and camelCase matching) so separator-joined forbidden keywords (`shell-exec`, `'bash':`),
         // conflicting Dispatch tool identifiers (`open_agent_room`, `dispatch_report_pr`), and
@@ -4408,21 +4466,22 @@ fn title_conflicts_with_comms_room_tool(
                 return true;
             }
             if raw_ident.split('_').any(|segment| {
-                split_camel_case_words_lowercase(segment)
-                    .iter()
-                    .any(|word| FORBIDDEN_TITLE_TOOL_KEYWORDS.contains(&word.as_str()))
+                let lower_segment = segment.to_ascii_lowercase();
+                FORBIDDEN_TITLE_TOOL_KEYWORDS.contains(&lower_segment.as_str())
+                    || split_camel_case_words_lowercase(segment)
+                        .iter()
+                        .any(|word| FORBIDDEN_TITLE_TOOL_KEYWORDS.contains(&word.as_str()))
             }) {
                 return true;
             }
-            let is_exact_allowed_arg =
-                token_is_exact_allowed_arg || allowed_arg_values.contains(&raw_ident);
+            let is_exact_allowed_arg = allowed_arg_values.contains(&raw_ident);
             if ident.contains('_')
                 && !ALLOWED_COMMS_TITLE_SNAKE_IDENTIFIERS.contains(&ident.as_str())
                 && !is_exact_allowed_arg
             {
                 return true;
             }
-            if has_camel_case_boundary(raw_ident) && !is_exact_allowed_arg {
+            if has_camel_case_boundary(raw_ident) {
                 return true;
             }
         }
@@ -4437,7 +4496,10 @@ fn title_conflicts_with_comms_room_tool(
 /// `invite_to_room`, `escalate_to_owner`, `close_agent_room`). Strictly rejects `open_agent_room`,
 /// filesystem, terminal, command, edit, write, read, non-`dispatch` MCP servers, whitespace-padded
 /// keys, non-object rawInput, or any unknown/ambiguous request.
-fn is_verified_comms_room_mcp_permission_request(params: &Value) -> bool {
+fn is_verified_comms_room_mcp_permission_request(
+    params: &Value,
+    expected_room_id: Option<&str>,
+) -> bool {
     if contains_whitespace_padded_key(params) {
         return false;
     }
@@ -4579,7 +4641,19 @@ fn is_verified_comms_room_mcp_permission_request(params: &Value) -> bool {
     }
     drop(check_ident);
 
-    let allowed_arg_values = collect_verified_comms_room_arg_values(&raw_input_objs);
+    let normalized_expected_room_id = expected_room_id
+        .map(str::trim)
+        .filter(|rid| !rid.is_empty());
+    if let Some(expected_rid) = normalized_expected_room_id {
+        for obj in &raw_input_objs {
+            if let Some(room_id_val) = obj.as_object().and_then(|map| map.get("room_id"))
+                && !room_id_val.is_null()
+                && room_id_val.as_str() != Some(expected_rid)
+            {
+                return false;
+            }
+        }
+    }
 
     if let Some(title_val) = tool_call.get("title")
         && !title_val.is_null()
@@ -4590,6 +4664,11 @@ fn is_verified_comms_room_mcp_permission_request(params: &Value) -> bool {
         if !title_str.trim().is_empty() {
             match matched_tool {
                 Some(structured_tool) => {
+                    let allowed_arg_values = collect_verified_comms_room_arg_values(
+                        structured_tool,
+                        &raw_input_objs,
+                        normalized_expected_room_id,
+                    );
                     if title_conflicts_with_comms_room_tool(
                         title_str,
                         structured_tool,
@@ -4951,6 +5030,13 @@ impl HarnessProvider for AcpChatProvider {
             req.mcp_bridge.as_ref()
         };
         let is_comms_room_scoped_mcp = effective_mcp_bridge.is_some_and(|b| b.comms_room_scoped);
+        let expected_comms_room_id = effective_mcp_bridge.and_then(|b| {
+            b.extra_env
+                .get("DISPATCH_COMMS_ROOM_ID")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|rid| !rid.is_empty())
+        });
         let desired_has_mcp = effective_mcp_bridge.is_some();
         let current_mcp_fp = fingerprint_mcp_bridge(effective_mcp_bridge);
 
@@ -6188,7 +6274,10 @@ impl HarnessProvider for AcpChatProvider {
                     let allow = match req.effective_autonomy {
                         ChatAutonomyMode::PlanReadOnly
                             if is_comms_room_scoped_mcp
-                                && is_verified_comms_room_mcp_permission_request(&params) =>
+                                && is_verified_comms_room_mcp_permission_request(
+                                    &params,
+                                    expected_comms_room_id,
+                                ) =>
                         {
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
@@ -18641,116 +18730,161 @@ done
             "dispatch.close_agent_room",
         ] {
             assert!(
-                is_verified_comms_room_mcp_permission_request(&json!({
-                    "toolCall": {
-                        "kind": "other",
-                        "title": tool,
-                        "rawInput": { "room_id": "room_1", "content": "ok" }
-                    }
-                })),
+                is_verified_comms_room_mcp_permission_request(
+                    &json!({
+                        "toolCall": {
+                            "kind": "other",
+                            "title": tool,
+                            "rawInput": { "room_id": "room_1", "content": "ok" }
+                        }
+                    }),
+                    Some("room_1"),
+                ),
                 "expected room MCP tool `{tool}` to be permitted"
             );
         }
 
         // Allowed when structured serverName == "dispatch" and toolName/title agree.
-        assert!(is_verified_comms_room_mcp_permission_request(&json!({
-            "toolCall": {
-                "kind": "mcp",
-                "serverName": "dispatch",
-                "toolName": "mcp__dispatch__list_reachable_agents",
-                "title": "list_reachable_agents",
-                "locations": []
-            }
-        })));
+        assert!(is_verified_comms_room_mcp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "mcp__dispatch__list_reachable_agents",
+                    "title": "list_reachable_agents",
+                    "locations": []
+                }
+            }),
+            Some("room_01j12345"),
+        ));
 
         // Allowed when structured toolName is verified and title is a human-readable label.
-        assert!(is_verified_comms_room_mcp_permission_request(&json!({
-            "toolCall": {
-                "kind": "mcp",
-                "serverName": "dispatch",
-                "toolName": "post_room_message",
-                "title": "Post message to room"
-            }
-        })));
-        assert!(is_verified_comms_room_mcp_permission_request(&json!({
-            "toolCall": {
-                "kind": "mcp",
-                "serverName": "dispatch",
-                "toolName": "mcp__dispatch__escalate_to_owner",
-                "title": "Dispatch: Escalate to owner"
-            }
-        })));
-        assert!(is_verified_comms_room_mcp_permission_request(&json!({
-            "toolCall": {
-                "kind": "mcp",
-                "serverName": "dispatch",
-                "toolName": "post_room_message",
-                "title": "Calling post_room_message"
-            }
-        })));
-        assert!(is_verified_comms_room_mcp_permission_request(&json!({
-            "toolCall": {
-                "kind": "mcp",
-                "serverName": "dispatch",
-                "toolName": "post_room_message",
-                "title": "Dispatch: Post message to room"
-            }
-        })));
-        assert!(is_verified_comms_room_mcp_permission_request(&json!({
-            "toolCall": {
-                "kind": "mcp",
-                "serverName": "dispatch",
-                "toolName": "post_room_message",
-                "title": "Post reply to room_id with mentioned_agent_ids (status: needs_owner_input)"
-            }
-        })));
-        // Allowed: titles interpolating exact validated `room_id`, `agent_id`, and
-        // `mentioned_agent_ids` values present in `rawInput`, as well as literal `room_*` glob.
-        assert!(is_verified_comms_room_mcp_permission_request(&json!({
-            "toolCall": {
-                "kind": "mcp",
-                "serverName": "dispatch",
-                "toolName": "post_room_message",
-                "title": "Post message to room_01j12345",
-                "rawInput": {
-                    "room_id": "room_01j12345",
-                    "content": "hello"
+        assert!(is_verified_comms_room_mcp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Post message to room"
                 }
-            }
-        })));
-        assert!(is_verified_comms_room_mcp_permission_request(&json!({
-            "toolCall": {
-                "kind": "mcp",
-                "serverName": "dispatch",
-                "toolName": "invite_to_room",
-                "title": "Invite agent_abc to room_01j12345",
-                "rawInput": {
-                    "room_id": "room_01j12345",
-                    "agent_id": "agent_abc"
+            }),
+            Some("room_01j12345"),
+        ));
+        assert!(is_verified_comms_room_mcp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "mcp__dispatch__escalate_to_owner",
+                    "title": "Dispatch: Escalate to owner"
                 }
-            }
-        })));
-        assert!(is_verified_comms_room_mcp_permission_request(&json!({
-            "toolCall": {
-                "kind": "mcp",
-                "serverName": "dispatch",
-                "toolName": "post_room_message",
-                "title": "Post message to room_01j12345 mentioning agent_one and agent_two",
-                "rawInput": {
-                    "room_id": "room_01j12345",
-                    "content": "checking in",
-                    "mentioned_agent_ids": ["agent_one", "agent_two"]
+            }),
+            Some("room_01j12345"),
+        ));
+        assert!(is_verified_comms_room_mcp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Calling post_room_message"
                 }
-            }
-        })));
-        assert!(is_verified_comms_room_mcp_permission_request(&json!({
-            "toolCall": {
-                "kind": "mcp",
-                "serverName": "dispatch",
-                "toolName": "post_room_message",
-                "title": "Communication room identifier (room_*)"
-            }
-        })));
+            }),
+            Some("room_01j12345"),
+        ));
+        assert!(is_verified_comms_room_mcp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Dispatch: Post message to room"
+                }
+            }),
+            Some("room_01j12345"),
+        ));
+        assert!(is_verified_comms_room_mcp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Post reply to room_id with mentioned_agent_ids (status: needs_owner_input)"
+                }
+            }),
+            Some("room_01j12345"),
+        ));
+        // Allowed: titles interpolating exact canonical lowercase `room_id`, `agent_id`, and
+        // `mentioned_agent_ids` values scoped to the matched tool (and active room), as well as
+        // literal `room_*` glob.
+        assert!(is_verified_comms_room_mcp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Post message to room_01j12345",
+                    "rawInput": {
+                        "room_id": "room_01j12345",
+                        "content": "hello"
+                    }
+                }
+            }),
+            Some("room_01j12345"),
+        ));
+        assert!(is_verified_comms_room_mcp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Post message to room_01j12345"
+                }
+            }),
+            Some("room_01j12345"),
+        ));
+        assert!(is_verified_comms_room_mcp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "invite_to_room",
+                    "title": "Invite agent_abc to room_01j12345",
+                    "rawInput": {
+                        "room_id": "room_01j12345",
+                        "agent_id": "agent_abc"
+                    }
+                }
+            }),
+            Some("room_01j12345"),
+        ));
+        assert!(is_verified_comms_room_mcp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Post message to room_01j12345 mentioning agent_one and agent_two",
+                    "rawInput": {
+                        "room_id": "room_01j12345",
+                        "content": "checking in",
+                        "mentioned_agent_ids": ["agent_one", "agent_two"]
+                    }
+                }
+            }),
+            Some("room_01j12345"),
+        ));
+        assert!(is_verified_comms_room_mcp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Communication room identifier (room_*)"
+                }
+            }),
+            Some("room_01j12345"),
+        ));
 
         // Allowed: all 5 actual `#[tool(description = ...)]` strings from `dispatch-mcp/src/server.rs`
         // paired with their verified `toolName`.
@@ -18777,14 +18911,17 @@ done
             ),
         ] {
             assert!(
-                is_verified_comms_room_mcp_permission_request(&json!({
-                    "toolCall": {
-                        "kind": "mcp",
-                        "serverName": "dispatch",
-                        "toolName": tool_name,
-                        "title": mcp_description
-                    }
-                })),
+                is_verified_comms_room_mcp_permission_request(
+                    &json!({
+                        "toolCall": {
+                            "kind": "mcp",
+                            "serverName": "dispatch",
+                            "toolName": tool_name,
+                            "title": mcp_description
+                        }
+                    }),
+                    Some("room_01j12345"),
+                ),
                 "expected verified room tool `{tool_name}` with its actual MCP description title to be permitted"
             );
         }
@@ -19119,13 +19256,310 @@ done
             // Unknown tool or missing toolCall.
             json!({ "toolCall": { "kind": "other", "title": "unknown_tool" } }),
             json!({}),
+            // Regression: `rawInput`-echoed tool names / camelCase / hyphenated values must NEVER
+            // bypass `title_conflicts_with_comms_room_tool`.
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call run_command now",
+                    "rawInput": { "room_id": "run_command", "content": "hi" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "invite_to_room",
+                    "title": "Call run_command now",
+                    "rawInput": { "room_id": "room_01j12345", "agent_id": "run_command" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call run_command now",
+                    "rawInput": { "room_id": "room_01j12345", "mentioned_agent_ids": ["run_command"] }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call read_file now",
+                    "rawInput": { "room_id": "read_file", "content": "hi" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "invite_to_room",
+                    "title": "Call read_file now",
+                    "rawInput": { "room_id": "room_01j12345", "agent_id": "read_file" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Use list_dir",
+                    "rawInput": { "room_id": "list_dir", "content": "hi" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Use list_dir",
+                    "rawInput": { "room_id": "room_01j12345", "mentioned_agent_ids": ["list_dir"] }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call runCommand now",
+                    "rawInput": { "room_id": "runCommand", "content": "hi" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "invite_to_room",
+                    "title": "Call runCommand now",
+                    "rawInput": { "room_id": "room_01j12345", "agent_id": "runCommand" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call RunCommand now",
+                    "rawInput": { "room_id": "RunCommand", "content": "hi" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call RunCommand now",
+                    "rawInput": { "room_id": "room_01j12345", "mentioned_agent_ids": ["RunCommand"] }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call room-runCommand now",
+                    "rawInput": { "room_id": "room-runCommand", "content": "hi" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call runCommand now",
+                    "rawInput": { "room_id": "room-runCommand", "content": "hi" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Post to room_BadCase",
+                    "rawInput": { "room_id": "room_BadCase", "content": "hi" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "invite_to_room",
+                    "title": "Invite agent_BadCase",
+                    "rawInput": { "room_id": "room_01j12345", "agent_id": "agent_BadCase" }
+                }
+            }),
+            // Regression: parameter exemptions are strictly scoped to `matched_tool`'s parameters.
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "list_reachable_agents",
+                    "title": "List agents in room_01j12345",
+                    "rawInput": { "room_id": "room_01j12345" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Post to agent_abc",
+                    "rawInput": { "room_id": "room_01j12345", "agent_id": "agent_abc" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "invite_to_room",
+                    "title": "Invite agent_one",
+                    "rawInput": { "room_id": "room_01j12345", "mentioned_agent_ids": ["agent_one"] }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "escalate_to_owner",
+                    "title": "Escalate agent_abc",
+                    "rawInput": { "room_id": "room_01j12345", "agent_id": "agent_abc" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "close_agent_room",
+                    "title": "Close for agent_one",
+                    "rawInput": { "room_id": "room_01j12345", "mentioned_agent_ids": ["agent_one"] }
+                }
+            }),
+            // Regression: whole-segment ASCII-lowercased forbidden keywords (`eXEC`, `bASH`)
+            // remain denied even when echoed in `rawInput`.
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Post message to room_eXEC",
+                    "rawInput": { "room_id": "room_eXEC", "content": "hi" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "invite_to_room",
+                    "title": "Invite agent_bASH to room_01j12345",
+                    "rawInput": { "room_id": "room_01j12345", "agent_id": "agent_bASH" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Mention agent_bASH",
+                    "rawInput": { "room_id": "room_01j12345", "mentioned_agent_ids": ["agent_bASH"] }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Run eXEC now"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Run bASH now"
+                }
+            }),
         ];
         for (i, payload) in denied_cases.iter().enumerate() {
             assert!(
-                !is_verified_comms_room_mcp_permission_request(payload),
+                !is_verified_comms_room_mcp_permission_request(payload, None),
                 "expected denied_cases[{i}] to be rejected fail-closed: {payload}"
             );
         }
+
+        // Regression: mismatched `room_id` when `DISPATCH_COMMS_ROOM_ID` is bound to another room.
+        let mismatched_room_cases = [
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Post message to room_other",
+                    "rawInput": { "room_id": "room_other", "content": "hi" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Post message to room_active",
+                    "rawInput": { "room_id": "room_other", "content": "hi" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Post message to room",
+                    "rawInput": { "room_id": "room_other", "content": "hi" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Post message to room_other",
+                    "rawInput": { "room_id": "room_active", "content": "hi" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "list_reachable_agents",
+                    "title": "List agents in room_active"
+                }
+            }),
+        ];
+        for (i, payload) in mismatched_room_cases.iter().enumerate() {
+            assert!(
+                !is_verified_comms_room_mcp_permission_request(payload, Some("room_active")),
+                "expected mismatched_room_cases[{i}] to be rejected when expected_room_id is room_active: {payload}"
+            );
+        }
+
+        // Direct check: whole-segment ASCII-lowercased forbidden keywords cannot be bypassed even
+        // if `expected_room_id` itself were crafted with mixed-case forbidden keywords.
+        assert!(!is_verified_comms_room_mcp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Post message to room_eXEC",
+                    "rawInput": { "room_id": "room_eXEC", "content": "hi" }
+                }
+            }),
+            Some("room_eXEC"),
+        ));
     }
 
     #[tokio::test]
@@ -19328,6 +19762,33 @@ done
                     .unwrap()
                     .push(r6["result"]["outcome"].clone());
 
+                // 7. Mismatched `room_id` against `DISPATCH_COMMS_ROOM_ID` -> MUST be denied.
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1007,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": {
+                            "kind": "mcp",
+                            "serverName": "dispatch",
+                            "toolName": "post_room_message",
+                            "title": "Post message to room_other",
+                            "rawInput": { "room_id": "room_other", "content": "Hello" }
+                        },
+                        "options": [
+                            { "optionId": "allow_7", "kind": "allow_once" },
+                            { "optionId": "reject_7", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let r7 = rx.recv().await.expect("perm reply 7");
+                outcomes_c
+                    .lock()
+                    .unwrap()
+                    .push(r7["result"]["outcome"].clone());
+
                 tx.send(json!({
                     "jsonrpc": "2.0",
                     "id": prompt["id"],
@@ -19343,18 +19804,20 @@ done
             Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
         );
         let mut req = sample_turn_request("t_comms_perm", 1, ChatAutonomyMode::PlanReadOnly);
-        req.mcp_bridge = Some(
-            McpBridgeConfig::new(
-                "http://127.0.0.1:8080",
-                RuntimeSecret::new("tok_comms_perm"),
-            )
-            .with_comms_room_scoped(true),
-        );
+        let mut bridge = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_comms_perm"),
+        )
+        .with_comms_room_scoped(true);
+        bridge
+            .extra_env
+            .insert("DISPATCH_COMMS_ROOM_ID".to_string(), "room_1".to_string());
+        req.mcp_bridge = Some(bridge);
         let (ev_tx, mut ev_rx) = mpsc::channel(32);
         provider.run_turn(req, ev_tx).await.expect("turn succeeds");
 
         let recorded = outcomes.lock().unwrap();
-        assert_eq!(recorded.len(), 6);
+        assert_eq!(recorded.len(), 7);
         assert_eq!(
             recorded[0],
             json!({ "outcome": "selected", "optionId": "allow_1" }),
@@ -19385,6 +19848,11 @@ done
             json!({ "outcome": "selected", "optionId": "reject_6" }),
             "human-readable title without structured toolName must be denied fail-closed"
         );
+        assert_eq!(
+            recorded[6],
+            json!({ "outcome": "selected", "optionId": "reject_7" }),
+            "mismatched room_id against DISPATCH_COMMS_ROOM_ID must be denied fail-closed"
+        );
 
         let mut resolutions = Vec::new();
         while let Ok(ev) = ev_rx.try_recv() {
@@ -19404,6 +19872,7 @@ done
                 (false, "declined_read_only".to_string()),
                 (false, "declined_read_only".to_string()),
                 (true, "auto_approved_comms_room_mcp".to_string()),
+                (false, "declined_read_only".to_string()),
                 (false, "declined_read_only".to_string()),
                 (false, "declined_read_only".to_string()),
             ]
