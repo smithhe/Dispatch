@@ -1375,11 +1375,12 @@ export function AgentCommsView({
     const el = transcriptRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distanceFromBottom <= TRANSCRIPT_PIN_THRESHOLD_PX) {
-      isPinnedToBottomRef.current = true;
-    } else if (el.scrollTop < lastScrollTopRef.current) {
-      // Only moving up unpins: content can also grow before our own scroll event lands.
+    if (el.scrollTop < lastScrollTopRef.current && distanceFromBottom > 2) {
+      // Only moving up unpins (including small trackpad ticks inside the pin zone):
+      // content can also grow before our own scroll event lands.
       isPinnedToBottomRef.current = false;
+    } else if (distanceFromBottom <= TRANSCRIPT_PIN_THRESHOLD_PX) {
+      isPinnedToBottomRef.current = true;
     }
     lastScrollTopRef.current = el.scrollTop;
   }

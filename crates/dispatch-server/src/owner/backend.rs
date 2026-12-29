@@ -1025,9 +1025,14 @@ pub trait OwnerBackend: Send + Sync {
         since_seq: i64,
     ) -> Result<Vec<CommsEventRecord>, OwnerError>;
 
-    /// Lists persisted room events with `seq > since_seq`, optionally excluding historical
-    /// `delta_text` events belonging to terminal turns and returning at most the latest `limit`
-    /// matching events in ascending `seq` order.
+    /// Lists persisted room events with `seq > since_seq` in ascending `seq` order.
+    ///
+    /// When `exclude_historical_deltas` is `true`, `limit` bounds ONLY non-`delta_text`
+    /// (historical/lifecycle) events (taking the latest `limit` such events), while ALL
+    /// `delta_text` events belonging to currently active (`queued`/`running`) turns are returned
+    /// un-truncated and merged in ascending `seq` order (completed-turn deltas are excluded).
+    /// When `exclude_historical_deltas` is `false`, returns at most the latest `limit` events of
+    /// any type.
     async fn list_comms_events_filtered(
         &self,
         org_id: &OrgId,

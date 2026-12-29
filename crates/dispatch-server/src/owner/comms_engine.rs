@@ -275,6 +275,13 @@ impl CommsRuntimeEngine {
             .len()
     }
 
+    pub fn active_room_slot_count(&self) -> usize {
+        self.room_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
     pub fn try_acquire_stream_permit(&self) -> Result<OwnedSemaphorePermit, OwnerError> {
         Arc::clone(&self.stream_permits)
             .try_acquire_owned()
@@ -1424,14 +1431,22 @@ impl CommsRuntimeEngine {
         };
 
         let (decision_card, inbox_metadata) = if let Some(product_id) = target_product_id {
-            let card_project_id = project_rec
+            let mut card_project_id = project_rec
                 .as_ref()
                 .filter(|p| p.product_id == product_id)
                 .map(|p| p.id.clone());
-            let card_ticket_id = ticket_rec
-                .as_ref()
-                .filter(|t| t.product_id == product_id)
-                .map(|t| t.id.clone());
+            let matched_ticket = ticket_rec.as_ref().filter(|t| {
+                t.product_id == product_id
+                    && card_project_id
+                        .as_ref()
+                        .is_none_or(|pid| &t.project_id == pid)
+            });
+            let card_ticket_id = matched_ticket.map(|t| t.id.clone());
+            if card_project_id.is_none()
+                && let Some(ticket) = matched_ticket
+            {
+                card_project_id = Some(ticket.project_id.clone());
+            }
             let card_id =
                 DecisionCardId::new(generate_hex_id("card_")?).map_err(|_| OwnerError::Internal)?;
             let card_title = format!("Room Escalation: {}", room.title)
@@ -3046,7 +3061,7 @@ impl CommsRuntimeEngine {
                 }
             }
         }
-        let _ = self
+        match self
             .record_and_publish_event(
                 backend,
                 org_id,
@@ -3060,17 +3075,31 @@ impl CommsRuntimeEngine {
                     "error_message": final_error,
                 }),
             )
-            .await;
-        // Prune persisted `delta_text` rows AFTER appending the terminal lifecycle event so
-        // `MAX(seq)` stays strictly monotonic while completed turns never bloat `agent_comms_events`.
-        let _ = backend
-            .prune_comms_turn_deltas(org_id, room_id, &turn.id)
-            .await;
+            .await
+        {
+            Ok(_) => {
+                // Prune persisted `delta_text` rows ONLY AFTER the terminal lifecycle event
+                // succeeds so `MAX(seq)` stays strictly monotonic and can never regress.
+                let _ = backend
+                    .prune_comms_turn_deltas(org_id, room_id, &turn.id)
+                    .await;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    org_id = %org_id,
+                    room_id = %room_id,
+                    turn_id = %turn.id,
+                    error = ?err,
+                    "skipping delta_text pruning because terminal lifecycle event insert failed"
+                );
+            }
+        }
     }
 
     /// Releases `slot_guard` and performs a single race-free recheck to verify whether the room
-    /// became `Active` with queued turns while the worker was exiting (eliminating missed wake-ups
-    /// across `Empty`, `TurnLimitReached`, and `NotActive` exits).
+    /// became `Active` with queued turns and NO active `Running` turn while the worker was exiting
+    /// (eliminating missed wake-ups without tight-looping when another replica holds a fresh
+    /// `Running` turn).
     async fn release_slot_and_recheck_queued(
         &self,
         backend: &dyn OwnerBackend,
@@ -3086,7 +3115,10 @@ impl CommsRuntimeEngine {
             Ok(Some(room)) if room.status == CommsRoomStatus::Active => backend
                 .list_comms_turns(org_id, room_id)
                 .await
-                .map(|turns| turns.iter().any(|t| t.status == CommsTurnStatus::Queued))
+                .map(|turns| {
+                    turns.iter().all(|t| t.status != CommsTurnStatus::Running)
+                        && turns.iter().any(|t| t.status == CommsTurnStatus::Queued)
+                })
                 .unwrap_or(false),
             _ => false,
         };

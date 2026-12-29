@@ -7182,7 +7182,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         exclude_historical_deltas: bool,
         limit: usize,
     ) -> Result<Vec<CommsEventRecord>, OwnerError> {
-        if limit == 0 {
+        if !exclude_historical_deltas && limit == 0 {
             return Ok(Vec::new());
         }
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
@@ -7191,20 +7191,29 @@ impl OwnerBackend for PostgresOwnerBackend {
                 r#"
                 SELECT org_id, room_id, seq, turn_id, event_type, payload_json, created_at
                 FROM (
-                    SELECT e.org_id, e.room_id, e.seq, e.turn_id, e.event_type, e.payload_json, e.created_at
-                    FROM agent_comms_events e
-                    LEFT JOIN agent_comms_turns t
-                      ON t.org_id = e.org_id AND t.room_id = e.room_id AND t.id = e.turn_id
-                    WHERE e.org_id = $1
-                      AND e.room_id = $2
-                      AND e.seq > $3
-                      AND (
-                        e.event_type <> 'delta_text'
-                        OR t.status IN ('queued', 'running')
-                      )
-                    ORDER BY e.seq DESC
-                    LIMIT $4
-                ) tail
+                    (
+                        SELECT e.org_id, e.room_id, e.seq, e.turn_id, e.event_type, e.payload_json, e.created_at
+                        FROM agent_comms_events e
+                        WHERE e.org_id = $1
+                          AND e.room_id = $2
+                          AND e.seq > $3
+                          AND e.event_type <> 'delta_text'
+                        ORDER BY e.seq DESC
+                        LIMIT $4
+                    )
+                    UNION ALL
+                    (
+                        SELECT e.org_id, e.room_id, e.seq, e.turn_id, e.event_type, e.payload_json, e.created_at
+                        FROM agent_comms_events e
+                        INNER JOIN agent_comms_turns t
+                          ON t.org_id = e.org_id AND t.room_id = e.room_id AND t.id = e.turn_id
+                        WHERE e.org_id = $1
+                          AND e.room_id = $2
+                          AND e.seq > $3
+                          AND e.event_type = 'delta_text'
+                          AND t.status IN ('queued', 'running')
+                    )
+                ) combined
                 ORDER BY seq ASC
                 "#,
             )

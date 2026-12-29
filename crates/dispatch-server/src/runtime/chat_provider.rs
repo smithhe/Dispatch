@@ -4155,6 +4155,90 @@ fn parse_verified_comms_room_mcp_tool_name(raw: &str) -> Option<&'static str> {
         .find(|allowed| *allowed == candidate)
 }
 
+/// Returns `true` when a non-empty `toolCall.title` conflicts with an already-verified structured
+/// room MCP tool identifier (`matched_tool`).
+///
+/// Human-readable labels like `"Post message to room"` or `"Dispatch: Post message to room"` are
+/// allowed, while titles that explicitly identify a different tool (single-token identifiers such
+/// as `"Bash"` / `"open_agent_room"` / `"mcp__dispatch__open_agent_room"`, snake_case or namespaced
+/// MCP/dispatch tool tokens, or shell/filesystem/edit keywords) are rejected fail-closed.
+fn title_conflicts_with_comms_room_tool(title: &str, matched_tool: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(parsed) = parse_verified_comms_room_mcp_tool_name(trimmed) {
+        return parsed != matched_tool;
+    }
+    // Any single-token title (no whitespace) that did not parse as `matched_tool` is treated as
+    // a conflicting tool identifier (e.g., "open_agent_room", "mcp__dispatch__open_agent_room",
+    // "Bash", "Edit", "dispatch:foo").
+    if !trimmed.chars().any(char::is_whitespace) {
+        return true;
+    }
+
+    const FORBIDDEN_TITLE_TOOL_KEYWORDS: &[&str] = &[
+        "bash",
+        "sh",
+        "zsh",
+        "shell",
+        "terminal",
+        "exec",
+        "execute",
+        "powershell",
+        "cmd",
+        "edit",
+        "write",
+        "delete",
+        "patch",
+        "curl",
+        "wget",
+        "sudo",
+        "rm",
+        "filesystem",
+    ];
+    const NAMESPACED_TOOL_PREFIXES: &[&str] = &[
+        "mcp__",
+        "mcp:",
+        "mcp/",
+        "dispatch__",
+        "dispatch:",
+        "dispatch/",
+        "dispatch.",
+    ];
+
+    for raw_token in trimmed.split_whitespace() {
+        let token = raw_token.trim_matches(|c: char| {
+            matches!(c, '`' | '\'' | '"' | '(' | ')' | '[' | ']' | ',' | ';')
+        });
+        if token.is_empty() {
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        let token_no_trailing_punct = lower.trim_end_matches([':', '.']);
+        if let Some(parsed) = parse_verified_comms_room_mcp_tool_name(token_no_trailing_punct) {
+            if parsed != matched_tool {
+                return true;
+            }
+            continue;
+        }
+        if NAMESPACED_TOOL_PREFIXES.iter().any(|prefix| {
+            lower
+                .strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty())
+        }) {
+            return true;
+        }
+        if token_no_trailing_punct.contains('_') {
+            return true;
+        }
+        if FORBIDDEN_TITLE_TOOL_KEYWORDS.contains(&token_no_trailing_punct) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Fail-closed verifier for ACP `session/request_permission` requests during a room-scoped
 /// `PlanReadOnly` comms turn (`effective_mcp_bridge.comms_room_scoped == true`).
 ///
@@ -4292,7 +4376,7 @@ fn is_verified_comms_room_mcp_permission_request(params: &Value) -> bool {
         }
     };
 
-    for key in ["toolName", "name", "tool", "title"] {
+    for key in ["toolName", "name", "tool"] {
         if !check_ident(tool_call.get(key)) {
             return false;
         }
@@ -4300,6 +4384,30 @@ fn is_verified_comms_room_mcp_permission_request(params: &Value) -> bool {
     for key in ["toolName", "name", "tool"] {
         if !check_ident(params_obj.get(key)) {
             return false;
+        }
+    }
+    drop(check_ident);
+
+    if let Some(title_val) = tool_call.get("title")
+        && !title_val.is_null()
+    {
+        let Some(title_str) = title_val.as_str() else {
+            return false;
+        };
+        if !title_str.trim().is_empty() {
+            match matched_tool {
+                Some(structured_tool) => {
+                    if title_conflicts_with_comms_room_tool(title_str, structured_tool) {
+                        return false;
+                    }
+                }
+                None => {
+                    let Some(parsed) = parse_verified_comms_room_mcp_tool_name(title_str) else {
+                        return false;
+                    };
+                    matched_tool = Some(parsed);
+                }
+            }
         }
     }
 
@@ -18358,8 +18466,83 @@ done
             }
         })));
 
+        // Allowed when structured toolName is verified and title is a human-readable label.
+        assert!(is_verified_comms_room_mcp_permission_request(&json!({
+            "toolCall": {
+                "kind": "mcp",
+                "serverName": "dispatch",
+                "toolName": "post_room_message",
+                "title": "Post message to room"
+            }
+        })));
+        assert!(is_verified_comms_room_mcp_permission_request(&json!({
+            "toolCall": {
+                "kind": "mcp",
+                "serverName": "dispatch",
+                "toolName": "mcp__dispatch__escalate_to_owner",
+                "title": "Dispatch: Escalate to owner"
+            }
+        })));
+        assert!(is_verified_comms_room_mcp_permission_request(&json!({
+            "toolCall": {
+                "kind": "mcp",
+                "serverName": "dispatch",
+                "toolName": "post_room_message",
+                "title": "Calling post_room_message"
+            }
+        })));
+
         // Denied fail-closed cases.
         let denied_cases = [
+            // Human-readable title WITHOUT any structured identifier must remain denied fail-closed.
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "title": "Post message to room"
+                }
+            }),
+            // Verified structured toolName paired with a conflicting tool identifier in title must be denied.
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "open_agent_room"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "mcp__dispatch__open_agent_room"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Bash"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Run bash command"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call dispatch:open_agent_room"
+                }
+            }),
             // open_agent_room is forbidden inside room turns.
             json!({ "toolCall": { "kind": "other", "title": "open_agent_room" } }),
             json!({ "toolCall": { "kind": "other", "title": "mcp__dispatch__open_agent_room" } }),
@@ -18562,6 +18745,84 @@ done
                     .unwrap()
                     .push(r3["result"]["outcome"].clone());
 
+                // 4. Structured `toolName` with human-readable `title` -> MUST be allowed.
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1004,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": {
+                            "kind": "mcp",
+                            "serverName": "dispatch",
+                            "toolName": "post_room_message",
+                            "title": "Post message to room",
+                            "rawInput": { "room_id": "room_1", "content": "Hello" }
+                        },
+                        "options": [
+                            { "optionId": "allow_4", "kind": "allow_once" },
+                            { "optionId": "reject_4", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let r4 = rx.recv().await.expect("perm reply 4");
+                outcomes_c
+                    .lock()
+                    .unwrap()
+                    .push(r4["result"]["outcome"].clone());
+
+                // 5. Structured `toolName` with conflicting `title` ("open_agent_room") -> MUST be denied.
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1005,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": {
+                            "kind": "mcp",
+                            "serverName": "dispatch",
+                            "toolName": "post_room_message",
+                            "title": "open_agent_room"
+                        },
+                        "options": [
+                            { "optionId": "allow_5", "kind": "allow_once" },
+                            { "optionId": "reject_5", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let r5 = rx.recv().await.expect("perm reply 5");
+                outcomes_c
+                    .lock()
+                    .unwrap()
+                    .push(r5["result"]["outcome"].clone());
+
+                // 6. Human-readable `title` WITHOUT structured identifier -> MUST be denied fail-closed.
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1006,
+                    "method": "session/request_permission",
+                    "params": {
+                        "toolCall": {
+                            "kind": "mcp",
+                            "serverName": "dispatch",
+                            "title": "Post message to room"
+                        },
+                        "options": [
+                            { "optionId": "allow_6", "kind": "allow_once" },
+                            { "optionId": "reject_6", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let r6 = rx.recv().await.expect("perm reply 6");
+                outcomes_c
+                    .lock()
+                    .unwrap()
+                    .push(r6["result"]["outcome"].clone());
+
                 tx.send(json!({
                     "jsonrpc": "2.0",
                     "id": prompt["id"],
@@ -18584,11 +18845,11 @@ done
             )
             .with_comms_room_scoped(true),
         );
-        let (ev_tx, mut ev_rx) = mpsc::channel(16);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
         provider.run_turn(req, ev_tx).await.expect("turn succeeds");
 
         let recorded = outcomes.lock().unwrap();
-        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded.len(), 6);
         assert_eq!(
             recorded[0],
             json!({ "outcome": "selected", "optionId": "allow_1" }),
@@ -18603,6 +18864,21 @@ done
             recorded[2],
             json!({ "outcome": "selected", "optionId": "reject_3" }),
             "filesystem edit must remain denied under comms_room_scoped PlanReadOnly"
+        );
+        assert_eq!(
+            recorded[3],
+            json!({ "outcome": "selected", "optionId": "allow_4" }),
+            "verified structured toolName with human-readable title must be permitted"
+        );
+        assert_eq!(
+            recorded[4],
+            json!({ "outcome": "selected", "optionId": "reject_5" }),
+            "verified structured toolName with conflicting tool title must be denied"
+        );
+        assert_eq!(
+            recorded[5],
+            json!({ "outcome": "selected", "optionId": "reject_6" }),
+            "human-readable title without structured toolName must be denied fail-closed"
         );
 
         let mut resolutions = Vec::new();
@@ -18619,6 +18895,9 @@ done
         assert_eq!(
             resolutions,
             vec![
+                (true, "auto_approved_comms_room_mcp".to_string()),
+                (false, "declined_read_only".to_string()),
+                (false, "declined_read_only".to_string()),
                 (true, "auto_approved_comms_room_mcp".to_string()),
                 (false, "declined_read_only".to_string()),
                 (false, "declined_read_only".to_string()),

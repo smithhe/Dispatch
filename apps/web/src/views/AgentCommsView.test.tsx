@@ -1346,6 +1346,33 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       expect(log.scrollTop).toBe(1400);
     });
 
+    it("unpins on small upward trackpad scroll inside the pin zone and re-pins when scrolled back to bottom", async () => {
+      const { log, layout, scrollTo, emit } = await openRoom();
+      // Starts pinned at bottom: scrollHeight=1000, clientHeight=400, scrollTop=600.
+      expect(log.scrollTop).toBe(600);
+
+      // Scroll up by 20px (well inside the 64px pin threshold): must unpin immediately.
+      scrollTo(580);
+
+      layout.scrollHeight = 1200;
+      emit("turn_started", {});
+      emit("delta_text", { delta: "First streamed chunk" });
+      await screen.findByText("First streamed chunk");
+      expect(log.scrollTop).toBe(580);
+
+      layout.scrollHeight = 1350;
+      emit("delta_text", { delta: " second streamed chunk" });
+      await screen.findByText(/second streamed chunk/);
+      expect(log.scrollTop).toBe(580);
+
+      // Scrolling back down to the bottom re-pins so future streaming follows again.
+      scrollTo(950);
+      layout.scrollHeight = 1500;
+      emit("delta_text", { delta: " third streamed chunk" });
+      await screen.findByText(/third streamed chunk/);
+      expect(log.scrollTop).toBe(1100);
+    });
+
     it("snaps to the bottom when the owner sends a message", async () => {
       const { log, layout, scrollTo } = await openRoom();
       const user = userEvent.setup();

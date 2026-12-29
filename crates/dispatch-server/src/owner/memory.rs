@@ -4473,52 +4473,60 @@ impl OwnerBackend for InMemoryOwnerBackend {
         exclude_historical_deltas: bool,
         limit: usize,
     ) -> Result<Vec<CommsEventRecord>, OwnerError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
         let guard = self.inner.read().await;
         let key = (org_id.clone(), room_id.clone());
-        let active_turn_ids: HashSet<&RoomTurnId> = if exclude_historical_deltas {
-            guard
-                .comms_turns
-                .get(&key)
-                .map(|turns| {
-                    turns
-                        .iter()
-                        .filter(|t| t.status.is_active())
-                        .map(|t| &t.id)
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            HashSet::new()
+        let Some(list) = guard.comms_events.get(&key) else {
+            return Ok(Vec::new());
         };
-        let mut events: Vec<CommsEventRecord> = guard
-            .comms_events
+        if !exclude_historical_deltas {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let mut events: Vec<CommsEventRecord> =
+                list.iter().filter(|e| e.seq > since_seq).cloned().collect();
+            events.sort_by_key(|e| e.seq);
+            if events.len() > limit {
+                let drain_count = events.len() - limit;
+                events.drain(..drain_count);
+            }
+            return Ok(events);
+        }
+
+        let active_turn_ids: HashSet<&RoomTurnId> = guard
+            .comms_turns
             .get(&key)
-            .map(|list| {
-                list.iter()
-                    .filter(|e| {
-                        if e.seq <= since_seq {
-                            return false;
-                        }
-                        if !exclude_historical_deltas || e.event_type != "delta_text" {
-                            return true;
-                        }
-                        e.turn_id
-                            .as_ref()
-                            .is_some_and(|tid| active_turn_ids.contains(tid))
-                    })
-                    .cloned()
+            .map(|turns| {
+                turns
+                    .iter()
+                    .filter(|t| t.status.is_active())
+                    .map(|t| &t.id)
                     .collect()
             })
             .unwrap_or_default();
-        events.sort_by_key(|e| e.seq);
-        if events.len() > limit {
-            let drain_count = events.len() - limit;
-            events.drain(..drain_count);
+
+        let mut non_delta_events: Vec<CommsEventRecord> = Vec::new();
+        let mut active_delta_events: Vec<CommsEventRecord> = Vec::new();
+        for ev in list.iter().filter(|e| e.seq > since_seq) {
+            if ev.event_type == "delta_text" {
+                if ev
+                    .turn_id
+                    .as_ref()
+                    .is_some_and(|tid| active_turn_ids.contains(tid))
+                {
+                    active_delta_events.push(ev.clone());
+                }
+            } else {
+                non_delta_events.push(ev.clone());
+            }
         }
-        Ok(events)
+        non_delta_events.sort_by_key(|e| e.seq);
+        if non_delta_events.len() > limit {
+            let drain_count = non_delta_events.len() - limit;
+            non_delta_events.drain(..drain_count);
+        }
+        non_delta_events.extend(active_delta_events);
+        non_delta_events.sort_by_key(|e| e.seq);
+        Ok(non_delta_events)
     }
 
     async fn prune_comms_turn_deltas(

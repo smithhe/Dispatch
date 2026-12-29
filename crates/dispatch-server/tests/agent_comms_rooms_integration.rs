@@ -2860,6 +2860,100 @@ async fn escalate_room_handles_archived_products_and_mismatched_project_ticket_b
     assert_eq!(card_4.card.product_id(), &prod_active_b);
     assert_eq!(card_4.card.project_id(), Some(&proj_b));
     assert_eq!(card_4.card.ticket_id(), Some(&tkt_b));
+
+    // Case 5: Room has `project_id` and `ticket_id` belonging to the SAME active product
+    // (`prod_active_b`) but DIFFERENT projects (`proj_b_2` vs `proj_b`).
+    // Must keep `proj_b_2` and drop `tkt_b` so the 4-column composite FK on `decision_cards`
+    // `(org_id, product_id, project_id, ticket_id)` is never violated on PostgreSQL.
+    let proj_b_2 = ProjectId::new("proj_b_2").unwrap();
+    backend
+        .seed_project(ProjectRecord {
+            id: proj_b_2.clone(),
+            org_id: org_id.clone(),
+            product_id: prod_active_b.clone(),
+            title: "Project B2".to_string(),
+            description: String::new(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    let (st, r5) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Same Product Different Project Ticket Room",
+            "participant_agent_ids": [agent_a],
+            "product_id": prod_active_b,
+            "project_id": proj_b_2,
+            "ticket_id": tkt_b
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_5 = RoomId::new(r5["room"]["id"].as_str().unwrap()).unwrap();
+    let (st, esc_5) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_5}/escalate"),
+        &token_a,
+        Some(json!({ "reason": "Mismatched project/ticket within same product" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "must not fail FK check: {esc_5}");
+    let card_5_id =
+        dispatch_core::DecisionCardId::new(esc_5["escalation_card_id"].as_str().unwrap()).unwrap();
+    let card_5 = backend
+        .get_decision_card_record(&org_id, &card_5_id)
+        .await
+        .unwrap()
+        .expect("card 5 exists");
+    assert_eq!(card_5.card.product_id(), &prod_active_b);
+    assert_eq!(card_5.card.project_id(), Some(&proj_b_2));
+    assert!(
+        card_5.card.ticket_id().is_none(),
+        "ticket from a different project in the same product must be dropped to preserve composite FK"
+    );
+
+    // Case 6: Room has `project_id: None` and valid `ticket_id: tkt_b` -> backfills `card_project_id`
+    // from the matched ticket so `(org_id, product_id, project_id, ticket_id)` is fully consistent.
+    let (st, r6) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Ticket Only Room",
+            "participant_agent_ids": [agent_a],
+            "product_id": prod_active_b,
+            "ticket_id": tkt_b
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_6 = RoomId::new(r6["room"]["id"].as_str().unwrap()).unwrap();
+    let (st, esc_6) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_6}/escalate"),
+        &token_a,
+        Some(json!({ "reason": "Ticket-only room context" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let card_6_id =
+        dispatch_core::DecisionCardId::new(esc_6["escalation_card_id"].as_str().unwrap()).unwrap();
+    let card_6 = backend
+        .get_decision_card_record(&org_id, &card_6_id)
+        .await
+        .unwrap()
+        .expect("card 6 exists");
+    assert_eq!(card_6.card.product_id(), &prod_active_b);
+    assert_eq!(card_6.card.project_id(), Some(&proj_b));
+    assert_eq!(card_6.card.ticket_id(), Some(&tkt_b));
 }
 
 #[tokio::test]
@@ -3052,7 +3146,8 @@ async fn comms_delta_pruning_per_org_bus_isolation_room_lock_eviction_and_multi_
     );
 
     // 3. Multi-replica safety: a fresh DB `running` turn absent from local `active_turns` must
-    // NOT be killed by `drain_room_turns` (only startup `recover_stale_turns` or stale leases).
+    // NOT be killed by `drain_room_turns` AND when a second `queued` turn also exists in the same
+    // room, `release_slot_and_recheck_queued` must exit cleanly without busy-looping.
     let (st, r_rep) = json_request(
         &h.app,
         Method::POST,
@@ -3060,7 +3155,7 @@ async fn comms_delta_pruning_per_org_bus_isolation_room_lock_eviction_and_multi_
         &h.owner_bearer,
         Some(json!({
             "title": "Multi Replica Safety Room",
-            "participant_agent_ids": [h.lead_a_id]
+            "participant_agent_ids": [h.lead_a_id, h.ic_a1_id]
         })),
     )
     .await;
@@ -3068,6 +3163,7 @@ async fn comms_delta_pruning_per_org_bus_isolation_room_lock_eviction_and_multi_
     let rep_room = RoomId::new(r_rep["room"]["id"].as_str().unwrap()).unwrap();
     let msg_id = RoomMessageId::new("rmsg_replica_test").unwrap();
     let turn_id = RoomTurnId::new("rturn_replica_test").unwrap();
+    let queued_turn_id = RoomTurnId::new("rturn_replica_queued_test").unwrap();
     h.state
         .owner
         .backend()
@@ -3079,24 +3175,34 @@ async fn comms_delta_pruning_per_org_bus_isolation_room_lock_eviction_and_multi_
                 sender_kind: CommsMessageSenderKind::Owner,
                 sender_agent_id: None,
                 turn_id: None,
-                content: "Simulate remote replica turn".to_string(),
-                mentioned_agent_ids: vec![h.lead_a_id.clone()],
+                content: "Simulate remote replica turn with queued sibling".to_string(),
+                mentioned_agent_ids: vec![h.lead_a_id.clone(), h.ic_a1_id.clone()],
                 model: None,
                 tool_summary_json: None,
                 resume_from_owner_input: false,
                 allow_non_active_for_close: false,
             },
-            &[EnqueueCommsTurnInput {
-                id: turn_id.clone(),
-                org_id: h.org_id.clone(),
-                room_id: rep_room.clone(),
-                target_agent_id: h.lead_a_id.clone(),
-                triggered_by_message_id: msg_id,
-            }],
+            &[
+                EnqueueCommsTurnInput {
+                    id: turn_id.clone(),
+                    org_id: h.org_id.clone(),
+                    room_id: rep_room.clone(),
+                    target_agent_id: h.lead_a_id.clone(),
+                    triggered_by_message_id: msg_id.clone(),
+                },
+                EnqueueCommsTurnInput {
+                    id: queued_turn_id.clone(),
+                    org_id: h.org_id.clone(),
+                    room_id: rep_room.clone(),
+                    target_agent_id: h.ic_a1_id.clone(),
+                    triggered_by_message_id: msg_id,
+                },
+            ],
         )
         .await
         .unwrap();
-    // Claim directly on backend without registering in local `active_turns` (simulating Replica A).
+    // Claim first turn directly on backend without registering in local `active_turns`
+    // (simulating Replica A holding a fresh `Running` turn while `queued_turn_id` is `Queued`).
     let claimed = h
         .state
         .owner
@@ -3109,21 +3215,94 @@ async fn comms_delta_pruning_per_org_bus_isolation_room_lock_eviction_and_multi_
         dispatch_server::owner::backend::ClaimNextCommsTurnResult::Claimed { .. }
     ));
 
-    // Also append a delta_text event for the running turn and verify `load_room_detail` keeps it.
+    // Also append >200 active-turn `delta_text` events + >200 historical non-delta events + a
+    // completed-turn `delta_text` event to verify `load_room_detail` never truncates active deltas
+    // while bounding non-delta events at 200 and excluding completed-turn deltas.
+    let done_msg_id = RoomMessageId::new("rmsg_replica_done_hist").unwrap();
+    let done_turn_id = RoomTurnId::new("rturn_replica_done_hist").unwrap();
+    h.state
+        .owner
+        .backend()
+        .append_comms_message_and_enqueue_turns(
+            &AppendCommsMessageInput {
+                id: done_msg_id.clone(),
+                org_id: h.org_id.clone(),
+                room_id: rep_room.clone(),
+                sender_kind: CommsMessageSenderKind::Owner,
+                sender_agent_id: None,
+                turn_id: None,
+                content: "Historical turn seed".to_string(),
+                mentioned_agent_ids: vec![h.lead_a_id.clone()],
+                model: None,
+                tool_summary_json: None,
+                resume_from_owner_input: false,
+                allow_non_active_for_close: false,
+            },
+            &[EnqueueCommsTurnInput {
+                id: done_turn_id.clone(),
+                org_id: h.org_id.clone(),
+                room_id: rep_room.clone(),
+                target_agent_id: h.lead_a_id.clone(),
+                triggered_by_message_id: done_msg_id,
+            }],
+        )
+        .await
+        .unwrap();
+    h.state
+        .owner
+        .backend()
+        .complete_comms_turn(&dispatch_server::owner::backend::CompleteCommsTurnInput {
+            org_id: h.org_id.clone(),
+            room_id: rep_room.clone(),
+            turn_id: done_turn_id.clone(),
+            status: CommsTurnStatus::Completed,
+            error_message: None,
+        })
+        .await
+        .unwrap();
     h.state
         .owner
         .backend()
         .append_comms_event(&AppendCommsEventInput {
             org_id: h.org_id.clone(),
             room_id: rep_room.clone(),
-            turn_id: Some(turn_id.clone()),
+            turn_id: Some(done_turn_id.clone()),
             event_type: "delta_text".to_string(),
-            payload_json: json!({ "turn_id": turn_id, "delta": "live on replica A" }),
+            payload_json: json!({ "turn_id": done_turn_id, "delta": "stale completed delta" }),
         })
         .await
         .unwrap();
+    for i in 0..215 {
+        h.state
+            .owner
+            .backend()
+            .append_comms_event(&AppendCommsEventInput {
+                org_id: h.org_id.clone(),
+                room_id: rep_room.clone(),
+                turn_id: None,
+                event_type: "message_posted".to_string(),
+                payload_json: json!({ "idx": i }),
+            })
+            .await
+            .unwrap();
+    }
+    for i in 0..235 {
+        h.state
+            .owner
+            .backend()
+            .append_comms_event(&AppendCommsEventInput {
+                org_id: h.org_id.clone(),
+                room_id: rep_room.clone(),
+                turn_id: Some(turn_id.clone()),
+                event_type: "delta_text".to_string(),
+                payload_json: json!({ "turn_id": turn_id, "delta": format!("chunk_{i}") }),
+            })
+            .await
+            .unwrap();
+    }
 
-    // Wake local drainer (simulating Replica B): must NOT kill Replica A's fresh running turn!
+    // Wake local drainer (simulating Replica B): must NOT kill Replica A's fresh running turn AND
+    // must exit cleanly (releasing `room_slots`) rather than tight-looping on `queued_turn_id`!
     h.state.comms_runtime.ensure_room_worker(
         h.state.owner.clone(),
         h.state.auth.clone(),
@@ -3133,7 +3312,20 @@ async fn comms_delta_pruning_per_org_bus_isolation_room_lock_eviction_and_multi_
         h.org_id.clone(),
         rep_room.clone(),
     );
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    let slot_released = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if h.state.comms_runtime.active_room_slot_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(
+        slot_released,
+        "drain_room_turns must exit cleanly and release its room slot instead of busy-looping when a remote fresh running turn and a queued turn coexist"
+    );
 
     let turns_after_drain = h
         .state
@@ -3142,13 +3334,27 @@ async fn comms_delta_pruning_per_org_bus_isolation_room_lock_eviction_and_multi_
         .list_comms_turns(&h.org_id, &rep_room)
         .await
         .unwrap();
+    let running_turn = turns_after_drain
+        .iter()
+        .find(|t| t.id == turn_id)
+        .expect("remote running turn exists");
+    let queued_turn = turns_after_drain
+        .iter()
+        .find(|t| t.id == queued_turn_id)
+        .expect("queued turn exists");
     assert_eq!(
-        turns_after_drain[0].status,
+        running_turn.status,
         CommsTurnStatus::Running,
         "drain_room_turns must not kill a fresh running turn owned by another replica"
     );
+    assert_eq!(
+        queued_turn.status,
+        CommsTurnStatus::Queued,
+        "queued sibling turn must stay queued while remote replica holds the running turn"
+    );
 
-    // Detail endpoint retains `delta_text` for the currently running turn.
+    // Detail endpoint retains ALL 235 active-turn `delta_text` events un-truncated, bounds
+    // historical non-delta events at 200, excludes completed-turn deltas, and orders by `seq ASC`.
     let (st, rep_det) = json_request(
         &h.app,
         Method::GET,
@@ -3158,16 +3364,44 @@ async fn comms_delta_pruning_per_org_bus_isolation_room_lock_eviction_and_multi_
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    let det_events = rep_det["events"].as_array().unwrap();
+    let active_deltas: Vec<&serde_json::Value> = det_events
+        .iter()
+        .filter(|e| e["event_type"] == "delta_text")
+        .collect();
+    let non_deltas: Vec<&serde_json::Value> = det_events
+        .iter()
+        .filter(|e| e["event_type"] != "delta_text")
+        .collect();
+    assert_eq!(
+        active_deltas.len(),
+        235,
+        "all >200 active-turn delta_text events must be preserved without truncation"
+    );
+    assert_eq!(active_deltas[0]["payload_json"]["delta"], "chunk_0");
+    assert_eq!(active_deltas[234]["payload_json"]["delta"], "chunk_234");
     assert!(
-        rep_det["events"]
-            .as_array()
-            .unwrap()
+        active_deltas
             .iter()
-            .any(|e| e["event_type"] == "delta_text"),
-        "active running turn delta_text must be included in room detail for live reconnect"
+            .all(|e| e["turn_id"].as_str() == Some(turn_id.as_str())),
+        "completed-turn delta_text must remain excluded"
+    );
+    assert_eq!(
+        non_deltas.len(),
+        200,
+        "historical non-delta events must stay bounded at MAX_ROOM_DETAIL_EVENTS (200)"
+    );
+    let seqs: Vec<i64> = det_events
+        .iter()
+        .map(|e| e["seq"].as_i64().unwrap())
+        .collect();
+    assert!(
+        seqs.windows(2).all(|w| w[0] < w[1]),
+        "merged room detail events must be strictly ascending by seq"
     );
 
-    // Startup `recover_stale_turns` DOES recover it cleanly and prunes its delta_text.
+    // Startup `recover_stale_turns` DOES recover the running turn cleanly, prunes its delta_text,
+    // and wakes the worker to drain the queued sibling turn.
     let recovered = h
         .state
         .comms_runtime
@@ -3181,6 +3415,7 @@ async fn comms_delta_pruning_per_org_bus_isolation_room_lock_eviction_and_multi_
         .await
         .unwrap();
     assert_eq!(recovered, 1);
+    let _settled = wait_until_turns_settled(&h, &rep_room).await;
     let turns_after_recover = h
         .state
         .owner
@@ -3188,7 +3423,22 @@ async fn comms_delta_pruning_per_org_bus_isolation_room_lock_eviction_and_multi_
         .list_comms_turns(&h.org_id, &rep_room)
         .await
         .unwrap();
-    assert_eq!(turns_after_recover[0].status, CommsTurnStatus::Interrupted);
+    assert_eq!(
+        turns_after_recover
+            .iter()
+            .find(|t| t.id == turn_id)
+            .unwrap()
+            .status,
+        CommsTurnStatus::Interrupted
+    );
+    assert_eq!(
+        turns_after_recover
+            .iter()
+            .find(|t| t.id == queued_turn_id)
+            .unwrap()
+            .status,
+        CommsTurnStatus::Completed
+    );
     let events_after_recover = h
         .state
         .owner
@@ -3199,7 +3449,7 @@ async fn comms_delta_pruning_per_org_bus_isolation_room_lock_eviction_and_multi_
     assert!(
         !events_after_recover
             .iter()
-            .any(|e| e.event_type == "delta_text"),
+            .any(|e| e.event_type == "delta_text" && e.turn_id.as_ref() == Some(&turn_id)),
         "recovered terminal turn must prune its delta_text rows"
     );
 }

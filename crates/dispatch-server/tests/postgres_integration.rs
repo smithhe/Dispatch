@@ -9240,13 +9240,66 @@ async fn migration_0015_agent_comms_rooms_and_team_leads_postgres_parity() {
     assert_eq!(filtered[1].event_type, "delta_text");
     assert_eq!(filtered[1].turn_id.as_ref(), Some(&turn2_id));
 
-    // Tail limit returns only the most recent matching events in ascending seq order.
-    let tail_one = backend
-        .list_comms_events_filtered(&org_id, &room_id, 0, true, 1)
+    // Append >200 non-delta historical events and >200 active-turn delta_text events to verify
+    // `limit` (200) bounds ONLY historical non-delta events while ALL active-turn deltas survive
+    // un-truncated and merged in ascending seq order.
+    for i in 0..210 {
+        backend
+            .append_comms_event(&dispatch_server::owner::backend::AppendCommsEventInput {
+                org_id: org_id.clone(),
+                room_id: room_id.clone(),
+                turn_id: None,
+                event_type: "message_posted".to_string(),
+                payload_json: serde_json::json!({ "idx": i }),
+            })
+            .await
+            .unwrap();
+    }
+    for i in 0..225 {
+        backend
+            .append_comms_event(&dispatch_server::owner::backend::AppendCommsEventInput {
+                org_id: org_id.clone(),
+                room_id: room_id.clone(),
+                turn_id: Some(turn2_id.clone()),
+                event_type: "delta_text".to_string(),
+                payload_json: serde_json::json!({ "delta": format!("pg_chunk_{i}") }),
+            })
+            .await
+            .unwrap();
+    }
+    let detail_filtered = backend
+        .list_comms_events_filtered(&org_id, &room_id, 0, true, 200)
         .await
         .unwrap();
-    assert_eq!(tail_one.len(), 1);
-    assert_eq!(tail_one[0].seq, filtered[1].seq);
+    let pg_non_deltas: Vec<_> = detail_filtered
+        .iter()
+        .filter(|e| e.event_type != "delta_text")
+        .collect();
+    let pg_active_deltas: Vec<_> = detail_filtered
+        .iter()
+        .filter(|e| e.event_type == "delta_text")
+        .collect();
+    assert_eq!(
+        pg_non_deltas.len(),
+        200,
+        "historical non-delta events must stay bounded at limit (200)"
+    );
+    assert_eq!(
+        pg_active_deltas.len(),
+        226,
+        "all 226 active-turn delta_text rows (1 initial + 225) must be preserved un-truncated"
+    );
+    assert!(
+        pg_active_deltas
+            .iter()
+            .all(|e| e.turn_id.as_ref() == Some(&turn2_id)),
+        "completed-turn delta_text must remain excluded"
+    );
+    assert!(
+        detail_filtered.windows(2).all(|w| w[0].seq < w[1].seq),
+        "merged filtered events must be ordered strictly ascending by seq"
+    );
+    let last_detail_seq = detail_filtered.last().unwrap().seq;
 
     // Pruning turn1 deltas removes only turn1's delta_text row and keeps seq monotonic.
     let pruned = backend
@@ -9264,7 +9317,7 @@ async fn migration_0015_agent_comms_rooms_and_team_leads_postgres_parity() {
         })
         .await
         .unwrap();
-    assert!(next_ev.seq > filtered[1].seq);
+    assert!(next_ev.seq > last_detail_seq);
 
     // Atomic resumed_from_owner_input flag when owner posts to a needs_owner_input room.
     backend
