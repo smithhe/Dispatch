@@ -10550,7 +10550,7 @@ a {
   width: 100%;
   border-radius: 10px;
   border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
+  background: transparent;
   padding: 12px 16px;
   display: flex;
   flex-direction: column;
@@ -10589,7 +10589,7 @@ a {
 .comms-msg-card.is-agent,
 .comms-msg-card.is-owner {
   --comms-card-speaker: var(--comms-speaker, var(--border-strong));
-  border-color: color-mix(in srgb, var(--comms-card-speaker) 65%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--comms-card-speaker) 65%, var(--bg-surface));
   border-left: 3px solid var(--comms-card-speaker);
 }
 
@@ -10671,6 +10671,7 @@ a {
 
 .comms-model-badge {
   font-size: 11px;
+  color: var(--text-muted);
 }
 
 .comms-msg-time {
