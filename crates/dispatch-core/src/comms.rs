@@ -17,13 +17,13 @@ pub const MAX_COMMS_ROOM_TOPIC_LEN: usize = 1000;
 pub const MAX_COMMS_MESSAGE_CONTENT_LEN: usize = 8192;
 
 /// Hard maximum number of `@mentions` allowed in a single room message to prevent fan-out storms.
-pub const MAX_COMMS_MENTIONS_PER_MESSAGE: usize = 2;
+pub const MAX_COMMS_MENTIONS_PER_MESSAGE: usize = 3;
 
 /// Default automatic pause threshold for agent-to-agent turns in a room.
-pub const DEFAULT_COMMS_ROOM_TURN_LIMIT: i32 = 20;
+pub const DEFAULT_COMMS_ROOM_TURN_LIMIT: i32 = 60;
 
 /// Turn budget increment applied when the owner clicks Continue on a turn-limited room.
-pub const COMMS_ROOM_CONTINUE_TURN_INCREMENT: i32 = 10;
+pub const COMMS_ROOM_CONTINUE_TURN_INCREMENT: i32 = 20;
 
 /// Upper bound on room turn limit allowed per room.
 pub const MAX_COMMS_ROOM_TURN_LIMIT: i32 = 200;
@@ -419,23 +419,36 @@ mod tests {
     }
 
     #[test]
-    fn mentions_validator_enforces_max_two_and_deduplicates() {
+    fn mentions_validator_enforces_max_three_and_deduplicates() {
         let a = AgentId::new("agent_a").unwrap();
         let b = AgentId::new("agent_b").unwrap();
         let c = AgentId::new("agent_c").unwrap();
+        let d = AgentId::new("agent_d").unwrap();
 
         assert_eq!(validate_comms_mentions(&[]).unwrap(), Vec::<AgentId>::new());
         assert_eq!(
-            validate_comms_mentions(&[a.clone(), b.clone()]).unwrap(),
-            vec![a.clone(), b.clone()]
+            validate_comms_mentions(&[a.clone(), b.clone(), c.clone()]).unwrap(),
+            vec![a.clone(), b.clone(), c.clone()]
         );
         assert_eq!(
             validate_comms_mentions(&[a.clone(), a.clone()]).unwrap(),
             vec![a.clone()]
         );
         assert_eq!(
-            validate_comms_mentions(&[a, b, c]),
-            Err(CommsError::TooManyMentions { max: 2, count: 3 })
+            validate_comms_mentions(&[a, b, c, d]),
+            Err(CommsError::TooManyMentions { max: 3, count: 4 })
+        );
+    }
+
+    #[test]
+    fn comms_room_default_constants_match_expected_limits() {
+        assert_eq!(DEFAULT_COMMS_ROOM_TURN_LIMIT, 60);
+        assert_eq!(COMMS_ROOM_CONTINUE_TURN_INCREMENT, 20);
+        assert_eq!(MAX_COMMS_MENTIONS_PER_MESSAGE, 3);
+        assert_eq!(MAX_COMMS_ROOM_TURN_LIMIT, 200);
+        assert_eq!(
+            validate_comms_turn_limit(DEFAULT_COMMS_ROOM_TURN_LIMIT).unwrap(),
+            60
         );
     }
 

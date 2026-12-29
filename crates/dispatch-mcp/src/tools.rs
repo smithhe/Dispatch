@@ -262,7 +262,7 @@ pub struct OpenAgentRoomParams {
     pub participant_agent_ids: Vec<String>,
     /// Initial message opening the discussion.
     pub initial_message: String,
-    /// Optional list of up to 2 participant agent IDs to `@mention` for immediate async reply turns.
+    /// Optional list of up to 3 participant agent IDs to `@mention` for immediate async reply turns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentioned_agent_ids: Vec<String>,
     /// Optional parent `/chat` session ID to link with a jump chip (defaults to `DISPATCH_CHAT_SESSION_ID` when unset).
@@ -287,7 +287,7 @@ pub struct PostRoomMessageParams {
     pub room_id: String,
     /// Message content to append to the room transcript.
     pub content: String,
-    /// Optional list of up to 2 participant agent IDs to `@mention` for async follow-up turns.
+    /// Optional list of up to 3 participant agent IDs to `@mention` for async follow-up turns.
     /// Omit when wrapping up so the room does not loop.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentioned_agent_ids: Vec<String>,

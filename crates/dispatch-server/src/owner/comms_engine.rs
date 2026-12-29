@@ -4,10 +4,10 @@
 //! Security & safety invariants:
 //! - Every agent turn inside a room executes strictly with `ChatAutonomyMode::PlanReadOnly`
 //!   (discussion and read-only coordination; no direct code edits or task mutations).
-//! - Every message is bounded to at most 2 `@mentions`, never self-mentions the sender, and
+//! - Every message is bounded to at most 3 `@mentions`, never self-mentions the sender, and
 //!   only mentions active participants of the room.
-//! - Rooms auto-pause cleanly when reaching `turn_limit` (default 20), and `Continue` extends
-//!   by `+10` turns and resumes queued turns.
+//! - Rooms auto-pause cleanly when reaching `turn_limit` (default 60), and `Continue` extends
+//!   by `+20` turns and resumes queued turns.
 //! - Ephemeral per-turn `dispatch-mcp` worker tokens are strictly restricted to the active room
 //!   turn (the 5 room-scoped tools) and are automatically revoked on turn drop.
 
@@ -22,9 +22,11 @@ use dispatch_core::{
     Agent, AgentId, AgentStatus, COMMS_ROOM_CONTINUE_TURN_INCREMENT, ChatAutonomyMode,
     ChatSessionId, ChatTurnId, CommsError, CommsMessageSenderKind, CommsRoomKind, CommsRoomStatus,
     CommsTurnStatus, CredentialId, DEFAULT_COMMS_ROOM_TURN_LIMIT, DecisionCard, DecisionCardId,
-    DecisionCardKind, OrgId, OrgRoster, Organization, ProductId, RoomId, RoomMessageId, RoomTurnId,
-    RosterError, Team, TeamId, validate_comms_mentions, validate_comms_message_content,
-    validate_comms_room_title, validate_comms_room_topic, validate_comms_turn_limit,
+    DecisionCardKind, DecisionResolution, MAX_COMMS_MENTIONS_PER_MESSAGE,
+    MAX_COMMS_MESSAGE_CONTENT_LEN, OrgId, OrgRoster, Organization, ProductId, RoomId,
+    RoomMessageId, RoomTurnId, RosterError, Team, TeamId, validate_comms_mentions,
+    validate_comms_message_content, validate_comms_room_title, validate_comms_room_topic,
+    validate_comms_turn_limit,
 };
 use rand::TryRngCore as _;
 use rand::rngs::OsRng;
@@ -42,8 +44,8 @@ use super::ai::WorkspaceAiService;
 use super::backend::{
     AppendChatEventInput, AppendCommsEventInput, AppendCommsMessageInput, ClaimNextCommsTurnResult,
     CommsEventRecord, CommsMessageRecord, CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord,
-    CompleteCommsTurnInput, EnqueueCommsTurnInput, EscalateCommsRoomInput, NewCommsRoomInput,
-    OwnerBackend, format_chat_message_preview,
+    CompleteCommsTurnInput, DecisionCardRecord, EnqueueCommsTurnInput, EscalateCommsRoomInput,
+    NewCommsRoomInput, OwnerBackend, format_chat_message_preview, terminal_outcome_str,
 };
 use super::chat_engine::{ChatRuntimeEngine, format_chat_event};
 use super::comms_types::{
@@ -59,7 +61,10 @@ use super::service::OwnerService;
 
 const COMMS_ORG_BUS_CAPACITY: usize = 2048;
 const DEFAULT_MAX_COMMS_STREAMS: usize = 256;
-const DEFAULT_ROOM_TURN_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_ROOM_TURN_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_ESCALATION_REASON_CHARS: usize = 4000;
+const MAX_ESCALATION_QUESTION_CHARS: usize = 4000;
+const MAX_ESCALATION_OPTION_CHARS: usize = 400;
 const ORPHAN_RUNNING_TURN_GRACE: Duration = Duration::from_secs(60);
 const MIN_LEASE_WAKE_DELAY: Duration = Duration::from_millis(50);
 const LEASE_WAKE_SAFETY_BUFFER: Duration = Duration::from_millis(25);
@@ -1452,7 +1457,11 @@ impl CommsRuntimeEngine {
             ));
         }
         let (safe_reason, _) = ai_service.redact_text(raw_reason);
-        let reason_bounded: String = safe_reason.trim().chars().take(1000).collect();
+        let reason_bounded: String = safe_reason
+            .trim()
+            .chars()
+            .take(MAX_ESCALATION_REASON_CHARS)
+            .collect();
         if reason_bounded.is_empty() {
             return Err(OwnerError::BadRequest(
                 "escalation reason must not be empty",
@@ -1474,7 +1483,11 @@ impl CommsRuntimeEngine {
         let question_text = match raw_question {
             Some(q) => {
                 let (safe_q, _) = ai_service.redact_text(q);
-                let bounded: String = safe_q.trim().chars().take(1000).collect();
+                let bounded: String = safe_q
+                    .trim()
+                    .chars()
+                    .take(MAX_ESCALATION_QUESTION_CHARS)
+                    .collect();
                 if bounded.is_empty() {
                     reason_bounded.clone()
                 } else {
@@ -1494,7 +1507,11 @@ impl CommsRuntimeEngine {
             }
             if !trimmed.is_empty() {
                 let (safe_opt, _) = ai_service.redact_text(trimmed);
-                let bounded: String = safe_opt.trim().chars().take(160).collect();
+                let bounded: String = safe_opt
+                    .trim()
+                    .chars()
+                    .take(MAX_ESCALATION_OPTION_CHARS)
+                    .collect();
                 if !bounded.is_empty() {
                     cleaned_options.push(bounded);
                 }
@@ -1689,6 +1706,238 @@ impl CommsRuntimeEngine {
             room: summary,
             escalation_card_id: escalated.escalation_card_id,
         })
+    }
+
+    /// Hook invoked after an owner resolves a Decision Inbox card so any comms-room escalation
+    /// card automatically resumes the room, delivers the owner's resolution as an Owner message,
+    /// and enqueues + wakes a follow-up turn for the escalating agent.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn on_decision_card_resolved(
+        &self,
+        owner: &OwnerService,
+        auth: &AuthService,
+        ai_service: &WorkspaceAiService,
+        chat_runtime: &ChatRuntimeEngine,
+        hosts: &HostService,
+        record: &DecisionCardRecord,
+    ) {
+        if record.inbox_metadata.get("source").and_then(Value::as_str) != Some("agent_comms_room") {
+            return;
+        }
+        let Some(room_id) = record
+            .inbox_metadata
+            .get("comms_room_id")
+            .and_then(Value::as_str)
+            .and_then(|raw| RoomId::new(raw).ok())
+        else {
+            return;
+        };
+
+        let Some(raw_owner_message) = format_decision_card_resolution_owner_message(record) else {
+            return;
+        };
+
+        let (redacted, _) = ai_service.redact_text(&raw_owner_message);
+        let cleaned = redacted.replace('\0', "");
+        let bounded = truncate_utf8(cleaned.trim(), MAX_COMMS_MESSAGE_CONTENT_LEN);
+        let Ok(safe_content) = validate_comms_message_content(&bounded) else {
+            return;
+        };
+
+        let org_id = record.card.org_id().clone();
+        let backend = owner.backend();
+        let room = match backend.get_comms_room(&org_id, &room_id).await {
+            Ok(Some(room)) => room,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(
+                    org_id = %org_id,
+                    room_id = %room_id,
+                    card_id = %record.card.id(),
+                    error = ?err,
+                    "failed to load comms room on decision card resolution"
+                );
+                return;
+            }
+        };
+
+        if room.status.is_closed() {
+            return;
+        }
+
+        let mut resumed_from_paused_card = false;
+        if room.status == CommsRoomStatus::Paused {
+            // Do not override a manual or turn-limit pause unrelated to this escalation card.
+            if room.escalation_card_id.as_ref() != Some(record.card.id()) {
+                return;
+            }
+            match backend
+                .continue_comms_room(&org_id, &room_id, COMMS_ROOM_CONTINUE_TURN_INCREMENT)
+                .await
+            {
+                Ok(Some(_)) => {
+                    resumed_from_paused_card = true;
+                }
+                Ok(None) => return,
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        room_id = %room_id,
+                        card_id = %record.card.id(),
+                        error = ?err,
+                        "failed to resume paused comms room on decision card resolution"
+                    );
+                    return;
+                }
+            }
+        }
+
+        let participants = match backend.list_comms_participants(&org_id, &room_id).await {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(
+                    org_id = %org_id,
+                    room_id = %room_id,
+                    card_id = %record.card.id(),
+                    error = ?err,
+                    "failed to load comms room participants on decision card resolution"
+                );
+                return;
+            }
+        };
+        let agents = match backend.list_agents_for_org(&org_id).await {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(
+                    org_id = %org_id,
+                    room_id = %room_id,
+                    card_id = %record.card.id(),
+                    error = ?err,
+                    "failed to load org agents on decision card resolution"
+                );
+                return;
+            }
+        };
+
+        let is_active_participant = |aid: &AgentId| {
+            participants.iter().any(|p| &p.agent_id == aid)
+                && agents
+                    .iter()
+                    .any(|a| a.id() == aid && a.status() == AgentStatus::Active)
+        };
+
+        let target_agent_id = record
+            .inbox_metadata
+            .get("escalated_by_agent_id")
+            .and_then(Value::as_str)
+            .and_then(|raw| AgentId::new(raw).ok())
+            .filter(|aid| is_active_participant(aid))
+            .or_else(|| {
+                record
+                    .card
+                    .requested_by()
+                    .filter(|aid| is_active_participant(aid))
+                    .cloned()
+            })
+            .or_else(|| {
+                participants
+                    .iter()
+                    .map(|p| &p.agent_id)
+                    .find(|aid| is_active_participant(aid))
+                    .cloned()
+            });
+
+        let target_vec: Vec<AgentId> = target_agent_id.into_iter().collect();
+        let Ok(msg_id_raw) = generate_hex_id("rmsg_") else {
+            return;
+        };
+        let Ok(msg_id) = RoomMessageId::new(msg_id_raw) else {
+            return;
+        };
+        let Ok(turn_inputs) = build_comms_turn_inputs(&org_id, &room_id, &msg_id, &target_vec)
+        else {
+            return;
+        };
+
+        let append_res = match backend
+            .append_comms_message_and_enqueue_turns(
+                &AppendCommsMessageInput {
+                    id: msg_id,
+                    org_id: org_id.clone(),
+                    room_id: room_id.clone(),
+                    sender_kind: CommsMessageSenderKind::Owner,
+                    sender_agent_id: None,
+                    turn_id: None,
+                    content: safe_content,
+                    mentioned_agent_ids: target_vec.clone(),
+                    model: None,
+                    tool_summary_json: None,
+                    resume_from_owner_input: true,
+                    allow_non_active_for_close: false,
+                },
+                &turn_inputs,
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                tracing::warn!(
+                    org_id = %org_id,
+                    room_id = %room_id,
+                    card_id = %record.card.id(),
+                    error = ?err,
+                    "failed to deliver decision card resolution to comms room"
+                );
+                return;
+            }
+        };
+
+        let resumed = append_res.resumed_from_owner_input || resumed_from_paused_card;
+        if resumed {
+            let _ = self
+                .record_and_publish_event(
+                    backend.as_ref(),
+                    &org_id,
+                    &room_id,
+                    None,
+                    "room_resumed",
+                    json!({
+                        "room_id": room_id,
+                        "status": append_res.room.status,
+                        "resumed_by": "decision_card_resolved",
+                        "decision_card_id": record.card.id(),
+                    }),
+                )
+                .await;
+        }
+
+        let msg_item = format_message_item(&append_res.message, &agents);
+        let _ = self
+            .record_and_publish_event(
+                backend.as_ref(),
+                &org_id,
+                &room_id,
+                None,
+                "message_posted",
+                json!({
+                    "message": msg_item,
+                }),
+            )
+            .await;
+
+        if (!append_res.enqueued_turns.is_empty() || !target_vec.is_empty() || resumed)
+            && append_res.room.status == CommsRoomStatus::Active
+        {
+            self.ensure_room_worker(
+                owner.clone(),
+                auth.clone(),
+                ai_service.clone(),
+                chat_runtime.clone(),
+                hosts.clone(),
+                org_id,
+                room_id,
+            );
+        }
     }
 
     pub async fn close_room_as_worker(
@@ -4141,18 +4390,17 @@ fn build_room_turn_prompt(
         }
     }
 
-    ctx.push(
+    ctx.push(format!(
         "ROOM RULES (STRICT): \
          1. Agent-to-agent rooms are strictly READ-ONLY discussion and coordination running under `PlanReadOnly`. \
          DO NOT run shell/terminal commands (such as bash, `ls`, `git`) or attempt file writes, edits, or branch/infrastructure mutations—they are automatically declined in read-only mode and may abort your turn. \
          Rely on the conversation transcript (or read-only file reads only if strictly needed), summarize recommended follow-up ticket work or escalate to the owner when implementation action is needed, and always post your reply using `post_room_message`. \
-         2. When replying to another agent who asked you a question, proposed a design, or opened a discussion with you, ALWAYS include their `agent_id` in `mentioned_agent_ids` (and address them with `@Name`) when calling `post_room_message` so they receive your response and can confirm alignment, follow up, or close the loop (at most 2 participants per message). \
+         2. When replying to another agent who asked you a question, proposed a design, or opened a discussion with you, ALWAYS include their `agent_id` in `mentioned_agent_ids` (and address them with `@Name`) when calling `post_room_message` so they receive your response and can confirm alignment, follow up, or close the loop (at most {MAX_COMMS_MENTIONS_PER_MESSAGE} participants per message). \
          Only omit `mentioned_agent_ids` when you are explicitly closing out an already-agreed final conclusion with no further agent input needed, or when answering a direct one-off question from the human Owner (the Owner does not need an agent `@mention`). \
          Keep your posted room message clean and direct—do not include narration of tool lookups in the posted room message. \
          3. If blocked on a human decision, call `escalate_to_owner` with a clear reason and question. \
          4. If you are a Team Lead or Executive and need a specialist from your own team or reporting subtree, you may call `invite_to_room`."
-            .to_string(),
-    );
+    ));
 
     let recent: Vec<&CommsMessageRecord> = messages
         .iter()
@@ -4665,7 +4913,7 @@ fn map_comms_err(err: CommsError) -> OwnerError {
             OwnerError::BadRequest("room field contains invalid control characters")
         }
         CommsError::TooManyMentions { .. } => {
-            OwnerError::BadRequest("a room message may mention at most 2 agents")
+            OwnerError::BadRequest("a room message may mention at most 3 agents")
         }
         CommsError::InvalidTurnLimit { .. } => {
             OwnerError::BadRequest("room turn_limit must be between 1 and 200")
@@ -4807,6 +5055,125 @@ fn build_silent_empty_turn_error_message(
 
     let (safe_msg, _) = ai_service.redact_text(&raw_msg);
     truncate_utf8(safe_msg.trim(), 512)
+}
+
+fn format_decision_card_resolution_owner_message(record: &DecisionCardRecord) -> Option<String> {
+    let resolution_rec = record.card.resolution()?;
+    let resolution_action = record
+        .inbox_metadata
+        .get("resolution_action")
+        .and_then(Value::as_str);
+    let selected_option = record
+        .inbox_metadata
+        .get("resolution_selected_option")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let resolution_note = record
+        .inbox_metadata
+        .get("resolution_note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let formatted = match &resolution_rec.resolution {
+        DecisionResolution::Answered { answer } => {
+            let trimmed_answer = answer.trim();
+            if resolution_action == Some("request_changes") {
+                let body = resolution_note.unwrap_or(trimmed_answer);
+                format!("Owner requested changes on Decision Card:\n\n{body}")
+            } else if let Some(opt) = selected_option {
+                if let Some(note) = resolution_note {
+                    format!("Owner responded to Decision Card (selected: {opt}):\n\n{note}")
+                } else if !trimmed_answer.is_empty() && trimmed_answer != opt {
+                    format!(
+                        "Owner responded to Decision Card (selected: {opt}):\n\n{trimmed_answer}"
+                    )
+                } else {
+                    format!("Owner responded to Decision Card:\n\nSelected option: {opt}")
+                }
+            } else {
+                format!("Owner responded to Decision Card:\n\n{trimmed_answer}")
+            }
+        }
+        DecisionResolution::Approved { note } => {
+            let trimmed_note = note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(resolution_note);
+            match (selected_option, trimmed_note) {
+                (Some(opt), Some(n)) if n != opt => {
+                    format!("Owner approved Decision Card (selected: {opt}):\n\n{n}")
+                }
+                (Some(opt), _) => {
+                    format!("Owner approved Decision Card:\n\nSelected option: {opt}")
+                }
+                (None, Some(n)) => format!("Owner approved Decision Card:\n\n{n}"),
+                (None, None) => "Owner approved Decision Card.".to_string(),
+            }
+        }
+        DecisionResolution::ExactPlanApproved {
+            approved_plan_sha256,
+            note,
+        } => {
+            let trimmed_note = note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(resolution_note);
+            match trimmed_note {
+                Some(n) => format!(
+                    "Owner approved exact plan ({}):\n\n{n}",
+                    approved_plan_sha256.as_str()
+                ),
+                None => format!(
+                    "Owner approved exact plan ({}).",
+                    approved_plan_sha256.as_str()
+                ),
+            }
+        }
+        DecisionResolution::EscalationResolved { note } => {
+            let trimmed_note = note.trim();
+            let effective_note = if !trimmed_note.is_empty() {
+                Some(trimmed_note)
+            } else {
+                resolution_note
+            };
+            match (selected_option, effective_note) {
+                (Some(opt), Some(n)) if n != opt => {
+                    format!("Owner resolved Decision Card escalation (selected: {opt}):\n\n{n}")
+                }
+                (Some(opt), _) => {
+                    format!("Owner resolved Decision Card escalation:\n\nSelected option: {opt}")
+                }
+                (None, Some(n)) => {
+                    format!("Owner resolved Decision Card escalation:\n\n{n}")
+                }
+                (None, None) => "Owner resolved Decision Card escalation.".to_string(),
+            }
+        }
+        DecisionResolution::HoldReconciled { outcome, note } => {
+            let outcome_label = terminal_outcome_str(*outcome);
+            let trimmed_note = note.trim();
+            if trimmed_note.is_empty() {
+                format!("Owner reconciled Decision Card hold ({outcome_label}).")
+            } else {
+                format!("Owner reconciled Decision Card hold ({outcome_label}):\n\n{trimmed_note}")
+            }
+        }
+        DecisionResolution::Rejected { reason } => {
+            let trimmed_reason = reason.trim();
+            if trimmed_reason.is_empty() {
+                "Owner rejected Decision Card.".to_string()
+            } else {
+                format!("Owner rejected Decision Card:\n\n{trimmed_reason}")
+            }
+        }
+        DecisionResolution::Superseded { .. } | DecisionResolution::Expired => return None,
+    };
+
+    Some(formatted)
 }
 
 fn truncate_utf8(input: &str, max_bytes: usize) -> String {
@@ -5624,7 +5991,7 @@ mod tests {
             &room,
             &agent,
             &participants,
-            &[agent.clone()],
+            std::slice::from_ref(&agent),
             &[team],
             &[],
         );
@@ -5923,15 +6290,236 @@ mod tests {
             vec![lead_id.clone()]
         );
 
-        // 8. Deduplicates preserving first-appearance order and caps at MAX_COMMS_MENTIONS_PER_MESSAGE (2).
+        // 8. Deduplicates preserving first-appearance order and caps at MAX_COMMS_MENTIONS_PER_MESSAGE (3).
         assert_eq!(
             extract_fallback_mentioned_agent_ids(
-                "@Reviewer thanks! Also @Reviewer, @Lead Engineer, and @Lead.",
+                "@Reviewer thanks! Also @Reviewer, @Lead Engineer, @Lead, and @Specialist (agent_dup_2).",
                 &sender_id,
                 &participants,
                 &agents,
             ),
-            vec![reviewer_id.clone(), lead_eng_id.clone()]
+            vec![reviewer_id.clone(), lead_eng_id.clone(), lead_id.clone()]
+        );
+    }
+
+    #[test]
+    fn comms_engine_defaults_match_updated_limits_and_timeout() {
+        let engine = CommsRuntimeEngine::new();
+        assert_eq!(engine.turn_timeout, Duration::from_secs(300));
+        assert_eq!(DEFAULT_ROOM_TURN_TIMEOUT, Duration::from_secs(300));
+        assert_eq!(DEFAULT_COMMS_ROOM_TURN_LIMIT, 60);
+        assert_eq!(COMMS_ROOM_CONTINUE_TURN_INCREMENT, 20);
+        assert_eq!(MAX_COMMS_MENTIONS_PER_MESSAGE, 3);
+    }
+
+    #[test]
+    fn decision_card_resolution_formatter_handles_all_variants() {
+        use dispatch_core::{
+            ActionType, DecisionActor, RepoIdentifier, Sha256Digest, TerminalOutcome,
+        };
+
+        let org_id = OrgId::new("org_fmt").unwrap();
+        let prod_id = ProductId::new("prod_fmt").unwrap();
+
+        let make_record = |card: DecisionCard, meta: Value| DecisionCardRecord {
+            card,
+            inbox_metadata: meta,
+            created_at: Utc::now(),
+            resolved_at: Some(Utc::now()),
+        };
+
+        // 1. ClarificationQuestion Answered (plain answer)
+        let mut c1 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_1").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Question",
+            DecisionCardKind::ClarificationQuestion {
+                question: "Which DB?".into(),
+                options: Vec::new(),
+            },
+        )
+        .unwrap();
+        c1.answer_clarification("Use Postgres 16", "owner-1")
+            .unwrap();
+        let msg1 = format_decision_card_resolution_owner_message(&make_record(c1, json!({})))
+            .expect("answered message");
+        assert_eq!(msg1, "Owner responded to Decision Card:\n\nUse Postgres 16");
+
+        // 2. ClarificationQuestion Answered with selected option + note
+        let mut c2 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_2").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Option Question",
+            DecisionCardKind::ClarificationQuestion {
+                question: "Choose rollout".into(),
+                options: vec!["Canary".into(), "Blue-green".into()],
+            },
+        )
+        .unwrap();
+        c2.answer_clarification("Blue-green — keep rollback scripts", "owner-1")
+            .unwrap();
+        let msg2 = format_decision_card_resolution_owner_message(&make_record(
+            c2,
+            json!({
+                "resolution_action": "choose_alternative",
+                "resolution_selected_option": "Blue-green",
+                "resolution_note": "keep rollback scripts"
+            }),
+        ))
+        .expect("option message");
+        assert_eq!(
+            msg2,
+            "Owner responded to Decision Card (selected: Blue-green):\n\nkeep rollback scripts"
+        );
+
+        // 3. PlanActionApproval Approved + note
+        let mut c3 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_3").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Approve plan",
+            DecisionCardKind::PlanActionApproval {
+                summary: "Open PR".into(),
+                action: ActionType::OpenPullRequest,
+                target_environment: None,
+                repository: Some(RepoIdentifier::parse("example-org/core").unwrap()),
+            },
+        )
+        .unwrap();
+        c3.approve_plan_action(Some("Looks good to proceed".into()), "owner-1")
+            .unwrap();
+        let msg3 = format_decision_card_resolution_owner_message(&make_record(c3, json!({})))
+            .expect("approved message");
+        assert_eq!(
+            msg3,
+            "Owner approved Decision Card:\n\nLooks good to proceed"
+        );
+
+        // 4. InfraExactPlanApproval ExactPlanApproved
+        let sha = Sha256Digest::parse("a".repeat(64)).unwrap();
+        let mut c4 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_4").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Approve infra",
+            DecisionCardKind::InfraExactPlanApproval {
+                summary: "Apply change".into(),
+                target_environment: dispatch_core::TargetEnvironment::staging(),
+                plan_sha256: sha.clone(),
+                artifact_ref: None,
+            },
+        )
+        .unwrap();
+        c4.approve_infra_exact_plan(sha.clone(), Some("Approved for staging".into()), "owner-1")
+            .unwrap();
+        let msg4 = format_decision_card_resolution_owner_message(&make_record(c4, json!({})))
+            .expect("exact plan message");
+        assert!(msg4.contains(sha.as_str()));
+        assert!(msg4.contains("Approved for staging"));
+
+        // 5. EscalationHoldResolution EscalationResolved
+        let mut c5 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_5").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Escalation",
+            DecisionCardKind::EscalationHoldResolution {
+                execution_id: None,
+                reason: "Needs approval".into(),
+                is_unknown_outcome_hold: false,
+            },
+        )
+        .unwrap();
+        c5.resolve_escalation("Continue with guardrails", "owner-1")
+            .unwrap();
+        let msg5 = format_decision_card_resolution_owner_message(&make_record(c5, json!({})))
+            .expect("escalation resolved message");
+        assert_eq!(
+            msg5,
+            "Owner resolved Decision Card escalation:\n\nContinue with guardrails"
+        );
+
+        // 6. EscalationHoldResolution HoldReconciled
+        let mut c6 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_6").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Hold",
+            DecisionCardKind::EscalationHoldResolution {
+                execution_id: Some(dispatch_core::ExecutionId::new("exec_fmt_1").unwrap()),
+                reason: "Unknown state".into(),
+                is_unknown_outcome_hold: true,
+            },
+        )
+        .unwrap();
+        c6.reconcile_unknown_hold(
+            TerminalOutcome::Completed,
+            "Verified applied cleanly",
+            "owner-1",
+        )
+        .unwrap();
+        let msg6 = format_decision_card_resolution_owner_message(&make_record(c6, json!({})))
+            .expect("hold reconciled message");
+        assert_eq!(
+            msg6,
+            "Owner reconciled Decision Card hold (completed):\n\nVerified applied cleanly"
+        );
+
+        // 7. Rejected
+        let mut c7 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_7").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Reject me",
+            DecisionCardKind::EscalationHoldResolution {
+                execution_id: None,
+                reason: "Risky change".into(),
+                is_unknown_outcome_hold: false,
+            },
+        )
+        .unwrap();
+        c7.reject("Defer until next milestone", "owner-1").unwrap();
+        let msg7 = format_decision_card_resolution_owner_message(&make_record(c7, json!({})))
+            .expect("rejected message");
+        assert_eq!(
+            msg7,
+            "Owner rejected Decision Card:\n\nDefer until next milestone"
+        );
+
+        // 8. Superseded and Expired return None (do not auto-resume as owner input)
+        let mut c8 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_8").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Superseded",
+            DecisionCardKind::ClarificationQuestion {
+                question: "Old?".into(),
+                options: Vec::new(),
+            },
+        )
+        .unwrap();
+        c8.supersede("Replaced", DecisionActor::operator("owner-1").unwrap())
+            .unwrap();
+        assert!(
+            format_decision_card_resolution_owner_message(&make_record(c8, json!({}))).is_none()
+        );
+
+        let mut c9 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_9").unwrap(),
+            org_id,
+            prod_id,
+            "Expired",
+            DecisionCardKind::ClarificationQuestion {
+                question: "Old?".into(),
+                options: Vec::new(),
+            },
+        )
+        .unwrap();
+        c9.expire().unwrap();
+        assert!(
+            format_decision_card_resolution_owner_message(&make_record(c9, json!({}))).is_none()
         );
     }
 }

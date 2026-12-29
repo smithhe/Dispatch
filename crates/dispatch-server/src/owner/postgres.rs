@@ -6267,6 +6267,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         if room.status == CommsRoomStatus::NeedsOwnerInput && input.resume_from_owner_input {
             room.status = CommsRoomStatus::Active;
             room.pause_reason = None;
+            room.escalation_card_id = None;
             resumed_from_owner_input = true;
         } else if input.allow_non_active_for_close {
             // Closing summary allowed on active, paused, or needs_owner_input rooms.
@@ -6322,6 +6323,29 @@ impl OwnerBackend for PostgresOwnerBackend {
 
         let mut enqueued = Vec::with_capacity(turns.len());
         for t in turns {
+            // Deduplicate queued turns per (room_id, target_agent_id) under the room row lock so
+            // repeated mentions do not double-enqueue or double-charge turn_limit while a turn is
+            // already queued. A Running turn with no Queued turn still allows 1 follow-up.
+            let already_queued = sqlx::query(
+                r#"
+                SELECT 1
+                FROM agent_comms_turns
+                WHERE org_id = $1
+                  AND room_id = $2
+                  AND target_agent_id = $3
+                  AND status = 'queued'
+                LIMIT 1
+                "#,
+            )
+            .bind(t.org_id.as_str())
+            .bind(t.room_id.as_str())
+            .bind(t.target_agent_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+            if already_queued.is_some() {
+                continue;
+            }
             let t_row = sqlx::query(
                 r#"
                 INSERT INTO agent_comms_turns (
@@ -6351,7 +6375,8 @@ impl OwnerBackend for PostgresOwnerBackend {
             UPDATE agent_comms_rooms
             SET status = $3,
                 pause_reason = $4,
-                updated_at = GREATEST(updated_at + interval '1 microsecond', $5)
+                escalation_card_id = $5,
+                updated_at = GREATEST(updated_at + interval '1 microsecond', $6)
             WHERE org_id = $1 AND id = $2
             RETURNING
                 id, org_id, title, topic, kind, status, pause_reason,
@@ -6364,6 +6389,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(input.room_id.as_str())
         .bind(room.status.as_str())
         .bind(room.pause_reason.as_deref())
+        .bind(room.escalation_card_id.as_ref().map(DecisionCardId::as_str))
         .bind(now)
         .fetch_one(&mut *tx)
         .await
@@ -6951,6 +6977,21 @@ impl OwnerBackend for PostgresOwnerBackend {
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
 
+        sqlx::query(
+            r#"
+            UPDATE agent_comms_turns
+            SET status = 'cancelled',
+                error_message = 'Cancelled because room escalated to owner',
+                completed_at = NOW()
+            WHERE org_id = $1 AND room_id = $2 AND status = 'queued'
+            "#,
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.room_id.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
         tx.commit().await.map_err(|e| map_db_err(e.into()))?;
         let updated_room = map_comms_room_row(&updated_row).map_err(map_db_err)?;
         let final_card_id = updated_room.escalation_card_id.clone();
@@ -7013,6 +7054,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             UPDATE agent_comms_rooms
             SET status = 'active',
                 pause_reason = NULL,
+                escalation_card_id = NULL,
                 turn_limit = $3,
                 updated_at = GREATEST(updated_at + interval '1 microsecond', NOW())
             WHERE org_id = $1 AND id = $2

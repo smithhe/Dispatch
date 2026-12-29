@@ -740,6 +740,17 @@ pub async fn resolve_inbox_card(
             .chat_runtime
             .on_decision_card_resolved(&state.owner, &resolved_record)
             .await;
+        state
+            .comms_runtime
+            .on_decision_card_resolved(
+                &state.owner,
+                &state.auth,
+                &state.ai_chat,
+                &state.chat_runtime,
+                &state.hosts,
+                &resolved_record,
+            )
+            .await;
     }
     Ok(no_store_json(StatusCode::OK, response))
 }

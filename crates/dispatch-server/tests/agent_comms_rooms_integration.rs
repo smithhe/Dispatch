@@ -1,7 +1,7 @@
 //! End-to-end integration tests for Structured Agent-to-Agent Communication & Async Multi-Agent
 //! Rooms: org hierarchy (`teams.lead_agent_id`, `agents.reports_to`), fail-closed communication
 //! topology, Lead-brokered invites, strict `PlanReadOnly` turn runner, ephemeral MCP tokens,
-//! 20-turn auto-pause + Continue (+10), max-2 mentions, escalation -> Decision Inbox, and parent
+//! 60-turn auto-pause + Continue (+20), max-3 mentions, escalation -> Decision Inbox, and parent
 //! `/chat` jump-link telemetry.
 
 use std::collections::HashMap;
@@ -745,23 +745,54 @@ async fn topology_lead_brokered_invites_readonly_runner_and_parent_chat_link_chi
     assert_eq!(invited["agent_id"], h.ic_b1_id.as_str());
     assert_eq!(invited["invited_by_agent_id"], h.lead_b_id.as_str());
 
-    // 5. Max 2 mentions enforced (>2 rejected with 400).
+    //    - Lead A invites IC A2 so the room has 5 active participants for max-3 mention testing.
+    let (st, _) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_id}/invite"),
+        &h.tokens[&h.lead_a_id],
+        Some(json!({ "agent_id": h.ic_a2_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // 5. Max 3 mentions enforced (3 allowed, >3 rejected with 400).
     let (st, _) = json_request(
         &h.app,
         Method::POST,
         &format!("/api/v1/worker/comms/rooms/{room_id}/messages"),
         &h.tokens[&h.lead_a_id],
         Some(json!({
-            "content": "Trying to ping 3 agents",
-            "mentioned_agent_ids": [h.lead_b_id, h.ic_a1_id, h.ic_b1_id]
+            "content": "Trying to ping 4 agents",
+            "mentioned_agent_ids": [h.lead_b_id, h.ic_a1_id, h.ic_a2_id, h.ic_b1_id]
         })),
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, ok_three) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_id}/messages"),
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "content": "Looping in 3 agents",
+            "mentioned_agent_ids": [h.lead_b_id, h.ic_a1_id, h.ic_b1_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(
+        ok_three["message"]["mentioned_agent_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
 }
 
 #[tokio::test]
-async fn turn_limit_auto_pauses_and_continue_extends_by_ten_and_resumes_queued_turn() {
+async fn turn_limit_auto_pauses_and_continue_extends_by_twenty_and_resumes_queued_turn() {
     let h = setup_comms_harness().await;
 
     // Owner creates a room with explicit `turn_limit = 2` and mentions 2 agents initially.
@@ -828,10 +859,10 @@ async fn turn_limit_auto_pauses_and_continue_extends_by_ten_and_resumes_queued_t
         paused_detail["room"]["pause_reason"]
             .as_str()
             .unwrap()
-            .contains("Turn limit reached (2 turns). Continue (+10 turns) or Close.")
+            .contains("Turn limit reached (2 turns). Continue (+20 turns) or Close.")
     );
 
-    // Owner clicks Continue -> extends `turn_limit` by +10 (2 -> 12), sets active, and runs queued turn!
+    // Owner clicks Continue -> extends `turn_limit` by +20 (2 -> 22), sets active, and runs queued turn!
     let (st, continued) = json_request(
         &h.app,
         Method::POST,
@@ -842,11 +873,11 @@ async fn turn_limit_auto_pauses_and_continue_extends_by_ten_and_resumes_queued_t
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(continued["room"]["status"], "active");
-    assert_eq!(continued["room"]["turn_limit"], 12);
+    assert_eq!(continued["room"]["turn_limit"], 22);
 
     let after = wait_until_turns_settled(&h, &room_id).await;
     assert_eq!(after["room"]["turn_count"], 3);
-    assert_eq!(after["room"]["turn_limit"], 12);
+    assert_eq!(after["room"]["turn_limit"], 22);
     assert_eq!(after["room"]["status"], "active");
 }
 
@@ -4604,4 +4635,689 @@ async fn comms_fallback_text_reply_persists_mentions_enqueues_turn_and_enforces_
         events_b.iter().any(|e| e.event_type == "room_paused"),
         "room_paused event must be published when fallback mention hits turn_limit"
     );
+}
+
+#[tokio::test]
+async fn decision_card_resolution_auto_resumes_room_cancels_stale_turns_and_delivers_owner_answer()
+{
+    use dispatch_core::CommsTurnStatus;
+
+    let h = setup_comms_harness().await;
+
+    // 1. Create a room with Lead A + IC A1 (default turn_limit = 60).
+    let (st, created) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &h.owner_bearer,
+        Some(json!({
+            "title": "Decision Card Resume Room",
+            "participant_agent_ids": [h.lead_a_id, h.ic_a1_id],
+            "initial_message": "Kick off design discussion."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(created["room"]["turn_limit"], 60);
+    let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+    let init_msg_id =
+        dispatch_core::RoomMessageId::new(created["messages"][0]["id"].as_str().unwrap()).unwrap();
+
+    // Seed a stale Queued turn for IC A1 before escalating so we verify escalation atomically
+    // cancels pending queued turns.
+    h.state
+        .owner
+        .backend()
+        .enqueue_comms_turns(&[dispatch_server::owner::backend::EnqueueCommsTurnInput {
+            id: RoomTurnId::new("rturn_stale_before_escalate").unwrap(),
+            org_id: h.org_id.clone(),
+            room_id: room_id.clone(),
+            target_agent_id: h.ic_a1_id.clone(),
+            triggered_by_message_id: init_msg_id,
+        }])
+        .await
+        .unwrap();
+
+    // 2. Lead A escalates to owner -> room transitions to `needs_owner_input`, stale queued turn
+    //    is atomically cancelled, and a Decision Inbox card is created.
+    let (st, esc) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_id}/escalate"),
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "reason": "Need owner decision on API pagination design",
+            "question": "Should we use cursor pagination or offset pagination?"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(esc["room"]["status"], "needs_owner_input");
+    let card_1_id = esc["escalation_card_id"]
+        .as_str()
+        .expect("escalation card must be created")
+        .to_string();
+
+    let turns_after_esc = h
+        .state
+        .owner
+        .backend()
+        .list_comms_turns(&h.org_id, &room_id)
+        .await
+        .unwrap();
+    let stale_turn = turns_after_esc
+        .iter()
+        .find(|t| t.id.as_str() == "rturn_stale_before_escalate")
+        .expect("stale turn record must exist");
+    assert_eq!(stale_turn.status, CommsTurnStatus::Cancelled);
+    assert_eq!(
+        stale_turn.error_message.as_deref(),
+        Some("Cancelled because room escalated to owner")
+    );
+
+    // 3. Owner resolves Decision Card #1 via `POST /api/v1/inbox/{card_id}/resolve` with an answer.
+    let owner_answer_1 = "Use opaque cursor pagination with a max page size of 100.";
+    let (st, resolved_1) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card_1_id}/resolve"),
+        &h.owner_bearer,
+        Some(json!({
+            "action": "accept",
+            "note": owner_answer_1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "resolve failed: {resolved_1}");
+
+    // Wait for the auto-enqueued escalating agent turn to execute and settle.
+    let settled_1 = wait_until_turns_settled(&h, &room_id).await;
+    assert_eq!(settled_1["room"]["status"], "active");
+    assert!(
+        settled_1["room"]["pause_reason"].is_null(),
+        "pause_reason must be cleared after decision card resolution"
+    );
+    assert!(
+        settled_1["room"]["escalation_card_id"].is_null(),
+        "escalation_card_id must be cleared after decision card resolution"
+    );
+    assert_eq!(settled_1["room"]["turn_count"], 1);
+
+    let messages_1 = settled_1["messages"].as_array().unwrap();
+    let owner_msg_1 = messages_1
+        .iter()
+        .find(|m| {
+            m["sender_kind"] == "owner"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains(owner_answer_1))
+        })
+        .expect("Owner message with exact Decision Card answer must be persisted");
+    assert_eq!(
+        owner_msg_1["mentioned_agent_ids"],
+        json!([h.lead_a_id.as_str()])
+    );
+
+    let events_1 = settled_1["events"].as_array().unwrap();
+    assert!(
+        events_1.iter().any(|e| e["event_type"] == "room_resumed"),
+        "room_resumed event must be emitted"
+    );
+
+    // Verify Lead A actually executed a turn and received the owner's answer in its prompt/history!
+    {
+        let recorded = h.recorded_turns.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].agent_id, h.lead_a_id);
+        assert!(
+            recorded[0].prompt.contains(owner_answer_1),
+            "escalating agent prompt must include owner's answer: {}",
+            recorded[0].prompt
+        );
+        assert!(
+            recorded[0]
+                .history
+                .iter()
+                .any(|(sender, body)| sender == "Owner" && body.contains(owner_answer_1)),
+            "escalating agent history must include Owner message"
+        );
+    }
+
+    // 4. Second escalation with explicit options resolved via `choose_alternative` + note.
+    let (st, esc_2) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_id}/escalate"),
+        &h.tokens[&h.ic_a1_id],
+        Some(json!({
+            "reason": "Need owner choice on rollout strategy",
+            "question": "Which rollout plan should we follow?",
+            "options": ["Canary 10% then 100%", "Blue-green cutover"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(esc_2["room"]["status"], "needs_owner_input");
+    let card_2_id = esc_2["escalation_card_id"]
+        .as_str()
+        .expect("second escalation card must be created")
+        .to_string();
+
+    let owner_note_2 = "Keep rollback scripts ready before cutover.";
+    let (st, resolved_2) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card_2_id}/resolve"),
+        &h.owner_bearer,
+        Some(json!({
+            "action": "choose_alternative",
+            "selected_option": "Blue-green cutover",
+            "note": owner_note_2
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "resolve 2 failed: {resolved_2}");
+
+    let settled_2 = wait_until_turns_settled(&h, &room_id).await;
+    assert_eq!(settled_2["room"]["status"], "active");
+    assert!(settled_2["room"]["pause_reason"].is_null());
+    assert!(settled_2["room"]["escalation_card_id"].is_null());
+    assert_eq!(settled_2["room"]["turn_count"], 2);
+
+    let owner_msg_2 = settled_2["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| {
+            m["sender_kind"] == "owner"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("Blue-green cutover") && c.contains(owner_note_2))
+        })
+        .expect("Owner message must preserve both chosen option and note");
+    assert_eq!(
+        owner_msg_2["mentioned_agent_ids"],
+        json!([h.ic_a1_id.as_str()])
+    );
+
+    {
+        let recorded = h.recorded_turns.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].agent_id, h.ic_a1_id);
+        assert!(recorded[1].prompt.contains("Blue-green cutover"));
+        assert!(recorded[1].prompt.contains(owner_note_2));
+    }
+}
+
+#[tokio::test]
+async fn escalation_preserves_long_multi_item_question_and_300_char_option() {
+    let h = setup_comms_harness().await;
+
+    let (st, created) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &h.owner_bearer,
+        Some(json!({
+            "title": "Long Escalation Preservation Room",
+            "participant_agent_ids": [h.lead_a_id, h.ic_a1_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+
+    // Build a ~2,000-char multi-item question and a ~300-char option with unmistakable end markers.
+    let mut long_question = String::from("Please confirm the following architectural details:\n");
+    for i in 1..=25 {
+        long_question.push_str(&format!(
+            "{i}. Confirm retention window, retry backoff, and schema migration steps for component_{i:02}.\n"
+        ));
+    }
+    long_question.push_str("FINAL_QUESTION_SENTINEL_UNTRUNCATED");
+    assert!(
+        long_question.chars().count() > 2000 && long_question.chars().count() < 4000,
+        "test question length was {}",
+        long_question.chars().count()
+    );
+
+    let long_option = format!(
+        "Option A: Adopt phased dual-write migration across all regional shards with automated shadow read comparison, strict schema version checks, zero-downtime fallback switches, and explicit operator verification checkpoints before cutting over primary write traffic — {}",
+        "FINAL_OPTION_SENTINEL_UNTRUNCATED"
+    );
+    assert!(
+        long_option.chars().count() > 280 && long_option.chars().count() < 400,
+        "test option length was {}",
+        long_option.chars().count()
+    );
+
+    let (st, esc) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_id}/escalate"),
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "reason": long_question,
+            "question": long_question,
+            "options": [long_option, "Option B: Single maintenance window cutover"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "escalate failed: {esc}");
+    let card_id_raw = esc["escalation_card_id"]
+        .as_str()
+        .expect("escalation card must be created");
+    let card_id = dispatch_core::DecisionCardId::new(card_id_raw).unwrap();
+    assert_eq!(
+        esc["room"]["pause_reason"].as_str(),
+        Some(long_question.as_str()),
+        "room pause_reason must preserve full 2,000+ char reason without truncation"
+    );
+
+    // Verify persisted DecisionCardKind preserves the full 2,000+ char question and 300+ char option.
+    let persisted_record = h
+        .state
+        .owner
+        .backend()
+        .get_decision_card_record(&h.org_id, &card_id)
+        .await
+        .unwrap()
+        .expect("escalation decision card record must be persisted");
+    match persisted_record.card.kind() {
+        dispatch_core::DecisionCardKind::ClarificationQuestion { question, options } => {
+            assert_eq!(
+                question,
+                &long_question,
+                "escalation question must not be truncated mid-word (len={})",
+                question.len()
+            );
+            assert!(question.contains("FINAL_QUESTION_SENTINEL_UNTRUNCATED"));
+            assert_eq!(
+                options.first().map(String::as_str),
+                Some(long_option.as_str())
+            );
+            assert!(
+                options[0].contains("FINAL_OPTION_SENTINEL_UNTRUNCATED"),
+                "300-char option must not be truncated mid-word"
+            );
+        }
+        other => panic!("expected ClarificationQuestion card, got {other:?}"),
+    }
+
+    // Verify /api/v1/inbox JSON also exposes the full untruncated reason (`why_you`) and option.
+    let (st, inbox) =
+        json_request(&h.app, Method::GET, "/api/v1/inbox", &h.owner_bearer, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let card = inbox["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == card_id_raw)
+        .expect("escalation card must exist in inbox");
+    assert_eq!(card["why_you"].as_str(), Some(long_question.as_str()));
+    let persisted_options = card["options"]
+        .as_array()
+        .expect("card options must be present");
+    assert_eq!(persisted_options[0].as_str(), Some(long_option.as_str()));
+    assert!(
+        persisted_options[0]
+            .as_str()
+            .unwrap()
+            .contains("FINAL_OPTION_SENTINEL_UNTRUNCATED"),
+        "300-char option must not be truncated mid-word in inbox API"
+    );
+}
+
+#[tokio::test]
+async fn queued_turn_deduplication_skips_duplicate_queued_turns_but_queues_followup_while_running()
+{
+    use dispatch_core::CommsTurnStatus;
+    use dispatch_server::owner::OwnerBackend;
+    use tokio::sync::Notify;
+
+    struct GatedCommsHarness {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        call_count: Arc<std::sync::atomic::AtomicUsize>,
+        recorded_agents: Arc<Mutex<Vec<AgentId>>>,
+    }
+
+    #[async_trait]
+    impl HarnessProvider for GatedCommsHarness {
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Codex
+        }
+
+        fn descriptor(&self) -> HarnessProviderDescriptor {
+            HarnessProviderDescriptor {
+                runtime_kind: RuntimeKind::Codex,
+                provider_id: "codex-gated-dedup".to_string(),
+                display_name: "Codex Gated Dedup".to_string(),
+                configured: true,
+                models: vec!["gpt-5.3-codex".to_string()],
+                capabilities: HarnessCapabilities {
+                    supports_streaming: true,
+                    supports_session_resume: false,
+                    supports_mcp: true,
+                    supports_steer: false,
+                    supports_interrupt: true,
+                    supports_worktree_edits: false,
+                },
+            }
+        }
+
+        async fn run_turn(
+            &self,
+            req: ChatProviderTurnRequest,
+            events: mpsc::Sender<ChatTurnEvent>,
+        ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+            let idx = self
+                .call_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.recorded_agents.lock().unwrap().push(req.agent_id);
+            if idx == 0 {
+                // Hold the very first turn in `Running` until the test posts duplicate mentions.
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            let reply = format!("Turn {idx} completed cleanly.");
+            let _ = events
+                .send(ChatTurnEvent::DeltaText {
+                    delta: reply.clone(),
+                })
+                .await;
+            Ok(ChatProviderTurnOutput {
+                new_handle: None,
+                final_text: Some(reply),
+                model: Some("gpt-5.3-codex".to_string()),
+                interrupted: false,
+            })
+        }
+
+        async fn interrupt_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _reason: &str,
+        ) -> Result<(), ChatProviderError> {
+            self.release.notify_waiters();
+            Ok(())
+        }
+
+        async fn steer_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _instruction: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::UnsupportedCapability("steer"))
+        }
+    }
+
+    let mut env = HashMap::new();
+    env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    env.insert("DISPATCH_WEB_ORIGIN".into(), WEB_ORIGIN.into());
+    let config = Arc::new(ServerConfig::from_map(&env).expect("valid config"));
+
+    let session_store = Arc::new(InMemorySessionStore::new());
+    let worker_store = Arc::new(InMemoryWorkerTokenStore::new());
+    let now = Utc::now();
+
+    let owner_bearer = format!("{NATIVE_OWNER_TOKEN_PREFIX}comms_dedup_owner_001");
+    session_store
+        .create(OwnerSession::new(
+            "sess_comms_dedup".into(),
+            hash_native_owner_token(&owner_bearer),
+            SessionKind::NativeBearer,
+            "owner-dedup-1".into(),
+            Some("owner@example.com".into()),
+            Some("Workspace Owner".into()),
+            None,
+            now,
+            now + ChronoDuration::hours(8),
+        ))
+        .await
+        .unwrap();
+
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        session_store,
+        worker_store,
+        AuthPolicy::default(),
+        system_clock(),
+    );
+    let backend = Arc::new(InMemoryOwnerBackend::new());
+    let org_id = OrgId::new("org_dedup").unwrap();
+    let team_id = TeamId::new("team_dedup").unwrap();
+    backend
+        .seed_organization(Organization::new(org_id.clone(), "Dedup Org", "dedup-org").unwrap())
+        .await
+        .unwrap();
+    backend
+        .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+        .await
+        .unwrap();
+
+    let arch_id = AgentId::new("agent_architect").unwrap();
+    let lead_id = AgentId::new("agent_lead").unwrap();
+    for (aid, name, role) in [
+        (&arch_id, "Architect", "architect"),
+        (&lead_id, "Lead Engineer", "lead"),
+    ] {
+        backend
+            .seed_agent(
+                Agent::new(
+                    aid.clone(),
+                    org_id.clone(),
+                    team_id.clone(),
+                    name,
+                    role,
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let recorded_agents = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(GatedCommsHarness {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        call_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        recorded_agents: Arc::clone(&recorded_agents),
+    });
+
+    let state = AppState::with_auth(config, auth)
+        .with_owner_backend(backend.clone())
+        .with_chat_provider(provider);
+    let app = build_router(state).expect("build router");
+
+    // 1. Create room with Lead Engineer + Architect, mentioning Lead Engineer to hold the room slot.
+    let (st, created) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Dedup Verification Room",
+            "participant_agent_ids": [lead_id, arch_id],
+            "initial_message": "@Lead Engineer start investigating.",
+            "mentioned_agent_ids": [lead_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+
+    // Wait until Lead Engineer's turn is actively Running inside the gated harness.
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("Lead Engineer turn must start running");
+
+    // 2. Post TWO messages both mentioning `@Architect` while Lead Engineer holds the room slot.
+    let (st, post_1) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "@Architect please review part 1.",
+            "mentioned_agent_ids": [arch_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(
+        post_1["enqueued_turns"].as_array().unwrap().len(),
+        1,
+        "first mention of Architect must enqueue 1 queued turn"
+    );
+
+    let (st, post_2) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "@Architect also review part 2.",
+            "mentioned_agent_ids": [arch_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(
+        post_2["enqueued_turns"].as_array().unwrap().len(),
+        0,
+        "second mention of Architect while already Queued must be deduplicated"
+    );
+
+    // 3. While Lead Engineer is `Running` (and has NO `Queued` turn), mentioning Lead Engineer
+    //    MUST still enqueue 1 follow-up turn; a second mention of Lead Engineer is deduplicated.
+    let (st, post_3) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "@Lead Engineer check this extra context when done.",
+            "mentioned_agent_ids": [lead_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(
+        post_3["enqueued_turns"].as_array().unwrap().len(),
+        1,
+        "mentioning a Running agent with no Queued turn must enqueue 1 follow-up turn"
+    );
+
+    let (st, post_4) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "@Lead Engineer one more note.",
+            "mentioned_agent_ids": [lead_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(
+        post_4["enqueued_turns"].as_array().unwrap().len(),
+        0,
+        "second follow-up mention of Lead Engineer while already Queued must be deduplicated"
+    );
+
+    // Verify durable turn queue contains exactly 1 Running (Lead) + 1 Queued (Architect) + 1 Queued (Lead).
+    let turns_mid = backend.list_comms_turns(&org_id, &room_id).await.unwrap();
+    let queued_arch = turns_mid
+        .iter()
+        .filter(|t| t.status == CommsTurnStatus::Queued && t.target_agent_id == arch_id)
+        .count();
+    let queued_lead = turns_mid
+        .iter()
+        .filter(|t| t.status == CommsTurnStatus::Queued && t.target_agent_id == lead_id)
+        .count();
+    let running_lead = turns_mid
+        .iter()
+        .filter(|t| t.status == CommsTurnStatus::Running && t.target_agent_id == lead_id)
+        .count();
+    assert_eq!(running_lead, 1);
+    assert_eq!(queued_arch, 1, "Architect must have exactly 1 Queued turn");
+    assert_eq!(
+        queued_lead, 1,
+        "Lead Engineer must have exactly 1 Queued follow-up turn"
+    );
+
+    // 4. Release the Running turn and verify all 3 distinct turns execute and `turn_count == 3`
+    //    (not 5!), proving remaining turn budget was not double-charged.
+    release.notify_waiters();
+
+    for _ in 0..100 {
+        let turns = backend.list_comms_turns(&org_id, &room_id).await.unwrap();
+        if turns.len() == 3 && turns.iter().all(|t| t.status == CommsTurnStatus::Completed) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let final_room = backend
+        .get_comms_room(&org_id, &room_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let final_turns = backend.list_comms_turns(&org_id, &room_id).await.unwrap();
+    assert_eq!(final_turns.len(), 3);
+    assert!(
+        final_turns
+            .iter()
+            .all(|t| t.status == CommsTurnStatus::Completed)
+    );
+    assert_eq!(
+        final_room.turn_count, 3,
+        "deduplicated mentions must not double-charge turn_count"
+    );
+    assert_eq!(
+        *recorded_agents.lock().unwrap(),
+        vec![lead_id.clone(), arch_id, lead_id],
+        "turns must execute in FIFO order: initial Lead, single Architect, single Lead follow-up"
+    );
+}
+
+#[tokio::test]
+async fn room_defaults_use_60_turn_limit_and_3_mentions() {
+    let h = setup_comms_harness().await;
+
+    let (st, created) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &h.owner_bearer,
+        Some(json!({
+            "title": "Defaults Check Room",
+            "participant_agent_ids": [h.lead_a_id, h.ic_a1_id, h.ic_a2_id, h.lead_b_id],
+            "initial_message": "Ping three participants at once.",
+            "mentioned_agent_ids": [h.lead_a_id, h.ic_a1_id, h.ic_a2_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(created["room"]["turn_limit"], DEFAULT_COMMS_ROOM_TURN_LIMIT);
+    assert_eq!(created["room"]["turn_limit"], 60);
+    assert_eq!(
+        created["messages"][0]["mentioned_agent_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+    let settled = wait_until_turns_settled(&h, &room_id).await;
+    assert_eq!(settled["room"]["turn_count"], 3);
+    assert_eq!(settled["room"]["turn_limit"], 60);
 }

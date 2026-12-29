@@ -35,7 +35,7 @@ CREATE TABLE agent_comms_rooms (
     project_id TEXT,
     ticket_id TEXT,
     turn_count INTEGER NOT NULL DEFAULT 0 CHECK (turn_count >= 0),
-    turn_limit INTEGER NOT NULL DEFAULT 20 CHECK (turn_limit >= 1 AND turn_limit <= 200),
+    turn_limit INTEGER NOT NULL DEFAULT 60 CHECK (turn_limit >= 1 AND turn_limit <= 200),
     escalation_card_id TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -95,7 +95,7 @@ CREATE TABLE agent_comms_messages (
     content TEXT NOT NULL CHECK (btrim(content) <> '' AND char_length(content) <= 8192),
     mentioned_agent_ids JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (
         jsonb_typeof(mentioned_agent_ids) = 'array'
-        AND jsonb_array_length(mentioned_agent_ids) <= 2
+        AND jsonb_array_length(mentioned_agent_ids) <= 3
     ),
     model TEXT CHECK (model IS NULL OR btrim(model) <> ''),
     tool_summary_json JSONB,

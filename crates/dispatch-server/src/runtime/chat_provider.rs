@@ -19879,7 +19879,7 @@ done
             ),
             (
                 "post_room_message",
-                "Posts a message to an active multi-agent room. Include mentioned_agent_ids (max 2 active participants) ONLY when another participant needs to reply; omit mentions when wrapping up.",
+                "Posts a message to an active multi-agent room. Include mentioned_agent_ids (max 3 active participants) ONLY when another participant needs to reply; omit mentions when wrapping up.",
             ),
             (
                 "invite_to_room",
@@ -21747,11 +21747,11 @@ done
             ),
             (
                 "open_agent_room",
-                "Opens a structured read-only multi-agent communication room with topology-authorized participants, posts the initial message, and triggers async @mention turns (max 2 mentions).",
+                "Opens a structured read-only multi-agent communication room with topology-authorized participants, posts the initial message, and triggers async @mention turns (max 3 mentions).",
             ),
             (
                 "post_room_message",
-                "Posts a message to an active multi-agent room. Include mentioned_agent_ids (max 2 active participants) ONLY when another participant needs to reply; omit mentions when wrapping up.",
+                "Posts a message to an active multi-agent room. Include mentioned_agent_ids (max 3 active participants) ONLY when another participant needs to reply; omit mentions when wrapping up.",
             ),
             (
                 "invite_to_room",
@@ -23354,7 +23354,7 @@ done
                                     "kind": "mcp",
                                     "serverName": "dispatch",
                                     "toolName": "open_agent_room",
-                                    "title": "Opens a structured read-only multi-agent communication room with topology-authorized participants, posts the initial message, and triggers async @mention turns (max 2 mentions).",
+                                    "title": "Opens a structured read-only multi-agent communication room with topology-authorized participants, posts the initial message, and triggers async @mention turns (max 3 mentions).",
                                     "rawInput": {
                                         "title": "Sync architecture",
                                         "participant_agent_ids": ["agent_a", "agent_b"],

@@ -288,7 +288,7 @@ impl DispatchMcpServer {
     /// Opens a read-only multi-agent communication room with authorized participants and posts the opening message.
     #[tool(
         name = "open_agent_room",
-        description = "Opens a structured read-only multi-agent communication room with topology-authorized participants, posts the initial message, and triggers async @mention turns (max 2 mentions)."
+        description = "Opens a structured read-only multi-agent communication room with topology-authorized participants, posts the initial message, and triggers async @mention turns (max 3 mentions)."
     )]
     pub async fn open_agent_room(
         &self,
@@ -321,10 +321,10 @@ impl DispatchMcpServer {
         ok_json_result(&response)
     }
 
-    /// Posts a message to an active multi-agent room with up to 2 optional `@mentions`.
+    /// Posts a message to an active multi-agent room with up to 3 optional `@mentions`.
     #[tool(
         name = "post_room_message",
-        description = "Posts a message to an active multi-agent room. Include mentioned_agent_ids (max 2 active participants) ONLY when another participant needs to reply; omit mentions when wrapping up."
+        description = "Posts a message to an active multi-agent room. Include mentioned_agent_ids (max 3 active participants) ONLY when another participant needs to reply; omit mentions when wrapping up."
     )]
     pub async fn post_room_message(
         &self,

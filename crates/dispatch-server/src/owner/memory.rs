@@ -4012,6 +4012,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             if room.status == CommsRoomStatus::NeedsOwnerInput && input.resume_from_owner_input {
                 room.status = CommsRoomStatus::Active;
                 room.pause_reason = None;
+                room.escalation_card_id = None;
                 resumed_from_owner_input = true;
             } else if input.allow_non_active_for_close {
                 // Closing summary allowed on active, paused, or needs_owner_input rooms.
@@ -4045,7 +4046,18 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .push(msg.clone());
 
         let mut created_turns = Vec::with_capacity(turns.len());
+        let room_turns = guard.comms_turns.entry(key.clone()).or_default();
         for t in turns {
+            // Deduplicate queued turns per (room_id, target_agent_id) so repeated mentions do not
+            // double-enqueue or double-charge turn_limit while a turn is already queued.
+            // If the agent only has a Running turn (and no Queued turn), 1 follow-up IS queued.
+            let already_queued = room_turns.iter().any(|existing| {
+                existing.status == CommsTurnStatus::Queued
+                    && existing.target_agent_id == t.target_agent_id
+            });
+            if already_queued {
+                continue;
+            }
             let rec = CommsTurnRecord {
                 id: t.id.clone(),
                 org_id: t.org_id.clone(),
@@ -4058,11 +4070,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 started_at: None,
                 completed_at: None,
             };
-            guard
-                .comms_turns
-                .entry(key.clone())
-                .or_default()
-                .push(rec.clone());
+            room_turns.push(rec.clone());
             created_turns.push(rec);
         }
 
@@ -4347,16 +4355,28 @@ impl OwnerBackend for InMemoryOwnerBackend {
             created_card_id = Some(card.id().clone());
         }
 
-        let room = guard.comms_rooms.get_mut(&key).unwrap();
-        room.status = CommsRoomStatus::NeedsOwnerInput;
-        room.pause_reason = Some(input.pause_reason.clone());
-        if let Some(ref cid) = created_card_id {
-            room.escalation_card_id = Some(cid.clone());
+        let room_snapshot = {
+            let room = guard.comms_rooms.get_mut(&key).unwrap();
+            room.status = CommsRoomStatus::NeedsOwnerInput;
+            room.pause_reason = Some(input.pause_reason.clone());
+            if let Some(ref cid) = created_card_id {
+                room.escalation_card_id = Some(cid.clone());
+            }
+            room.updated_at = advance_timestamp(room.updated_at, now);
+            room.clone()
+        };
+        if let Some(turns) = guard.comms_turns.get_mut(&key) {
+            for t in turns.iter_mut() {
+                if t.status == CommsTurnStatus::Queued {
+                    t.status = CommsTurnStatus::Cancelled;
+                    t.error_message = Some("Cancelled because room escalated to owner".to_string());
+                    t.completed_at = Some(now);
+                }
+            }
         }
-        room.updated_at = advance_timestamp(room.updated_at, now);
         Ok(EscalateCommsRoomResult {
-            room: room.clone(),
-            escalation_card_id: room.escalation_card_id.clone(),
+            escalation_card_id: room_snapshot.escalation_card_id.clone(),
+            room: room_snapshot,
             already_escalated: false,
         })
     }
@@ -4386,6 +4406,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         let now = Utc::now();
         room.status = CommsRoomStatus::Active;
         room.pause_reason = None;
+        room.escalation_card_id = None;
         room.updated_at = advance_timestamp(room.updated_at, now);
         Ok(Some(room.clone()))
     }
