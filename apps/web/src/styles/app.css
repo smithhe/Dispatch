@@ -10585,26 +10585,29 @@ a {
   --comms-speaker: var(--comms-speaker-7);
 }
 
-/* One border recipe for every speaker; senders without a slot stay neutral */
+/* Senders without a speaker slot stay neutral */
 .comms-msg-card.is-agent,
 .comms-msg-card.is-owner {
   --comms-card-speaker: var(--comms-speaker, var(--border-strong));
-  border-color: color-mix(in srgb, var(--comms-card-speaker) 65%, var(--bg-surface));
+}
+
+/* Agents, live or finished, get only the speaker bar; the owner keeps a full box */
+.comms-msg-card.is-agent {
+  border: none;
   border-left: 3px solid var(--comms-card-speaker);
+  border-radius: 2px;
 }
 
 .comms-msg-card.is-owner {
   --comms-speaker: var(--comms-speaker-owner);
+  border-color: color-mix(in srgb, var(--comms-card-speaker) 65%, var(--bg-surface));
+  border-left: 3px solid var(--comms-card-speaker);
   background: rgba(59, 130, 246, 0.08);
 }
 
 .comms-msg-card.is-system {
   background: rgba(148, 163, 184, 0.06);
   border-style: dashed;
-}
-
-.comms-msg-card.is-streaming {
-  border-color: var(--comms-card-speaker);
 }
 
 .comms-msg-card.is-turn-failed {
