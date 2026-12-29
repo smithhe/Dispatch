@@ -3,25 +3,26 @@
 //!
 //! Security & safety invariants:
 //! - Every agent turn inside a room executes strictly with `ChatAutonomyMode::PlanReadOnly`
-//!   (discussion, read-only inspection, and ticket-coordination only).
+//!   (discussion and read-only coordination; no direct code edits or task mutations).
 //! - Every message is bounded to at most 2 `@mentions`, never self-mentions the sender, and
 //!   only mentions active participants of the room.
 //! - Rooms auto-pause cleanly when reaching `turn_limit` (default 20), and `Continue` extends
 //!   by `+10` turns and resumes queued turns.
-//! - Ephemeral per-turn `dispatch-mcp` worker tokens are automatically revoked on turn drop.
+//! - Ephemeral per-turn `dispatch-mcp` worker tokens are strictly restricted to the active room
+//!   turn (the 5 room-scoped tools) and are automatically revoked on turn drop.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use dispatch_core::{
     Agent, AgentId, AgentStatus, COMMS_ROOM_CONTINUE_TURN_INCREMENT, ChatAutonomyMode,
     ChatSessionId, ChatTurnId, CommsError, CommsMessageSenderKind, CommsRoomKind, CommsRoomStatus,
     CommsTurnStatus, CredentialId, DEFAULT_COMMS_ROOM_TURN_LIMIT, DecisionCard, DecisionCardId,
-    DecisionCardKind, OrgId, OrgRoster, Organization, RoomId, RoomMessageId, RoomTurnId,
+    DecisionCardKind, OrgId, OrgRoster, Organization, ProductId, RoomId, RoomMessageId, RoomTurnId,
     RosterError, Team, TeamId, validate_comms_mentions, validate_comms_message_content,
     validate_comms_room_title, validate_comms_room_topic, validate_comms_turn_limit,
 };
@@ -56,9 +57,13 @@ use super::comms_types::{
 };
 use super::service::OwnerService;
 
-const COMMS_ORG_BUS_CAPACITY: usize = 512;
+const COMMS_ORG_BUS_CAPACITY: usize = 2048;
 const DEFAULT_MAX_COMMS_STREAMS: usize = 256;
 const DEFAULT_ROOM_TURN_TIMEOUT: Duration = Duration::from_secs(120);
+const ORPHAN_RUNNING_TURN_GRACE: Duration = Duration::from_secs(60);
+const COMMS_DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(120);
+const COMMS_DELTA_FLUSH_MAX_BYTES: usize = 2048;
+const MAX_ROOM_DETAIL_EVENTS: usize = 200;
 const EPHEMERAL_COMMS_MCP_TOKEN_TTL_SECS: i64 = 900;
 const MAX_ROOM_HISTORY_MESSAGES: usize = 24;
 const MAX_ROOM_HISTORY_MSG_BYTES: usize = 2048;
@@ -144,13 +149,63 @@ impl Drop for EphemeralCommsTokenGuard {
     }
 }
 
-type RoomEventLocks = Arc<StdMutex<HashMap<(OrgId, RoomId), Arc<tokio::sync::Mutex<()>>>>>;
+type RoomEventLocks = Arc<StdMutex<HashMap<(OrgId, RoomId), Weak<tokio::sync::Mutex<()>>>>>;
+type OrgCommsBusMap = HashMap<OrgId, broadcast::Sender<CommsStreamEvent>>;
+
+/// Pruned per-organization broadcast subscription for live comms room SSE streams.
+///
+/// When the last live subscriber for an organization drops, its channel entry is removed
+/// from `org_buses` so high-throughput streaming in one org never lags another org and idle
+/// org entries do not accumulate unboundedly.
+pub struct CommsOrgBusSubscription {
+    buses: Arc<StdMutex<OrgCommsBusMap>>,
+    org_id: OrgId,
+    rx: Option<broadcast::Receiver<CommsStreamEvent>>,
+}
+
+impl CommsOrgBusSubscription {
+    pub async fn recv(&mut self) -> Result<CommsStreamEvent, broadcast::error::RecvError> {
+        match self.rx.as_mut() {
+            Some(rx) => rx.recv().await,
+            None => Err(broadcast::error::RecvError::Closed),
+        }
+    }
+}
+
+impl Drop for CommsOrgBusSubscription {
+    fn drop(&mut self) {
+        let _ = self.rx.take();
+        let mut map = self.buses.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = map.get(&self.org_id)
+            && tx.receiver_count() == 0
+        {
+            map.remove(&self.org_id);
+        }
+    }
+}
+
+struct RoomEventLockGuard {
+    locks: RoomEventLocks,
+    key: (OrgId, RoomId),
+}
+
+impl Drop for RoomEventLockGuard {
+    fn drop(&mut self) {
+        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        if locks
+            .get(&self.key)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            locks.remove(&self.key);
+        }
+    }
+}
 
 /// Async multi-agent room coordinator driving `@mention` turns, read-only `PlanReadOnly`
 /// harness execution, turn-budget auto-pausing, Decision Inbox escalations, and SSE fan-out.
 #[derive(Clone)]
 pub struct CommsRuntimeEngine {
-    org_bus: broadcast::Sender<CommsStreamEvent>,
+    org_buses: Arc<StdMutex<OrgCommsBusMap>>,
     stream_permits: Arc<Semaphore>,
     room_slots: Arc<StdMutex<HashSet<(OrgId, RoomId)>>>,
     active_turns: Arc<StdMutex<HashMap<(OrgId, RoomId), ActiveRoomTurnControl>>>,
@@ -175,9 +230,8 @@ impl Default for CommsRuntimeEngine {
 
 impl CommsRuntimeEngine {
     pub fn new() -> Self {
-        let (org_bus, _) = broadcast::channel(COMMS_ORG_BUS_CAPACITY);
         Self {
-            org_bus,
+            org_buses: Arc::new(StdMutex::new(HashMap::new())),
             stream_permits: Arc::new(Semaphore::new(DEFAULT_MAX_COMMS_STREAMS)),
             room_slots: Arc::new(StdMutex::new(HashSet::new())),
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
@@ -192,8 +246,33 @@ impl CommsRuntimeEngine {
         self
     }
 
-    pub fn subscribe_org(&self) -> broadcast::Receiver<CommsStreamEvent> {
-        self.org_bus.subscribe()
+    pub fn subscribe_org(&self, org_id: &OrgId) -> CommsOrgBusSubscription {
+        let rx = {
+            let mut map = self.org_buses.lock().unwrap_or_else(|e| e.into_inner());
+            let sender = map
+                .entry(org_id.clone())
+                .or_insert_with(|| broadcast::channel(COMMS_ORG_BUS_CAPACITY).0);
+            sender.subscribe()
+        };
+        CommsOrgBusSubscription {
+            buses: Arc::clone(&self.org_buses),
+            org_id: org_id.clone(),
+            rx: Some(rx),
+        }
+    }
+
+    pub fn active_room_event_lock_count(&self) -> usize {
+        self.room_event_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn active_org_bus_count(&self) -> usize {
+        self.org_buses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub fn try_acquire_stream_permit(&self) -> Result<OwnedSemaphorePermit, OwnerError> {
@@ -203,7 +282,13 @@ impl CommsRuntimeEngine {
     }
 
     pub fn publish_event(&self, ev: CommsStreamEvent) {
-        let _ = self.org_bus.send(ev);
+        let sender = {
+            let map = self.org_buses.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&ev.org_id).cloned()
+        };
+        if let Some(tx) = sender {
+            let _ = tx.send(ev);
+        }
     }
 
     pub fn shutdown(&self) {
@@ -238,11 +323,15 @@ impl CommsRuntimeEngine {
     }
 
     /// Requests interruption of the currently running turn in `(org_id, room_id)`, if any.
+    /// When `exclude_turn_id` matches the active turn (e.g. a worker closing or escalating the
+    /// room from inside its own active turn), interruption is skipped so the calling turn
+    /// finishes cleanly instead of self-interrupting mid-MCP response.
     pub async fn interrupt_room_turn(
         &self,
         org_id: &OrgId,
         room_id: &RoomId,
         reason: &str,
+        exclude_turn_id: Option<&RoomTurnId>,
     ) -> bool {
         let ctrl = {
             let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
@@ -251,6 +340,9 @@ impl CommsRuntimeEngine {
         let Some(ctrl) = ctrl else {
             return false;
         };
+        if exclude_turn_id.is_some_and(|excl| &ctrl.turn_id == excl) {
+            return false;
+        }
         ctrl.interrupt_flag.store(true, Ordering::SeqCst);
         if let Ok(mut r) = ctrl.interrupt_reason.lock() {
             *r = Some(reason.to_string());
@@ -442,7 +534,7 @@ impl CommsRuntimeEngine {
 
         let initial_content = match req.initial_message.as_deref() {
             Some(raw) if !raw.trim().is_empty() => {
-                Some(validate_comms_message_content(raw).map_err(map_comms_err)?)
+                Some(redact_and_validate_message_content(ai_service, raw)?)
             }
             _ => None,
         };
@@ -617,7 +709,9 @@ impl CommsRuntimeEngine {
         else {
             return Err(OwnerError::NotFound("comms room not found"));
         };
-        let interrupted = self.interrupt_room_turn(&org_id, room_id, &reason).await;
+        let interrupted = self
+            .interrupt_room_turn(&org_id, room_id, &reason, None)
+            .await;
         let _ = self
             .record_and_publish_event(
                 backend.as_ref(),
@@ -716,6 +810,7 @@ impl CommsRuntimeEngine {
             &org_id,
             room_id,
             "Closed by owner",
+            None,
         )
         .await
     }
@@ -874,7 +969,7 @@ impl CommsRuntimeEngine {
             None => String::new(),
         };
         let initial_content =
-            validate_comms_message_content(&req.initial_message).map_err(map_comms_err)?;
+            redact_and_validate_message_content(ai_service, &req.initial_message)?;
         let mentions = validate_comms_mentions(&req.mentioned_agent_ids).map_err(map_comms_err)?;
 
         let backend = owner.backend();
@@ -1113,9 +1208,9 @@ impl CommsRuntimeEngine {
         let Some(room) = backend.get_comms_room(&worker.org_id, room_id).await? else {
             return Err(OwnerError::NotFound("comms room not found"));
         };
-        if room.status.is_closed() {
+        if room.status != CommsRoomStatus::Active {
             return Err(OwnerError::Conflict(
-                "cannot invite participants to a closed room",
+                "cannot invite participants unless the room is active",
             ));
         }
 
@@ -1289,21 +1384,54 @@ impl CommsRuntimeEngine {
             CommsRoomStatus::Active => {}
         }
 
-        // Resolve a product for Decision Inbox card routing (preferring room.product_id, then
-        // first active product in the org).
-        let target_product_id = match room.product_id.clone() {
-            Some(pid) => Some(pid),
-            None => {
-                let products = backend.list_products_for_org(&worker.org_id).await?;
-                products
-                    .iter()
-                    .find(|p| !p.product.status().is_archived())
-                    .or_else(|| products.first())
-                    .map(|p| p.product.id().clone())
-            }
+        // Resolve an active product for Decision Inbox card routing without ever picking an
+        // archived product (which would fail with 409) and only attach project_id/ticket_id
+        // when they belong to that resolved active product (satisfying composite DB FKs).
+        let products = backend.list_products_for_org(&worker.org_id).await?;
+        let is_active_product = |pid: &ProductId| {
+            products
+                .iter()
+                .any(|p| p.product.id() == pid && !p.product.status().is_archived())
+        };
+        let ticket_rec = match room.ticket_id.as_ref() {
+            Some(tid) => backend.get_ticket(&worker.org_id, tid).await?,
+            None => None,
+        };
+        let project_rec = match room.project_id.as_ref() {
+            Some(proj_id) => backend.get_project(&worker.org_id, proj_id).await?,
+            None => None,
+        };
+        let target_product_id: Option<ProductId> = match room.product_id.as_ref() {
+            Some(pid) => is_active_product(pid).then(|| pid.clone()),
+            None => ticket_rec
+                .as_ref()
+                .map(|t| &t.product_id)
+                .filter(|pid| is_active_product(pid))
+                .cloned()
+                .or_else(|| {
+                    project_rec
+                        .as_ref()
+                        .map(|p| &p.product_id)
+                        .filter(|pid| is_active_product(pid))
+                        .cloned()
+                })
+                .or_else(|| {
+                    products
+                        .iter()
+                        .find(|p| !p.product.status().is_archived())
+                        .map(|p| p.product.id().clone())
+                }),
         };
 
         let (decision_card, inbox_metadata) = if let Some(product_id) = target_product_id {
+            let card_project_id = project_rec
+                .as_ref()
+                .filter(|p| p.product_id == product_id)
+                .map(|p| p.id.clone());
+            let card_ticket_id = ticket_rec
+                .as_ref()
+                .filter(|t| t.product_id == product_id)
+                .map(|t| t.id.clone());
             let card_id =
                 DecisionCardId::new(generate_hex_id("card_")?).map_err(|_| OwnerError::Internal)?;
             let card_title = format!("Room Escalation: {}", room.title)
@@ -1322,8 +1450,8 @@ impl CommsRuntimeEngine {
             )
             .map_err(|_| OwnerError::BadRequest("invalid escalation decision card"))?
             .with_context(
-                room.project_id.clone(),
-                room.ticket_id.clone(),
+                card_project_id,
+                card_ticket_id,
                 Some(worker.agent_id.clone()),
             )
             .map_err(|_| OwnerError::Internal)?;
@@ -1353,6 +1481,19 @@ impl CommsRuntimeEngine {
             .await?;
 
         if !escalated.already_escalated {
+            let interrupt_msg = escalated
+                .room
+                .pause_reason
+                .as_deref()
+                .unwrap_or("Escalated to owner");
+            let _ = self
+                .interrupt_room_turn(
+                    &worker.org_id,
+                    room_id,
+                    interrupt_msg,
+                    worker.comms_turn_id.as_ref(),
+                )
+                .await;
             let _ = self
                 .record_and_publish_event(
                     backend.as_ref(),
@@ -1456,6 +1597,7 @@ impl CommsRuntimeEngine {
             &worker.org_id,
             room_id,
             &format!("Closed by {}", worker.agent_id),
+            worker.comms_turn_id.as_ref(),
         )
         .await
     }
@@ -1482,10 +1624,9 @@ impl CommsRuntimeEngine {
         resume_from_owner_input: bool,
     ) -> Result<PostCommsMessageResponse, OwnerError> {
         let backend = owner.backend();
-        let Some(existing_room) = backend.get_comms_room(org_id, room_id).await? else {
+        if backend.get_comms_room(org_id, room_id).await?.is_none() {
             return Err(OwnerError::NotFound("comms room not found"));
-        };
-        let was_needs_owner_input = existing_room.status == CommsRoomStatus::NeedsOwnerInput;
+        }
 
         let participants = backend.list_comms_participants(org_id, room_id).await?;
         let agents = backend.list_agents_for_org(org_id).await?;
@@ -1530,7 +1671,7 @@ impl CommsRuntimeEngine {
             });
         }
 
-        let (room, message, enqueued_records) = backend
+        let append_res = backend
             .append_comms_message_and_enqueue_turns(
                 &AppendCommsMessageInput {
                     id: msg_id,
@@ -1549,9 +1690,10 @@ impl CommsRuntimeEngine {
                 &turn_inputs,
             )
             .await?;
-
-        let resumed_from_owner_input =
-            was_needs_owner_input && room.status == CommsRoomStatus::Active;
+        let room = append_res.room;
+        let message = append_res.message;
+        let enqueued_records = append_res.enqueued_turns;
+        let resumed_from_owner_input = append_res.resumed_from_owner_input;
         if resumed_from_owner_input {
             let _ = self
                 .record_and_publish_event(
@@ -1622,13 +1764,16 @@ impl CommsRuntimeEngine {
         org_id: &OrgId,
         room_id: &RoomId,
         reason: &str,
+        exclude_turn_id: Option<&RoomTurnId>,
     ) -> Result<CommsRoomActionResponse, OwnerError> {
         let Some((closed_room, cancelled_queued)) =
             backend.close_comms_room(org_id, room_id).await?
         else {
             return Err(OwnerError::NotFound("comms room not found"));
         };
-        let interrupted = self.interrupt_room_turn(org_id, room_id, reason).await;
+        let interrupted = self
+            .interrupt_room_turn(org_id, room_id, reason, exclude_turn_id)
+            .await;
         let _ = self
             .record_and_publish_event(
                 backend,
@@ -1749,15 +1894,42 @@ impl CommsRuntimeEngine {
                             }),
                         )
                         .await;
+                    if self
+                        .release_slot_and_recheck_queued(
+                            backend.as_ref(),
+                            &org_id,
+                            &room_id,
+                            &mut slot_guard,
+                        )
+                        .await
+                    {
+                        continue;
+                    }
                     break;
                 }
                 Ok(ClaimNextCommsTurnResult::NotActive) => {
+                    if self
+                        .release_slot_and_recheck_queued(
+                            backend.as_ref(),
+                            &org_id,
+                            &room_id,
+                            &mut slot_guard,
+                        )
+                        .await
+                    {
+                        continue;
+                    }
                     break;
                 }
                 Ok(ClaimNextCommsTurnResult::Empty) => {
-                    // Since we exclusively hold `slot_guard`, check if an orphaned `running`
-                    // turn exists without a live control entry (e.g., after a task panic) and
-                    // recover it cleanly so the room is never permanently wedged.
+                    // Only recover a `running` turn absent from local `active_turns` if its
+                    // runtime exceeds `turn_timeout + ORPHAN_RUNNING_TURN_GRACE`, so in a
+                    // multi-replica PostgreSQL deployment one replica never kills another
+                    // replica's live turn. Unconditional restart recovery runs at startup in
+                    // `recover_stale_turns`.
+                    let stale_cutoff = Utc::now()
+                        - ChronoDuration::from_std(self.turn_timeout + ORPHAN_RUNNING_TURN_GRACE)
+                            .unwrap_or_else(|_| ChronoDuration::seconds(180));
                     let orphaned_running: Option<CommsTurnRecord> = backend
                         .list_comms_turns(&org_id, &room_id)
                         .await
@@ -1768,6 +1940,10 @@ impl CommsRuntimeEngine {
                                 .find(|t| t.status == CommsTurnStatus::Running)
                         })
                         .filter(|running| {
+                            let started = running.started_at.unwrap_or(running.created_at);
+                            if started > stale_cutoff {
+                                return false;
+                            }
                             let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
                             !map.get(&key).is_some_and(|c| c.turn_id == running.id)
                         });
@@ -1776,7 +1952,7 @@ impl CommsRuntimeEngine {
                             org_id = %org_id,
                             room_id = %room_id,
                             turn_id = %orphan.id,
-                            "recovering orphaned running comms turn with no active control entry"
+                            "recovering stale running comms turn past lease timeout"
                         );
                         self.finish_turn(
                             backend.as_ref(),
@@ -1784,36 +1960,23 @@ impl CommsRuntimeEngine {
                             &room_id,
                             &orphan,
                             CommsTurnStatus::Interrupted,
-                            Some("Recovered orphaned running turn".to_string()),
+                            Some("Recovered stale running turn".to_string()),
                             "turn_interrupted",
                         )
                         .await;
                         continue;
                     }
 
-                    // Release worker slot and re-check once to eliminate missed-wakeup races.
-                    slot_guard.release();
-                    if self.shutting_down.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let should_resume = match backend.get_comms_room(&org_id, &room_id).await {
-                        Ok(Some(room)) if room.status == CommsRoomStatus::Active => backend
-                            .list_comms_turns(&org_id, &room_id)
-                            .await
-                            .map(|turns| turns.iter().any(|t| t.status == CommsTurnStatus::Queued))
-                            .unwrap_or(false),
-                        _ => false,
-                    };
-                    if should_resume {
-                        let reacquired = {
-                            let mut slots =
-                                self.room_slots.lock().unwrap_or_else(|e| e.into_inner());
-                            slots.insert(key.clone())
-                        };
-                        if reacquired {
-                            slot_guard.released = false;
-                            continue;
-                        }
+                    if self
+                        .release_slot_and_recheck_queued(
+                            backend.as_ref(),
+                            &org_id,
+                            &room_id,
+                            &mut slot_guard,
+                        )
+                        .await
+                    {
+                        continue;
                     }
                     break;
                 }
@@ -2393,89 +2556,189 @@ impl CommsRuntimeEngine {
         let consumer_agent_id = agent.id().clone();
 
         let consumer = tokio::spawn(async move {
-            while let Some(ev) = ev_rx.recv().await {
-                match ev {
-                    ChatTurnEvent::DeltaText { delta } => {
-                        let (safe, _) = consumer_ai.redact_text(&delta);
-                        {
-                            let mut buf =
-                                consumer_partial.lock().unwrap_or_else(|e| e.into_inner());
-                            buf.push_str(&safe);
+            let mut pending_delta = String::new();
+            let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+            loop {
+                let maybe_ev = if let Some(deadline) = flush_deadline {
+                    tokio::select! {
+                        biased;
+                        ev = ev_rx.recv() => Some(ev),
+                        _ = tokio::time::sleep_until(deadline) => None,
+                    }
+                } else {
+                    Some(ev_rx.recv().await)
+                };
+
+                match maybe_ev {
+                    None => {
+                        flush_deadline = None;
+                        if !pending_delta.is_empty() {
+                            let chunk = std::mem::take(&mut pending_delta);
+                            let _ = consumer_engine
+                                .record_and_publish_event(
+                                    consumer_backend.as_ref(),
+                                    &consumer_org,
+                                    &consumer_room,
+                                    Some(consumer_turn.clone()),
+                                    "delta_text",
+                                    json!({
+                                        "turn_id": consumer_turn,
+                                        "target_agent_id": consumer_agent_id,
+                                        "delta": chunk,
+                                    }),
+                                )
+                                .await;
                         }
-                        let _ = consumer_engine
-                            .record_and_publish_event(
-                                consumer_backend.as_ref(),
-                                &consumer_org,
-                                &consumer_room,
-                                Some(consumer_turn.clone()),
-                                "delta_text",
-                                json!({
-                                    "turn_id": consumer_turn,
-                                    "target_agent_id": consumer_agent_id,
-                                    "delta": safe,
-                                }),
-                            )
-                            .await;
                     }
-                    ChatTurnEvent::ToolCallStarted {
-                        call_id,
-                        tool_name,
-                        summary,
-                    } => {
-                        let safe_summary = summary.map(|s| consumer_ai.redact_text(&s).0);
-                        let _ = consumer_engine
-                            .record_and_publish_event(
-                                consumer_backend.as_ref(),
-                                &consumer_org,
-                                &consumer_room,
-                                Some(consumer_turn.clone()),
-                                "tool_call_started",
-                                json!({
-                                    "turn_id": consumer_turn,
-                                    "target_agent_id": consumer_agent_id,
-                                    "call_id": call_id,
-                                    "tool_name": tool_name,
-                                    "summary": safe_summary,
-                                }),
-                            )
-                            .await;
+                    Some(None) => {
+                        if !pending_delta.is_empty() {
+                            let chunk = std::mem::take(&mut pending_delta);
+                            let _ = consumer_engine
+                                .record_and_publish_event(
+                                    consumer_backend.as_ref(),
+                                    &consumer_org,
+                                    &consumer_room,
+                                    Some(consumer_turn.clone()),
+                                    "delta_text",
+                                    json!({
+                                        "turn_id": consumer_turn,
+                                        "target_agent_id": consumer_agent_id,
+                                        "delta": chunk,
+                                    }),
+                                )
+                                .await;
+                        }
+                        break;
                     }
-                    ChatTurnEvent::ToolCallCompleted {
-                        call_id,
-                        tool_name,
-                        succeeded,
-                        summary,
-                    } => {
-                        let safe_summary = summary.map(|s| consumer_ai.redact_text(&s).0);
-                        {
-                            let mut list = consumer_tools.lock().unwrap_or_else(|e| e.into_inner());
-                            if list.len() < 16 {
-                                list.push(json!({
-                                    "tool_name": tool_name,
-                                    "succeeded": succeeded,
-                                    "summary": safe_summary,
-                                }));
+                    Some(Some(ev)) => match ev {
+                        ChatTurnEvent::DeltaText { delta } => {
+                            let (safe, _) = consumer_ai.redact_text(&delta);
+                            {
+                                let mut buf =
+                                    consumer_partial.lock().unwrap_or_else(|e| e.into_inner());
+                                buf.push_str(&safe);
+                            }
+                            pending_delta.push_str(&safe);
+                            if pending_delta.len() >= COMMS_DELTA_FLUSH_MAX_BYTES {
+                                flush_deadline = None;
+                                let chunk = std::mem::take(&mut pending_delta);
+                                let _ = consumer_engine
+                                    .record_and_publish_event(
+                                        consumer_backend.as_ref(),
+                                        &consumer_org,
+                                        &consumer_room,
+                                        Some(consumer_turn.clone()),
+                                        "delta_text",
+                                        json!({
+                                            "turn_id": consumer_turn,
+                                            "target_agent_id": consumer_agent_id,
+                                            "delta": chunk,
+                                        }),
+                                    )
+                                    .await;
+                            } else if flush_deadline.is_none() {
+                                flush_deadline =
+                                    Some(tokio::time::Instant::now() + COMMS_DELTA_FLUSH_INTERVAL);
                             }
                         }
-                        let _ = consumer_engine
-                            .record_and_publish_event(
-                                consumer_backend.as_ref(),
-                                &consumer_org,
-                                &consumer_room,
-                                Some(consumer_turn.clone()),
-                                "tool_call_completed",
-                                json!({
-                                    "turn_id": consumer_turn,
-                                    "target_agent_id": consumer_agent_id,
-                                    "call_id": call_id,
-                                    "tool_name": tool_name,
-                                    "succeeded": succeeded,
-                                    "summary": safe_summary,
-                                }),
-                            )
-                            .await;
-                    }
-                    _ => {}
+                        ChatTurnEvent::ToolCallStarted {
+                            call_id,
+                            tool_name,
+                            summary,
+                        } => {
+                            if !pending_delta.is_empty() {
+                                flush_deadline = None;
+                                let chunk = std::mem::take(&mut pending_delta);
+                                let _ = consumer_engine
+                                    .record_and_publish_event(
+                                        consumer_backend.as_ref(),
+                                        &consumer_org,
+                                        &consumer_room,
+                                        Some(consumer_turn.clone()),
+                                        "delta_text",
+                                        json!({
+                                            "turn_id": consumer_turn,
+                                            "target_agent_id": consumer_agent_id,
+                                            "delta": chunk,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                            let safe_summary = summary.map(|s| consumer_ai.redact_text(&s).0);
+                            let _ = consumer_engine
+                                .record_and_publish_event(
+                                    consumer_backend.as_ref(),
+                                    &consumer_org,
+                                    &consumer_room,
+                                    Some(consumer_turn.clone()),
+                                    "tool_call_started",
+                                    json!({
+                                        "turn_id": consumer_turn,
+                                        "target_agent_id": consumer_agent_id,
+                                        "call_id": call_id,
+                                        "tool_name": tool_name,
+                                        "summary": safe_summary,
+                                    }),
+                                )
+                                .await;
+                        }
+                        ChatTurnEvent::ToolCallCompleted {
+                            call_id,
+                            tool_name,
+                            succeeded,
+                            summary,
+                        } => {
+                            if !pending_delta.is_empty() {
+                                flush_deadline = None;
+                                let chunk = std::mem::take(&mut pending_delta);
+                                let _ = consumer_engine
+                                    .record_and_publish_event(
+                                        consumer_backend.as_ref(),
+                                        &consumer_org,
+                                        &consumer_room,
+                                        Some(consumer_turn.clone()),
+                                        "delta_text",
+                                        json!({
+                                            "turn_id": consumer_turn,
+                                            "target_agent_id": consumer_agent_id,
+                                            "delta": chunk,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                            let safe_summary = summary.map(|s| consumer_ai.redact_text(&s).0);
+                            {
+                                let mut list =
+                                    consumer_tools.lock().unwrap_or_else(|e| e.into_inner());
+                                if list.len() < 16 {
+                                    list.push(json!({
+                                        "tool_name": tool_name,
+                                        "succeeded": succeeded,
+                                        "summary": safe_summary,
+                                    }));
+                                }
+                            }
+                            let _ = consumer_engine
+                                .record_and_publish_event(
+                                    consumer_backend.as_ref(),
+                                    &consumer_org,
+                                    &consumer_room,
+                                    Some(consumer_turn.clone()),
+                                    "tool_call_completed",
+                                    json!({
+                                        "turn_id": consumer_turn,
+                                        "target_agent_id": consumer_agent_id,
+                                        "call_id": call_id,
+                                        "tool_name": tool_name,
+                                        "succeeded": succeeded,
+                                        "summary": safe_summary,
+                                    }),
+                                )
+                                .await;
+                        }
+                        _ => {}
+                    },
                 }
             }
         });
@@ -2798,6 +3061,48 @@ impl CommsRuntimeEngine {
                 }),
             )
             .await;
+        // Prune persisted `delta_text` rows AFTER appending the terminal lifecycle event so
+        // `MAX(seq)` stays strictly monotonic while completed turns never bloat `agent_comms_events`.
+        let _ = backend
+            .prune_comms_turn_deltas(org_id, room_id, &turn.id)
+            .await;
+    }
+
+    /// Releases `slot_guard` and performs a single race-free recheck to verify whether the room
+    /// became `Active` with queued turns while the worker was exiting (eliminating missed wake-ups
+    /// across `Empty`, `TurnLimitReached`, and `NotActive` exits).
+    async fn release_slot_and_recheck_queued(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        slot_guard: &mut RoomSlotGuard,
+    ) -> bool {
+        slot_guard.release();
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return false;
+        }
+        let should_resume = match backend.get_comms_room(org_id, room_id).await {
+            Ok(Some(room)) if room.status == CommsRoomStatus::Active => backend
+                .list_comms_turns(org_id, room_id)
+                .await
+                .map(|turns| turns.iter().any(|t| t.status == CommsTurnStatus::Queued))
+                .unwrap_or(false),
+            _ => false,
+        };
+        if !should_resume {
+            return false;
+        }
+        let reacquired = {
+            let mut slots = self.room_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.insert((org_id.clone(), room_id.clone()))
+        };
+        if reacquired {
+            slot_guard.released = false;
+            true
+        } else {
+            false
+        }
     }
 
     async fn record_and_publish_event(
@@ -2810,17 +3115,27 @@ impl CommsRuntimeEngine {
         payload_json: Value,
     ) -> Result<CommsEventRecord, OwnerError> {
         // Serialize durable event append + broadcast per room so SSE observers always receive
-        // events for a given room in strictly monotonic `seq` order.
+        // events for a given room in strictly monotonic `seq` order, while storing Weak handles
+        // with RAII pruning so idle/closed rooms never leak entries in `room_event_locks`.
+        // Declare `_lock_prune_guard` BEFORE `room_lock` so LIFO drop releases `_guard`, then
+        // `room_lock` (strong count -> 0), and finally prunes the map entry.
+        let lock_key = (org_id.clone(), room_id.clone());
+        let _lock_prune_guard = RoomEventLockGuard {
+            locks: Arc::clone(&self.room_event_locks),
+            key: lock_key.clone(),
+        };
         let room_lock = {
             let mut locks = self
                 .room_event_locks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            Arc::clone(
-                locks
-                    .entry((org_id.clone(), room_id.clone()))
-                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-            )
+            if let Some(existing) = locks.get(&lock_key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let created = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(lock_key, Arc::downgrade(&created));
+                created
+            }
         };
         let _guard = room_lock.lock().await;
         let rec = backend
@@ -2862,7 +3177,9 @@ impl CommsRuntimeEngine {
         let participants_raw = backend.list_comms_participants(org_id, room_id).await?;
         let messages_raw = backend.list_comms_messages(org_id, room_id).await?;
         let turns_raw = backend.list_comms_turns(org_id, room_id).await?;
-        let events_raw = backend.list_comms_events(org_id, room_id, 0).await?;
+        let events_raw = backend
+            .list_comms_events_filtered(org_id, room_id, 0, true, MAX_ROOM_DETAIL_EVENTS)
+            .await?;
 
         let active_turn_count = turns_raw.iter().filter(|t| t.status.is_active()).count() as u64;
         let latest = messages_raw.last();
@@ -3046,8 +3363,8 @@ fn build_room_turn_prompt(
 
     ctx.push(
         "ROOM RULES (STRICT): \
-         1. Agent-to-agent rooms are strictly READ-ONLY discussion, inspection, and ticket-coordination. \
-         NEVER mutate code, files, branches, or infrastructure directly from a room; file or update tracked tickets if implementation work is needed. \
+         1. Agent-to-agent rooms are strictly READ-ONLY discussion and coordination. \
+         NEVER mutate code, files, branches, or infrastructure directly from a room; summarize recommended follow-up ticket work or escalate to the owner when implementation action is needed. \
          2. To respond and hand off to another participant, call `post_room_message` with `room_id` and `mentioned_agent_ids` (at most 2 participants). \
          OMIT `mentioned_agent_ids` when wrapping up or answering without needing another reply so the room does not loop. \
          3. If blocked on a human decision, call `escalate_to_owner` with a clear reason and question. \

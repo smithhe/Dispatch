@@ -33,11 +33,11 @@ use super::backend::{
     AgentChatEventRecord, AgentChatMessageRecord, AgentChatRuntimeHandleRecord,
     AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentHarnessAuthRecord,
     AgentMetadata, AppendChatEventInput, AppendChatMessageInput, AppendCommsEventInput,
-    AppendCommsMessageInput, ChatSessionMutation, ClaimNextChatTurnResult,
-    ClaimNextCommsTurnResult, CommsEventRecord, CommsMessageRecord, CommsParticipantRecord,
-    CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput, CompleteCommsTurnInput,
-    ConsumeHostPairingInput, DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord,
-    DecisionCardResolutionPlan, EnqueueChatTurnInput, EnqueueCommsTurnInput,
+    AppendCommsMessageInput, AppendCommsMessageResult, ChatSessionMutation,
+    ClaimNextChatTurnResult, ClaimNextCommsTurnResult, CommsEventRecord, CommsMessageRecord,
+    CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput,
+    CompleteCommsTurnInput, ConsumeHostPairingInput, DECISION_CARD_ALREADY_RESOLVED_ERR,
+    DecisionCardRecord, DecisionCardResolutionPlan, EnqueueChatTurnInput, EnqueueCommsTurnInput,
     EscalateCommsRoomInput, EscalateCommsRoomResult, HostPairingTokenRecord, LinkedHostRecord,
     NewChatSessionInput, NewCommsRoomInput, OrgRuntimeModelPolicyRecord, OwnerBackend,
     ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
@@ -1069,8 +1069,9 @@ impl OwnerBackend for PostgresOwnerBackend {
             .await
             .map_err(|e| map_db_err(e.into()))?;
 
-        if mutation.reports_to.is_some() {
-            // Lock organization first in deterministic lock order matching RosterRepository::set_agent_manager.
+        if mutation.reports_to.is_some() || mutation.team_id.is_some() {
+            // Lock organization first in deterministic lock order matching `mutate_team` and
+            // `RosterRepository::set_agent_manager` (`organizations` -> `teams` -> `agents`).
             sqlx::query("SELECT id FROM organizations WHERE id = $1 FOR NO KEY UPDATE")
                 .bind(org_id.as_str())
                 .fetch_optional(&mut *tx)
@@ -1299,6 +1300,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                 WHERE r.org_id = $1
                   AND r.kind = 'intra_team'
                   AND p.agent_id = $2
+                ORDER BY r.id ASC
                 FOR UPDATE OF r
                 "#,
             )
@@ -6194,17 +6196,17 @@ impl OwnerBackend for PostgresOwnerBackend {
         &self,
         input: &AppendCommsMessageInput,
     ) -> Result<(CommsRoomRecord, CommsMessageRecord), OwnerError> {
-        let (room, msg, _) = self
+        let res = self
             .append_comms_message_and_enqueue_turns(input, &[])
             .await?;
-        Ok((room, msg))
+        Ok((res.room, res.message))
     }
 
     async fn append_comms_message_and_enqueue_turns(
         &self,
         input: &AppendCommsMessageInput,
         turns: &[EnqueueCommsTurnInput],
-    ) -> Result<(CommsRoomRecord, CommsMessageRecord, Vec<CommsTurnRecord>), OwnerError> {
+    ) -> Result<AppendCommsMessageResult, OwnerError> {
         let mut tx = self
             .repos
             .pool()
@@ -6261,9 +6263,11 @@ impl OwnerBackend for PostgresOwnerBackend {
         }
 
         let now = Utc::now();
+        let mut resumed_from_owner_input = false;
         if room.status == CommsRoomStatus::NeedsOwnerInput && input.resume_from_owner_input {
             room.status = CommsRoomStatus::Active;
             room.pause_reason = None;
+            resumed_from_owner_input = true;
         } else if input.allow_non_active_for_close {
             // Closing summary allowed on active, paused, or needs_owner_input rooms.
         } else if room.status != CommsRoomStatus::Active {
@@ -6368,7 +6372,12 @@ impl OwnerBackend for PostgresOwnerBackend {
         tx.commit().await.map_err(|e| map_db_err(e.into()))?;
         let updated_room = map_comms_room_row(&updated_room_row).map_err(map_db_err)?;
         let msg = map_comms_message_row(&msg_row).map_err(map_db_err)?;
-        Ok((updated_room, msg, enqueued))
+        Ok(AppendCommsMessageResult {
+            room: updated_room,
+            message: msg,
+            enqueued_turns: enqueued,
+            resumed_from_owner_input,
+        })
     }
 
     async fn enqueue_comms_turns(
@@ -7163,6 +7172,99 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map(map_comms_event_row)
             .collect::<Result<Vec<_>, _>>()
             .map_err(map_db_err)
+    }
+
+    async fn list_comms_events_filtered(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        since_seq: i64,
+        exclude_historical_deltas: bool,
+        limit: usize,
+    ) -> Result<Vec<CommsEventRecord>, OwnerError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = if exclude_historical_deltas {
+            sqlx::query(
+                r#"
+                SELECT org_id, room_id, seq, turn_id, event_type, payload_json, created_at
+                FROM (
+                    SELECT e.org_id, e.room_id, e.seq, e.turn_id, e.event_type, e.payload_json, e.created_at
+                    FROM agent_comms_events e
+                    LEFT JOIN agent_comms_turns t
+                      ON t.org_id = e.org_id AND t.room_id = e.room_id AND t.id = e.turn_id
+                    WHERE e.org_id = $1
+                      AND e.room_id = $2
+                      AND e.seq > $3
+                      AND (
+                        e.event_type <> 'delta_text'
+                        OR t.status IN ('queued', 'running')
+                      )
+                    ORDER BY e.seq DESC
+                    LIMIT $4
+                ) tail
+                ORDER BY seq ASC
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(room_id.as_str())
+            .bind(since_seq)
+            .bind(limit_i64)
+            .fetch_all(self.repos.pool())
+            .await
+            .map_err(|e| map_db_err(e.into()))?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT org_id, room_id, seq, turn_id, event_type, payload_json, created_at
+                FROM (
+                    SELECT org_id, room_id, seq, turn_id, event_type, payload_json, created_at
+                    FROM agent_comms_events
+                    WHERE org_id = $1 AND room_id = $2 AND seq > $3
+                    ORDER BY seq DESC
+                    LIMIT $4
+                ) tail
+                ORDER BY seq ASC
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(room_id.as_str())
+            .bind(since_seq)
+            .bind(limit_i64)
+            .fetch_all(self.repos.pool())
+            .await
+            .map_err(|e| map_db_err(e.into()))?
+        };
+        rows.iter()
+            .map(map_comms_event_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn prune_comms_turn_deltas(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+    ) -> Result<u64, OwnerError> {
+        let res = sqlx::query(
+            r#"
+            DELETE FROM agent_comms_events
+            WHERE org_id = $1
+              AND room_id = $2
+              AND turn_id = $3
+              AND event_type = 'delta_text'
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(turn_id.as_str())
+        .execute(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+        Ok(res.rows_affected())
     }
 }
 

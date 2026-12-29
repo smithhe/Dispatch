@@ -278,7 +278,7 @@ pub async fn stream_comms_events(
     };
 
     let permit = state.comms_runtime.try_acquire_stream_permit()?;
-    let mut live_rx = state.comms_runtime.subscribe_org();
+    let mut live_rx = state.comms_runtime.subscribe_org(&org_id);
     let initial_rooms = state
         .comms_runtime
         .list_rooms(&state.owner, Some(org_id.as_str()), None, Some(100))

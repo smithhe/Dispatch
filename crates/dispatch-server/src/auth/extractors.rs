@@ -38,7 +38,9 @@ pub struct WorkerPrincipal {
     pub org_id: OrgId,
     pub agent_id: AgentId,
     pub label: Option<String>,
-    /// When set, this token is strictly restricted to a single comms room turn.
+    /// When set, this token is strictly restricted to a single active comms room turn
+    /// (allowing only room-scoped comms actions for this room; all `/api/v1/worker/tasks/*`
+    /// endpoints and `open_agent_room` return `403 Forbidden`).
     pub comms_room_id: Option<RoomId>,
     /// Specific comms turn bound to this ephemeral room token, when room-scoped.
     pub comms_turn_id: Option<RoomTurnId>,

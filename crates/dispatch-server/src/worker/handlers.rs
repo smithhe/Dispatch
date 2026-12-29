@@ -68,6 +68,11 @@ pub async fn get_task_context(
     worker: WorkerPrincipal,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Response, WorkerError> {
+    if worker.is_comms_room_scoped() {
+        return Err(WorkerError::Forbidden(
+            "comms room token cannot read ticket task context",
+        ));
+    }
     let ticket_id = parse_ticket_id(path)?;
     let response = state.worker.get_task_context(&worker, &ticket_id).await?;
     Ok(no_store_json(StatusCode::OK, response))
@@ -222,6 +227,11 @@ pub async fn create_child_ticket(
     path: Result<Path<String>, PathRejection>,
     payload: Result<Json<WorkerCreateChildTicketRequest>, JsonRejection>,
 ) -> Result<Response, WorkerError> {
+    if worker.is_comms_room_scoped() {
+        return Err(WorkerError::Forbidden(
+            "comms room token cannot create child tickets",
+        ));
+    }
     let ticket_id = parse_ticket_id(path)?;
     let body = parse_json(payload)?;
     let response = state

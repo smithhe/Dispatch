@@ -1060,6 +1060,35 @@ async fn room_scoped_worker_token_enforces_room_boundary_blocks_open_room_and_en
         );
     }
 
+    // STRICTLY REJECTED (403): ticket context and child-ticket endpoints on room-scoped tokens.
+    let (st, _) = json_request(
+        &h.app,
+        Method::GET,
+        "/api/v1/worker/tasks/tkt_dummy/context",
+        &scoped_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "room-scoped token must be rejected on GET /worker/tasks/{{ticket_id}}/context"
+    );
+
+    let (st, _) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/worker/tasks/tkt_dummy/child-tickets",
+        &scoped_bearer,
+        Some(json!({ "title": "Forbidden child ticket", "description": "no" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "room-scoped token must be rejected on POST /worker/tasks/{{ticket_id}}/child-tickets"
+    );
+
     // STRICTLY REJECTED (403): ticket mutation endpoints (`progress`, `questions`, `consultations`, `artifacts`, `pull-requests`).
     for (suffix, body) in [
         (
@@ -2060,5 +2089,1117 @@ async fn model_policy_lookup_error_fails_comms_turn_closed() {
     assert!(
         recorded.lock().unwrap().is_empty(),
         "harness provider must never be invoked when model policy lookup fails"
+    );
+}
+
+#[tokio::test]
+async fn active_turn_self_close_and_self_escalate_do_not_self_interrupt_while_other_callers_do() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct TurnActionHarness {
+        entered_notify: Arc<Notify>,
+        release_notify: Arc<Notify>,
+        interrupt_count: Arc<AtomicUsize>,
+        captured_token: Arc<Mutex<Option<(String, String)>>>,
+        auto_call_path: Arc<Mutex<Option<(Router, String, Value)>>>,
+    }
+
+    #[async_trait]
+    impl HarnessProvider for TurnActionHarness {
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Codex
+        }
+
+        fn descriptor(&self) -> HarnessProviderDescriptor {
+            HarnessProviderDescriptor {
+                runtime_kind: RuntimeKind::Codex,
+                provider_id: "codex-turn-action-mock".to_string(),
+                display_name: "Codex Turn Action Mock".to_string(),
+                configured: true,
+                models: vec!["gpt-5.3-codex".to_string()],
+                capabilities: HarnessCapabilities {
+                    supports_streaming: true,
+                    supports_session_resume: false,
+                    supports_mcp: true,
+                    supports_steer: false,
+                    supports_interrupt: true,
+                    supports_worktree_edits: false,
+                },
+            }
+        }
+
+        async fn run_turn(
+            &self,
+            req: ChatProviderTurnRequest,
+            _events: mpsc::Sender<ChatTurnEvent>,
+        ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+            let bridge = req.mcp_bridge.expect("room turn must carry MCP bridge");
+            let token = bridge.worker_token.expose().to_string();
+            let room_id = bridge
+                .extra_env
+                .get("DISPATCH_COMMS_ROOM_ID")
+                .cloned()
+                .unwrap_or_default();
+            *self.captured_token.lock().unwrap() = Some((room_id, token.clone()));
+            self.entered_notify.notify_waiters();
+
+            let maybe_call = self.auto_call_path.lock().unwrap().take();
+            if let Some((router, path, body)) = maybe_call {
+                let (st, resp) =
+                    json_request(&router, Method::POST, &path, &token, Some(body)).await;
+                assert_eq!(
+                    st,
+                    StatusCode::OK,
+                    "self-action from inside active turn must succeed cleanly: {resp}"
+                );
+                if let Some(interrupted) = resp.get("interrupted_active_turn") {
+                    assert_eq!(
+                        interrupted,
+                        &json!(false),
+                        "closing room from inside active turn must NOT self-interrupt"
+                    );
+                }
+            } else {
+                self.release_notify.notified().await;
+            }
+
+            Ok(ChatProviderTurnOutput {
+                new_handle: None,
+                final_text: Some("Completed cleanly".to_string()),
+                model: Some("gpt-5.3-codex".to_string()),
+                interrupted: false,
+            })
+        }
+
+        async fn interrupt_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _reason: &str,
+        ) -> Result<(), ChatProviderError> {
+            self.interrupt_count.fetch_add(1, Ordering::SeqCst);
+            self.release_notify.notify_waiters();
+            Ok(())
+        }
+
+        async fn steer_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _instruction: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::UnsupportedCapability("steer"))
+        }
+    }
+
+    let mut env = HashMap::new();
+    env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    env.insert("DISPATCH_WEB_ORIGIN".into(), WEB_ORIGIN.into());
+    let config = Arc::new(ServerConfig::from_map(&env).expect("valid config"));
+    let session_store = Arc::new(InMemorySessionStore::new());
+    let worker_store = Arc::new(InMemoryWorkerTokenStore::new());
+    let now = Utc::now();
+    let owner_bearer = format!("{NATIVE_OWNER_TOKEN_PREFIX}comms_self_int_owner");
+    session_store
+        .create(OwnerSession::new(
+            "sess_self_int".into(),
+            hash_native_owner_token(&owner_bearer),
+            SessionKind::NativeBearer,
+            "owner-self-int".into(),
+            None,
+            None,
+            None,
+            now,
+            now + ChronoDuration::hours(4),
+        ))
+        .await
+        .unwrap();
+
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        session_store,
+        worker_store,
+        AuthPolicy::default(),
+        system_clock(),
+    );
+    let backend = Arc::new(InMemoryOwnerBackend::new());
+    let org_id = OrgId::new("org_self_int").unwrap();
+    let team_id = TeamId::new("team_self_int").unwrap();
+    let agent_a = AgentId::new("agent_self_a").unwrap();
+    let agent_b = AgentId::new("agent_self_b").unwrap();
+    backend
+        .seed_organization(Organization::new(org_id.clone(), "SelfInt", "self-int").unwrap())
+        .await
+        .unwrap();
+    backend
+        .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+        .await
+        .unwrap();
+    for (aid, name) in [(&agent_a, "Agent A"), (&agent_b, "Agent B")] {
+        backend
+            .seed_agent(
+                Agent::new(
+                    aid.clone(),
+                    org_id.clone(),
+                    team_id.clone(),
+                    name,
+                    "engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    let token_b = auth
+        .issue_worker_token(org_id.clone(), agent_b.clone(), None, Some(3600))
+        .await
+        .unwrap()
+        .bearer_token
+        .expose()
+        .to_string();
+
+    let entered_notify = Arc::new(Notify::new());
+    let release_notify = Arc::new(Notify::new());
+    let interrupt_count = Arc::new(AtomicUsize::new(0));
+    let captured_token = Arc::new(Mutex::new(None));
+    let auto_call_path = Arc::new(Mutex::new(None));
+
+    let provider = Arc::new(TurnActionHarness {
+        entered_notify: Arc::clone(&entered_notify),
+        release_notify: Arc::clone(&release_notify),
+        interrupt_count: Arc::clone(&interrupt_count),
+        captured_token: Arc::clone(&captured_token),
+        auto_call_path: Arc::clone(&auto_call_path),
+    });
+
+    let state = AppState::with_auth(config, auth)
+        .with_owner_backend(backend)
+        .with_chat_provider(provider);
+    let app = build_router(state).unwrap();
+
+    // 1. Self-close from inside active turn: must NOT self-interrupt and turn must complete.
+    let (st, r1) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Self Close Room",
+            "participant_agent_ids": [agent_a, agent_b]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_1 = RoomId::new(r1["room"]["id"].as_str().unwrap()).unwrap();
+    *auto_call_path.lock().unwrap() = Some((
+        app.clone(),
+        format!("/api/v1/worker/comms/rooms/{room_1}/close"),
+        json!({ "summary": "Wrapping up from inside turn" }),
+    ));
+    let (st, _) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_1}/messages"),
+        &owner_bearer,
+        Some(json!({ "content": "Close when ready", "mentioned_agent_ids": [agent_a] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let mut settled_1 = None;
+    for _ in 0..80 {
+        let (_, det) = json_request(
+            &app,
+            Method::GET,
+            &format!("/api/v1/comms/rooms/{room_1}"),
+            &owner_bearer,
+            None,
+        )
+        .await;
+        if det["turns"][0]["status"] != "queued" && det["turns"][0]["status"] != "running" {
+            settled_1 = Some(det);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let det1 = settled_1.expect("self-close turn settled");
+    assert_eq!(det1["room"]["status"], "closed");
+    assert_eq!(
+        det1["turns"][0]["status"], "completed",
+        "active turn calling close_agent_room must finish as completed, not interrupted"
+    );
+    assert_eq!(interrupt_count.load(Ordering::SeqCst), 0);
+
+    // 2. Self-escalate from inside active turn: must NOT self-interrupt and turn must complete.
+    let (st, r2) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Self Escalate Room",
+            "participant_agent_ids": [agent_a, agent_b]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_2 = RoomId::new(r2["room"]["id"].as_str().unwrap()).unwrap();
+    *auto_call_path.lock().unwrap() = Some((
+        app.clone(),
+        format!("/api/v1/worker/comms/rooms/{room_2}/escalate"),
+        json!({ "reason": "Need human sign-off from inside turn" }),
+    ));
+    let (st, _) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_2}/messages"),
+        &owner_bearer,
+        Some(json!({ "content": "Escalate if blocked", "mentioned_agent_ids": [agent_a] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let mut settled_2 = None;
+    for _ in 0..80 {
+        let (_, det) = json_request(
+            &app,
+            Method::GET,
+            &format!("/api/v1/comms/rooms/{room_2}"),
+            &owner_bearer,
+            None,
+        )
+        .await;
+        if det["turns"][0]["status"] != "queued" && det["turns"][0]["status"] != "running" {
+            settled_2 = Some(det);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let det2 = settled_2.expect("self-escalate turn settled");
+    assert_eq!(det2["room"]["status"], "needs_owner_input");
+    assert_eq!(det2["turns"][0]["status"], "completed");
+    assert_eq!(interrupt_count.load(Ordering::SeqCst), 0);
+
+    // 3. Another caller (`agent_b`) closing room while `agent_a` has an active turn MUST interrupt it.
+    let (st, r3) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "External Close Room",
+            "participant_agent_ids": [agent_a, agent_b]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_3 = RoomId::new(r3["room"]["id"].as_str().unwrap()).unwrap();
+    let entered = entered_notify.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+    let (st, _) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_3}/messages"),
+        &owner_bearer,
+        Some(json!({ "content": "Start long turn", "mentioned_agent_ids": [agent_a] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    entered.await;
+
+    let (st, close_resp) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_3}/close"),
+        &token_b,
+        Some(json!({ "summary": "Closed by peer" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(close_resp["interrupted_active_turn"], true);
+    assert!(interrupt_count.load(Ordering::SeqCst) >= 1);
+
+    // 4. Another caller (`agent_b`) escalating room while `agent_a` has an active turn MUST interrupt it.
+    let before_escalate_interrupts = interrupt_count.load(Ordering::SeqCst);
+    let (st, r4) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "External Escalate Room",
+            "participant_agent_ids": [agent_a, agent_b]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_4 = RoomId::new(r4["room"]["id"].as_str().unwrap()).unwrap();
+    let entered4 = entered_notify.notified();
+    tokio::pin!(entered4);
+    entered4.as_mut().enable();
+    let (st, _) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_4}/messages"),
+        &owner_bearer,
+        Some(json!({ "content": "Start long turn 4", "mentioned_agent_ids": [agent_a] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    entered4.await;
+
+    let (st, _) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_4}/escalate"),
+        &token_b,
+        Some(json!({ "reason": "Peer escalating mid-turn" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        interrupt_count.load(Ordering::SeqCst) > before_escalate_interrupts,
+        "external worker escalation must interrupt another caller's active turn"
+    );
+}
+
+#[tokio::test]
+async fn invite_participant_as_worker_requires_active_room_status() {
+    let h = setup_comms_harness().await;
+    // Promote `lead_a_id` to Team Alpha's team lead so it is authorized to invite teammates.
+    let (st, _) = json_request(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/teams/{}", h.team_a),
+        &h.owner_bearer,
+        Some(json!({ "lead_agent_id": h.lead_a_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let lead_a_token = h.tokens.get(&h.lead_a_id).unwrap();
+
+    let (st, created) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &h.owner_bearer,
+        Some(json!({
+            "title": "Invite Status Gate Room",
+            "participant_agent_ids": [h.lead_a_id, h.ic_a1_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+
+    // Pause room -> worker invite must fail with 409 Conflict.
+    let (st, _) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/pause"),
+        &h.owner_bearer,
+        Some(json!({ "reason": "Paused" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_id}/invite"),
+        lead_a_token,
+        Some(json!({ "agent_id": h.ic_a2_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Resume via continue, then escalate to needs_owner_input -> worker invite must fail with 409.
+    let (st, _) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/continue"),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_id}/escalate"),
+        lead_a_token,
+        Some(json!({ "reason": "Needs decision" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_id}/invite"),
+        lead_a_token,
+        Some(json!({ "agent_id": h.ic_a2_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Resume via owner chime-in -> Active -> worker invite succeeds.
+    let (st, _) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/messages"),
+        &h.owner_bearer,
+        Some(json!({ "content": "Go ahead" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_id}/invite"),
+        lead_a_token,
+        Some(json!({ "agent_id": h.ic_a2_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn escalate_room_handles_archived_products_and_mismatched_project_ticket_bindings() {
+    use dispatch_core::{
+        Product, ProductStatus, ProjectId, ProjectUsage, TicketId, TicketStage, TicketWorkflow,
+    };
+    use dispatch_server::db::{ProjectRecord, ProjectStatus, TicketRecord};
+    use dispatch_server::owner::OwnerBackend;
+
+    let mut env = HashMap::new();
+    env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    env.insert("DISPATCH_WEB_ORIGIN".into(), WEB_ORIGIN.into());
+    let config = Arc::new(ServerConfig::from_map(&env).expect("valid config"));
+    let session_store = Arc::new(InMemorySessionStore::new());
+    let worker_store = Arc::new(InMemoryWorkerTokenStore::new());
+    let now = Utc::now();
+    let owner_bearer = format!("{NATIVE_OWNER_TOKEN_PREFIX}comms_esc_prod_owner");
+    session_store
+        .create(OwnerSession::new(
+            "sess_esc_prod".into(),
+            hash_native_owner_token(&owner_bearer),
+            SessionKind::NativeBearer,
+            "owner-esc-prod".into(),
+            None,
+            None,
+            None,
+            now,
+            now + ChronoDuration::hours(4),
+        ))
+        .await
+        .unwrap();
+
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        session_store,
+        worker_store,
+        AuthPolicy::default(),
+        system_clock(),
+    );
+    let backend = Arc::new(InMemoryOwnerBackend::new());
+    let org_id = OrgId::new("org_esc_prod").unwrap();
+    let team_id = TeamId::new("team_esc_prod").unwrap();
+    let agent_a = AgentId::new("agent_esc_a").unwrap();
+    let prod_archived = ProductId::new("prod_archived").unwrap();
+    let prod_active_a = ProductId::new("prod_active_a").unwrap();
+    let prod_active_b = ProductId::new("prod_active_b").unwrap();
+    let proj_b = ProjectId::new("proj_b").unwrap();
+    let tkt_b = TicketId::new("tkt_b").unwrap();
+
+    backend
+        .seed_organization(Organization::new(org_id.clone(), "Esc Org", "esc-org").unwrap())
+        .await
+        .unwrap();
+    backend
+        .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+        .await
+        .unwrap();
+    backend
+        .seed_agent(
+            Agent::new(
+                agent_a.clone(),
+                org_id.clone(),
+                team_id.clone(),
+                "Agent Esc",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    // Initially seed ONLY an archived product to test archived-only org degradation.
+    backend
+        .seed_product(
+            Product::new(
+                prod_archived.clone(),
+                org_id.clone(),
+                "Archived",
+                "archived",
+                "",
+                ProductStatus::Archived,
+            )
+            .unwrap(),
+        )
+        .await;
+
+    let token_a = auth
+        .issue_worker_token(org_id.clone(), agent_a.clone(), None, Some(3600))
+        .await
+        .unwrap()
+        .bearer_token
+        .expose()
+        .to_string();
+
+    let state = AppState::with_auth(config, auth)
+        .with_owner_backend(Arc::clone(&backend) as Arc<dyn OwnerBackend>);
+    let app = build_router(state).unwrap();
+
+    // Case 1: Org with ONLY archived products + room.product_id = None -> degrades to card = None.
+    let (st, r1) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Archived Only Org Room",
+            "participant_agent_ids": [agent_a]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_1 = RoomId::new(r1["room"]["id"].as_str().unwrap()).unwrap();
+    let (st, esc_1) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_1}/escalate"),
+        &token_a,
+        Some(json!({ "reason": "Blocked in archived-only org" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "must not fail with 409: {esc_1}");
+    assert_eq!(esc_1["room"]["status"], "needs_owner_input");
+    assert!(esc_1["escalation_card_id"].is_null());
+
+    // Now seed two active products + a project & ticket belonging to `prod_active_b`.
+    backend
+        .seed_product(
+            Product::new(
+                prod_active_a.clone(),
+                org_id.clone(),
+                "Active A",
+                "active-a",
+                "",
+                ProductStatus::Active,
+            )
+            .unwrap(),
+        )
+        .await;
+    backend
+        .seed_product(
+            Product::new(
+                prod_active_b.clone(),
+                org_id.clone(),
+                "Active B",
+                "active-b",
+                "",
+                ProductStatus::Active,
+            )
+            .unwrap(),
+        )
+        .await;
+    backend
+        .seed_project(ProjectRecord {
+            id: proj_b.clone(),
+            org_id: org_id.clone(),
+            product_id: prod_active_b.clone(),
+            title: "Project B".to_string(),
+            description: String::new(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    backend
+        .seed_ticket(TicketRecord {
+            id: tkt_b.clone(),
+            org_id: org_id.clone(),
+            product_id: prod_active_b.clone(),
+            project_id: proj_b.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(agent_a.clone()),
+            linear_issue_id: None,
+            title: "Ticket B".to_string(),
+            description: String::new(),
+            workflow: TicketWorkflow::new(TicketStage::InProgress).unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+
+    // Case 2: Room explicitly bound to an archived product -> degrades cleanly to card = None.
+    let (st, r2) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Archived Room Product",
+            "participant_agent_ids": [agent_a],
+            "product_id": prod_archived
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_2 = RoomId::new(r2["room"]["id"].as_str().unwrap()).unwrap();
+    let (st, esc_2) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_2}/escalate"),
+        &token_a,
+        Some(json!({ "reason": "Room product was archived" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "archived room.product_id must not 409: {esc_2}"
+    );
+    assert_eq!(esc_2["room"]["status"], "needs_owner_input");
+    assert!(esc_2["escalation_card_id"].is_null());
+
+    // Case 3: Room bound to `prod_active_a` but with mismatched `proj_b`/`tkt_b` (from `prod_active_b`).
+    // Must create card on `prod_active_a` and strip mismatched project_id/ticket_id to avoid FK failure.
+    let (st, r3) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Mismatched Context Room",
+            "participant_agent_ids": [agent_a],
+            "product_id": prod_active_a,
+            "project_id": proj_b,
+            "ticket_id": tkt_b
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_3 = RoomId::new(r3["room"]["id"].as_str().unwrap()).unwrap();
+    let (st, esc_3) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_3}/escalate"),
+        &token_a,
+        Some(json!({ "reason": "Mismatched project/ticket product" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let card_3_id =
+        dispatch_core::DecisionCardId::new(esc_3["escalation_card_id"].as_str().unwrap()).unwrap();
+    let card_3 = backend
+        .get_decision_card_record(&org_id, &card_3_id)
+        .await
+        .unwrap()
+        .expect("card 3 exists");
+    assert_eq!(card_3.card.product_id(), &prod_active_a);
+    assert!(
+        card_3.card.project_id().is_none(),
+        "mismatched project_id must not be attached to card"
+    );
+    assert!(
+        card_3.card.ticket_id().is_none(),
+        "mismatched ticket_id must not be attached to card"
+    );
+
+    // Case 4: Room has `product_id: None` but valid `proj_b`/`tkt_b` -> derives `prod_active_b`
+    // and attaches matching `proj_b`/`tkt_b`.
+    let (st, r4) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Derived From Ticket Room",
+            "participant_agent_ids": [agent_a],
+            "project_id": proj_b,
+            "ticket_id": tkt_b
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_4 = RoomId::new(r4["room"]["id"].as_str().unwrap()).unwrap();
+    let (st, esc_4) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_4}/escalate"),
+        &token_a,
+        Some(json!({ "reason": "Derive product from ticket" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let card_4_id =
+        dispatch_core::DecisionCardId::new(esc_4["escalation_card_id"].as_str().unwrap()).unwrap();
+    let card_4 = backend
+        .get_decision_card_record(&org_id, &card_4_id)
+        .await
+        .unwrap()
+        .expect("card 4 exists");
+    assert_eq!(card_4.card.product_id(), &prod_active_b);
+    assert_eq!(card_4.card.project_id(), Some(&proj_b));
+    assert_eq!(card_4.card.ticket_id(), Some(&tkt_b));
+}
+
+#[tokio::test]
+async fn initial_message_post_redaction_overflow_fails_before_creating_room_or_chat_chip() {
+    let h = setup_comms_harness().await;
+    let lead_a_token = h.tokens.get(&h.lead_a_id).unwrap();
+
+    // Create a parent /chat session so we also verify no dangling jump chip is emitted.
+    let (st, chat_created) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/chat/sessions",
+        &h.owner_bearer,
+        Some(json!({
+            "org_id": h.org_id,
+            "agent_id": h.lead_a_id,
+            "scope_kind": ChatScopeKind::Workspace,
+            "title": "Pre-Redaction Validation Chat"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let parent_chat_id = chat_created["session"]["id"].as_str().unwrap().to_string();
+
+    // ` ghp_1` has a valid token start boundary and `ghp_1` (5 bytes) redacts to `[REDACTED]`
+    // (10 bytes), expanding length by +5 bytes past `MAX_COMMS_MESSAGE_CONTENT_LEN` even though
+    // the raw message passes raw length validation!
+    let pad_len = dispatch_core::MAX_COMMS_MESSAGE_CONTENT_LEN - 6;
+    let expanding_msg = format!("{} ghp_1", "a".repeat(pad_len));
+    assert_eq!(
+        expanding_msg.len(),
+        dispatch_core::MAX_COMMS_MESSAGE_CONTENT_LEN
+    );
+
+    // 1. Owner create room must fail with 400 and leave 0 rooms created.
+    let (st, _) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &h.owner_bearer,
+        Some(json!({
+            "title": "Should Not Be Created By Owner",
+            "participant_agent_ids": [h.lead_a_id],
+            "initial_message": expanding_msg,
+            "mentioned_agent_ids": [h.lead_a_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 2. Worker open room must fail with 400 and leave 0 rooms and 0 parent /chat chips.
+    let (st, _) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/worker/comms/rooms",
+        lead_a_token,
+        Some(json!({
+            "title": "Should Not Be Created By Worker",
+            "participant_agent_ids": [h.ic_a1_id],
+            "initial_message": expanding_msg,
+            "mentioned_agent_ids": [h.ic_a1_id],
+            "parent_chat_session_id": parent_chat_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, list) = json_request(
+        &h.app,
+        Method::GET,
+        "/api/v1/comms/rooms",
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        list["rooms"].as_array().unwrap().is_empty(),
+        "failed post-redaction validation must not leave orphaned rooms"
+    );
+
+    let (st, events_resp) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/chat/sessions/{parent_chat_id}/events?since_seq=0"),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !events_resp["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["event_type"] == "comms_room_opened"),
+        "failed post-redaction validation must not emit a dangling parent /chat jump chip"
+    );
+}
+
+#[tokio::test]
+async fn comms_delta_pruning_per_org_bus_isolation_room_lock_eviction_and_multi_replica_safety() {
+    use dispatch_core::{CommsMessageSenderKind, CommsTurnStatus, RoomMessageId};
+    use dispatch_server::owner::backend::{
+        AppendCommsEventInput, AppendCommsMessageInput, EnqueueCommsTurnInput,
+    };
+    use dispatch_server::owner::comms_types::CommsStreamEvent;
+
+    let h = setup_comms_harness().await;
+
+    // 1. Completed turns prune persisted `delta_text` rows and evict `room_event_locks`.
+    let (st, created) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &h.owner_bearer,
+        Some(json!({
+            "title": "Delta And Lock Hygiene Room",
+            "participant_agent_ids": [h.lead_a_id, h.ic_a1_id],
+            "initial_message": "Ping @ic_a1",
+            "mentioned_agent_ids": [h.ic_a1_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+    let det = wait_until_turns_settled(&h, &room_id).await;
+    assert_eq!(det["turns"][0]["status"], "completed");
+
+    let all_persisted = h
+        .state
+        .owner
+        .backend()
+        .list_comms_events(&h.org_id, &room_id, 0)
+        .await
+        .unwrap();
+    assert!(
+        !all_persisted.iter().any(|e| e.event_type == "delta_text"),
+        "completed turn must prune persisted delta_text rows to avoid unbounded growth"
+    );
+    assert_eq!(
+        h.state.comms_runtime.active_room_event_lock_count(),
+        0,
+        "room_event_locks must evict idle room entries via Weak + RAII pruning"
+    );
+
+    // 2. Per-org broadcast isolation: flooding Org A past capacity must NOT lag Org B.
+    let org_a = OrgId::new("org_flood_a").unwrap();
+    let org_b = OrgId::new("org_quiet_b").unwrap();
+    let mut sub_a = h.state.comms_runtime.subscribe_org(&org_a);
+    let mut sub_b = h.state.comms_runtime.subscribe_org(&org_b);
+    assert_eq!(h.state.comms_runtime.active_org_bus_count(), 2);
+
+    h.state.comms_runtime.publish_event(CommsStreamEvent {
+        org_id: org_b.clone(),
+        room_id: room_id.clone(),
+        seq: Some(1),
+        turn_id: None,
+        event_type: "room_created".to_string(),
+        payload_json: json!({ "marker": "org_b_first" }),
+        created_at: Utc::now(),
+    });
+    for i in 0..3000 {
+        h.state.comms_runtime.publish_event(CommsStreamEvent {
+            org_id: org_a.clone(),
+            room_id: room_id.clone(),
+            seq: Some(i),
+            turn_id: None,
+            event_type: "delta_text".to_string(),
+            payload_json: json!({ "delta": "x" }),
+            created_at: Utc::now(),
+        });
+    }
+    // Org A lagged, while Org B receives its exact event cleanly without lag!
+    assert!(matches!(
+        sub_a.recv().await,
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+    ));
+    let ev_b = sub_b
+        .recv()
+        .await
+        .expect("Org B must never be lagged by Org A's flood");
+    assert_eq!(ev_b.payload_json["marker"], "org_b_first");
+    drop(sub_a);
+    drop(sub_b);
+    assert_eq!(
+        h.state.comms_runtime.active_org_bus_count(),
+        0,
+        "dropping org subscribers must prune idle org_buses entries"
+    );
+
+    // 3. Multi-replica safety: a fresh DB `running` turn absent from local `active_turns` must
+    // NOT be killed by `drain_room_turns` (only startup `recover_stale_turns` or stale leases).
+    let (st, r_rep) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &h.owner_bearer,
+        Some(json!({
+            "title": "Multi Replica Safety Room",
+            "participant_agent_ids": [h.lead_a_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let rep_room = RoomId::new(r_rep["room"]["id"].as_str().unwrap()).unwrap();
+    let msg_id = RoomMessageId::new("rmsg_replica_test").unwrap();
+    let turn_id = RoomTurnId::new("rturn_replica_test").unwrap();
+    h.state
+        .owner
+        .backend()
+        .append_comms_message_and_enqueue_turns(
+            &AppendCommsMessageInput {
+                id: msg_id.clone(),
+                org_id: h.org_id.clone(),
+                room_id: rep_room.clone(),
+                sender_kind: CommsMessageSenderKind::Owner,
+                sender_agent_id: None,
+                turn_id: None,
+                content: "Simulate remote replica turn".to_string(),
+                mentioned_agent_ids: vec![h.lead_a_id.clone()],
+                model: None,
+                tool_summary_json: None,
+                resume_from_owner_input: false,
+                allow_non_active_for_close: false,
+            },
+            &[EnqueueCommsTurnInput {
+                id: turn_id.clone(),
+                org_id: h.org_id.clone(),
+                room_id: rep_room.clone(),
+                target_agent_id: h.lead_a_id.clone(),
+                triggered_by_message_id: msg_id,
+            }],
+        )
+        .await
+        .unwrap();
+    // Claim directly on backend without registering in local `active_turns` (simulating Replica A).
+    let claimed = h
+        .state
+        .owner
+        .backend()
+        .claim_next_queued_comms_turn(&h.org_id, &rep_room)
+        .await
+        .unwrap();
+    assert!(matches!(
+        claimed,
+        dispatch_server::owner::backend::ClaimNextCommsTurnResult::Claimed { .. }
+    ));
+
+    // Also append a delta_text event for the running turn and verify `load_room_detail` keeps it.
+    h.state
+        .owner
+        .backend()
+        .append_comms_event(&AppendCommsEventInput {
+            org_id: h.org_id.clone(),
+            room_id: rep_room.clone(),
+            turn_id: Some(turn_id.clone()),
+            event_type: "delta_text".to_string(),
+            payload_json: json!({ "turn_id": turn_id, "delta": "live on replica A" }),
+        })
+        .await
+        .unwrap();
+
+    // Wake local drainer (simulating Replica B): must NOT kill Replica A's fresh running turn!
+    h.state.comms_runtime.ensure_room_worker(
+        h.state.owner.clone(),
+        h.state.auth.clone(),
+        h.state.ai_chat.clone(),
+        h.state.chat_runtime.clone(),
+        h.state.hosts.clone(),
+        h.org_id.clone(),
+        rep_room.clone(),
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let turns_after_drain = h
+        .state
+        .owner
+        .backend()
+        .list_comms_turns(&h.org_id, &rep_room)
+        .await
+        .unwrap();
+    assert_eq!(
+        turns_after_drain[0].status,
+        CommsTurnStatus::Running,
+        "drain_room_turns must not kill a fresh running turn owned by another replica"
+    );
+
+    // Detail endpoint retains `delta_text` for the currently running turn.
+    let (st, rep_det) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{rep_room}"),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        rep_det["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["event_type"] == "delta_text"),
+        "active running turn delta_text must be included in room detail for live reconnect"
+    );
+
+    // Startup `recover_stale_turns` DOES recover it cleanly and prunes its delta_text.
+    let recovered = h
+        .state
+        .comms_runtime
+        .recover_stale_turns(
+            &h.state.owner,
+            &h.state.auth,
+            &h.state.ai_chat,
+            &h.state.chat_runtime,
+            &h.state.hosts,
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered, 1);
+    let turns_after_recover = h
+        .state
+        .owner
+        .backend()
+        .list_comms_turns(&h.org_id, &rep_room)
+        .await
+        .unwrap();
+    assert_eq!(turns_after_recover[0].status, CommsTurnStatus::Interrupted);
+    let events_after_recover = h
+        .state
+        .owner
+        .backend()
+        .list_comms_events(&h.org_id, &rep_room, 0)
+        .await
+        .unwrap();
+    assert!(
+        !events_after_recover
+            .iter()
+            .any(|e| e.event_type == "delta_text"),
+        "recovered terminal turn must prune its delta_text rows"
     );
 }

@@ -87,6 +87,11 @@ impl WorkerService {
         principal: &WorkerPrincipal,
         ticket_id: &TicketId,
     ) -> Result<WorkerTaskContextResponse, WorkerError> {
+        if principal.is_comms_room_scoped() {
+            return Err(WorkerError::Forbidden(
+                "comms room token cannot read ticket task context",
+            ));
+        }
         let (ticket, _agent, active_execution) =
             self.authorize_ticket(principal, ticket_id).await?;
         let project = self
@@ -564,6 +569,11 @@ impl WorkerService {
         ticket_id: &TicketId,
         req: WorkerCreateChildTicketRequest,
     ) -> Result<WorkerCreateChildTicketResponse, WorkerError> {
+        if principal.is_comms_room_scoped() {
+            return Err(WorkerError::Forbidden(
+                "comms room token cannot create child tickets",
+            ));
+        }
         let title = validate_non_empty_bounded(&req.title, MAX_TITLE_LEN, "title is invalid")?;
         if req.description.len() > MAX_DESCRIPTION_LEN
             || req

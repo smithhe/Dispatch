@@ -952,11 +952,12 @@ pub trait OwnerBackend: Send + Sync {
 
     /// Atomically appends a room message and enqueues all mentioned turns under a single
     /// room lock / transaction, rejecting closed rooms and non-participant agent senders.
+    /// Reports atomically whether an owner message transitioned `needs_owner_input -> active`.
     async fn append_comms_message_and_enqueue_turns(
         &self,
         input: &AppendCommsMessageInput,
         turns: &[EnqueueCommsTurnInput],
-    ) -> Result<(CommsRoomRecord, CommsMessageRecord, Vec<CommsTurnRecord>), OwnerError>;
+    ) -> Result<AppendCommsMessageResult, OwnerError>;
 
     async fn enqueue_comms_turns(
         &self,
@@ -1023,6 +1024,27 @@ pub trait OwnerBackend: Send + Sync {
         room_id: &RoomId,
         since_seq: i64,
     ) -> Result<Vec<CommsEventRecord>, OwnerError>;
+
+    /// Lists persisted room events with `seq > since_seq`, optionally excluding historical
+    /// `delta_text` events belonging to terminal turns and returning at most the latest `limit`
+    /// matching events in ascending `seq` order.
+    async fn list_comms_events_filtered(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        since_seq: i64,
+        exclude_historical_deltas: bool,
+        limit: usize,
+    ) -> Result<Vec<CommsEventRecord>, OwnerError>;
+
+    /// Deletes persisted `delta_text` rows for a finalized turn after its terminal lifecycle
+    /// event has been recorded, preserving monotonic `MAX(seq)` while bounding table growth.
+    async fn prune_comms_turn_deltas(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+    ) -> Result<u64, OwnerError>;
 }
 
 /// Atomic team metadata/lead update evaluated under lock.
@@ -1134,6 +1156,15 @@ pub struct AppendCommsMessageInput {
     pub tool_summary_json: Option<Value>,
     pub resume_from_owner_input: bool,
     pub allow_non_active_for_close: bool,
+}
+
+/// Result of atomically appending a room message and enqueueing any mentioned turns.
+#[derive(Debug, Clone)]
+pub struct AppendCommsMessageResult {
+    pub room: CommsRoomRecord,
+    pub message: CommsMessageRecord,
+    pub enqueued_turns: Vec<CommsTurnRecord>,
+    pub resumed_from_owner_input: bool,
 }
 
 /// Input for atomically escalating an active comms room to `needs_owner_input`.

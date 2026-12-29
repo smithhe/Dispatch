@@ -28,25 +28,51 @@ use crate::tools::{
     StatusParams, UploadArtifactBody, UploadArtifactParams,
 };
 
+/// Exact set of MCP tools exposed when `DISPATCH_COMMS_ROOM_ID` is set (room-scoped turns).
+pub const COMMS_ROOM_SCOPED_TOOLS: &[&str] = &[
+    "list_reachable_agents",
+    "post_room_message",
+    "invite_to_room",
+    "escalate_to_owner",
+    "close_agent_room",
+];
+
 /// Official `rmcp` MCP server bridging stdio tool calls to Dispatch's authenticated worker API.
 #[derive(Debug, Clone)]
 pub struct DispatchMcpServer {
     client: DispatchWorkerClient,
     tool_router: ToolRouter<Self>,
+    comms_room_scoped: bool,
 }
 
 impl DispatchMcpServer {
     /// Builds a [`DispatchMcpServer`] from validated [`McpConfig`].
     pub fn from_config(config: &McpConfig) -> Result<Self, WorkerClientError> {
         let client = DispatchWorkerClient::from_config(config)?;
-        Ok(Self::with_client(client))
+        Ok(Self::with_client_and_scope(
+            client,
+            config.is_comms_room_scoped(),
+        ))
     }
 
     /// Builds a [`DispatchMcpServer`] wrapping an existing [`DispatchWorkerClient`].
     pub fn with_client(client: DispatchWorkerClient) -> Self {
+        Self::with_client_and_scope(client, false)
+    }
+
+    /// Builds a [`DispatchMcpServer`] wrapping an existing [`DispatchWorkerClient`] with optional
+    /// comms-room tool scoping (exposing only [`COMMS_ROOM_SCOPED_TOOLS`] when `true`).
+    pub fn with_client_and_scope(client: DispatchWorkerClient, comms_room_scoped: bool) -> Self {
+        let mut tool_router = Self::tool_router();
+        if comms_room_scoped {
+            tool_router
+                .map
+                .retain(|name, _| COMMS_ROOM_SCOPED_TOOLS.contains(&name.as_ref()));
+        }
         Self {
             client,
-            tool_router: Self::tool_router(),
+            tool_router,
+            comms_room_scoped,
         }
     }
 
@@ -382,14 +408,17 @@ impl DispatchMcpServer {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for DispatchMcpServer {
     fn get_info(&self) -> McpServerConfig {
+        let instructions = if self.comms_room_scoped {
+            "Dispatch room-scoped worker MCP bridge. This turn is strictly restricted to the active multi-agent communication room and exposes only list_reachable_agents, post_room_message, invite_to_room, escalate_to_owner, and close_agent_room."
+        } else {
+            "Dispatch worker MCP bridge. Use these tools to read task context, report progress and observe stop directives, ask clarification questions, consult authorized agents, create bounded child tickets, upload redacted artifacts, report pull requests, and coordinate in read-only multi-agent communication rooms (list_reachable_agents, open_agent_room, post_room_message, invite_to_room, escalate_to_owner, close_agent_room)."
+        };
         McpServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
                 "dispatch-mcp",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(
-                "Dispatch worker MCP bridge. Use these tools to read task context, report progress and observe stop directives, ask clarification questions, consult authorized agents, create bounded child tickets, upload redacted artifacts, report pull requests, and coordinate in read-only multi-agent communication rooms (list_reachable_agents, open_agent_room, post_room_message, invite_to_room, escalate_to_owner, close_agent_room).",
-            )
+            .with_instructions(instructions)
     }
 }
 
@@ -564,5 +593,44 @@ mod tests {
         assert_eq!(data["http_status"], 502);
         assert_eq!(data["code"], "server_error");
         assert_eq!(data["retryable"], true);
+    }
+
+    #[test]
+    fn comms_room_scoped_server_exposes_only_five_room_tools() {
+        let cfg = McpConfig::new("http://127.0.0.1:8080", "dsp_wrk_room_scoped")
+            .unwrap()
+            .with_comms_room_scoped(true);
+        let server = DispatchMcpServer::from_config(&cfg).unwrap();
+        let tools = server.list_registered_tools();
+        let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+        names.sort_unstable();
+        let mut expected = COMMS_ROOM_SCOPED_TOOLS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(names, expected);
+
+        for forbidden in [
+            "open_agent_room",
+            "dispatch_status",
+            "dispatch_get_task_context",
+            "dispatch_create_child_ticket",
+            "dispatch_report_progress",
+            "dispatch_ask_question",
+            "dispatch_consult_agent",
+            "dispatch_upload_artifact",
+            "dispatch_report_pr",
+        ] {
+            assert!(
+                !server.tool_router.has_route(forbidden),
+                "room-scoped MCP server must not expose `{forbidden}`"
+            );
+        }
+        assert!(
+            server
+                .get_info()
+                .instructions
+                .as_deref()
+                .unwrap_or("")
+                .contains("strictly restricted to the active multi-agent communication room")
+        );
     }
 }

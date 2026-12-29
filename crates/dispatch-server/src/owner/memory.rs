@@ -12,10 +12,10 @@ use dispatch_core::{
     DecisionCardId, ExecutionId, ExecutionOutcome, ExecutionRecord, HostId,
     MAX_ACTIVE_COMMS_ROOMS_PER_AGENT, MAX_COMMS_ROOM_TURN_LIMIT, OrgId, OrgRoster, Organization,
     Product, ProductId, ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope,
-    RepoIdentifier, ReviewGate, RoomId, RosterError, RuntimeKind, StopControl, StopScope, Team,
-    TeamId, TicketId, TicketStage, default_product_name_from_id, slugify_product_name,
-    validate_chat_base_ref, validate_chat_message_content, validate_chat_scope_binding,
-    validate_chat_session_title, validate_session_autonomy_override,
+    RepoIdentifier, ReviewGate, RoomId, RoomTurnId, RosterError, RuntimeKind, StopControl,
+    StopScope, Team, TeamId, TicketId, TicketStage, default_product_name_from_id,
+    slugify_product_name, validate_chat_base_ref, validate_chat_message_content,
+    validate_chat_scope_binding, validate_chat_session_title, validate_session_autonomy_override,
 };
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
@@ -31,17 +31,17 @@ use super::backend::{
     AgentChatEventRecord, AgentChatMessageRecord, AgentChatRuntimeHandleRecord,
     AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentHarnessAuthRecord,
     AgentMetadata, AppendChatEventInput, AppendChatMessageInput, AppendCommsEventInput,
-    AppendCommsMessageInput, ChatSessionMutation, ClaimNextChatTurnResult,
-    ClaimNextCommsTurnResult, CommsEventRecord, CommsMessageRecord, CommsParticipantRecord,
-    CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput, CompleteCommsTurnInput,
-    ConsumeHostPairingInput, DecisionCardRecord, DecisionCardResolutionPlan, EnqueueChatTurnInput,
-    EnqueueCommsTurnInput, EscalateCommsRoomInput, EscalateCommsRoomResult, HostPairingTokenRecord,
-    LinkedHostRecord, NewChatSessionInput, NewCommsRoomInput, OrgRuntimeModelPolicyRecord,
-    OwnerBackend, ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput,
-    ResolveDecisionCardOutcome, RoutineMutation, RuntimeProviderConfigRecord, TeamMutation,
-    TicketMutation, UpdateLinkedHostInput, UpdateLinkedHostPresenceInput,
-    format_chat_message_preview, merge_locked_product_policy, resolve_locked_decision_card,
-    resolve_locked_workflow,
+    AppendCommsMessageInput, AppendCommsMessageResult, ChatSessionMutation,
+    ClaimNextChatTurnResult, ClaimNextCommsTurnResult, CommsEventRecord, CommsMessageRecord,
+    CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput,
+    CompleteCommsTurnInput, ConsumeHostPairingInput, DecisionCardRecord,
+    DecisionCardResolutionPlan, EnqueueChatTurnInput, EnqueueCommsTurnInput,
+    EscalateCommsRoomInput, EscalateCommsRoomResult, HostPairingTokenRecord, LinkedHostRecord,
+    NewChatSessionInput, NewCommsRoomInput, OrgRuntimeModelPolicyRecord, OwnerBackend,
+    ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
+    RoutineMutation, RuntimeProviderConfigRecord, TeamMutation, TicketMutation,
+    UpdateLinkedHostInput, UpdateLinkedHostPresenceInput, format_chat_message_preview,
+    merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
 };
 
 #[derive(Default)]
@@ -3965,17 +3965,17 @@ impl OwnerBackend for InMemoryOwnerBackend {
         &self,
         input: &AppendCommsMessageInput,
     ) -> Result<(CommsRoomRecord, CommsMessageRecord), OwnerError> {
-        let (room, msg, _) = self
+        let res = self
             .append_comms_message_and_enqueue_turns(input, &[])
             .await?;
-        Ok((room, msg))
+        Ok((res.room, res.message))
     }
 
     async fn append_comms_message_and_enqueue_turns(
         &self,
         input: &AppendCommsMessageInput,
         turns: &[EnqueueCommsTurnInput],
-    ) -> Result<(CommsRoomRecord, CommsMessageRecord, Vec<CommsTurnRecord>), OwnerError> {
+    ) -> Result<AppendCommsMessageResult, OwnerError> {
         let mut guard = self.inner.write().await;
         let key = (input.org_id.clone(), input.room_id.clone());
         let now = Utc::now();
@@ -4003,6 +4003,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .and_then(|v| v.last().map(|m| m.seq + 1))
             .unwrap_or(1);
 
+        let mut resumed_from_owner_input = false;
         let room_snapshot = {
             let room = guard.comms_rooms.get_mut(&key).unwrap();
             if room.status.is_closed() {
@@ -4011,6 +4012,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             if room.status == CommsRoomStatus::NeedsOwnerInput && input.resume_from_owner_input {
                 room.status = CommsRoomStatus::Active;
                 room.pause_reason = None;
+                resumed_from_owner_input = true;
             } else if input.allow_non_active_for_close {
                 // Closing summary allowed on active, paused, or needs_owner_input rooms.
             } else if room.status != CommsRoomStatus::Active {
@@ -4064,7 +4066,12 @@ impl OwnerBackend for InMemoryOwnerBackend {
             created_turns.push(rec);
         }
 
-        Ok((room_snapshot, msg, created_turns))
+        Ok(AppendCommsMessageResult {
+            room: room_snapshot,
+            message: msg,
+            enqueued_turns: created_turns,
+            resumed_from_owner_input,
+        })
     }
 
     async fn enqueue_comms_turns(
@@ -4456,6 +4463,78 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .get(&(org_id.clone(), room_id.clone()))
             .map(|list| list.iter().filter(|e| e.seq > since_seq).cloned().collect())
             .unwrap_or_default())
+    }
+
+    async fn list_comms_events_filtered(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        since_seq: i64,
+        exclude_historical_deltas: bool,
+        limit: usize,
+    ) -> Result<Vec<CommsEventRecord>, OwnerError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let guard = self.inner.read().await;
+        let key = (org_id.clone(), room_id.clone());
+        let active_turn_ids: HashSet<&RoomTurnId> = if exclude_historical_deltas {
+            guard
+                .comms_turns
+                .get(&key)
+                .map(|turns| {
+                    turns
+                        .iter()
+                        .filter(|t| t.status.is_active())
+                        .map(|t| &t.id)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
+        let mut events: Vec<CommsEventRecord> = guard
+            .comms_events
+            .get(&key)
+            .map(|list| {
+                list.iter()
+                    .filter(|e| {
+                        if e.seq <= since_seq {
+                            return false;
+                        }
+                        if !exclude_historical_deltas || e.event_type != "delta_text" {
+                            return true;
+                        }
+                        e.turn_id
+                            .as_ref()
+                            .is_some_and(|tid| active_turn_ids.contains(tid))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        events.sort_by_key(|e| e.seq);
+        if events.len() > limit {
+            let drain_count = events.len() - limit;
+            events.drain(..drain_count);
+        }
+        Ok(events)
+    }
+
+    async fn prune_comms_turn_deltas(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+    ) -> Result<u64, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), room_id.clone());
+        let Some(events) = guard.comms_events.get_mut(&key) else {
+            return Ok(0);
+        };
+        let before = events.len();
+        events.retain(|e| !(e.event_type == "delta_text" && e.turn_id.as_ref() == Some(turn_id)));
+        Ok((before - events.len()) as u64)
     }
 }
 

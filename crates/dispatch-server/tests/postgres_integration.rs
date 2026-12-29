@@ -9172,7 +9172,7 @@ async fn migration_0015_agent_comms_rooms_and_team_leads_postgres_parity() {
         .complete_comms_turn(&dispatch_server::owner::backend::CompleteCommsTurnInput {
             org_id: org_id.clone(),
             room_id: room_id.clone(),
-            turn_id: turn1_id,
+            turn_id: turn1_id.clone(),
             status: dispatch_core::CommsTurnStatus::Completed,
             error_message: None,
         })
@@ -9197,6 +9197,111 @@ async fn migration_0015_agent_comms_rooms_and_team_leads_postgres_parity() {
         .unwrap();
     assert_eq!(continued.turn_limit, 11);
     assert_eq!(continued.status, dispatch_core::CommsRoomStatus::Active);
+
+    // Verify delta_text filtering and pruning preserve monotonic seq and exclude historical deltas.
+    backend
+        .append_comms_event(&dispatch_server::owner::backend::AppendCommsEventInput {
+            org_id: org_id.clone(),
+            room_id: room_id.clone(),
+            turn_id: Some(turn1_id.clone()),
+            event_type: "delta_text".to_string(),
+            payload_json: serde_json::json!({ "delta": "chunk1" }),
+        })
+        .await
+        .unwrap();
+    backend
+        .append_comms_event(&dispatch_server::owner::backend::AppendCommsEventInput {
+            org_id: org_id.clone(),
+            room_id: room_id.clone(),
+            turn_id: Some(turn1_id.clone()),
+            event_type: "turn_completed".to_string(),
+            payload_json: serde_json::json!({ "status": "completed" }),
+        })
+        .await
+        .unwrap();
+    backend
+        .append_comms_event(&dispatch_server::owner::backend::AppendCommsEventInput {
+            org_id: org_id.clone(),
+            room_id: room_id.clone(),
+            turn_id: Some(turn2_id.clone()),
+            event_type: "delta_text".to_string(),
+            payload_json: serde_json::json!({ "delta": "active_chunk" }),
+        })
+        .await
+        .unwrap();
+
+    // Filtered detail query excludes delta_text for completed turn1 while retaining queued/active turn2.
+    let filtered = backend
+        .list_comms_events_filtered(&org_id, &room_id, 0, true, 10)
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 2);
+    assert_eq!(filtered[0].event_type, "turn_completed");
+    assert_eq!(filtered[1].event_type, "delta_text");
+    assert_eq!(filtered[1].turn_id.as_ref(), Some(&turn2_id));
+
+    // Tail limit returns only the most recent matching events in ascending seq order.
+    let tail_one = backend
+        .list_comms_events_filtered(&org_id, &room_id, 0, true, 1)
+        .await
+        .unwrap();
+    assert_eq!(tail_one.len(), 1);
+    assert_eq!(tail_one[0].seq, filtered[1].seq);
+
+    // Pruning turn1 deltas removes only turn1's delta_text row and keeps seq monotonic.
+    let pruned = backend
+        .prune_comms_turn_deltas(&org_id, &room_id, &turn1_id)
+        .await
+        .unwrap();
+    assert_eq!(pruned, 1);
+    let next_ev = backend
+        .append_comms_event(&dispatch_server::owner::backend::AppendCommsEventInput {
+            org_id: org_id.clone(),
+            room_id: room_id.clone(),
+            turn_id: None,
+            event_type: "room_paused".to_string(),
+            payload_json: serde_json::json!({}),
+        })
+        .await
+        .unwrap();
+    assert!(next_ev.seq > filtered[1].seq);
+
+    // Atomic resumed_from_owner_input flag when owner posts to a needs_owner_input room.
+    backend
+        .pause_comms_room(
+            &org_id,
+            &room_id,
+            dispatch_core::CommsRoomStatus::NeedsOwnerInput,
+            "Need human approval",
+            None,
+        )
+        .await
+        .unwrap();
+    let resume_res = backend
+        .append_comms_message_and_enqueue_turns(
+            &dispatch_server::owner::backend::AppendCommsMessageInput {
+                id: dispatch_core::RoomMessageId::new("rmsg_pg_002").unwrap(),
+                org_id: org_id.clone(),
+                room_id: room_id.clone(),
+                sender_kind: dispatch_core::CommsMessageSenderKind::Owner,
+                sender_agent_id: None,
+                turn_id: None,
+                content: "Approved, go ahead.".to_string(),
+                mentioned_agent_ids: Vec::new(),
+                model: None,
+                tool_summary_json: None,
+                resume_from_owner_input: true,
+                allow_non_active_for_close: false,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(resume_res.resumed_from_owner_input);
+    assert_eq!(
+        resume_res.room.status,
+        dispatch_core::CommsRoomStatus::Active
+    );
 
     // Close cancels remaining queued turn.
     let (closed, cancelled) = backend
