@@ -4155,13 +4155,38 @@ fn parse_verified_comms_room_mcp_tool_name(raw: &str) -> Option<&'static str> {
         .find(|allowed| *allowed == candidate)
 }
 
+fn has_interior_sep(s: &str, sep: char) -> bool {
+    s.match_indices(sep)
+        .any(|(idx, _)| idx > 0 && idx + sep.len_utf8() < s.len())
+}
+
+fn is_conflicting_dispatch_tool_ident(ident: &str) -> bool {
+    const CONFLICTING_DISPATCH_TOOLS: &[&str] = &[
+        "open_agent_room",
+        "get_task_context",
+        "create_child_ticket",
+        "report_progress",
+        "ask_question",
+        "ask_owner_question",
+        "consult_agent",
+        "request_consultation",
+        "upload_artifact",
+        "report_pr",
+    ];
+    ident.starts_with("dispatch_")
+        || ident.starts_with("mcp__")
+        || CONFLICTING_DISPATCH_TOOLS.contains(&ident)
+}
+
 /// Returns `true` when a non-empty `toolCall.title` conflicts with an already-verified structured
 /// room MCP tool identifier (`matched_tool`).
 ///
-/// Human-readable labels like `"Post message to room"` or `"Dispatch: Post message to room"` are
-/// allowed, while titles that explicitly identify a different tool (single-token identifiers such
-/// as `"Bash"` / `"open_agent_room"` / `"mcp__dispatch__open_agent_room"`, snake_case or namespaced
-/// MCP/dispatch tool tokens, or shell/filesystem/edit keywords) are rejected fail-closed.
+/// Human-readable labels and Dispatch MCP descriptions (including snake_case parameter/status
+/// names such as `room_id`, `mentioned_agent_ids`, `needs_owner_input`, and label prefixes like
+/// `"Dispatch: Post message to room"`) are allowed, while titles that identify a different tool
+/// (single-token non-matching identifiers, other Dispatch tools, `mcp__*` / non-`dispatch`
+/// namespaced tools, interior namespace/path separators like `/bin/bash`, `Edit/Write`,
+/// `github:delete`, or shell/filesystem/edit keywords) are rejected fail-closed.
 fn title_conflicts_with_comms_room_tool(title: &str, matched_tool: &str) -> bool {
     let trimmed = title.trim();
     if trimmed.is_empty() {
@@ -4206,34 +4231,81 @@ fn title_conflicts_with_comms_room_tool(title: &str, matched_tool: &str) -> bool
         "dispatch/",
         "dispatch.",
     ];
+    let is_wrapper = |c: char| {
+        matches!(
+            c,
+            '`' | '\'' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '!' | '?'
+        )
+    };
 
     for raw_token in trimmed.split_whitespace() {
-        let token = raw_token.trim_matches(|c: char| {
-            matches!(c, '`' | '\'' | '"' | '(' | ')' | '[' | ']' | ',' | ';')
-        });
-        if token.is_empty() {
+        let cleaned = raw_token.trim_matches(is_wrapper);
+        if cleaned.is_empty() {
             continue;
         }
-        let lower = token.to_ascii_lowercase();
-        let token_no_trailing_punct = lower.trim_end_matches([':', '.']);
-        if let Some(parsed) = parse_verified_comms_room_mcp_tool_name(token_no_trailing_punct) {
+        let lower = cleaned.to_ascii_lowercase();
+        let token_core = lower.trim_end_matches([':', '.']).trim_matches(is_wrapper);
+        if token_core.is_empty() {
+            continue;
+        }
+        if let Some(parsed) = parse_verified_comms_room_mcp_tool_name(token_core) {
             if parsed != matched_tool {
                 return true;
             }
             continue;
         }
         if NAMESPACED_TOOL_PREFIXES.iter().any(|prefix| {
-            lower
+            token_core
                 .strip_prefix(prefix)
                 .is_some_and(|rest| !rest.is_empty())
         }) {
             return true;
         }
-        if token_no_trailing_punct.contains('_') {
+        // Reject interior namespace/path separators (`:` or `/` with non-empty left and right
+        // segments, e.g. `/bin/bash`, `Edit/Write`, `github:delete`, `other:post_room_message`)
+        // and double-underscore MCP separators (`other__post_room_message`), while allowing
+        // trailing label colons (`"Dispatch:"`) and standalone `"/"` (`"lead / executive"`).
+        if has_interior_sep(token_core, ':')
+            || has_interior_sep(token_core, '/')
+            || token_core.contains("__")
+        {
             return true;
         }
-        if FORBIDDEN_TITLE_TOOL_KEYWORDS.contains(&token_no_trailing_punct) {
+        // Reject non-dispatch dot-namespaced tool identifiers (e.g. `other.post_room_message`,
+        // `other.open_agent_room`, `github.create_issue`), since `dispatch.<room_tool>` already
+        // matched above.
+        if has_interior_sep(token_core, '.')
+            && token_core.split('.').skip(1).any(|seg| {
+                parse_verified_comms_room_mcp_tool_name(seg).is_some()
+                    || is_conflicting_dispatch_tool_ident(seg)
+                    || seg.contains('_')
+            })
+        {
             return true;
+        }
+
+        // Split on non-alphanumeric separators (preserving `_` for identifier matching) so
+        // separator-joined forbidden keywords (`shell-exec`, `'bash':`) and conflicting Dispatch
+        // tool identifiers (`open_agent_room`, `dispatch_report_pr`) cannot slip through.
+        for ident in token_core.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if ident.is_empty() {
+                continue;
+            }
+            if let Some(parsed) = parse_verified_comms_room_mcp_tool_name(ident) {
+                if parsed != matched_tool {
+                    return true;
+                }
+                continue;
+            }
+            if is_conflicting_dispatch_tool_ident(ident) {
+                return true;
+            }
+            if ident
+                .split('_')
+                .any(|word| FORBIDDEN_TITLE_TOOL_KEYWORDS.contains(&word))
+            {
+                return true;
+            }
         }
     }
     false
@@ -18491,6 +18563,59 @@ done
                 "title": "Calling post_room_message"
             }
         })));
+        assert!(is_verified_comms_room_mcp_permission_request(&json!({
+            "toolCall": {
+                "kind": "mcp",
+                "serverName": "dispatch",
+                "toolName": "post_room_message",
+                "title": "Dispatch: Post message to room"
+            }
+        })));
+        assert!(is_verified_comms_room_mcp_permission_request(&json!({
+            "toolCall": {
+                "kind": "mcp",
+                "serverName": "dispatch",
+                "toolName": "post_room_message",
+                "title": "Post reply to room_id with mentioned_agent_ids (status: needs_owner_input)"
+            }
+        })));
+
+        // Allowed: all 5 actual `#[tool(description = ...)]` strings from `dispatch-mcp/src/server.rs`
+        // paired with their verified `toolName`.
+        for (tool_name, mcp_description) in [
+            (
+                "list_reachable_agents",
+                "Lists active agents in your organization that you are authorized to contact under the communication topology, along with your team lead / executive capabilities.",
+            ),
+            (
+                "post_room_message",
+                "Posts a message to an active multi-agent room. Include mentioned_agent_ids (max 2 active participants) ONLY when another participant needs to reply; omit mentions when wrapping up.",
+            ),
+            (
+                "invite_to_room",
+                "Invites an active agent from your own team or reporting subtree into an existing multi-agent room (Team Leads and Executives only).",
+            ),
+            (
+                "escalate_to_owner",
+                "Pauses a multi-agent room as needs_owner_input and creates a linked Decision Inbox card when a human decision is required.",
+            ),
+            (
+                "close_agent_room",
+                "Closes a multi-agent communication room, optionally appending a final summary message and cancelling queued turns.",
+            ),
+        ] {
+            assert!(
+                is_verified_comms_room_mcp_permission_request(&json!({
+                    "toolCall": {
+                        "kind": "mcp",
+                        "serverName": "dispatch",
+                        "toolName": tool_name,
+                        "title": mcp_description
+                    }
+                })),
+                "expected verified room tool `{tool_name}` with its actual MCP description title to be permitted"
+            );
+        }
 
         // Denied fail-closed cases.
         let denied_cases = [
@@ -18502,7 +18627,8 @@ done
                     "title": "Post message to room"
                 }
             }),
-            // Verified structured toolName paired with a conflicting tool identifier in title must be denied.
+            // Verified structured toolName paired with a conflicting tool identifier or separator-joined
+            // forbidden keyword / non-dispatch namespaced tool in title must be denied.
             json!({
                 "toolCall": {
                     "kind": "mcp",
@@ -18516,7 +18642,55 @@ done
                     "kind": "mcp",
                     "serverName": "dispatch",
                     "toolName": "post_room_message",
+                    "title": "Call open_agent_room now"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "dispatch_report_pr"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call dispatch_report_pr now"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
                     "title": "mcp__dispatch__open_agent_room"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call mcp__dispatch__open_agent_room now"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "close_agent_room"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call close_agent_room now"
                 }
             }),
             json!({
@@ -18533,6 +18707,62 @@ done
                     "serverName": "dispatch",
                     "toolName": "post_room_message",
                     "title": "Run bash command"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Run /bin/bash"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Edit/Write file"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Run shell-exec"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Use 'bash':"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call github:delete"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call other:post_room_message"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "post_room_message",
+                    "title": "Call other.post_room_message"
                 }
             }),
             json!({

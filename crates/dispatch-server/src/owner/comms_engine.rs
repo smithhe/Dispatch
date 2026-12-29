@@ -61,6 +61,8 @@ const COMMS_ORG_BUS_CAPACITY: usize = 2048;
 const DEFAULT_MAX_COMMS_STREAMS: usize = 256;
 const DEFAULT_ROOM_TURN_TIMEOUT: Duration = Duration::from_secs(120);
 const ORPHAN_RUNNING_TURN_GRACE: Duration = Duration::from_secs(60);
+const MIN_LEASE_WAKE_DELAY: Duration = Duration::from_millis(50);
+const LEASE_WAKE_SAFETY_BUFFER: Duration = Duration::from_millis(25);
 const COMMS_DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(120);
 const COMMS_DELTA_FLUSH_MAX_BYTES: usize = 2048;
 const MAX_ROOM_DETAIL_EVENTS: usize = 200;
@@ -201,6 +203,12 @@ impl Drop for RoomEventLockGuard {
     }
 }
 
+enum RecheckOutcome {
+    Resume,
+    ScheduleLeaseWake(Duration),
+    Exit,
+}
+
 /// Async multi-agent room coordinator driving `@mention` turns, read-only `PlanReadOnly`
 /// harness execution, turn-budget auto-pausing, Decision Inbox escalations, and SSE fan-out.
 #[derive(Clone)]
@@ -208,16 +216,20 @@ pub struct CommsRuntimeEngine {
     org_buses: Arc<StdMutex<OrgCommsBusMap>>,
     stream_permits: Arc<Semaphore>,
     room_slots: Arc<StdMutex<HashSet<(OrgId, RoomId)>>>,
+    pending_lease_wakes: Arc<StdMutex<HashSet<(OrgId, RoomId)>>>,
     active_turns: Arc<StdMutex<HashMap<(OrgId, RoomId), ActiveRoomTurnControl>>>,
     room_event_locks: RoomEventLocks,
     shutting_down: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
     turn_timeout: Duration,
+    orphan_running_grace: Duration,
 }
 
 impl fmt::Debug for CommsRuntimeEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CommsRuntimeEngine")
             .field("turn_timeout", &self.turn_timeout)
+            .field("orphan_running_grace", &self.orphan_running_grace)
             .finish()
     }
 }
@@ -234,16 +246,28 @@ impl CommsRuntimeEngine {
             org_buses: Arc::new(StdMutex::new(HashMap::new())),
             stream_permits: Arc::new(Semaphore::new(DEFAULT_MAX_COMMS_STREAMS)),
             room_slots: Arc::new(StdMutex::new(HashSet::new())),
+            pending_lease_wakes: Arc::new(StdMutex::new(HashSet::new())),
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
             room_event_locks: Arc::new(StdMutex::new(HashMap::new())),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: Arc::new(Notify::new()),
             turn_timeout: DEFAULT_ROOM_TURN_TIMEOUT,
+            orphan_running_grace: ORPHAN_RUNNING_TURN_GRACE,
         }
     }
 
     pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
         self.turn_timeout = timeout.max(Duration::from_millis(50));
         self
+    }
+
+    pub fn with_orphan_running_grace(mut self, grace: Duration) -> Self {
+        self.orphan_running_grace = grace;
+        self
+    }
+
+    fn lease_duration(&self) -> Duration {
+        self.turn_timeout.saturating_add(self.orphan_running_grace)
     }
 
     pub fn subscribe_org(&self, org_id: &OrgId) -> CommsOrgBusSubscription {
@@ -282,6 +306,13 @@ impl CommsRuntimeEngine {
             .len()
     }
 
+    pub fn pending_lease_wake_count(&self) -> usize {
+        self.pending_lease_wakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
     pub fn try_acquire_stream_permit(&self) -> Result<OwnedSemaphorePermit, OwnerError> {
         Arc::clone(&self.stream_permits)
             .try_acquire_owned()
@@ -300,6 +331,7 @@ impl CommsRuntimeEngine {
 
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
         let controls: Vec<ActiveRoomTurnControl> = {
             let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
             map.values().cloned().collect()
@@ -1858,6 +1890,141 @@ impl CommsRuntimeEngine {
         });
     }
 
+    /// Schedules at most one bounded delayed wake per `(org_id, room_id)` so that if a peer
+    /// replica holding a fresh `Running` turn crashes before completion, this replica wakes once
+    /// the turn's lease expires, recovers the orphaned turn, and drains any `Queued` turns.
+    ///
+    /// Returns `true` if a new delayed wake was scheduled, or `false` if one is already pending
+    /// for the room (or the engine is shutting down).
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_lease_expiry_wake(
+        &self,
+        owner: OwnerService,
+        auth: AuthService,
+        ai_service: WorkspaceAiService,
+        chat_runtime: ChatRuntimeEngine,
+        hosts: HostService,
+        org_id: OrgId,
+        room_id: RoomId,
+        delay: Duration,
+    ) -> bool {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return false;
+        }
+        let key = (org_id.clone(), room_id.clone());
+        {
+            let mut wakes = self
+                .pending_lease_wakes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !wakes.insert(key.clone()) {
+                return false;
+            }
+        }
+        let max_delay = self
+            .lease_duration()
+            .saturating_add(LEASE_WAKE_SAFETY_BUFFER);
+        let bounded_delay = delay.clamp(MIN_LEASE_WAKE_DELAY, max_delay.max(MIN_LEASE_WAKE_DELAY));
+        let engine = self.clone();
+        tokio::spawn(async move {
+            struct PendingLeaseWakeGuard {
+                wakes: Arc<StdMutex<HashSet<(OrgId, RoomId)>>>,
+                key: (OrgId, RoomId),
+                evicted: bool,
+            }
+            impl PendingLeaseWakeGuard {
+                fn evict(&mut self) {
+                    if !self.evicted {
+                        let mut wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
+                        wakes.remove(&self.key);
+                        self.evicted = true;
+                    }
+                }
+            }
+            impl Drop for PendingLeaseWakeGuard {
+                fn drop(&mut self) {
+                    self.evict();
+                }
+            }
+
+            let mut wake_guard = PendingLeaseWakeGuard {
+                wakes: Arc::clone(&engine.pending_lease_wakes),
+                key,
+                evicted: false,
+            };
+
+            let shutdown_fut = engine.shutdown_notify.notified();
+            tokio::pin!(shutdown_fut);
+            shutdown_fut.as_mut().enable();
+            if engine.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(bounded_delay) => {}
+                _ = &mut shutdown_fut => {
+                    return;
+                }
+            }
+
+            // Evict right before checking/waking so idle/closed rooms never leak entries and a
+            // newly scheduled wake for a subsequent turn can register cleanly.
+            wake_guard.evict();
+
+            if engine.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            let backend = owner.backend();
+            let should_wake = match backend.get_comms_room(&org_id, &room_id).await {
+                Ok(Some(room)) if room.status == CommsRoomStatus::Active => backend
+                    .list_comms_turns(&org_id, &room_id)
+                    .await
+                    .map(|turns| turns.iter().any(|t| t.status == CommsTurnStatus::Queued))
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if should_wake {
+                engine.ensure_room_worker(
+                    owner,
+                    auth,
+                    ai_service,
+                    chat_runtime,
+                    hosts,
+                    org_id,
+                    room_id,
+                );
+            }
+        });
+        true
+    }
+
+    fn remaining_remote_turn_lease(
+        &self,
+        key: &(OrgId, RoomId),
+        running: &CommsTurnRecord,
+        now: chrono::DateTime<Utc>,
+    ) -> Option<Duration> {
+        let is_local = {
+            let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(key).is_some_and(|c| c.turn_id == running.id)
+        };
+        if is_local {
+            return None;
+        }
+        let lease_chrono = ChronoDuration::from_std(self.lease_duration())
+            .unwrap_or_else(|_| ChronoDuration::seconds(180));
+        let started = running.started_at.unwrap_or(running.created_at);
+        let stale_deadline = started + lease_chrono;
+        let remaining = (stale_deadline - now).to_std().unwrap_or(Duration::ZERO);
+        let max_delay = self
+            .lease_duration()
+            .saturating_add(LEASE_WAKE_SAFETY_BUFFER);
+        Some(
+            remaining
+                .saturating_add(LEASE_WAKE_SAFETY_BUFFER)
+                .clamp(MIN_LEASE_WAKE_DELAY, max_delay.max(MIN_LEASE_WAKE_DELAY)),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn drain_room_turns(
         &self,
@@ -1909,7 +2076,7 @@ impl CommsRuntimeEngine {
                             }),
                         )
                         .await;
-                    if self
+                    match self
                         .release_slot_and_recheck_queued(
                             backend.as_ref(),
                             &org_id,
@@ -1918,12 +2085,25 @@ impl CommsRuntimeEngine {
                         )
                         .await
                     {
-                        continue;
+                        RecheckOutcome::Resume => continue,
+                        RecheckOutcome::ScheduleLeaseWake(delay) => {
+                            self.schedule_lease_expiry_wake(
+                                owner,
+                                auth,
+                                ai_service,
+                                chat_runtime,
+                                hosts,
+                                org_id,
+                                room_id,
+                                delay,
+                            );
+                            break;
+                        }
+                        RecheckOutcome::Exit => break,
                     }
-                    break;
                 }
                 Ok(ClaimNextCommsTurnResult::NotActive) => {
-                    if self
+                    match self
                         .release_slot_and_recheck_queued(
                             backend.as_ref(),
                             &org_id,
@@ -1932,18 +2112,31 @@ impl CommsRuntimeEngine {
                         )
                         .await
                     {
-                        continue;
+                        RecheckOutcome::Resume => continue,
+                        RecheckOutcome::ScheduleLeaseWake(delay) => {
+                            self.schedule_lease_expiry_wake(
+                                owner,
+                                auth,
+                                ai_service,
+                                chat_runtime,
+                                hosts,
+                                org_id,
+                                room_id,
+                                delay,
+                            );
+                            break;
+                        }
+                        RecheckOutcome::Exit => break,
                     }
-                    break;
                 }
                 Ok(ClaimNextCommsTurnResult::Empty) => {
                     // Only recover a `running` turn absent from local `active_turns` if its
-                    // runtime exceeds `turn_timeout + ORPHAN_RUNNING_TURN_GRACE`, so in a
+                    // runtime exceeds `turn_timeout + orphan_running_grace`, so in a
                     // multi-replica PostgreSQL deployment one replica never kills another
                     // replica's live turn. Unconditional restart recovery runs at startup in
                     // `recover_stale_turns`.
                     let stale_cutoff = Utc::now()
-                        - ChronoDuration::from_std(self.turn_timeout + ORPHAN_RUNNING_TURN_GRACE)
+                        - ChronoDuration::from_std(self.lease_duration())
                             .unwrap_or_else(|_| ChronoDuration::seconds(180));
                     let orphaned_running: Option<CommsTurnRecord> = backend
                         .list_comms_turns(&org_id, &room_id)
@@ -1982,7 +2175,7 @@ impl CommsRuntimeEngine {
                         continue;
                     }
 
-                    if self
+                    match self
                         .release_slot_and_recheck_queued(
                             backend.as_ref(),
                             &org_id,
@@ -1991,9 +2184,22 @@ impl CommsRuntimeEngine {
                         )
                         .await
                     {
-                        continue;
+                        RecheckOutcome::Resume => continue,
+                        RecheckOutcome::ScheduleLeaseWake(delay) => {
+                            self.schedule_lease_expiry_wake(
+                                owner,
+                                auth,
+                                ai_service,
+                                chat_runtime,
+                                hosts,
+                                org_id,
+                                room_id,
+                                delay,
+                            );
+                            break;
+                        }
+                        RecheckOutcome::Exit => break,
                     }
-                    break;
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -3097,43 +3303,61 @@ impl CommsRuntimeEngine {
     }
 
     /// Releases `slot_guard` and performs a single race-free recheck to verify whether the room
-    /// became `Active` with queued turns and NO active `Running` turn while the worker was exiting
-    /// (eliminating missed wake-ups without tight-looping when another replica holds a fresh
-    /// `Running` turn).
+    /// became `Active` with queued turns while the worker was exiting:
+    /// - If no `Running` turn exists, reacquires the slot and returns `RecheckOutcome::Resume`.
+    /// - If a remote replica holds a `Running` turn while queued turns remain, returns
+    ///   `RecheckOutcome::ScheduleLeaseWake(delay)` so a single bounded delayed wake recovers
+    ///   the room automatically if the peer replica crashes before completing its turn.
     async fn release_slot_and_recheck_queued(
         &self,
         backend: &dyn OwnerBackend,
         org_id: &OrgId,
         room_id: &RoomId,
         slot_guard: &mut RoomSlotGuard,
-    ) -> bool {
+    ) -> RecheckOutcome {
         slot_guard.release();
         if self.shutting_down.load(Ordering::SeqCst) {
-            return false;
+            return RecheckOutcome::Exit;
         }
-        let should_resume = match backend.get_comms_room(org_id, room_id).await {
-            Ok(Some(room)) if room.status == CommsRoomStatus::Active => backend
-                .list_comms_turns(org_id, room_id)
-                .await
-                .map(|turns| {
-                    turns.iter().all(|t| t.status != CommsTurnStatus::Running)
-                        && turns.iter().any(|t| t.status == CommsTurnStatus::Queued)
-                })
-                .unwrap_or(false),
-            _ => false,
+        let key = (org_id.clone(), room_id.clone());
+        let outcome = match backend.get_comms_room(org_id, room_id).await {
+            Ok(Some(room)) if room.status == CommsRoomStatus::Active => {
+                match backend.list_comms_turns(org_id, room_id).await {
+                    Ok(turns) => {
+                        let has_queued = turns.iter().any(|t| t.status == CommsTurnStatus::Queued);
+                        if !has_queued {
+                            RecheckOutcome::Exit
+                        } else if let Some(running) =
+                            turns.iter().find(|t| t.status == CommsTurnStatus::Running)
+                        {
+                            if let Some(delay) =
+                                self.remaining_remote_turn_lease(&key, running, Utc::now())
+                            {
+                                RecheckOutcome::ScheduleLeaseWake(delay)
+                            } else {
+                                RecheckOutcome::Exit
+                            }
+                        } else {
+                            RecheckOutcome::Resume
+                        }
+                    }
+                    Err(_) => RecheckOutcome::Exit,
+                }
+            }
+            _ => RecheckOutcome::Exit,
         };
-        if !should_resume {
-            return false;
+        if !matches!(outcome, RecheckOutcome::Resume) {
+            return outcome;
         }
         let reacquired = {
             let mut slots = self.room_slots.lock().unwrap_or_else(|e| e.into_inner());
-            slots.insert((org_id.clone(), room_id.clone()))
+            slots.insert(key)
         };
         if reacquired {
             slot_guard.released = false;
-            true
+            RecheckOutcome::Resume
         } else {
-            false
+            RecheckOutcome::Exit
         }
     }
 

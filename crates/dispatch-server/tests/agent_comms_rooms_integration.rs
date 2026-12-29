@@ -3453,3 +3453,209 @@ async fn comms_delta_pruning_per_org_bus_isolation_room_lock_eviction_and_multi_
         "recovered terminal turn must prune its delta_text rows"
     );
 }
+
+#[tokio::test]
+async fn remote_running_turn_schedules_deduplicated_lease_expiry_wake_and_auto_drains_queued_turn()
+{
+    use dispatch_core::{CommsMessageSenderKind, CommsTurnStatus, RoomMessageId};
+    use dispatch_server::owner::CommsRuntimeEngine;
+    use dispatch_server::owner::backend::{AppendCommsMessageInput, EnqueueCommsTurnInput};
+
+    let h = setup_comms_harness().await;
+
+    let (st, created) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &h.owner_bearer,
+        Some(json!({
+            "title": "Remote Lease Expiry Wake Room",
+            "participant_agent_ids": [h.lead_a_id, h.ic_a1_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+
+    let msg_id = RoomMessageId::new("rmsg_lease_wake_test").unwrap();
+    let remote_turn_id = RoomTurnId::new("rturn_lease_remote_running").unwrap();
+    let queued_turn_id = RoomTurnId::new("rturn_lease_queued_sibling").unwrap();
+    h.state
+        .owner
+        .backend()
+        .append_comms_message_and_enqueue_turns(
+            &AppendCommsMessageInput {
+                id: msg_id.clone(),
+                org_id: h.org_id.clone(),
+                room_id: room_id.clone(),
+                sender_kind: CommsMessageSenderKind::Owner,
+                sender_agent_id: None,
+                turn_id: None,
+                content: "Simulate crashed peer replica holding a fresh running turn".to_string(),
+                mentioned_agent_ids: vec![h.lead_a_id.clone(), h.ic_a1_id.clone()],
+                model: None,
+                tool_summary_json: None,
+                resume_from_owner_input: false,
+                allow_non_active_for_close: false,
+            },
+            &[
+                EnqueueCommsTurnInput {
+                    id: remote_turn_id.clone(),
+                    org_id: h.org_id.clone(),
+                    room_id: room_id.clone(),
+                    target_agent_id: h.lead_a_id.clone(),
+                    triggered_by_message_id: msg_id.clone(),
+                },
+                EnqueueCommsTurnInput {
+                    id: queued_turn_id.clone(),
+                    org_id: h.org_id.clone(),
+                    room_id: room_id.clone(),
+                    target_agent_id: h.ic_a1_id.clone(),
+                    triggered_by_message_id: msg_id,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Claim the first turn directly on the backend (not in local `active_turns`) to simulate a
+    // peer replica that started running `remote_turn_id` and then crashed silently.
+    let claimed = h
+        .state
+        .owner
+        .backend()
+        .claim_next_queued_comms_turn(&h.org_id, &room_id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        claimed,
+        dispatch_server::owner::backend::ClaimNextCommsTurnResult::Claimed { .. }
+    ));
+
+    // Use a short bounded lease window on this replica so the scheduled one-shot wake fires
+    // quickly and deterministically without waiting for the 180s production default.
+    let replica_b = CommsRuntimeEngine::new()
+        .with_turn_timeout(Duration::from_millis(200))
+        .with_orphan_running_grace(Duration::ZERO);
+
+    replica_b.ensure_room_worker(
+        h.state.owner.clone(),
+        h.state.auth.clone(),
+        h.state.ai_chat.clone(),
+        h.state.chat_runtime.clone(),
+        h.state.hosts.clone(),
+        h.org_id.clone(),
+        room_id.clone(),
+    );
+
+    // Wait for `drain_room_turns` to exit cleanly and register its one-shot lease-expiry wake.
+    let wake_scheduled = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if replica_b.active_room_slot_count() == 0 && replica_b.pending_lease_wake_count() == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(
+        wake_scheduled,
+        "drain_room_turns must exit cleanly and schedule a lease-expiry wake when a remote fresh running turn blocks a queued turn"
+    );
+
+    // 1. Deduplication: attempting to schedule another wake for the same room must be a no-op
+    //    and keep exactly one pending wake entry.
+    let duplicate_scheduled = replica_b.schedule_lease_expiry_wake(
+        h.state.owner.clone(),
+        h.state.auth.clone(),
+        h.state.ai_chat.clone(),
+        h.state.chat_runtime.clone(),
+        h.state.hosts.clone(),
+        h.org_id.clone(),
+        room_id.clone(),
+        Duration::from_millis(150),
+    );
+    assert!(
+        !duplicate_scheduled,
+        "at most one delayed lease-expiry wake may exist per room at any time"
+    );
+    assert_eq!(replica_b.pending_lease_wake_count(), 1);
+
+    // While the remote turn is still within its lease, neither turn has been touched yet.
+    let turns_before_expiry = h
+        .state
+        .owner
+        .backend()
+        .list_comms_turns(&h.org_id, &room_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        turns_before_expiry
+            .iter()
+            .find(|t| t.id == remote_turn_id)
+            .unwrap()
+            .status,
+        CommsTurnStatus::Running
+    );
+    assert_eq!(
+        turns_before_expiry
+            .iter()
+            .find(|t| t.id == queued_turn_id)
+            .unwrap()
+            .status,
+        CommsTurnStatus::Queued
+    );
+
+    // 2. Without sending any new message or calling `recover_stale_turns`, wait for the
+    //    scheduled wake to fire automatically once the remote turn's lease expires.
+    let auto_recovered = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let turns = h
+                .state
+                .owner
+                .backend()
+                .list_comms_turns(&h.org_id, &room_id)
+                .await
+                .unwrap();
+            let remote = turns.iter().find(|t| t.id == remote_turn_id).unwrap();
+            let queued = turns.iter().find(|t| t.id == queued_turn_id).unwrap();
+            if remote.status == CommsTurnStatus::Interrupted
+                && queued.status == CommsTurnStatus::Completed
+                && replica_b.active_room_slot_count() == 0
+                && replica_b.pending_lease_wake_count() == 0
+            {
+                break turns;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("scheduled lease-expiry wake must automatically recover the expired remote running turn, complete the queued sibling turn, and evict its pending wake entry");
+
+    let remote_after = auto_recovered
+        .iter()
+        .find(|t| t.id == remote_turn_id)
+        .unwrap();
+    assert_eq!(
+        remote_after.error_message.as_deref(),
+        Some("Recovered stale running turn")
+    );
+    assert_eq!(replica_b.pending_lease_wake_count(), 0);
+    assert_eq!(replica_b.active_room_slot_count(), 0);
+
+    let messages = h
+        .state
+        .owner
+        .backend()
+        .list_comms_messages(&h.org_id, &room_id)
+        .await
+        .unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.sender_agent_id.as_ref() == Some(&h.ic_a1_id)),
+        "queued sibling agent must execute and post its reply after automatic lease-expiry recovery"
+    );
+}

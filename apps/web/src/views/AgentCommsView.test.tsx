@@ -1354,6 +1354,10 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       // Scroll up by 20px (well inside the 64px pin threshold): must unpin immediately.
       scrollTo(580);
 
+      // A follow-up same-position scroll event while still inside the 64px zone must NOT
+      // silently re-pin the transcript before streaming text arrives.
+      fireEvent.scroll(log);
+
       layout.scrollHeight = 1200;
       emit("turn_started", {});
       emit("delta_text", { delta: "First streamed chunk" });

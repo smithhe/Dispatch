@@ -1379,7 +1379,11 @@ export function AgentCommsView({
       // Only moving up unpins (including small trackpad ticks inside the pin zone):
       // content can also grow before our own scroll event lands.
       isPinnedToBottomRef.current = false;
-    } else if (distanceFromBottom <= TRANSCRIPT_PIN_THRESHOLD_PX) {
+    } else if (
+      distanceFromBottom <= 2 ||
+      (el.scrollTop > lastScrollTopRef.current &&
+        distanceFromBottom <= TRANSCRIPT_PIN_THRESHOLD_PX)
+    ) {
       isPinnedToBottomRef.current = true;
     }
     lastScrollTopRef.current = el.scrollTop;
