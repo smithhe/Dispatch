@@ -1208,6 +1208,195 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     });
   });
 
+  describe("sticky transcript scroll", () => {
+    const CLIENT_HEIGHT = 400;
+
+    async function openRoom() {
+      const harness = createCommsMockHarness();
+      render(
+        <App
+          apiClient={harness.client}
+          history={createMemoryHistory({
+            initialEntries: ["/comms?room=room_active_1"],
+          })}
+        />,
+      );
+      await screen.findByText(/^Schema migration passed locally\. Can QA/);
+      const log = screen.getByRole("log", { name: "Multi-agent transcript" });
+      const layout = { scrollHeight: 1000 };
+      // jsdom has no layout; clamp scrollTop the way a browser does.
+      let top = 0;
+      Object.defineProperties(log, {
+        clientHeight: { configurable: true, get: () => CLIENT_HEIGHT },
+        scrollHeight: { configurable: true, get: () => layout.scrollHeight },
+        scrollTop: {
+          configurable: true,
+          get: () => top,
+          set: (value: number) => {
+            top = Math.max(
+              0,
+              Math.min(value, layout.scrollHeight - CLIENT_HEIGHT),
+            );
+          },
+        },
+      });
+      const scrollTo = (value: number) => {
+        log.scrollTop = value;
+        fireEvent.scroll(log);
+      };
+      scrollTo(600);
+
+      let seq = 0;
+      const emit = (
+        event_type: CommsStreamEvent["event_type"],
+        payload: Record<string, unknown>,
+      ) => {
+        seq += 1;
+        act(() =>
+          harness.emitCommsEvent({
+            org_id: "org_demo",
+            room_id: "room_active_1",
+            turn_id: "rturn_scroll",
+            seq,
+            event_type,
+            payload_json: {
+              turn_id: "rturn_scroll",
+              target_agent_id: "agent_ceo",
+              target_agent_name: "Chief Executive",
+              ...payload,
+            },
+            created_at: "2026-12-27T18:01:00Z",
+          }),
+        );
+      };
+      const postMessage = (content: string) => {
+        const detail = harness.getRoomDetail("room_active_1")!;
+        const message: CommsMessageItem = {
+          id: `rmsg_${content}`,
+          room_id: "room_active_1",
+          seq: detail.messages.length + 1,
+          sender_kind: "agent",
+          sender_agent_id: "agent_ceo",
+          sender_name: "Chief Executive",
+          content,
+          mentioned_agent_ids: [],
+          created_at: "2026-12-27T18:01:04Z",
+        };
+        harness.setRoomDetail("room_active_1", {
+          ...detail,
+          messages: [...detail.messages, message],
+        });
+        emit("message_posted", { message });
+      };
+      return { harness, log, layout, scrollTo, emit, postMessage };
+    }
+
+    it("follows live turns, tool cards and new messages while at the bottom", async () => {
+      const { log, layout, emit, postMessage } = await openRoom();
+
+      layout.scrollHeight = 1200;
+      emit("turn_started", {});
+      await screen.findByLabelText("Live response from Chief Executive");
+      expect(log.scrollTop).toBe(800);
+
+      layout.scrollHeight = 1300;
+      emit("tool_call_started", { call_id: "tc_1", tool_name: "read_board" });
+      await screen.findByText("read_board");
+      expect(log.scrollTop).toBe(900);
+
+      layout.scrollHeight = 1500;
+      // A late scroll event after the content grew is not the reader leaving.
+      fireEvent.scroll(log);
+      emit("delta_text", { delta: "Streaming reply" });
+      await screen.findByText("Streaming reply");
+      expect(log.scrollTop).toBe(1100);
+
+      layout.scrollHeight = 1700;
+      postMessage("Final reply");
+      await screen.findByText("Final reply");
+      expect(log.scrollTop).toBe(1300);
+    });
+
+    it("leaves the reader alone when scrolled up and resumes at the bottom", async () => {
+      const { log, layout, scrollTo, emit, postMessage } = await openRoom();
+      scrollTo(200);
+
+      layout.scrollHeight = 1300;
+      emit("turn_started", {});
+      emit("delta_text", { delta: "Unseen delta" });
+      await screen.findByText("Unseen delta");
+      expect(log.scrollTop).toBe(200);
+
+      layout.scrollHeight = 1500;
+      postMessage("Unseen message");
+      await screen.findByText("Unseen message");
+      expect(log.scrollTop).toBe(200);
+
+      // Partway down is still reading history; within the threshold is not.
+      scrollTo(900);
+      layout.scrollHeight = 1600;
+      postMessage("Still unseen");
+      await screen.findByText("Still unseen");
+      expect(log.scrollTop).toBe(900);
+
+      scrollTo(1150);
+      layout.scrollHeight = 1800;
+      postMessage("Seen again");
+      await screen.findByText("Seen again");
+      expect(log.scrollTop).toBe(1400);
+    });
+
+    it("snaps to the bottom when the owner sends a message", async () => {
+      const { log, layout, scrollTo } = await openRoom();
+      const user = userEvent.setup();
+      scrollTo(100);
+      await user.type(
+        screen.getByRole("textbox", { name: "Room message" }),
+        "On it",
+      );
+      expect(log.scrollTop).toBe(100);
+
+      layout.scrollHeight = 1200;
+      await user.click(screen.getByRole("button", { name: "Send" }));
+      await within(log).findByText("On it");
+      expect(log.scrollTop).toBe(800);
+    });
+
+    it("starts at the bottom again after switching rooms", async () => {
+      const { scrollTo } = await openRoom();
+      const user = userEvent.setup();
+      const height = vi
+        .spyOn(Element.prototype, "scrollHeight", "get")
+        .mockReturnValue(900);
+      try {
+        scrollTo(100);
+        await user.click(
+          screen.getByRole("button", { name: /Architecture Budget Review/ }),
+        );
+        await screen.findByRole("heading", {
+          name: "Architecture Budget Review",
+        });
+        const nextLog = screen.getByRole("log", {
+          name: "Multi-agent transcript",
+        });
+        expect(nextLog.scrollTop).toBe(900);
+
+        // Back to a room whose detail is cached, so the transcript element is reused.
+        nextLog.scrollTop = 100;
+        fireEvent.scroll(nextLog);
+        await user.click(
+          screen.getByRole("button", { name: /Release Readiness Sync/ }),
+        );
+        await screen.findByRole("heading", { name: "Release Readiness Sync" });
+        expect(
+          screen.getByRole("log", { name: "Multi-agent transcript" }).scrollTop,
+        ).toBe(900);
+      } finally {
+        height.mockRestore();
+      }
+    });
+  });
+
   it("gives each agent its own speaker color across roster, repeat messages, and live turns, apart from the owner", async () => {
     const harness = createCommsMockHarness();
     const base = harness.getRoomDetail("room_active_1")!;

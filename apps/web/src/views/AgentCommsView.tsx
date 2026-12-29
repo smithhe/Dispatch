@@ -48,6 +48,9 @@ import type {
   CommsTurnItem,
 } from "../types";
 
+/** Distance from the bottom that still counts as reading the latest message. */
+const TRANSCRIPT_PIN_THRESHOLD_PX = 64;
+
 export type CommsRoomBucket = "all" | "needs_input" | "active" | "closed";
 
 export interface AgentCommsSearchParams {
@@ -454,6 +457,12 @@ export function AgentCommsView({
     useState<MentionDismissal | null>(null);
   const [mentionHighlight, setMentionHighlight] = useState(0);
   const pendingFocusRoomRef = useRef<string | null>(null);
+  // Sticky-bottom transcript scroll, as in personal /chat
+  const transcriptRef = useRef<HTMLDivElement | null>(null);
+  const transcriptContentRef = useRef<HTMLDivElement | null>(null);
+  const isPinnedToBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
+  const lastScrolledRoomRef = useRef<string | null>(null);
   const prevInitialRoomRef = useRef<string | undefined>(initialSearch.room);
   const prevInitialStatusRef = useRef<CommsRoomBucket | undefined>(
     initialSearch.status,
@@ -1356,6 +1365,55 @@ export function AgentCommsView({
     [detail, effectiveRoomId],
   );
 
+  const loadedRoomId =
+    detail && detail.room.id === effectiveRoomId ? detail.room.id : null;
+
+  function scrollTranscriptToBottom() {
+    const el = transcriptRef.current;
+    if (!el) return;
+    isPinnedToBottomRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+  }
+
+  function handleTranscriptScroll() {
+    const el = transcriptRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom <= TRANSCRIPT_PIN_THRESHOLD_PX) {
+      isPinnedToBottomRef.current = true;
+    } else if (el.scrollTop < lastScrollTopRef.current) {
+      // Only moving up unpins: content can also grow before our own scroll event lands.
+      isPinnedToBottomRef.current = false;
+    }
+    lastScrollTopRef.current = el.scrollTop;
+  }
+
+  // Snap to the bottom when a room's detail first shows, then follow new content while pinned.
+  useLayoutEffect(() => {
+    const roomChanged = lastScrolledRoomRef.current !== loadedRoomId;
+    lastScrolledRoomRef.current = loadedRoomId;
+    if (loadedRoomId && (roomChanged || isPinnedToBottomRef.current)) {
+      scrollTranscriptToBottom();
+    }
+  }, [loadedRoomId, detail, activeLiveTurns]);
+
+  // Stay pinned when the transcript is resized (composer growth, banners) or content grows late.
+  useEffect(() => {
+    const container = transcriptRef.current;
+    if (!loadedRoomId || !container || typeof ResizeObserver !== "function") {
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      if (isPinnedToBottomRef.current) scrollTranscriptToBottom();
+    });
+    observer.observe(container);
+    if (transcriptContentRef.current) {
+      observer.observe(transcriptContentRef.current);
+    }
+    return () => observer.disconnect();
+  }, [loadedRoomId]);
+
   // Roster first, then anyone who spoke but is no longer (or not yet) in it.
   const speakerSlots = useMemo(
     () =>
@@ -1771,6 +1829,7 @@ export function AgentCommsView({
     setSlashDismissedDraft(null);
     dismissMentionQuery();
     clearCommandNotice(targetRoomId);
+    scrollTranscriptToBottom();
     postMessageMutation.mutate({
       roomId: targetRoomId,
       content,
@@ -2365,11 +2424,17 @@ export function AgentCommsView({
 
                 {/* Live Multi-Agent Transcript */}
                 <div
+                  ref={transcriptRef}
                   className="comms-transcript"
                   role="log"
                   aria-live="polite"
                   aria-label="Multi-agent transcript"
+                  onScroll={handleTranscriptScroll}
                 >
+                  <div
+                    ref={transcriptContentRef}
+                    className="comms-transcript-inner"
+                  >
                   {detail.messages.length === 0 &&
                   activeLiveTurns.length === 0 &&
                   terminalNoticeTurns.length === 0 ? (
@@ -2685,6 +2750,7 @@ export function AgentCommsView({
                       ))}
                     </div>
                   ) : null}
+                  </div>
                 </div>
 
               </div>
