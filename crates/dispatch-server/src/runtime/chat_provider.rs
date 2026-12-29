@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use dispatch_core::{
     ActionType, AgentId, ChatAutonomyMode, ChatSessionId, ChatTurnEventKind, ChatTurnId,
-    DecisionCardId, OrgId, RoomId, RuntimeKind,
+    DecisionCardId, OrgId, ProductId, ProjectId, RoomId, RuntimeKind, TicketId,
 };
 use futures_util::{SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, HeaderValue};
@@ -4134,6 +4134,25 @@ const ALLOWED_COMMS_ROOM_MCP_TOOLS: &[&str] = &[
     "close_agent_room",
 ];
 
+/// Exact allowlist of real MCP tools registered by `crates/dispatch-mcp/src/server.rs`
+/// for non-`PlanReadOnly` `/chat` turns.
+const ALLOWED_DISPATCH_CHAT_MCP_TOOLS: &[&str] = &[
+    "dispatch_status",
+    "dispatch_get_task_context",
+    "dispatch_report_progress",
+    "dispatch_ask_question",
+    "dispatch_consult_agent",
+    "dispatch_create_child_ticket",
+    "dispatch_upload_artifact",
+    "dispatch_report_pr",
+    "list_reachable_agents",
+    "open_agent_room",
+    "post_room_message",
+    "invite_to_room",
+    "escalate_to_owner",
+    "close_agent_room",
+];
+
 fn comms_room_scoped_bridge_room_id(bridge: &McpBridgeConfig) -> Option<&str> {
     if !bridge.comms_room_scoped {
         return None;
@@ -4146,7 +4165,10 @@ fn comms_room_scoped_bridge_room_id(bridge: &McpBridgeConfig) -> Option<&str> {
         .filter(|rid| !rid.is_empty())
 }
 
-fn parse_verified_comms_room_mcp_tool_name(raw: &str) -> Option<&'static str> {
+fn parse_verified_dispatch_mcp_tool_name(
+    raw: &str,
+    allowed_tools: &[&'static str],
+) -> Option<&'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -4161,10 +4183,14 @@ fn parse_verified_comms_room_mcp_tool_name(raw: &str) -> Option<&'static str> {
         .or_else(|| normalized.strip_prefix("mcp:dispatch:"))
         .or_else(|| normalized.strip_prefix("mcp/dispatch/"))
         .unwrap_or(normalized.as_str());
-    ALLOWED_COMMS_ROOM_MCP_TOOLS
+    allowed_tools
         .iter()
         .copied()
         .find(|allowed| *allowed == candidate)
+}
+
+fn parse_verified_comms_room_mcp_tool_name(raw: &str) -> Option<&'static str> {
+    parse_verified_dispatch_mcp_tool_name(raw, ALLOWED_COMMS_ROOM_MCP_TOOLS)
 }
 
 fn has_interior_sep(s: &str, sep: char) -> bool {
@@ -4326,29 +4352,155 @@ fn collect_verified_comms_room_arg_values<'a>(
     values
 }
 
+fn collect_verified_dispatch_chat_arg_values<'a>(
+    matched_tool: &str,
+    raw_input_objs: &'a [Value],
+) -> Vec<&'a str> {
+    let allows_room_id = matches!(
+        matched_tool,
+        "post_room_message" | "invite_to_room" | "escalate_to_owner" | "close_agent_room"
+    );
+    let allows_agent_id = matched_tool == "invite_to_room";
+    let allows_target_agent_id = matched_tool == "dispatch_consult_agent";
+    let allows_assigned_agent_id = matched_tool == "dispatch_create_child_ticket";
+    let allows_mentioned_agent_ids =
+        matches!(matched_tool, "post_room_message" | "open_agent_room");
+    let allows_participant_agent_ids = matched_tool == "open_agent_room";
+    let allows_ticket_id = matches!(
+        matched_tool,
+        "dispatch_get_task_context"
+            | "dispatch_report_progress"
+            | "dispatch_ask_question"
+            | "dispatch_consult_agent"
+            | "dispatch_create_child_ticket"
+            | "dispatch_upload_artifact"
+            | "dispatch_report_pr"
+            | "open_agent_room"
+    );
+    let allows_product_id = matched_tool == "open_agent_room";
+    let allows_project_id = matched_tool == "open_agent_room";
+    let allows_parent_chat_session_id = matched_tool == "open_agent_room";
+
+    let mut values = Vec::new();
+    let mut push_unique = |val: &'a str| {
+        if !values.contains(&val) {
+            values.push(val);
+        }
+    };
+
+    for obj in raw_input_objs {
+        let Some(map) = obj.as_object() else {
+            continue;
+        };
+        if allows_room_id
+            && let Some(room_id) = map.get("room_id").and_then(Value::as_str)
+            && RoomId::new(room_id).is_ok()
+            && is_canonical_comms_arg_id(room_id, "room_")
+        {
+            push_unique(room_id);
+        }
+        if allows_agent_id
+            && let Some(agent_id) = map.get("agent_id").and_then(Value::as_str)
+            && AgentId::new(agent_id).is_ok()
+            && is_canonical_comms_arg_id(agent_id, "agent_")
+        {
+            push_unique(agent_id);
+        }
+        if allows_target_agent_id
+            && let Some(agent_id) = map.get("target_agent_id").and_then(Value::as_str)
+            && AgentId::new(agent_id).is_ok()
+            && is_canonical_comms_arg_id(agent_id, "agent_")
+        {
+            push_unique(agent_id);
+        }
+        if allows_assigned_agent_id
+            && let Some(agent_id) = map.get("assigned_agent_id").and_then(Value::as_str)
+            && AgentId::new(agent_id).is_ok()
+            && is_canonical_comms_arg_id(agent_id, "agent_")
+        {
+            push_unique(agent_id);
+        }
+        if allows_mentioned_agent_ids
+            && let Some(mentioned) = map.get("mentioned_agent_ids").and_then(Value::as_array)
+        {
+            for item in mentioned {
+                if let Some(agent_id) = item.as_str()
+                    && AgentId::new(agent_id).is_ok()
+                    && is_canonical_comms_arg_id(agent_id, "agent_")
+                {
+                    push_unique(agent_id);
+                }
+            }
+        }
+        if allows_participant_agent_ids
+            && let Some(participants) = map.get("participant_agent_ids").and_then(Value::as_array)
+        {
+            for item in participants {
+                if let Some(agent_id) = item.as_str()
+                    && AgentId::new(agent_id).is_ok()
+                    && is_canonical_comms_arg_id(agent_id, "agent_")
+                {
+                    push_unique(agent_id);
+                }
+            }
+        }
+        if allows_ticket_id
+            && let Some(ticket_id) = map.get("ticket_id").and_then(Value::as_str)
+            && TicketId::new(ticket_id).is_ok()
+            && is_canonical_comms_arg_id(ticket_id, "ticket_")
+        {
+            push_unique(ticket_id);
+        }
+        if allows_product_id
+            && let Some(product_id) = map.get("product_id").and_then(Value::as_str)
+            && ProductId::new(product_id).is_ok()
+            && is_canonical_comms_arg_id(product_id, "prod_")
+        {
+            push_unique(product_id);
+        }
+        if allows_project_id
+            && let Some(project_id) = map.get("project_id").and_then(Value::as_str)
+            && ProjectId::new(project_id).is_ok()
+            && is_canonical_comms_arg_id(project_id, "proj_")
+        {
+            push_unique(project_id);
+        }
+        if allows_parent_chat_session_id
+            && let Some(chat_id) = map.get("parent_chat_session_id").and_then(Value::as_str)
+            && ChatSessionId::new(chat_id).is_ok()
+            && is_canonical_comms_arg_id(chat_id, "chat_")
+        {
+            push_unique(chat_id);
+        }
+    }
+
+    values
+}
+
 /// Returns `true` when a non-empty `toolCall.title` conflicts with an already-verified structured
-/// room MCP tool identifier (`matched_tool`).
+/// Dispatch MCP tool identifier (`matched_tool`).
 ///
 /// Human-readable labels and Dispatch MCP descriptions (including an explicit allowlist of
-/// recognized room MCP `snake_case` parameter/status names such as `room_id`,
-/// `mentioned_agent_ids`, and `needs_owner_input`, exact canonical lowercase `room_*`/`agent_*`
-/// argument values scoped to `matched_tool`'s parameters and the trusted active room ID, literal
-/// `room_*` schema globs, and label prefixes like `"Dispatch: Post message to room"`) are allowed,
-/// while titles that identify a different tool (single-token non-matching identifiers, other
-/// Dispatch tools, any unrecognized `_`-containing identifier outside `allowed_arg_values`, any
-/// camelCase/PascalCase identifier, `mcp__*` / non-`dispatch` namespaced tools, interior
-/// namespace/path separators like `/bin/bash`, `Edit/Write`, `github:delete`, or shell/filesystem/
-/// edit keywords) are rejected fail-closed.
-fn title_conflicts_with_comms_room_tool(
+/// recognized Dispatch MCP `snake_case` parameter/status names, exact canonical lowercase ID
+/// argument values scoped to `matched_tool`'s parameters, literal `room_*` schema globs, and label
+/// prefixes like `"Dispatch: Post message to room"`) are allowed, while titles that identify a
+/// different tool (single-token non-matching identifiers, other Dispatch tools, any unrecognized
+/// `_`-containing identifier outside `allowed_arg_values`, any camelCase/PascalCase identifier,
+/// `mcp__*` / non-`dispatch` namespaced tools, interior namespace/path separators like `/bin/bash`,
+/// `Edit/Write`, `github:delete`, or shell/filesystem/edit keywords) are rejected fail-closed.
+fn title_conflicts_with_dispatch_mcp_tool(
     title: &str,
     matched_tool: &str,
+    allowed_tools: &[&'static str],
+    allowed_snake_identifiers: &[&str],
+    allowed_slash_tokens: &[&str],
     allowed_arg_values: &[&str],
 ) -> bool {
     let trimmed = title.trim();
     if trimmed.is_empty() {
         return false;
     }
-    if let Some(parsed) = parse_verified_comms_room_mcp_tool_name(trimmed) {
+    if let Some(parsed) = parse_verified_dispatch_mcp_tool_name(trimmed, allowed_tools) {
         return parsed != matched_tool;
     }
     // Any single-token title (no whitespace) that did not parse as `matched_tool` is treated as
@@ -4358,18 +4510,6 @@ fn title_conflicts_with_comms_room_tool(
         return true;
     }
 
-    const ALLOWED_COMMS_TITLE_SNAKE_IDENTIFIERS: &[&str] = &[
-        "room_id",
-        "mentioned_agent_ids",
-        "needs_owner_input",
-        "agent_id",
-        "turn_id",
-        "turn_count",
-        "turn_limit",
-        "pause_reason",
-        "recommended_option",
-        "comms_room_id",
-    ];
     const FORBIDDEN_TITLE_TOOL_KEYWORDS: &[&str] = &[
         "bash",
         "sh",
@@ -4418,7 +4558,7 @@ fn title_conflicts_with_comms_room_tool(
             continue;
         }
         let token_core = raw_token_core.to_ascii_lowercase();
-        if let Some(parsed) = parse_verified_comms_room_mcp_tool_name(&token_core) {
+        if let Some(parsed) = parse_verified_dispatch_mcp_tool_name(&token_core, allowed_tools) {
             if parsed != matched_tool {
                 return true;
             }
@@ -4431,6 +4571,12 @@ fn title_conflicts_with_comms_room_tool(
         }) {
             return true;
         }
+        // Permit exact prose slash tokens from Dispatch's own MCP tool descriptions (e.g.
+        // `"stop/hold"` on `dispatch_get_task_context`, `"stop/hold/checkpoint"` on
+        // `dispatch_report_progress`) without weakening general interior-slash rejection.
+        if allowed_slash_tokens.contains(&token_core.as_str()) {
+            continue;
+        }
         // Reject interior namespace/path separators (`:` or `/` with non-empty left and right
         // segments, e.g. `/bin/bash`, `Edit/Write`, `github:delete`, `other:post_room_message`)
         // and double-underscore MCP separators (`other__post_room_message`), while allowing
@@ -4442,11 +4588,11 @@ fn title_conflicts_with_comms_room_tool(
             return true;
         }
         // Reject non-dispatch dot-namespaced tool identifiers (e.g. `other.post_room_message`,
-        // `other.open_agent_room`, `github.create_issue`), since `dispatch.<room_tool>` already
+        // `other.open_agent_room`, `github.create_issue`), since `dispatch.<tool>` already
         // matched above.
         if has_interior_sep(&token_core, '.')
             && token_core.split('.').skip(1).any(|seg| {
-                parse_verified_comms_room_mcp_tool_name(seg).is_some()
+                parse_verified_dispatch_mcp_tool_name(seg, allowed_tools).is_some()
                     || is_conflicting_dispatch_tool_ident(seg)
                     || seg.contains('_')
             })
@@ -4468,7 +4614,7 @@ fn title_conflicts_with_comms_room_tool(
                 continue;
             }
             let ident = raw_ident.to_ascii_lowercase();
-            if let Some(parsed) = parse_verified_comms_room_mcp_tool_name(&ident) {
+            if let Some(parsed) = parse_verified_dispatch_mcp_tool_name(&ident, allowed_tools) {
                 if parsed != matched_tool {
                     return true;
                 }
@@ -4488,7 +4634,7 @@ fn title_conflicts_with_comms_room_tool(
             }
             let is_exact_allowed_arg = allowed_arg_values.contains(&raw_ident);
             if ident.contains('_')
-                && !ALLOWED_COMMS_TITLE_SNAKE_IDENTIFIERS.contains(&ident.as_str())
+                && !allowed_snake_identifiers.contains(&ident.as_str())
                 && !is_exact_allowed_arg
             {
                 return true;
@@ -4501,16 +4647,90 @@ fn title_conflicts_with_comms_room_tool(
     false
 }
 
-/// Fail-closed verifier for ACP `session/request_permission` requests during a room-scoped
-/// `PlanReadOnly` comms turn (`effective_mcp_bridge.comms_room_scoped == true`).
-///
-/// Permits ONLY verified Dispatch room MCP tools (`list_reachable_agents`, `post_room_message`,
-/// `invite_to_room`, `escalate_to_owner`, `close_agent_room`). Strictly rejects `open_agent_room`,
-/// filesystem, terminal, command, edit, write, read, non-`dispatch` MCP servers, whitespace-padded
-/// keys, non-object rawInput, or any unknown/ambiguous request.
-fn is_verified_comms_room_mcp_permission_request(
+fn title_conflicts_with_comms_room_tool(
+    title: &str,
+    matched_tool: &str,
+    allowed_arg_values: &[&str],
+) -> bool {
+    const ALLOWED_COMMS_TITLE_SNAKE_IDENTIFIERS: &[&str] = &[
+        "room_id",
+        "mentioned_agent_ids",
+        "needs_owner_input",
+        "agent_id",
+        "turn_id",
+        "turn_count",
+        "turn_limit",
+        "pause_reason",
+        "recommended_option",
+        "comms_room_id",
+    ];
+    title_conflicts_with_dispatch_mcp_tool(
+        title,
+        matched_tool,
+        ALLOWED_COMMS_ROOM_MCP_TOOLS,
+        ALLOWED_COMMS_TITLE_SNAKE_IDENTIFIERS,
+        &[],
+        allowed_arg_values,
+    )
+}
+
+fn title_conflicts_with_dispatch_chat_tool(
+    title: &str,
+    matched_tool: &str,
+    allowed_arg_values: &[&str],
+) -> bool {
+    const ALLOWED_DISPATCH_CHAT_TITLE_SNAKE_IDENTIFIERS: &[&str] = &[
+        "room_id",
+        "mentioned_agent_ids",
+        "needs_owner_input",
+        "agent_id",
+        "turn_id",
+        "turn_count",
+        "turn_limit",
+        "pause_reason",
+        "recommended_option",
+        "comms_room_id",
+        "participant_agent_ids",
+        "initial_message",
+        "parent_chat_session_id",
+        "product_id",
+        "project_id",
+        "ticket_id",
+        "execution_id",
+        "target_agent_id",
+        "assigned_agent_id",
+        "required_actions",
+        "elapsed_secs_delta",
+        "percent_complete",
+        "idempotency_key",
+        "non_code",
+        "verbose_log",
+        "content_type",
+        "pr_number",
+        "head_sha",
+        "base_branch",
+        "pr_url",
+    ];
+    let allowed_slash_tokens: &[&str] = match matched_tool {
+        "dispatch_get_task_context" => &["stop/hold"],
+        "dispatch_report_progress" => &["stop/hold/checkpoint"],
+        _ => &[],
+    };
+    title_conflicts_with_dispatch_mcp_tool(
+        title,
+        matched_tool,
+        ALLOWED_DISPATCH_CHAT_MCP_TOOLS,
+        ALLOWED_DISPATCH_CHAT_TITLE_SNAKE_IDENTIFIERS,
+        allowed_slash_tokens,
+        allowed_arg_values,
+    )
+}
+
+fn is_verified_dispatch_mcp_permission_request_inner(
     params: &Value,
+    allowed_tools: &[&'static str],
     expected_room_id: Option<&str>,
+    comms_room_only: bool,
 ) -> bool {
     if contains_whitespace_padded_key(params) {
         return false;
@@ -4629,7 +4849,7 @@ fn is_verified_comms_room_mcp_permission_request(
         if s.trim().is_empty() {
             return true;
         }
-        let Some(parsed) = parse_verified_comms_room_mcp_tool_name(s) else {
+        let Some(parsed) = parse_verified_dispatch_mcp_tool_name(s, allowed_tools) else {
             return false;
         };
         match matched_tool {
@@ -4676,21 +4896,36 @@ fn is_verified_comms_room_mcp_permission_request(
         if !title_str.trim().is_empty() {
             match matched_tool {
                 Some(structured_tool) => {
-                    let allowed_arg_values = collect_verified_comms_room_arg_values(
-                        structured_tool,
-                        &raw_input_objs,
-                        normalized_expected_room_id,
-                    );
-                    if title_conflicts_with_comms_room_tool(
-                        title_str,
-                        structured_tool,
-                        &allowed_arg_values,
-                    ) {
+                    let conflicts = if comms_room_only {
+                        let allowed_arg_values = collect_verified_comms_room_arg_values(
+                            structured_tool,
+                            &raw_input_objs,
+                            normalized_expected_room_id,
+                        );
+                        title_conflicts_with_comms_room_tool(
+                            title_str,
+                            structured_tool,
+                            &allowed_arg_values,
+                        )
+                    } else {
+                        let allowed_arg_values = collect_verified_dispatch_chat_arg_values(
+                            structured_tool,
+                            &raw_input_objs,
+                        );
+                        title_conflicts_with_dispatch_chat_tool(
+                            title_str,
+                            structured_tool,
+                            &allowed_arg_values,
+                        )
+                    };
+                    if conflicts {
                         return false;
                     }
                 }
                 None => {
-                    let Some(parsed) = parse_verified_comms_room_mcp_tool_name(title_str) else {
+                    let Some(parsed) =
+                        parse_verified_dispatch_mcp_tool_name(title_str, allowed_tools)
+                    else {
                         return false;
                     };
                     matched_tool = Some(parsed);
@@ -4700,6 +4935,41 @@ fn is_verified_comms_room_mcp_permission_request(
     }
 
     matched_tool.is_some()
+}
+
+/// Fail-closed verifier for ACP `session/request_permission` requests during a room-scoped
+/// `PlanReadOnly` comms turn (`effective_mcp_bridge.comms_room_scoped == true`).
+///
+/// Permits ONLY verified Dispatch room MCP tools (`list_reachable_agents`, `post_room_message`,
+/// `invite_to_room`, `escalate_to_owner`, `close_agent_room`). Strictly rejects `open_agent_room`,
+/// filesystem, terminal, command, edit, write, read, non-`dispatch` MCP servers, whitespace-padded
+/// keys, non-object rawInput, or any unknown/ambiguous request.
+fn is_verified_comms_room_mcp_permission_request(
+    params: &Value,
+    expected_room_id: Option<&str>,
+) -> bool {
+    is_verified_dispatch_mcp_permission_request_inner(
+        params,
+        ALLOWED_COMMS_ROOM_MCP_TOOLS,
+        expected_room_id,
+        true,
+    )
+}
+
+/// Fail-closed verifier for ACP `session/request_permission` requests during non-`PlanReadOnly`
+/// `/chat` turns with an attached Dispatch MCP bridge.
+///
+/// Permits ONLY verified Dispatch MCP tools registered in `crates/dispatch-mcp/src/server.rs`.
+/// Strictly rejects non-MCP/privileged `kind` values, non-`dispatch` MCP servers, whitespace-padded
+/// keys, filesystem/command fields, non-object `rawInput`, mismatched identifiers, conflicting
+/// titles, or any unknown/ambiguous request.
+fn is_verified_dispatch_chat_mcp_permission_request(params: &Value) -> bool {
+    is_verified_dispatch_mcp_permission_request_inner(
+        params,
+        ALLOWED_DISPATCH_CHAT_MCP_TOOLS,
+        None,
+        false,
+    )
 }
 
 /// Reusable persistent streaming ACP v1 stdio chat harness provider shared by
@@ -6314,6 +6584,22 @@ impl HarnessProvider for AcpChatProvider {
                                 })
                                 .await;
                             false
+                        }
+                        _ if effective_mcp_bridge.is_some_and(|b| !b.comms_room_scoped)
+                            && !is_comms_room_scoped_mcp
+                            && is_verified_dispatch_chat_mcp_permission_request(&params) =>
+                        {
+                            let _ = event_tx
+                                .send(ChatTurnEvent::ApprovalResolved {
+                                    decision_card_id: None,
+                                    approved: true,
+                                    resolution: "auto_approved_dispatch_mcp".to_string(),
+                                    reason: Some(
+                                        "verified Dispatch MCP tool permitted".to_string(),
+                                    ),
+                                })
+                                .await;
+                            true
                         }
                         ChatAutonomyMode::FullAccess if !is_privileged_or_deploy_action(action) => {
                             let _ = event_tx
@@ -20775,5 +21061,883 @@ done
             all_replies[3],
             vec![(json!(401), json!({ "action": "decline" }))]
         );
+    }
+
+    #[test]
+    fn dispatch_chat_mcp_permission_verifier_is_strictly_fail_closed() {
+        // Allowed: all 14 exact real `dispatch-mcp` tools (bare and `dispatch`-namespaced).
+        for tool in [
+            "dispatch_status",
+            "dispatch_get_task_context",
+            "dispatch_report_progress",
+            "dispatch_ask_question",
+            "dispatch_consult_agent",
+            "dispatch_create_child_ticket",
+            "dispatch_upload_artifact",
+            "dispatch_report_pr",
+            "list_reachable_agents",
+            "open_agent_room",
+            "post_room_message",
+            "invite_to_room",
+            "escalate_to_owner",
+            "close_agent_room",
+            "mcp__dispatch__list_reachable_agents",
+            "mcp__dispatch__open_agent_room",
+            "mcp__dispatch__dispatch_get_task_context",
+            "dispatch__open_agent_room",
+            "dispatch:open_agent_room",
+            "dispatch/list_reachable_agents",
+            "dispatch.dispatch_report_pr",
+            "mcp:dispatch:escalate_to_owner",
+            "mcp/dispatch/close_agent_room",
+        ] {
+            assert!(
+                is_verified_dispatch_chat_mcp_permission_request(&json!({
+                    "toolCall": {
+                        "kind": "other",
+                        "title": tool,
+                        "rawInput": {}
+                    }
+                })),
+                "expected Dispatch MCP tool `{tool}` to be permitted"
+            );
+        }
+
+        // Allowed: all 14 actual `#[tool(description = ...)]` strings from `dispatch-mcp/src/server.rs`
+        // paired with `serverName: "dispatch"` and verified `toolName`.
+        for (tool_name, mcp_description) in [
+            (
+                "dispatch_status",
+                "Returns Dispatch MCP bridge version, server capabilities, and authenticated worker identity.",
+            ),
+            (
+                "dispatch_get_task_context",
+                "Fetches authorized task metadata, workflow stage, effective policy scope, active execution ID, stop/hold directives, and pending questions.",
+            ),
+            (
+                "dispatch_report_progress",
+                "Records a worker heartbeat, progress note, and non-negative elapsed delta, returning immediate stop/hold/checkpoint directives.",
+            ),
+            (
+                "dispatch_ask_question",
+                "Creates a pending clarification question and Decision Inbox card bound to the ticket and worker agent.",
+            ),
+            (
+                "dispatch_consult_agent",
+                "Validates an addressable target agent in the organization roster and records a structured consultation request.",
+            ),
+            (
+                "dispatch_create_child_ticket",
+                "Creates a bounded child ticket under the same org, product, and project while enforcing monotonic scope attenuation.",
+            ),
+            (
+                "dispatch_upload_artifact",
+                "Uploads a bounded evidence or verbose_log artifact through Dispatch's server-side secret redaction pipeline.",
+            ),
+            (
+                "dispatch_report_pr",
+                "Validates repository policy scope and creates or advances the ticket's SHA-bound pull-request review gate.",
+            ),
+            (
+                "list_reachable_agents",
+                "Lists active agents in your organization that you are authorized to contact under the communication topology, along with your team lead / executive capabilities.",
+            ),
+            (
+                "open_agent_room",
+                "Opens a structured read-only multi-agent communication room with topology-authorized participants, posts the initial message, and triggers async @mention turns (max 2 mentions).",
+            ),
+            (
+                "post_room_message",
+                "Posts a message to an active multi-agent room. Include mentioned_agent_ids (max 2 active participants) ONLY when another participant needs to reply; omit mentions when wrapping up.",
+            ),
+            (
+                "invite_to_room",
+                "Invites an active agent from your own team or reporting subtree into an existing multi-agent room (Team Leads and Executives only).",
+            ),
+            (
+                "escalate_to_owner",
+                "Pauses a multi-agent room as needs_owner_input and creates a linked Decision Inbox card when a human decision is required.",
+            ),
+            (
+                "close_agent_room",
+                "Closes a multi-agent communication room, optionally appending a final summary message and cancelling queued turns.",
+            ),
+        ] {
+            assert!(
+                is_verified_dispatch_chat_mcp_permission_request(&json!({
+                    "toolCall": {
+                        "kind": "mcp",
+                        "serverName": "dispatch",
+                        "toolName": tool_name,
+                        "title": mcp_description
+                    }
+                })),
+                "expected Dispatch MCP tool `{tool_name}` with its real description title to be permitted"
+            );
+        }
+
+        // Allowed: realistic `rawInput` payloads and human-readable titles with scoped canonical IDs.
+        for allowed_payload in [
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "open_agent_room",
+                    "title": "Open agent communication room for ticket_42 with agent_one",
+                    "rawInput": {
+                        "title": "Coordinate release",
+                        "participant_agent_ids": ["agent_one", "agent_two"],
+                        "initial_message": "Can we review the checklist?",
+                        "mentioned_agent_ids": ["agent_one"],
+                        "ticket_id": "ticket_42",
+                        "product_id": "prod_1",
+                        "project_id": "proj_1",
+                        "parent_chat_session_id": "chat_9"
+                    }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "dispatch_upload_artifact",
+                    "title": "Upload verbose_log artifact for ticket_99",
+                    "rawInput": {
+                        "ticket_id": "ticket_99",
+                        "category": "verbose_log",
+                        "file_name": "test-results.txt",
+                        "content_type": "text/plain",
+                        "body": "all tests passed"
+                    }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "dispatch_create_child_ticket",
+                    "title": "Create child ticket under ticket_99 assigned to agent_sub",
+                    "rawInput": {
+                        "ticket_id": "ticket_99",
+                        "title": "Implement helper",
+                        "description": "Add helper unit tests",
+                        "kind": "code",
+                        "assigned_agent_id": "agent_sub"
+                    }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "dispatch_report_pr",
+                    "title": "Report pull request for ticket_99",
+                    "rawInput": {
+                        "ticket_id": "ticket_99",
+                        "repository": "acme/repo",
+                        "pr_number": 42,
+                        "head_sha": "0123456789abcdef0123456789abcdef01234567",
+                        "base_branch": "main",
+                        "pr_url": "https://github.com/acme/repo/pull/42"
+                    }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "serverName": "dispatch",
+                    "toolName": "list_reachable_agents",
+                    "title": "Dispatch: List reachable agents"
+                }
+            }),
+        ] {
+            assert!(
+                is_verified_dispatch_chat_mcp_permission_request(&allowed_payload),
+                "expected valid Dispatch chat MCP payload to be permitted: {allowed_payload}"
+            );
+        }
+
+        // Denied fail-closed cases.
+        let denied_cases = [
+            // Human-readable title without any structured tool identifier.
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "title": "List reachable agents"
+                }
+            }),
+            // Non-dispatch MCP server names (including empty / non-string / mismatch on params).
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "github",
+                    "toolName": "list_reachable_agents",
+                    "title": "List reachable agents"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "server": "other",
+                    "toolName": "open_agent_room",
+                    "title": "Open agent room"
+                }
+            }),
+            json!({
+                "mcpServer": "other",
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "open_agent_room",
+                    "title": "Open agent room"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "",
+                    "toolName": "open_agent_room"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "title": "mcp__github__list_reachable_agents"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "title": "other:open_agent_room"
+                }
+            }),
+            // Privileged / non-MCP tool kinds rejected even with verified serverName + toolName.
+            json!({ "toolCall": { "kind": "execute", "serverName": "dispatch", "toolName": "open_agent_room" } }),
+            json!({ "toolCall": { "kind": "terminal", "serverName": "dispatch", "toolName": "open_agent_room" } }),
+            json!({ "toolCall": { "kind": "edit", "serverName": "dispatch", "toolName": "open_agent_room" } }),
+            json!({ "toolCall": { "kind": "write", "serverName": "dispatch", "toolName": "open_agent_room" } }),
+            json!({ "toolCall": { "kind": "delete", "serverName": "dispatch", "toolName": "open_agent_room" } }),
+            json!({ "toolCall": { "kind": "move", "serverName": "dispatch", "toolName": "open_agent_room" } }),
+            json!({ "toolCall": { "kind": "patch", "serverName": "dispatch", "toolName": "open_agent_room" } }),
+            json!({ "toolCall": { "kind": "read", "serverName": "dispatch", "toolName": "open_agent_room" } }),
+            json!({ "toolCall": { "kind": "search", "serverName": "dispatch", "toolName": "open_agent_room" } }),
+            // Unknown or non-existent tool names (including non-real aliases).
+            json!({ "toolCall": { "kind": "mcp", "serverName": "dispatch", "toolName": "run_command" } }),
+            json!({ "toolCall": { "kind": "mcp", "serverName": "dispatch", "toolName": "get_task_context" } }),
+            json!({ "toolCall": { "kind": "mcp", "serverName": "dispatch", "toolName": "create_child_ticket" } }),
+            json!({ "toolCall": { "kind": "mcp", "serverName": "dispatch", "toolName": "ask_owner_question" } }),
+            json!({ "toolCall": { "kind": "mcp", "serverName": "dispatch", "toolName": "request_consultation" } }),
+            json!({ "toolCall": { "kind": "mcp", "serverName": "dispatch", "toolName": "get_workspace_info" } }),
+            json!({ "toolCall": { "kind": "mcp", "serverName": "dispatch", "toolName": "dispatch_unknown" } }),
+            // Disagreement between structured identifiers.
+            json!({
+                "name": "list_reachable_agents",
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "open_agent_room"
+                }
+            }),
+            // Conflicting titles (shell/fs/edit/camelCase/other-tool/other-server).
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "open_agent_room",
+                    "title": "Run /bin/bash"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "open_agent_room",
+                    "title": "Call writeFile"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "open_agent_room",
+                    "title": "Call runCommand now"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "open_agent_room",
+                    "title": "list_reachable_agents"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "open_agent_room",
+                    "title": "Call github:delete"
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "open_agent_room",
+                    "title": "Call other.open_agent_room"
+                }
+            }),
+            // Prose slash allowlist is scoped strictly to `dispatch_get_task_context` / `dispatch_report_progress`.
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "open_agent_room",
+                    "title": "Check stop/hold directives"
+                }
+            }),
+            // Command / filesystem fields or non-object rawInput rejected.
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "open_agent_room",
+                    "rawInput": { "command": "ls -la" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "open_agent_room",
+                    "locations": [{ "path": "Cargo.toml" }]
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "open_agent_room",
+                    "rawInput": { "file_path": "/etc/passwd" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "open_agent_room",
+                    "rawInput": "rm -rf /"
+                }
+            }),
+            // Whitespace-padded keys rejected.
+            json!({
+                "toolCall": {
+                    " kind ": "execute",
+                    "serverName": "dispatch",
+                    "toolName": "open_agent_room"
+                }
+            }),
+            // Parameter scoping prevents cross-tool rawInput interpolation or forbidden keyword bypass.
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "list_reachable_agents",
+                    "title": "List agents for ticket_42",
+                    "rawInput": { "ticket_id": "ticket_42" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "serverName": "dispatch",
+                    "toolName": "dispatch_get_task_context",
+                    "title": "Fetch ticket_eXEC context",
+                    "rawInput": { "ticket_id": "ticket_eXEC" }
+                }
+            }),
+            json!({}),
+        ];
+        for (i, payload) in denied_cases.iter().enumerate() {
+            assert!(
+                !is_verified_dispatch_chat_mcp_permission_request(payload),
+                "expected denied_cases[{i}] to be rejected fail-closed: {payload}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_non_plan_read_only_chat_auto_approves_verified_dispatch_mcp_and_preserves_fail_closed_guards()
+     {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_chat_mcp_test").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+            async fn cancel_approval(
+                &self,
+                _decision_card_id: &DecisionCardId,
+                _resolution: &str,
+                _reason: &str,
+            ) -> CancelApprovalOutcome {
+                CancelApprovalOutcome::Cancelled
+            }
+        }
+
+        // Verify ApprovalRequired, AutoEdit, and AutoApprove with `mcp_bridge: Some(...)`.
+        for (idx, autonomy) in [
+            ChatAutonomyMode::ApprovalRequired,
+            ChatAutonomyMode::AutoEdit,
+            ChatAutonomyMode::AutoApprove,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            let outcomes: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            let session_id = format!("acp_chat_mcp_{idx}");
+
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                let session_id = session_id.clone();
+                async move {
+                    let init = rx.recv().await.expect("initialize");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": init["id"],
+                        "result": { "protocolVersion": 1 }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let snew = rx.recv().await.expect("session/new");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": snew["id"],
+                        "result": { "sessionId": session_id }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let prompt = rx.recv().await.expect("session/prompt");
+
+                    let perm_requests = vec![
+                        // 1. Verified `list_reachable_agents` with human-readable title -> AUTO-APPROVED.
+                        (
+                            2001,
+                            json!({
+                                "toolCall": {
+                                    "kind": "mcp",
+                                    "serverName": "dispatch",
+                                    "toolName": "list_reachable_agents",
+                                    "title": "List reachable agents",
+                                    "rawInput": {}
+                                },
+                                "options": [
+                                    { "optionId": "allow_1", "kind": "allow_once" },
+                                    { "optionId": "reject_1", "kind": "reject_once" }
+                                ]
+                            }),
+                        ),
+                        // 2. Verified `open_agent_room` with real `#[tool(description = ...)]` -> AUTO-APPROVED.
+                        (
+                            2002,
+                            json!({
+                                "toolCall": {
+                                    "kind": "mcp",
+                                    "serverName": "dispatch",
+                                    "toolName": "open_agent_room",
+                                    "title": "Opens a structured read-only multi-agent communication room with topology-authorized participants, posts the initial message, and triggers async @mention turns (max 2 mentions).",
+                                    "rawInput": {
+                                        "title": "Sync architecture",
+                                        "participant_agent_ids": ["agent_a", "agent_b"],
+                                        "initial_message": "Let's align on the API contract."
+                                    }
+                                },
+                                "options": [
+                                    { "optionId": "allow_2", "kind": "allow_once" },
+                                    { "optionId": "reject_2", "kind": "reject_once" }
+                                ]
+                            }),
+                        ),
+                        // 3. Wrong `serverName: "github"` -> NOT auto-approved (routed to bridge / rejected).
+                        (
+                            2003,
+                            json!({
+                                "toolCall": {
+                                    "kind": "mcp",
+                                    "serverName": "github",
+                                    "toolName": "list_reachable_agents",
+                                    "title": "List reachable agents"
+                                },
+                                "options": [
+                                    { "optionId": "allow_3", "kind": "allow_once" },
+                                    { "optionId": "reject_3", "kind": "reject_once" }
+                                ]
+                            }),
+                        ),
+                        // 4. Privileged `kind: "execute"` -> NOT auto-approved.
+                        (
+                            2004,
+                            json!({
+                                "toolCall": {
+                                    "kind": "execute",
+                                    "serverName": "dispatch",
+                                    "toolName": "open_agent_room",
+                                    "title": "Open agent room"
+                                },
+                                "options": [
+                                    { "optionId": "allow_4", "kind": "allow_once" },
+                                    { "optionId": "reject_4", "kind": "reject_once" }
+                                ]
+                            }),
+                        ),
+                        // 5. Unknown tool `"run_command"` -> NOT auto-approved.
+                        (
+                            2005,
+                            json!({
+                                "toolCall": {
+                                    "kind": "mcp",
+                                    "serverName": "dispatch",
+                                    "toolName": "run_command",
+                                    "title": "Run command"
+                                },
+                                "options": [
+                                    { "optionId": "allow_5", "kind": "allow_once" },
+                                    { "optionId": "reject_5", "kind": "reject_once" }
+                                ]
+                            }),
+                        ),
+                        // 6. Conflicting title `"Run /bin/bash"` -> NOT auto-approved.
+                        (
+                            2006,
+                            json!({
+                                "toolCall": {
+                                    "kind": "mcp",
+                                    "serverName": "dispatch",
+                                    "toolName": "open_agent_room",
+                                    "title": "Run /bin/bash"
+                                },
+                                "options": [
+                                    { "optionId": "allow_6", "kind": "allow_once" },
+                                    { "optionId": "reject_6", "kind": "reject_once" }
+                                ]
+                            }),
+                        ),
+                        // 7. Conflicting camelCase title `"Call writeFile"` -> NOT auto-approved.
+                        (
+                            2007,
+                            json!({
+                                "toolCall": {
+                                    "kind": "mcp",
+                                    "serverName": "dispatch",
+                                    "toolName": "open_agent_room",
+                                    "title": "Call writeFile"
+                                },
+                                "options": [
+                                    { "optionId": "allow_7", "kind": "allow_once" },
+                                    { "optionId": "reject_7", "kind": "reject_once" }
+                                ]
+                            }),
+                        ),
+                    ];
+
+                    for (id, params) in perm_requests {
+                        tx.send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "method": "session/request_permission",
+                            "params": params
+                        }))
+                        .await
+                        .unwrap();
+                        let reply = rx.recv().await.expect("permission reply");
+                        outcomes_c
+                            .lock()
+                            .unwrap()
+                            .push(reply["result"]["outcome"].clone());
+                    }
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "done" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::cursor_local_with_transport(
+                AcpHarnessConfig::default(),
+                Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+            );
+            let mut req = sample_turn_request(&format!("t_chat_mcp_{idx}"), 1, autonomy);
+            req.mcp_bridge = Some(McpBridgeConfig::new(
+                "http://127.0.0.1:8080",
+                RuntimeSecret::new("tok_chat_mcp"),
+            ));
+            let bridge_requests: Arc<StdMutex<Vec<(ActionType, String)>>> =
+                Arc::new(StdMutex::new(Vec::new()));
+            if autonomy == ChatAutonomyMode::ApprovalRequired {
+                req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                    requests: Arc::clone(&bridge_requests),
+                }));
+            }
+
+            let (ev_tx, mut ev_rx) = mpsc::channel(32);
+            provider.run_turn(req, ev_tx).await.expect("turn succeeds");
+
+            let recorded = outcomes.lock().unwrap();
+            assert_eq!(recorded.len(), 7, "autonomy={autonomy:?}");
+            assert_eq!(
+                recorded[0],
+                json!({ "outcome": "selected", "optionId": "allow_1" }),
+                "list_reachable_agents must auto-approve under {autonomy:?}"
+            );
+            assert_eq!(
+                recorded[1],
+                json!({ "outcome": "selected", "optionId": "allow_2" }),
+                "open_agent_room must auto-approve under {autonomy:?}"
+            );
+            for (i, opt) in [
+                (2, "reject_3"),
+                (3, "reject_4"),
+                (4, "reject_5"),
+                (5, "reject_6"),
+                (6, "reject_7"),
+            ] {
+                assert_eq!(
+                    recorded[i],
+                    json!({ "outcome": "selected", "optionId": opt }),
+                    "fail-closed case #{i} must NOT auto-approve under {autonomy:?}"
+                );
+            }
+
+            if autonomy == ChatAutonomyMode::ApprovalRequired {
+                // Verified Dispatch MCP calls (1 & 2) bypassed the approval bridge;
+                // the 5 non-verified calls (3..=7) fell through to the approval bridge.
+                assert_eq!(
+                    bridge_requests.lock().unwrap().len(),
+                    5,
+                    "only the 5 non-verified requests should fall through to approval_bridge"
+                );
+            }
+
+            let mut auto_approved_resolutions = Vec::new();
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let ChatTurnEvent::ApprovalResolved {
+                    approved,
+                    resolution,
+                    ..
+                } = ev
+                    && approved
+                {
+                    auto_approved_resolutions.push(resolution);
+                }
+            }
+            assert_eq!(
+                auto_approved_resolutions,
+                vec![
+                    "auto_approved_dispatch_mcp".to_string(),
+                    "auto_approved_dispatch_mcp".to_string(),
+                ],
+                "autonomy={autonomy:?}"
+            );
+        }
+
+        // Verify ApprovalRequired with `mcp_bridge: None` denies even verified Dispatch MCP payloads.
+        {
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            let outcome: Arc<StdMutex<Option<Value>>> = Arc::new(StdMutex::new(None));
+            let outcome_c = Arc::clone(&outcome);
+
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcome_c = Arc::clone(&outcome_c);
+                async move {
+                    let init = rx.recv().await.expect("initialize");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": init["id"],
+                        "result": { "protocolVersion": 1 }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let snew = rx.recv().await.expect("session/new");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": snew["id"],
+                        "result": { "sessionId": "acp_no_bridge" }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let prompt = rx.recv().await.expect("session/prompt");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 3001,
+                        "method": "session/request_permission",
+                        "params": {
+                            "toolCall": {
+                                "kind": "mcp",
+                                "serverName": "dispatch",
+                                "toolName": "open_agent_room",
+                                "title": "Open agent room"
+                            },
+                            "options": [
+                                { "optionId": "allow_nb", "kind": "allow_once" },
+                                { "optionId": "reject_nb", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let reply = rx.recv().await.expect("perm reply");
+                    *outcome_c.lock().unwrap() = Some(reply["result"]["outcome"].clone());
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "done" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::antigravity_with_transport(
+                AcpHarnessConfig::default(),
+                Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+            );
+            let mut req = sample_turn_request("t_no_bridge", 1, ChatAutonomyMode::ApprovalRequired);
+            req.mcp_bridge = None;
+            req.approval_bridge = None;
+            let (ev_tx, mut ev_rx) = mpsc::channel(16);
+            provider.run_turn(req, ev_tx).await.expect("turn succeeds");
+
+            assert_eq!(
+                *outcome.lock().unwrap(),
+                Some(json!({ "outcome": "selected", "optionId": "reject_nb" })),
+                "ApprovalRequired without mcp_bridge must deny Dispatch MCP tool fail-closed"
+            );
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let ChatTurnEvent::ApprovalResolved { approved, .. } = ev {
+                    assert!(
+                        !approved,
+                        "must not emit approved resolution when mcp_bridge is None"
+                    );
+                }
+            }
+        }
+
+        // Verify `PlanReadOnly` still strictly DENIES `open_agent_room` (even with `mcp_bridge: Some(...)`).
+        {
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            let outcome: Arc<StdMutex<Option<Value>>> = Arc::new(StdMutex::new(None));
+            let outcome_c = Arc::clone(&outcome);
+
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcome_c = Arc::clone(&outcome_c);
+                async move {
+                    let init = rx.recv().await.expect("initialize");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": init["id"],
+                        "result": { "protocolVersion": 1 }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let snew = rx.recv().await.expect("session/new");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": snew["id"],
+                        "result": { "sessionId": "acp_ro_open_room" }
+                    }))
+                    .await
+                    .unwrap();
+
+                    let prompt = rx.recv().await.expect("session/prompt");
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 4001,
+                        "method": "session/request_permission",
+                        "params": {
+                            "toolCall": {
+                                "kind": "mcp",
+                                "serverName": "dispatch",
+                                "toolName": "open_agent_room",
+                                "title": "Open agent room"
+                            },
+                            "options": [
+                                { "optionId": "allow_ro", "kind": "allow_once" },
+                                { "optionId": "reject_ro", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let reply = rx.recv().await.expect("perm reply");
+                    *outcome_c.lock().unwrap() = Some(reply["result"]["outcome"].clone());
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "done" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::antigravity_with_transport(
+                AcpHarnessConfig::default(),
+                Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+            );
+            let mut req = sample_turn_request("t_ro_open_room", 1, ChatAutonomyMode::PlanReadOnly);
+            req.mcp_bridge = Some(McpBridgeConfig::new(
+                "http://127.0.0.1:8080",
+                RuntimeSecret::new("tok_ro_open_room"),
+            ));
+            let (ev_tx, mut ev_rx) = mpsc::channel(16);
+            provider.run_turn(req, ev_tx).await.expect("turn succeeds");
+
+            assert_eq!(
+                *outcome.lock().unwrap(),
+                Some(json!({ "outcome": "selected", "optionId": "reject_ro" })),
+                "PlanReadOnly must strictly deny open_agent_room"
+            );
+            let mut resolutions = Vec::new();
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let ChatTurnEvent::ApprovalResolved {
+                    approved,
+                    resolution,
+                    ..
+                } = ev
+                {
+                    resolutions.push((approved, resolution));
+                }
+            }
+            assert_eq!(resolutions, vec![(false, "declined_read_only".to_string())]);
+        }
     }
 }
