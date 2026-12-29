@@ -1828,18 +1828,7 @@ impl CommsRuntimeEngine {
         let safe_content = redact_and_validate_message_content(ai_service, &content)?;
         let msg_id =
             RoomMessageId::new(generate_hex_id("rmsg_")?).map_err(|_| OwnerError::Internal)?;
-        let mut turn_inputs = Vec::with_capacity(target_mentions.len());
-        for target_id in &target_mentions {
-            let tid =
-                RoomTurnId::new(generate_hex_id("rturn_")?).map_err(|_| OwnerError::Internal)?;
-            turn_inputs.push(EnqueueCommsTurnInput {
-                id: tid,
-                org_id: org_id.clone(),
-                room_id: room_id.clone(),
-                target_agent_id: target_id.clone(),
-                triggered_by_message_id: msg_id.clone(),
-            });
-        }
+        let turn_inputs = build_comms_turn_inputs(org_id, room_id, &msg_id, &target_mentions)?;
 
         let append_res = backend
             .append_comms_message_and_enqueue_turns(
@@ -3548,27 +3537,50 @@ impl CommsRuntimeEngine {
                             } else {
                                 Some(json!({ "tools": tools_vec }))
                             };
+                            let latest_participants = backend
+                                .list_comms_participants(org_id, room_id)
+                                .await
+                                .unwrap_or_else(|_| participants.clone());
+                            let latest_agents = backend
+                                .list_agents_for_org(org_id)
+                                .await
+                                .unwrap_or_else(|_| agents.clone());
+                            let fallback_mentions = extract_fallback_mentioned_agent_ids(
+                                &bounded,
+                                agent.id(),
+                                &latest_participants,
+                                &latest_agents,
+                            );
                             if let Ok(msg_id) = generate_hex_id("rmsg_").and_then(|s| {
                                 RoomMessageId::new(s).map_err(|_| OwnerError::Internal)
-                            }) && let Ok((_, persisted_msg)) = backend
-                                .append_comms_message(&AppendCommsMessageInput {
-                                    id: msg_id,
-                                    org_id: org_id.clone(),
-                                    room_id: room_id.clone(),
-                                    sender_kind: CommsMessageSenderKind::Agent,
-                                    sender_agent_id: Some(agent.id().clone()),
-                                    turn_id: Some(turn.id.clone()),
-                                    content: bounded,
-                                    mentioned_agent_ids: Vec::new(),
-                                    model: output.model.clone(),
-                                    tool_summary_json,
-                                    resume_from_owner_input: false,
-                                    allow_non_active_for_close: false,
-                                })
+                            }) && let Ok(turn_inputs) = build_comms_turn_inputs(
+                                org_id,
+                                room_id,
+                                &msg_id,
+                                &fallback_mentions,
+                            ) && let Ok(append_res) = backend
+                                .append_comms_message_and_enqueue_turns(
+                                    &AppendCommsMessageInput {
+                                        id: msg_id,
+                                        org_id: org_id.clone(),
+                                        room_id: room_id.clone(),
+                                        sender_kind: CommsMessageSenderKind::Agent,
+                                        sender_agent_id: Some(agent.id().clone()),
+                                        turn_id: Some(turn.id.clone()),
+                                        content: bounded,
+                                        mentioned_agent_ids: fallback_mentions.clone(),
+                                        model: output.model.clone(),
+                                        tool_summary_json,
+                                        resume_from_owner_input: false,
+                                        allow_non_active_for_close: false,
+                                    },
+                                    &turn_inputs,
+                                )
                                 .await
                             {
                                 posted_this_turn = true;
-                                let msg_item = format_message_item(&persisted_msg, &agents);
+                                let msg_item =
+                                    format_message_item(&append_res.message, &latest_agents);
                                 let _ = self
                                     .record_and_publish_event(
                                         backend.as_ref(),
@@ -3579,6 +3591,23 @@ impl CommsRuntimeEngine {
                                         json!({ "message": msg_item }),
                                     )
                                     .await;
+                                // Mirror `post_message_internal`: ensure a room worker drains
+                                // newly queued mention turns (which atomically enforces
+                                // `turn_limit` and auto-pauses with `TurnLimitReached` when
+                                // the limit is reached).
+                                if !fallback_mentions.is_empty()
+                                    && append_res.room.status == CommsRoomStatus::Active
+                                {
+                                    self.ensure_room_worker(
+                                        owner.clone(),
+                                        auth.clone(),
+                                        ai_service.clone(),
+                                        chat_runtime.clone(),
+                                        hosts.clone(),
+                                        org_id.clone(),
+                                        room_id.clone(),
+                                    );
+                                }
                             }
                         }
                     }
@@ -4117,8 +4146,9 @@ fn build_room_turn_prompt(
          1. Agent-to-agent rooms are strictly READ-ONLY discussion and coordination running under `PlanReadOnly`. \
          DO NOT run shell/terminal commands (such as bash, `ls`, `git`) or attempt file writes, edits, or branch/infrastructure mutations—they are automatically declined in read-only mode and may abort your turn. \
          Rely on the conversation transcript (or read-only file reads only if strictly needed), summarize recommended follow-up ticket work or escalate to the owner when implementation action is needed, and always post your reply using `post_room_message`. \
-         2. To respond and hand off to another participant, call `post_room_message` with `room_id` and `mentioned_agent_ids` (at most 2 participants). \
-         OMIT `mentioned_agent_ids` when wrapping up or answering without needing another reply so the room does not loop. \
+         2. When replying to another agent who asked you a question, proposed a design, or opened a discussion with you, ALWAYS include their `agent_id` in `mentioned_agent_ids` (and address them with `@Name`) when calling `post_room_message` so they receive your response and can confirm alignment, follow up, or close the loop (at most 2 participants per message). \
+         Only omit `mentioned_agent_ids` when you are explicitly closing out an already-agreed final conclusion with no further agent input needed, or when answering a direct one-off question from the human Owner (the Owner does not need an agent `@mention`). \
+         Keep your posted room message clean and direct—do not include narration of tool lookups in the posted room message. \
          3. If blocked on a human decision, call `escalate_to_owner` with a clear reason and question. \
          4. If you are a Team Lead or Executive and need a specialist from your own team or reporting subtree, you may call `invite_to_room`."
             .to_string(),
@@ -4164,13 +4194,210 @@ fn build_room_turn_prompt(
 
     let prompt = format!(
         "You were @mentioned in multi-agent room '{}' (room_id={}).\n\nRecent transcript:\n{}\n\n\
-         Respond concisely to the latest message. Use `post_room_message` with `mentioned_agent_ids` ONLY if another participant needs to reply; otherwise answer directly or omit `mentioned_agent_ids` so the conversation settles cleanly.",
+         Respond concisely and directly to the latest message using `post_room_message` (without narrating tool lookups). \
+         When replying to another agent who asked a question, proposed a design, or opened a discussion, include their `agent_id` in `mentioned_agent_ids` and address them with `@Name` so they receive your response and can confirm or follow up; \
+         omit `mentioned_agent_ids` only when closing out an already-agreed final conclusion or answering a direct one-off question from the Owner.",
         room.title,
         room.id,
         transcript_lines.join("\n")
     );
 
     (ctx.join("\n"), prompt, history)
+}
+
+fn build_comms_turn_inputs(
+    org_id: &OrgId,
+    room_id: &RoomId,
+    msg_id: &RoomMessageId,
+    mentions: &[AgentId],
+) -> Result<Vec<EnqueueCommsTurnInput>, OwnerError> {
+    let mut turn_inputs = Vec::with_capacity(mentions.len());
+    for target_id in mentions {
+        let tid = RoomTurnId::new(generate_hex_id("rturn_")?).map_err(|_| OwnerError::Internal)?;
+        turn_inputs.push(EnqueueCommsTurnInput {
+            id: tid,
+            org_id: org_id.clone(),
+            room_id: room_id.clone(),
+            target_agent_id: target_id.clone(),
+            triggered_by_message_id: msg_id.clone(),
+        });
+    }
+    Ok(turn_inputs)
+}
+
+fn is_valid_mention_prefix(prefix: &str) -> bool {
+    let mut rev = prefix.chars().rev();
+    let Some(prev) = rev.next() else {
+        return true;
+    };
+    if prev.is_whitespace() {
+        return true;
+    }
+    if prev == '_' {
+        // Allow Markdown emphasis openers (`_@Name_`, `__@Name__`), while rejecting
+        // identifier/email prefixes like `user_@example.com`.
+        return match rev.find(|&c| c != '_') {
+            None => true,
+            Some(before) => !before.is_alphanumeric(),
+        };
+    }
+    matches!(prev, '(' | '[' | '{' | '"' | '\'' | '*' | ',' | ';' | ':')
+}
+
+fn strip_prefix_case_insensitive<'a>(haystack: &'a str, needle: &str) -> Option<&'a str> {
+    let mut h_chars = haystack.char_indices().peekable();
+    for nc in needle.chars() {
+        let (_, hc) = h_chars.next()?;
+        if !nc.to_lowercase().eq(hc.to_lowercase()) {
+            return None;
+        }
+    }
+    let next_byte = h_chars
+        .peek()
+        .map(|(idx, _)| *idx)
+        .unwrap_or(haystack.len());
+    Some(&haystack[next_byte..])
+}
+
+/// Extracts mentioned active participant `AgentId`s from a fallback plain-text agent reply
+/// (when the harness replied directly in text rather than calling `post_room_message`).
+///
+/// Supports both qualified `@Name (agent_id)` and bare `@Name` mentions (longest name first,
+/// case-insensitive), ignores email addresses and sender self-mentions, skips ambiguous bare
+/// names shared by multiple active participants, deduplicates in first-appearance order, and
+/// caps the result at [`dispatch_core::MAX_COMMS_MENTIONS_PER_MESSAGE`].
+fn extract_fallback_mentioned_agent_ids(
+    content: &str,
+    sender_agent_id: &AgentId,
+    participants: &[CommsParticipantRecord],
+    agents: &[Agent],
+) -> Vec<AgentId> {
+    if content.is_empty() || !content.contains('@') {
+        return Vec::new();
+    }
+
+    let participant_ids: HashSet<&AgentId> = participants.iter().map(|p| &p.agent_id).collect();
+    let all_agent_ids: HashSet<&str> = agents.iter().map(|a| a.id().as_str()).collect();
+
+    struct NameGroup<'a> {
+        lower_name: String,
+        sample_name: &'a str,
+        char_len: usize,
+        byte_len: usize,
+        agent_ids: Vec<&'a AgentId>,
+    }
+
+    let mut groups_map: HashMap<String, NameGroup<'_>> = HashMap::new();
+    for agent in agents {
+        if agent.id() == sender_agent_id
+            || agent.status() != AgentStatus::Active
+            || !participant_ids.contains(agent.id())
+        {
+            continue;
+        }
+        let trimmed_name = agent.name().trim();
+        if trimmed_name.is_empty() {
+            continue;
+        }
+        let lower_name = trimmed_name.to_lowercase();
+        let entry = groups_map
+            .entry(lower_name.clone())
+            .or_insert_with(|| NameGroup {
+                lower_name,
+                sample_name: trimmed_name,
+                char_len: trimmed_name.chars().count(),
+                byte_len: trimmed_name.len(),
+                agent_ids: Vec::new(),
+            });
+        if !entry.agent_ids.contains(&agent.id()) {
+            entry.agent_ids.push(agent.id());
+        }
+    }
+
+    if groups_map.is_empty() {
+        return Vec::new();
+    }
+
+    let mut groups: Vec<NameGroup<'_>> = groups_map.into_values().collect();
+    groups.sort_by(|a, b| {
+        b.char_len
+            .cmp(&a.char_len)
+            .then_with(|| b.byte_len.cmp(&a.byte_len))
+            .then_with(|| a.lower_name.cmp(&b.lower_name))
+    });
+
+    let mut mentions: Vec<AgentId> = Vec::new();
+    let mut next_allowed_byte: usize = 0;
+
+    for (at_idx, ch) in content.char_indices() {
+        if at_idx < next_allowed_byte || ch != '@' {
+            continue;
+        }
+        if !is_valid_mention_prefix(&content[..at_idx]) {
+            continue;
+        }
+        let preceded_by_emphasis_underscore = content[..at_idx].ends_with('_');
+
+        let rest = &content[at_idx + 1..];
+        for group in &groups {
+            let Some(after_name) = strip_prefix_case_insensitive(rest, group.sample_name) else {
+                continue;
+            };
+            let name_matched_bytes = rest.len() - after_name.len();
+
+            // 1. Check qualified `@Name (agent_id)` first so disambiguated mentions succeed even
+            //    when multiple active participants share the same display name.
+            let trimmed_space = after_name.trim_start_matches([' ', '\t']);
+            let mut mismatched_qualified = false;
+            if let Some(inside) = trimmed_space.strip_prefix('(')
+                && let Some(close_idx) = inside.find(')')
+            {
+                let raw_id = inside[..close_idx].trim();
+                if let Some(&matched_id) = group.agent_ids.iter().find(|aid| aid.as_str() == raw_id)
+                {
+                    if !mentions.iter().any(|existing| existing == matched_id) {
+                        mentions.push(matched_id.clone());
+                    }
+                    let consumed_after_name =
+                        (after_name.len() - trimmed_space.len()) + 1 + close_idx + 1;
+                    next_allowed_byte = at_idx + 1 + name_matched_bytes + consumed_after_name;
+                    break;
+                }
+                if all_agent_ids.contains(raw_id) {
+                    mismatched_qualified = true;
+                }
+            }
+
+            // 2. Otherwise check bare `@Name` with a non-alphanumeric/non-underscore boundary
+            //    (allowing closing Markdown `_`/`__` when the mention opened with `_`).
+            let valid_boundary = match after_name.chars().next() {
+                None => true,
+                Some('_') if preceded_by_emphasis_underscore => after_name
+                    .trim_start_matches('_')
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_alphanumeric()),
+                Some(c) => !c.is_alphanumeric() && c != '_',
+            };
+            if !valid_boundary {
+                continue;
+            }
+            if !mismatched_qualified && group.agent_ids.len() == 1 {
+                let matched_id = group.agent_ids[0];
+                if !mentions.iter().any(|existing| existing == matched_id) {
+                    mentions.push(matched_id.clone());
+                }
+            }
+            next_allowed_byte = at_idx + 1 + name_matched_bytes;
+            break;
+        }
+
+        if mentions.len() >= dispatch_core::MAX_COMMS_MENTIONS_PER_MESSAGE {
+            break;
+        }
+    }
+
+    mentions
 }
 
 pub(crate) async fn load_org_roster_snapshot(
@@ -5455,5 +5682,256 @@ mod tests {
         // 3. No failed tools and no declined approvals uses concise fallback message.
         let empty_msg = build_silent_empty_turn_error_message(&ai_service, &[], &[]);
         assert_eq!(empty_msg, "Agent turn ended without posting a response.");
+    }
+
+    #[test]
+    fn build_room_turn_prompt_encourages_mentioning_peer_on_reply_and_clean_messages() {
+        let ai_service = WorkspaceAiService::unconfigured();
+        let org_id = OrgId::new("org_prompt_mention").unwrap();
+        let team_id = TeamId::new("team_prompt_mention").unwrap();
+        let arch_id = AgentId::new("agent_arch").unwrap();
+        let lead_id = AgentId::new("agent_lead").unwrap();
+        let room_id = RoomId::new("room_prompt_mention").unwrap();
+        let now = Utc::now();
+
+        let team = Team::new(team_id.clone(), org_id.clone(), "Core", "CORE").unwrap();
+        let arch = Agent::new(
+            arch_id.clone(),
+            org_id.clone(),
+            team_id.clone(),
+            "Architect",
+            "architect",
+            RuntimeKind::Codex,
+        )
+        .unwrap();
+        let lead = Agent::new(
+            lead_id.clone(),
+            org_id.clone(),
+            team_id,
+            "Lead Engineer",
+            "lead",
+            RuntimeKind::Codex,
+        )
+        .unwrap();
+        let room = CommsRoomRecord {
+            id: room_id.clone(),
+            org_id: org_id.clone(),
+            title: "Design Decision".to_string(),
+            topic: "Architecture sign-off".to_string(),
+            kind: CommsRoomKind::IntraTeam,
+            status: CommsRoomStatus::Active,
+            pause_reason: None,
+            created_by_agent_id: Some(lead_id.clone()),
+            created_by_owner: false,
+            parent_chat_session_id: None,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            turn_count: 1,
+            turn_limit: DEFAULT_COMMS_ROOM_TURN_LIMIT,
+            escalation_card_id: None,
+            created_at: now,
+            updated_at: now,
+            closed_at: None,
+        };
+        let participants = vec![
+            CommsParticipantRecord {
+                room_id: room_id.clone(),
+                agent_id: lead_id.clone(),
+                org_id: org_id.clone(),
+                invited_by_agent_id: None,
+                invited_by_owner: false,
+                joined_at: now,
+            },
+            CommsParticipantRecord {
+                room_id,
+                agent_id: arch_id,
+                org_id,
+                invited_by_agent_id: Some(lead_id),
+                invited_by_owner: false,
+                joined_at: now,
+            },
+        ];
+
+        let (workspace_context, prompt, _history) = build_room_turn_prompt(
+            &ai_service,
+            &room,
+            &arch,
+            &participants,
+            &[lead, arch.clone()],
+            &[team],
+            &[],
+        );
+
+        assert!(
+            workspace_context.contains("ALWAYS include their `agent_id` in `mentioned_agent_ids`"),
+            "Rule 2 must instruct agents to mention the peer they are replying to: {workspace_context}"
+        );
+        assert!(
+            workspace_context.contains("address them with `@Name`"),
+            "Rule 2 must instruct agents to address peers with @Name: {workspace_context}"
+        );
+        assert!(
+            workspace_context.contains("narration of tool lookups"),
+            "Rule 2 must instruct agents not to narrate tool lookups in room messages: {workspace_context}"
+        );
+        assert!(
+            !workspace_context.contains("so the room does not loop"),
+            "Rule 2 must not scare agents away from tagging peers back: {workspace_context}"
+        );
+        assert!(
+            prompt.contains("include their `agent_id` in `mentioned_agent_ids`"),
+            "Turn prompt must reinforce mentioning the replying peer: {prompt}"
+        );
+    }
+
+    #[test]
+    fn extract_fallback_mentioned_agent_ids_handles_all_routing_and_edge_cases() {
+        let org_id = OrgId::new("org_fallback_mentions").unwrap();
+        let team_id = TeamId::new("team_fallback_mentions").unwrap();
+        let room_id = RoomId::new("room_fallback_mentions").unwrap();
+        let now = Utc::now();
+
+        let sender_id = AgentId::new("agent_sender").unwrap();
+        let lead_eng_id = AgentId::new("agent_lead_eng").unwrap();
+        let lead_id = AgentId::new("agent_lead").unwrap();
+        let dup_1_id = AgentId::new("agent_dup_1").unwrap();
+        let dup_2_id = AgentId::new("agent_dup_2").unwrap();
+        let paused_id = AgentId::new("agent_paused").unwrap();
+        let outsider_id = AgentId::new("agent_outsider").unwrap();
+        let reviewer_id = AgentId::new("agent_reviewer").unwrap();
+
+        let mk_agent = |id: &AgentId, name: &str, status: AgentStatus| {
+            Agent::new(
+                id.clone(),
+                org_id.clone(),
+                team_id.clone(),
+                name,
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap()
+            .with_status(status)
+        };
+
+        let agents = vec![
+            mk_agent(&sender_id, "Architect", AgentStatus::Active),
+            mk_agent(&lead_eng_id, "Lead Engineer", AgentStatus::Active),
+            mk_agent(&lead_id, "Lead", AgentStatus::Active),
+            mk_agent(&dup_1_id, "Specialist", AgentStatus::Active),
+            mk_agent(&dup_2_id, "specialist", AgentStatus::Active),
+            mk_agent(&paused_id, "Paused Agent", AgentStatus::Paused),
+            mk_agent(&outsider_id, "Outsider", AgentStatus::Active),
+            mk_agent(&reviewer_id, "Reviewer", AgentStatus::Active),
+        ];
+
+        let participant_ids = [
+            &sender_id,
+            &lead_eng_id,
+            &lead_id,
+            &dup_1_id,
+            &dup_2_id,
+            &paused_id,
+            &reviewer_id,
+        ];
+        let participants: Vec<CommsParticipantRecord> = participant_ids
+            .iter()
+            .map(|aid| CommsParticipantRecord {
+                room_id: room_id.clone(),
+                agent_id: (*aid).clone(),
+                org_id: org_id.clone(),
+                invited_by_agent_id: None,
+                invited_by_owner: true,
+                joined_at: now,
+            })
+            .collect();
+
+        // 1. Bare `@Lead Engineer` matches longest name first (does NOT also match `@Lead`).
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "@Lead Engineer, ready for sign-off.",
+                &sender_id,
+                &participants,
+                &agents,
+            ),
+            vec![lead_eng_id.clone()]
+        );
+
+        // 2. Longest-match alongside shorter prefix in first-appearance order.
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "Looping in @Lead and @Lead Engineer for review.",
+                &sender_id,
+                &participants,
+                &agents,
+            ),
+            vec![lead_id.clone(), lead_eng_id.clone()]
+        );
+
+        // 3. Case-insensitive bare match & Markdown/opening-punctuation prefixes.
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "Thanks (**@lead engineer**), also cc _@reviewer_.",
+                &sender_id,
+                &participants,
+                &agents,
+            ),
+            vec![lead_eng_id.clone(), reviewer_id.clone()]
+        );
+
+        // 4. Qualified `@Name (agent_id)` disambiguates duplicate names; bare duplicate is skipped.
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "Ping @Specialist for context, and @Specialist (agent_dup_2) please confirm.",
+                &sender_id,
+                &participants,
+                &agents,
+            ),
+            vec![dup_2_id.clone()]
+        );
+
+        // 5. Qualified mention with mismatched agent_id is ignored rather than misrouted.
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "Checking @Lead (agent_reviewer) here.",
+                &sender_id,
+                &participants,
+                &agents,
+            ),
+            Vec::<AgentId>::new()
+        );
+
+        // 6. Emails and identifier-prefixed `@` are ignored, as are non-boundary suffixes.
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "Contact foo@lead.com, bar_@lead.com, user1@reviewer.io, or @Leader / @Lead_2 / @Lead_.",
+                &sender_id,
+                &participants,
+                &agents,
+            ),
+            Vec::<AgentId>::new()
+        );
+
+        // 7. Excludes sender self-mentions, paused agents, and non-participants.
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "@Architect @Paused Agent @Outsider please check @Lead.",
+                &sender_id,
+                &participants,
+                &agents,
+            ),
+            vec![lead_id.clone()]
+        );
+
+        // 8. Deduplicates preserving first-appearance order and caps at MAX_COMMS_MENTIONS_PER_MESSAGE (2).
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "@Reviewer thanks! Also @Reviewer, @Lead Engineer, and @Lead.",
+                &sender_id,
+                &participants,
+                &agents,
+            ),
+            vec![reviewer_id.clone(), lead_eng_id.clone()]
+        );
     }
 }

@@ -2225,6 +2225,25 @@ fn push_bounded_accumulated(accumulated: &mut String, chunk: &str, max_bytes: us
     accumulated.push_str(&chunk[..end]);
 }
 
+/// Computes the minimal newline separator needed to place `next_delta` in a distinct paragraph
+/// after `accumulated` when a non-text boundary (tool call, reasoning block, plan update, or new
+/// assistant message item) occurred between streamed text blocks.
+fn paragraph_break_separator(accumulated: &str, next_delta: &str) -> &'static str {
+    if accumulated.is_empty() || next_delta.is_empty() {
+        return "";
+    }
+    if accumulated.ends_with("\n\n")
+        || next_delta.starts_with("\n\n")
+        || (accumulated.ends_with('\n') && next_delta.starts_with('\n'))
+    {
+        return "";
+    }
+    if accumulated.ends_with('\n') || next_delta.starts_with('\n') {
+        return "\n";
+    }
+    "\n\n"
+}
+
 fn fingerprint_mcp_bridge(bridge: Option<&McpBridgeConfig>) -> Option<[u8; 32]> {
     let bridge = bridge?;
     let mut hasher = Sha256::new();
@@ -6376,6 +6395,7 @@ impl HarnessProvider for AcpChatProvider {
         }
 
         let mut accumulated = String::new();
+        let mut needs_paragraph_break = false;
         let mut active_subagents: HashMap<String, String> = HashMap::new();
         let mut buffered_acp_frames: VecDeque<(Value, usize)> = VecDeque::new();
         let mut buffered_acp_bytes: usize = 0;
@@ -6384,11 +6404,13 @@ impl HarnessProvider for AcpChatProvider {
 
         // Helper closure-free async cancel drain: sends `session/cancel`, drains for up to
         // `cancel_grace`, terminates process group cleanly, and returns `Interrupted`.
+        #[allow(clippy::too_many_arguments)]
         async fn graceful_acp_cancel(
             live: &mut LiveAcpSession,
             prompt_rpc_id: u64,
             cancel_grace: Duration,
             accumulated: &mut String,
+            needs_paragraph_break: &mut bool,
             event_tx: &mpsc::Sender<ChatTurnEvent>,
             secrets: &[&str],
             reason: String,
@@ -6417,20 +6439,51 @@ impl HarnessProvider for AcpChatProvider {
                             && val.get("id").is_none_or(Value::is_null)
                         {
                             let params = val.get("params").cloned().unwrap_or_else(|| json!({}));
-                            if let Some(ChatTurnEvent::DeltaText { delta }) =
-                                normalize_acp_notification(method, &params)
+                            if method == "session/update"
+                                && let Some(kind) = params
+                                    .get("update")
+                                    .and_then(|u| u.get("sessionUpdate"))
+                                    .and_then(Value::as_str)
+                                && matches!(
+                                    kind,
+                                    "tool_call"
+                                        | "tool_call_update"
+                                        | "agent_thought_chunk"
+                                        | "plan"
+                                )
+                                && !accumulated.is_empty()
                             {
-                                let safe = sanitize_provider_text(&delta, secrets);
-                                if !safe.is_empty() {
-                                    push_bounded_accumulated(
-                                        accumulated,
-                                        &safe,
-                                        DEFAULT_MAX_RESPONSE_BYTES,
-                                    );
-                                    let _ = event_tx
-                                        .send(ChatTurnEvent::DeltaText { delta: safe })
-                                        .await;
+                                *needs_paragraph_break = true;
+                            }
+                            match normalize_acp_notification(method, &params) {
+                                Some(ChatTurnEvent::DeltaText { delta }) => {
+                                    let mut safe = sanitize_provider_text(&delta, secrets);
+                                    if !safe.is_empty() {
+                                        if *needs_paragraph_break {
+                                            let sep = paragraph_break_separator(accumulated, &safe);
+                                            if !sep.is_empty() {
+                                                safe = format!("{sep}{safe}");
+                                            }
+                                            *needs_paragraph_break = false;
+                                        }
+                                        push_bounded_accumulated(
+                                            accumulated,
+                                            &safe,
+                                            DEFAULT_MAX_RESPONSE_BYTES,
+                                        );
+                                        let _ = event_tx
+                                            .send(ChatTurnEvent::DeltaText { delta: safe })
+                                            .await;
+                                    }
                                 }
+                                Some(
+                                    ChatTurnEvent::ToolCallStarted { .. }
+                                    | ChatTurnEvent::ToolCallCompleted { .. }
+                                    | ChatTurnEvent::SubAgentUpdated { .. },
+                                ) if !accumulated.is_empty() => {
+                                    *needs_paragraph_break = true;
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -6454,6 +6507,7 @@ impl HarnessProvider for AcpChatProvider {
                     prompt_rpc_id,
                     cancel_grace,
                     &mut accumulated,
+                    &mut needs_paragraph_break,
                     &event_tx,
                     &secret_refs,
                     reason,
@@ -6491,6 +6545,7 @@ impl HarnessProvider for AcpChatProvider {
                             prompt_rpc_id,
                             cancel_grace,
                             &mut accumulated,
+                            &mut needs_paragraph_break,
                             &event_tx,
                             &secret_refs,
                             reason,
@@ -6761,6 +6816,7 @@ impl HarnessProvider for AcpChatProvider {
                                                     prompt_rpc_id,
                                                     cancel_grace,
                                                     &mut accumulated,
+                                                    &mut needs_paragraph_break,
                                                     &event_tx,
                                                     &secret_refs,
                                                     reason,
@@ -6874,6 +6930,7 @@ impl HarnessProvider for AcpChatProvider {
                                                         prompt_rpc_id,
                                                         cancel_grace,
                                                         &mut accumulated,
+                                                        &mut needs_paragraph_break,
                                                         &event_tx,
                                                         &secret_refs,
                                                         reason,
@@ -7095,6 +7152,15 @@ impl HarnessProvider for AcpChatProvider {
                 if method == "session/update"
                     && let Some(update) = params.get("update")
                 {
+                    if let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str)
+                        && matches!(
+                            kind,
+                            "tool_call" | "tool_call_update" | "agent_thought_chunk" | "plan"
+                        )
+                        && !accumulated.is_empty()
+                    {
+                        needs_paragraph_break = true;
+                    }
                     if let Some(updated_model) = extract_acp_update_model(update) {
                         let clean = sanitize_provider_text(&updated_model, &secret_refs);
                         let keep_existing_parameterized = live
@@ -7122,8 +7188,15 @@ impl HarnessProvider for AcpChatProvider {
                     &mut active_subagents,
                 ) {
                     match sanitize_provider_event(raw_ev, &secret_refs) {
-                        ChatTurnEvent::DeltaText { delta } => {
+                        ChatTurnEvent::DeltaText { mut delta } => {
                             if !delta.is_empty() {
+                                if needs_paragraph_break {
+                                    let sep = paragraph_break_separator(&accumulated, &delta);
+                                    if !sep.is_empty() {
+                                        delta = format!("{sep}{delta}");
+                                    }
+                                    needs_paragraph_break = false;
+                                }
                                 push_bounded_accumulated(
                                     &mut accumulated,
                                     &delta,
@@ -7149,6 +7222,15 @@ impl HarnessProvider for AcpChatProvider {
                             }
                         }
                         sanitized_ev => {
+                            if matches!(
+                                sanitized_ev,
+                                ChatTurnEvent::ToolCallStarted { .. }
+                                    | ChatTurnEvent::ToolCallCompleted { .. }
+                                    | ChatTurnEvent::SubAgentUpdated { .. }
+                            ) && !accumulated.is_empty()
+                            {
+                                needs_paragraph_break = true;
+                            }
                             let _ = event_tx.send(sanitized_ev).await;
                         }
                     }
@@ -7952,6 +8034,8 @@ impl HarnessProvider for CodexChatProvider {
         let mut pending_acks: HashMap<u64, oneshot::Sender<Result<(), ChatProviderError>>> =
             HashMap::new();
         let mut accumulated = String::new();
+        let mut needs_paragraph_break = false;
+        let mut last_agent_message_item_id: Option<String> = None;
         let mut buffered_ws_frames: VecDeque<String> = VecDeque::new();
         let mut buffered_ws_bytes: usize = 0;
         let mut final_model = executed_model;
@@ -8745,10 +8829,56 @@ impl HarnessProvider for CodexChatProvider {
                     }
                     continue;
                 }
+                if matches!(
+                    method,
+                    "item/started"
+                        | "item/completed"
+                        | "item/reasoning/summaryTextDelta"
+                        | "item/reasoning/textDelta"
+                        | "item/reasoning/summaryPartAdded"
+                        | "item/plan/delta"
+                ) {
+                    if !accumulated.is_empty() {
+                        needs_paragraph_break = true;
+                    }
+                    if method == "item/started"
+                        && let Some(item) = params.get("item")
+                        && item.get("type").and_then(Value::as_str) == Some("agentMessage")
+                        && let Some(id) = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    {
+                        last_agent_message_item_id = Some(id.to_string());
+                    }
+                }
+                if matches!(method, "item/agentMessage/delta" | "turn/delta")
+                    && let Some(id) = params
+                        .get("itemId")
+                        .or_else(|| params.get("item_id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                {
+                    if last_agent_message_item_id
+                        .as_deref()
+                        .is_some_and(|prev| prev != id)
+                        && !accumulated.is_empty()
+                    {
+                        needs_paragraph_break = true;
+                    }
+                    last_agent_message_item_id = Some(id.to_string());
+                }
                 match normalize_codex_notification(method, &params) {
                     Some(ChatTurnEvent::DeltaText { delta }) => {
-                        let safe_delta = sanitize_provider_text(&delta, &secret_refs);
+                        let mut safe_delta = sanitize_provider_text(&delta, &secret_refs);
                         if !safe_delta.is_empty() {
+                            if needs_paragraph_break {
+                                let sep = paragraph_break_separator(&accumulated, &safe_delta);
+                                if !sep.is_empty() {
+                                    safe_delta = format!("{sep}{safe_delta}");
+                                }
+                                needs_paragraph_break = false;
+                            }
                             push_bounded_accumulated(
                                 &mut accumulated,
                                 &safe_delta,
@@ -21939,5 +22069,374 @@ done
             }
             assert_eq!(resolutions, vec![(false, "declined_read_only".to_string())]);
         }
+    }
+
+    #[test]
+    fn paragraph_break_separator_handles_all_boundary_cases() {
+        // Empty accumulated or empty next delta -> no separator.
+        assert_eq!(paragraph_break_separator("", "Hello"), "");
+        assert_eq!(paragraph_break_separator("Hello", ""), "");
+        assert_eq!(paragraph_break_separator("", ""), "");
+
+        // Already separated by a blank line -> no separator.
+        assert_eq!(paragraph_break_separator("Hello.\n\n", "Next."), "");
+        assert_eq!(paragraph_break_separator("Hello.", "\n\nNext."), "");
+        assert_eq!(paragraph_break_separator("Hello.\n", "\nNext."), "");
+
+        // Single newline on either side -> add one more newline to form a paragraph break.
+        assert_eq!(paragraph_break_separator("Hello.\n", "Next."), "\n");
+        assert_eq!(paragraph_break_separator("Hello.", "\nNext."), "\n");
+
+        // Plain sentences and markdown headings/bold after punctuation -> full paragraph break.
+        assert_eq!(
+            paragraph_break_separator(
+                "architecture recommendation.",
+                "I have a clear recommendation"
+            ),
+            "\n\n"
+        );
+        assert_eq!(
+            paragraph_break_separator("conversation.", "**Agree:** let's proceed."),
+            "\n\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_inserts_paragraph_breaks_across_tools_thoughts_and_plans_but_not_adjacent_chunks()
+    {
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        transport.push_connection(|_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.expect("initialize");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": init["id"],
+                "result": { "protocolVersion": 1 }
+            }))
+            .await
+            .unwrap();
+
+            let snew = rx.recv().await.expect("session/new");
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": snew["id"],
+                "result": { "sessionId": "acp_para_break_1" }
+            }))
+            .await
+            .unwrap();
+
+            let prompt = rx.recv().await.expect("session/prompt");
+
+            // Block 1: consecutive text chunks within the same block must concatenate seamlessly.
+            for chunk in ["Reviewing ", "architecture recommendation."] {
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "acp_para_break_1",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": chunk }
+                        }
+                    }
+                }))
+                .await
+                .unwrap();
+            }
+
+            // Intervening tool_call + tool_call_update.
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp_para_break_1",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc_1",
+                        "title": "read_file",
+                        "status": "running"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp_para_break_1",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc_1",
+                        "status": "completed"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+
+            // Block 2: must start with `\n\n` after tool call, and consecutive chunks stay glued.
+            for chunk in ["I have a clear ", "recommendation."] {
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "acp_para_break_1",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": chunk }
+                        }
+                    }
+                }))
+                .await
+                .unwrap();
+            }
+
+            // Intervening agent_thought_chunk.
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp_para_break_1",
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": { "type": "text", "text": "Double-checking tradeoffs..." }
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+
+            // Block 3: must start with `\n\n` after thought chunk.
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp_para_break_1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "**Agree:** let's ship it." }
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+
+            // Intervening plan update followed by a delta that already begins with `\n`.
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp_para_break_1",
+                    "update": {
+                        "sessionUpdate": "plan",
+                        "entries": []
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "acp_para_break_1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "\nFinal summary." }
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn" }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let provider = AcpChatProvider::antigravity_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let req = sample_turn_request("t_acp_para", 1, ChatAutonomyMode::PlanReadOnly);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let out = provider
+            .run_turn(req, ev_tx)
+            .await
+            .expect("ACP turn succeeds");
+
+        let mut streamed = String::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let ChatTurnEvent::DeltaText { delta } = ev {
+                streamed.push_str(&delta);
+            }
+        }
+
+        let expected = "Reviewing architecture recommendation.\n\nI have a clear recommendation.\n\n**Agree:** let's ship it.\n\nFinal summary.";
+        assert_eq!(
+            streamed, expected,
+            "ACP DeltaText stream must separate blocks without splitting adjacent tokens"
+        );
+        assert_eq!(
+            out.final_text.as_deref(),
+            Some(expected),
+            "ACP final_text must match paragraph-separated stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_inserts_paragraph_breaks_across_items_and_item_id_changes_only() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let val: Value = serde_json::from_str(&txt).unwrap();
+                match val.get("method").and_then(Value::as_str) {
+                    Some("initialize") => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("thread/start") => {
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": val["id"],
+                                "result": { "thread": { "id": "thr_para_1" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    Some("turn/start") => {
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": val["id"],
+                                "result": { "turn": { "id": "rt_para_1" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+
+                        let frames = vec![
+                            // Initial agentMessage item start + two consecutive deltas for msg_1.
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "item/started",
+                                "params": { "item": { "id": "msg_1", "type": "agentMessage" } }
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "item/agentMessage/delta",
+                                "params": { "itemId": "msg_1", "delta": "Checking " }
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "item/agentMessage/delta",
+                                "params": { "itemId": "msg_1", "delta": "the proposal." }
+                            }),
+                            // Tool call boundary.
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "item/started",
+                                "params": { "item": { "id": "call_1", "type": "commandExecution", "name": "read" } }
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "item/completed",
+                                "params": { "item": { "id": "call_1", "type": "commandExecution", "status": "completed" } }
+                            }),
+                            // Second message item after tool call (two consecutive deltas for msg_2).
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "item/agentMessage/delta",
+                                "params": { "itemId": "msg_2", "delta": "I have a clear " }
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "item/agentMessage/delta",
+                                "params": { "itemId": "msg_2", "delta": "recommendation." }
+                            }),
+                            // Item ID changes directly to msg_3 without an intervening item/started.
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "item/agentMessage/delta",
+                                "params": { "itemId": "msg_3", "delta": "**Agree:** " }
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "item/agentMessage/delta",
+                                "params": { "itemId": "msg_3", "delta": "looks solid." }
+                            }),
+                            // Reasoning delta followed by msg_4 starting with single newline.
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "item/reasoning/summaryTextDelta",
+                                "params": { "delta": "summarizing" }
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "item/agentMessage/delta",
+                                "params": { "itemId": "msg_4", "delta": "\nClosing note." }
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "status": "completed" } }
+                            }),
+                        ];
+                        for f in frames {
+                            ws.send(Message::Text(f.to_string().into())).await.unwrap();
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let provider = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
+            .expect("codex provider");
+        let req = sample_turn_request("t_codex_para", 1, ChatAutonomyMode::PlanReadOnly);
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let out = provider
+            .run_turn(req, ev_tx)
+            .await
+            .expect("Codex turn succeeds");
+        server.await.unwrap();
+
+        let mut streamed = String::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let ChatTurnEvent::DeltaText { delta } = ev {
+                streamed.push_str(&delta);
+            }
+        }
+
+        let expected = "Checking the proposal.\n\nI have a clear recommendation.\n\n**Agree:** looks solid.\n\nClosing note.";
+        assert_eq!(
+            streamed, expected,
+            "Codex DeltaText stream must separate blocks across items/itemIds while keeping same-item deltas seamless"
+        );
+        assert_eq!(
+            out.final_text.as_deref(),
+            Some(expected),
+            "Codex final_text must match paragraph-separated stream"
+        );
     }
 }

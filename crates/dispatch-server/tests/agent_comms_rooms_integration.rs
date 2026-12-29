@@ -4233,3 +4233,375 @@ async fn silent_empty_turns_fail_with_diagnostics_while_worker_room_actions_comp
         "worker room_closed event must be attributed to worker.comms_turn_id"
     );
 }
+
+#[tokio::test]
+async fn comms_fallback_text_reply_persists_mentions_enqueues_turn_and_enforces_turn_limit() {
+    use async_trait::async_trait;
+    use dispatch_core::{CommsRoomStatus, CommsTurnStatus};
+    use dispatch_server::owner::OwnerBackend;
+    use dispatch_server::runtime::chat_provider::{
+        ChatProviderError, ChatProviderTurnOutput, ChatProviderTurnRequest, ChatTurnEvent,
+        HarnessCapabilities, HarnessProvider, HarnessProviderDescriptor,
+    };
+    use std::collections::VecDeque;
+
+    struct ScriptedFallbackTextHarness {
+        replies: Arc<Mutex<VecDeque<String>>>,
+        executed_prompts: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl HarnessProvider for ScriptedFallbackTextHarness {
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Codex
+        }
+
+        fn descriptor(&self) -> HarnessProviderDescriptor {
+            HarnessProviderDescriptor {
+                runtime_kind: RuntimeKind::Codex,
+                provider_id: "codex-fallback-mentions-mock".to_string(),
+                display_name: "Codex Fallback Mentions Mock".to_string(),
+                configured: true,
+                models: vec!["gpt-5.3-codex".to_string()],
+                capabilities: HarnessCapabilities {
+                    supports_streaming: true,
+                    supports_session_resume: false,
+                    supports_mcp: true,
+                    supports_steer: false,
+                    supports_interrupt: true,
+                    supports_worktree_edits: false,
+                },
+            }
+        }
+
+        async fn run_turn(
+            &self,
+            req: ChatProviderTurnRequest,
+            events: mpsc::Sender<ChatTurnEvent>,
+        ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+            self.executed_prompts
+                .lock()
+                .unwrap()
+                .push(req.workspace_context.clone());
+            let reply = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted fallback reply queued");
+            let _ = events
+                .send(ChatTurnEvent::DeltaText {
+                    delta: reply.clone(),
+                })
+                .await;
+            Ok(ChatProviderTurnOutput {
+                new_handle: None,
+                final_text: Some(reply),
+                model: Some("gpt-5.3-codex".to_string()),
+                interrupted: false,
+            })
+        }
+
+        async fn interrupt_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _reason: &str,
+        ) -> Result<(), ChatProviderError> {
+            Ok(())
+        }
+
+        async fn steer_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _instruction: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::UnsupportedCapability("steer"))
+        }
+    }
+
+    let mut env = HashMap::new();
+    env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    env.insert("DISPATCH_WEB_ORIGIN".into(), WEB_ORIGIN.into());
+    let config = Arc::new(ServerConfig::from_map(&env).expect("valid config"));
+
+    let session_store = Arc::new(InMemorySessionStore::new());
+    let worker_store = Arc::new(InMemoryWorkerTokenStore::new());
+    let now = Utc::now();
+    let owner_bearer = format!("{NATIVE_OWNER_TOKEN_PREFIX}comms_fallback_mentions_owner");
+    session_store
+        .create(OwnerSession::new(
+            "sess_fallback_mentions_owner".into(),
+            hash_native_owner_token(&owner_bearer),
+            SessionKind::NativeBearer,
+            "owner-fallback-mentions".into(),
+            None,
+            None,
+            None,
+            now,
+            now + ChronoDuration::hours(4),
+        ))
+        .await
+        .unwrap();
+
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        session_store,
+        worker_store,
+        AuthPolicy::default(),
+        system_clock(),
+    );
+
+    let backend = Arc::new(InMemoryOwnerBackend::new());
+    let org_id = OrgId::new("org_fallback_route").unwrap();
+    let team_id = TeamId::new("team_fallback_route").unwrap();
+    let lead_id = AgentId::new("agent_lead_eng_fb").unwrap();
+    let arch_id = AgentId::new("agent_arch_fb").unwrap();
+
+    backend
+        .seed_organization(
+            Organization::new(org_id.clone(), "Fallback Route Org", "fallback-route").unwrap(),
+        )
+        .await
+        .unwrap();
+    backend
+        .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+        .await
+        .unwrap();
+    backend
+        .seed_agent(
+            Agent::new(
+                lead_id.clone(),
+                org_id.clone(),
+                team_id.clone(),
+                "Lead Engineer",
+                "lead",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    backend
+        .seed_agent(
+            Agent::new(
+                arch_id.clone(),
+                org_id.clone(),
+                team_id.clone(),
+                "Architect",
+                "architect",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let replies = Arc::new(Mutex::new(VecDeque::new()));
+    let executed_prompts = Arc::new(Mutex::new(Vec::new()));
+    let provider = ScriptedFallbackTextHarness {
+        replies: Arc::clone(&replies),
+        executed_prompts: Arc::clone(&executed_prompts),
+    };
+
+    let state = AppState::with_auth(config, auth)
+        .with_owner_backend(backend.clone())
+        .with_chat_provider(Arc::new(provider));
+    let app = build_router(state).expect("build router");
+
+    let wait_settled = |room_id: RoomId| {
+        let app = app.clone();
+        let owner_bearer = owner_bearer.clone();
+        async move {
+            for _ in 0..100 {
+                let (st, detail) = json_request(
+                    &app,
+                    Method::GET,
+                    &format!("/api/v1/comms/rooms/{room_id}"),
+                    &owner_bearer,
+                    None,
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK);
+                if detail["room"]["active_turn_count"].as_u64().unwrap_or(0) == 0 {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("room turns did not settle in time");
+        }
+    };
+
+    // --- Part A: Fallback plain-text reply with `@Lead Engineer` persists mention and runs Lead Engineer's turn ---
+    let (st, created) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Fallback Mention Routing Room",
+            "participant_agent_ids": [lead_id, arch_id],
+            "turn_limit": 5
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_a_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+
+    {
+        let mut q = replies.lock().unwrap();
+        q.push_back(
+            "@Lead Engineer I recommend Option B for the queue schema. Does that look good?"
+                .to_string(),
+        );
+        q.push_back("Agreed—Option B aligns with our rollout plan. Closing out.".to_string());
+    }
+
+    let (st, _posted) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_a_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "Architect, please share your recommendation with Lead Engineer.",
+            "mentioned_agent_ids": [arch_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Wait until both Architect's turn and Lead Engineer's follow-up turn complete.
+    let mut detail_a = wait_settled(room_a_id.clone()).await;
+    for _ in 0..50 {
+        if detail_a["room"]["turn_count"].as_u64().unwrap_or(0) >= 2
+            && detail_a["room"]["active_turn_count"].as_u64().unwrap_or(0) == 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        detail_a = wait_settled(room_a_id.clone()).await;
+    }
+
+    assert_eq!(detail_a["room"]["status"], "active");
+    assert_eq!(detail_a["room"]["turn_count"], 2);
+
+    let messages_a = backend
+        .list_comms_messages(&org_id, &room_a_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        messages_a.len(),
+        3,
+        "owner + architect + lead engineer messages"
+    );
+    let arch_msg = &messages_a[1];
+    assert_eq!(arch_msg.sender_agent_id.as_ref(), Some(&arch_id));
+    assert_eq!(
+        arch_msg.mentioned_agent_ids,
+        vec![lead_id.clone()],
+        "fallback text reply must persist parsed @Lead Engineer mention"
+    );
+    let lead_msg = &messages_a[2];
+    assert_eq!(lead_msg.sender_agent_id.as_ref(), Some(&lead_id));
+    assert!(lead_msg.content.contains("Option B aligns"));
+
+    let turns_a = backend.list_comms_turns(&org_id, &room_a_id).await.unwrap();
+    assert_eq!(turns_a.len(), 2);
+    assert_eq!(turns_a[0].target_agent_id, arch_id);
+    assert_eq!(turns_a[0].status, CommsTurnStatus::Completed);
+    assert_eq!(turns_a[1].target_agent_id, lead_id);
+    assert_eq!(turns_a[1].triggered_by_message_id, arch_msg.id);
+    assert_eq!(turns_a[1].status, CommsTurnStatus::Completed);
+
+    // --- Part B: Fallback plain-text reply at turn_limit auto-pauses with turn limit reached ---
+    let (st, created_b) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Fallback Mention Turn Limit Room",
+            "participant_agent_ids": [lead_id, arch_id],
+            "turn_limit": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_b_id = RoomId::new(created_b["room"]["id"].as_str().unwrap()).unwrap();
+
+    replies.lock().unwrap().push_back(
+        "@Lead Engineer please take a look at this follow-up once the room resumes.".to_string(),
+    );
+
+    let (st, _posted_b) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_b_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "Architect, kick off the check.",
+            "mentioned_agent_ids": [arch_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Wait for Architect's turn to finish and the worker to auto-pause on Lead Engineer's queued turn.
+    let mut paused = false;
+    for _ in 0..80 {
+        let room_state = backend
+            .get_comms_room(&org_id, &room_b_id)
+            .await
+            .unwrap()
+            .unwrap();
+        if room_state.status == CommsRoomStatus::Paused {
+            paused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        paused,
+        "room must auto-pause when fallback mention enqueues a turn past turn_limit"
+    );
+
+    let room_b = backend
+        .get_comms_room(&org_id, &room_b_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(room_b.status, CommsRoomStatus::Paused);
+    assert_eq!(room_b.turn_count, 1);
+    assert!(
+        room_b
+            .pause_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("Turn limit reached"),
+        "pause_reason must indicate turn limit reached: {:?}",
+        room_b.pause_reason
+    );
+
+    let messages_b = backend
+        .list_comms_messages(&org_id, &room_b_id)
+        .await
+        .unwrap();
+    assert_eq!(messages_b.len(), 2);
+    assert_eq!(messages_b[1].mentioned_agent_ids, vec![lead_id.clone()]);
+
+    let turns_b = backend.list_comms_turns(&org_id, &room_b_id).await.unwrap();
+    assert_eq!(turns_b.len(), 2);
+    assert_eq!(turns_b[0].status, CommsTurnStatus::Completed);
+    assert_eq!(turns_b[1].target_agent_id, lead_id);
+    assert_eq!(turns_b[1].status, CommsTurnStatus::Queued);
+
+    let events_b = backend
+        .list_comms_events(&org_id, &room_b_id, 0)
+        .await
+        .unwrap();
+    assert!(
+        events_b.iter().any(|e| e.event_type == "room_paused"),
+        "room_paused event must be published when fallback mention hits turn_limit"
+    );
+}
