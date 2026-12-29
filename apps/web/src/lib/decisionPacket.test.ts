@@ -39,6 +39,14 @@ describe("formatDecisionPacket", () => {
     "See [`]` list: 1. Scope. 2. [Budget]](https://example.com) first.",
     '[Plan](https://example.com "Steps :) 1. Scope. 2. Budget.")',
     "[Checklist: 1. Scope. 2. Budget][plan]",
+    "[Checklist: 1. Scope. 2. Budget]\n\n[Checklist: 1. Scope. 2. Budget]: https://example.com",
+    "[Checklist: 1. Scope. 2. Budget][]",
+    "[1. Scope. 2. Budget]: https://example.com",
+    '   [plan]: <https://example.com>\n  "Steps: 1. Scope. 2. Budget."',
+    "`1. foo 2. bar\nbaz`",
+    "``1. foo 2. bar\nbaz``",
+    "Confirm: 1. Scope. 2. Run `foo\n3. bar`",
+    "Confirm: 1. Run `foo\n2. bar`",
     "```\nlog: 1. a. 2. b.\n```",
   ])("leaves %j unchanged", (text) => {
     expect(formatDecisionPacket(text)).toBe(text);
@@ -55,10 +63,24 @@ describe("formatDecisionPacket", () => {
   });
 
   it.each([
+    ["code span", "`foo", "bar`"],
+    ["double-backtick code span", "``foo", "bar ` baz``"],
+    ["link", "[foo", "bar](https://example.com)"],
+  ])("adds no blank line inside a multiline %s", (_, open, close) => {
+    expect(
+      formatDecisionPacket(`Confirm: 1. Scope. 2. Run ${open}\n${close}`),
+    ).toBe(`Confirm:\n\n1. Scope.\n2. Run ${open}\n${close}`);
+    expect(
+      formatDecisionPacket(`1. Scope. 2. Run ${open}\r\n${close}`),
+    ).toBe(`1. Scope.\n2. Run ${open}\n${close}`);
+  });
+
+  it.each([
     ["an unclosed backtick", "Use the ` key: 1. Scope. 2. Budget."],
     ["escaped backticks", "Use \\` keys: 1. Scope. 2. Budget \\`."],
     ["an unclosed bracket", "Use [ keys: 1. Scope. 2. Budget."],
     ["plain brackets", "Use [any] keys: 1. Scope. 2. Budget."],
+    ["a bracketed lead-in", "[Decision needed]: 1. Scope. 2. Budget."],
     ["a backtick in another paragraph", "A ` b\n\nKeys: 1. Scope. 2. Budget `."],
   ])("is not confused by %s", (_, text) => {
     expect(formatDecisionPacket(text)).toContain(

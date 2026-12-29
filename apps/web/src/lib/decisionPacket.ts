@@ -51,16 +51,34 @@ function bracketEnd(text: string, start: number): number {
   return -1;
 }
 
-/** Index just past the `[...](...)` or `[...][...]` link at `start`, or -1. */
+/** What follows the label of a link reference definition, up to its line end. */
+const DEFINITION_REST =
+  /:\s*(?:<[^<>\r\n]*>|[^\s<]\S*)(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\)))?[^\S\r\n]*(?=\r?\n|$)/y;
+
+/**
+ * Index just past the link at `start`, or -1 if its bracket never closes.
+ * Covers `[...](...)`, `[...][...]`, `[...]: url "title"` definitions, and
+ * plain `[...]`, which may be a shortcut reference defined elsewhere.
+ */
 function linkEnd(text: string, start: number): number {
   const labelEnd = bracketEnd(text, start);
-  if (labelEnd === -1 || !/[([]/.test(text[labelEnd] ?? "")) return -1;
-  return bracketEnd(text, labelEnd);
+  if (labelEnd === -1) return -1;
+  if (/[([]/.test(text[labelEnd] ?? "")) {
+    const targetEnd = bracketEnd(text, labelEnd);
+    return targetEnd === -1 ? labelEnd : targetEnd;
+  }
+  const lineStart = text.lastIndexOf("\n", start) + 1;
+  if (/^ {0,3}$/.test(text.slice(lineStart, start))) {
+    DEFINITION_REST.lastIndex = labelEnd;
+    if (DEFINITION_REST.test(text)) return DEFINITION_REST.lastIndex;
+  }
+  return labelEnd;
 }
 
 /**
  * Blanks out the inside of code spans and links, which must never be split.
- * Length and line breaks are kept, so offsets still apply to the original.
+ * Length is kept, so offsets still apply to the original. Line breaks inside a
+ * span are blanked too, which marks them as unsafe to widen.
  */
 function maskInlineSpans(paragraph: string): string {
   let masked = "";
@@ -84,7 +102,7 @@ function maskInlineSpans(paragraph: string): string {
     }
     // The closing character stays: a marker may directly follow "](url)".
     masked +=
-      paragraph.slice(i, end - 1).replace(/[^\r\n]/g, "x") +
+      paragraph.slice(i, end - 1).replace(/[^]/g, "x") +
       paragraph[end - 1]!;
     i = end;
   }
@@ -99,34 +117,48 @@ function maskInlineSpans(paragraph: string): string {
  */
 export function formatDecisionPacket(text: string): string {
   if (/^\s*(```|~~~)/m.test(text)) return text;
-  const lines = text.split(/\r?\n/);
   // Inline spans can cross line breaks but not blank lines.
-  const maskedLines = text
+  const masked = text
     .split(/(\r?\n[^\S\r\n]*(?=\r?\n))/)
     .map(maskInlineSpans)
-    .join("")
-    .split(/\r?\n/);
-  return lines
-    .map((line, index) => {
+    .join("");
+  let offset = 0;
+  const rows = text.split(/\r?\n/).map((line) => {
+    const end = offset + line.length;
+    const row = {
+      line,
+      masked: masked.slice(offset, end),
+      /** A code span or link is still open where this line breaks. */
+      breaksSpan: masked[end] === "x",
+    };
+    offset = end + (text[end] === "\r" ? 2 : 1);
+    return row;
+  });
+  return rows
+    .map(({ line, masked: maskedLine, breaksSpan }, index) => {
       if (BLOCK_LINE.test(line)) return line;
       const starts: number[] = [];
-      for (const match of maskedLines[index]!.matchAll(INLINE_MARKER)) {
+      for (const match of maskedLine.matchAll(INLINE_MARKER)) {
         const start = match.index + match[1]!.length;
         if (Number(match[2]) === starts.length + 1) {
           starts.push(start);
         }
       }
-      const following = lines.slice(index + 1).find((l) => l.trim());
-      const continuesBelow = /^\s*2[.)]\s/.test(following ?? "");
+      const following = rows.slice(index + 1).find((row) => row.line.trim());
+      const continuesBelow = /^\s*2[.)]\s/.test(following?.masked ?? "");
       if (starts.length < 2 && !(starts.length === 1 && continuesBelow)) {
         return line;
+      }
+      // Once a list is open, a numbered line would end the span and start an item.
+      for (let i = index; rows[i]!.breaksSpan; i += 1) {
+        if (/^\s*\d+[.)]\s/.test(rows[i + 1]!.line)) return line;
       }
       const lead = line.slice(0, starts[0]).trimEnd();
       const items = starts.map((start, i) =>
         line.slice(start, starts[i + 1]).trimEnd(),
       );
       return `${lead ? `${lead}\n\n` : ""}${items.join("\n")}${
-        starts.length > 1 && index < lines.length - 1 ? "\n" : ""
+        starts.length > 1 && !breaksSpan && index < rows.length - 1 ? "\n" : ""
       }`;
     })
     .join("\n");
