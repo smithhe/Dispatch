@@ -1417,7 +1417,7 @@ impl CommsRuntimeEngine {
                 backend.as_ref(),
                 &worker.org_id,
                 room_id,
-                None,
+                worker.comms_turn_id.clone(),
                 "participant_invited",
                 json!({
                     "room_id": room_id,
@@ -1669,7 +1669,7 @@ impl CommsRuntimeEngine {
                     backend.as_ref(),
                     &worker.org_id,
                     room_id,
-                    None,
+                    worker.comms_turn_id.clone(),
                     "room_escalated",
                     json!({
                         "room_id": room_id,
@@ -1949,7 +1949,7 @@ impl CommsRuntimeEngine {
                 backend,
                 org_id,
                 room_id,
-                None,
+                exclude_turn_id.cloned(),
                 "room_closed",
                 json!({
                     "room_id": room_id,
@@ -2982,7 +2982,7 @@ impl CommsRuntimeEngine {
             return;
         }
 
-        let _ = self
+        let turn_started_seq = self
             .record_and_publish_event(
                 backend.as_ref(),
                 org_id,
@@ -2998,7 +2998,10 @@ impl CommsRuntimeEngine {
                     "turn_limit": room.turn_limit,
                 }),
             )
-            .await;
+            .await
+            .ok()
+            .map(|rec| rec.seq)
+            .unwrap_or(0);
 
         let Some(provider) = live_provider else {
             self.finish_turn(
@@ -3147,8 +3150,11 @@ impl CommsRuntimeEngine {
         let (ev_tx, mut ev_rx) = mpsc::channel::<ChatTurnEvent>(64);
         let partial_acc = Arc::new(StdMutex::new(String::new()));
         let tool_calls_acc: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let declined_approvals_acc: Arc<StdMutex<Vec<String>>> =
+            Arc::new(StdMutex::new(Vec::new()));
         let consumer_partial = Arc::clone(&partial_acc);
         let consumer_tools = Arc::clone(&tool_calls_acc);
+        let consumer_declined = Arc::clone(&declined_approvals_acc);
         let consumer_engine = self.clone();
         let consumer_backend = Arc::clone(backend);
         let consumer_ai = ai_service.clone();
@@ -3313,7 +3319,7 @@ impl CommsRuntimeEngine {
                             {
                                 let mut list =
                                     consumer_tools.lock().unwrap_or_else(|e| e.into_inner());
-                                if list.len() < 16 {
+                                if list.len() < 16 || (!succeeded && list.len() < 24) {
                                     list.push(json!({
                                         "tool_name": tool_name,
                                         "succeeded": succeeded,
@@ -3338,6 +3344,27 @@ impl CommsRuntimeEngine {
                                     }),
                                 )
                                 .await;
+                        }
+                        ChatTurnEvent::ApprovalResolved {
+                            approved: false,
+                            resolution,
+                            reason,
+                            ..
+                        } => {
+                            let detail =
+                                match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                    Some(r) => format!("{resolution}: {r}"),
+                                    None => resolution,
+                                };
+                            let (safe_detail, _) = consumer_ai.redact_text(&detail);
+                            let bounded = truncate_utf8(safe_detail.trim(), 160);
+                            if !bounded.is_empty() {
+                                let mut list =
+                                    consumer_declined.lock().unwrap_or_else(|e| e.into_inner());
+                                if list.len() < 8 {
+                                    list.push(bounded);
+                                }
+                            }
                         }
                         _ => {}
                     },
@@ -3486,8 +3513,9 @@ impl CommsRuntimeEngine {
                 let already_posted = latest_messages
                     .iter()
                     .any(|m| m.turn_id.as_ref() == Some(&turn.id));
+                let mut posted_this_turn = already_posted;
 
-                if !already_posted {
+                if !posted_this_turn {
                     let buffered = partial_acc
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -3539,6 +3567,7 @@ impl CommsRuntimeEngine {
                                 })
                                 .await
                             {
+                                posted_this_turn = true;
                                 let msg_item = format_message_item(&persisted_msg, &agents);
                                 let _ = self
                                     .record_and_publish_event(
@@ -3552,6 +3581,65 @@ impl CommsRuntimeEngine {
                                     .await;
                             }
                         }
+                    }
+                }
+
+                if !posted_this_turn {
+                    let room_still_active = backend
+                        .get_comms_room(org_id, room_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|r| r.status == CommsRoomStatus::Active);
+
+                    let performed_room_action = if !room_still_active {
+                        true
+                    } else {
+                        let recent_events = if turn_started_seq > 0 {
+                            backend
+                                .list_comms_events(org_id, room_id, turn_started_seq)
+                                .await
+                                .unwrap_or_default()
+                        } else {
+                            backend
+                                .list_comms_events_filtered(org_id, room_id, 0, true, 256)
+                                .await
+                                .unwrap_or_default()
+                        };
+                        recent_events.iter().any(|ev| {
+                            ev.turn_id.as_ref() == Some(&turn.id)
+                                && matches!(
+                                    ev.event_type.as_str(),
+                                    "participant_invited" | "room_escalated" | "room_closed"
+                                )
+                        })
+                    };
+
+                    if !performed_room_action {
+                        let tools_snapshot = tool_calls_acc
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let declined_snapshot = declined_approvals_acc
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let err_msg = build_silent_empty_turn_error_message(
+                            ai_service,
+                            &tools_snapshot,
+                            &declined_snapshot,
+                        );
+                        self.finish_turn(
+                            backend.as_ref(),
+                            org_id,
+                            room_id,
+                            &turn,
+                            CommsTurnStatus::Failed,
+                            Some(err_msg),
+                            "turn_failed",
+                        )
+                        .await;
+                        return;
                     }
                 }
 
@@ -4026,8 +4114,9 @@ fn build_room_turn_prompt(
 
     ctx.push(
         "ROOM RULES (STRICT): \
-         1. Agent-to-agent rooms are strictly READ-ONLY discussion and coordination. \
-         NEVER mutate code, files, branches, or infrastructure directly from a room; summarize recommended follow-up ticket work or escalate to the owner when implementation action is needed. \
+         1. Agent-to-agent rooms are strictly READ-ONLY discussion and coordination running under `PlanReadOnly`. \
+         DO NOT run shell/terminal commands (such as bash, `ls`, `git`) or attempt file writes, edits, or branch/infrastructure mutations—they are automatically declined in read-only mode and may abort your turn. \
+         Rely on the conversation transcript (or read-only file reads only if strictly needed), summarize recommended follow-up ticket work or escalate to the owner when implementation action is needed, and always post your reply using `post_room_message`. \
          2. To respond and hand off to another participant, call `post_room_message` with `room_id` and `mentioned_agent_ids` (at most 2 participants). \
          OMIT `mentioned_agent_ids` when wrapping up or answering without needing another reply so the room does not loop. \
          3. If blocked on a human decision, call `escalate_to_owner` with a clear reason and question. \
@@ -4434,6 +4523,63 @@ fn redact_and_validate_message_content(
     let valid_raw = validate_comms_message_content(raw).map_err(map_comms_err)?;
     let (redacted, _) = ai_service.redact_text(&valid_raw);
     validate_comms_message_content(&redacted).map_err(map_comms_err)
+}
+
+fn build_silent_empty_turn_error_message(
+    ai_service: &WorkspaceAiService,
+    tool_calls: &[Value],
+    declined_approvals: &[String],
+) -> String {
+    let mut failed_tools: Vec<String> = Vec::new();
+    for entry in tool_calls {
+        let succeeded = entry
+            .get("succeeded")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !succeeded {
+            let name = entry
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown_tool");
+            let summary = entry
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let label = match summary {
+                Some(s) => format!("{name}: {}", truncate_utf8(s, 80)),
+                None => name.to_string(),
+            };
+            if failed_tools.len() < 4 && !failed_tools.contains(&label) {
+                failed_tools.push(label);
+            }
+        }
+    }
+
+    let raw_msg = if !failed_tools.is_empty() {
+        let failed_tools_summary = truncate_utf8(&failed_tools.join("; "), 240);
+        format!(
+            "Agent turn ended without posting a response after a tool call was blocked or failed ({failed_tools_summary}). Agent comms rooms run in read-only mode; shell commands and file edits are disabled."
+        )
+    } else if !declined_approvals.is_empty() {
+        let mut unique_declines: Vec<&str> = Vec::new();
+        for d in declined_approvals {
+            if unique_declines.len() < 3 && !unique_declines.contains(&d.as_str()) {
+                unique_declines.push(d.as_str());
+            }
+        }
+        let declined_summary = truncate_utf8(&unique_declines.join("; "), 240);
+        format!(
+            "Agent turn ended without posting a response after a read-only permission request was declined ({declined_summary}). Agent comms rooms run in read-only mode; shell commands and file edits are disabled."
+        )
+    } else {
+        "Agent turn ended without posting a response.".to_string()
+    };
+
+    let (safe_msg, _) = ai_service.redact_text(&raw_msg);
+    truncate_utf8(safe_msg.trim(), 512)
 }
 
 fn truncate_utf8(input: &str, max_bytes: usize) -> String {
@@ -5195,5 +5341,119 @@ mod tests {
             "superseding wake must not reset claim_retry_attempt below the superseded entry"
         );
         assert_eq!(engine.pending_lease_wake_count(), 0);
+    }
+
+    #[test]
+    fn build_room_turn_prompt_warns_against_shell_commands_in_plan_read_only() {
+        let ai_service = WorkspaceAiService::unconfigured();
+        let org_id = OrgId::new("org_prompt_test").unwrap();
+        let team_id = TeamId::new("team_prompt_test").unwrap();
+        let agent_id = AgentId::new("agent_prompt_1").unwrap();
+        let room_id = RoomId::new("room_prompt_1").unwrap();
+        let now = Utc::now();
+
+        let team = Team::new(team_id.clone(), org_id.clone(), "Core", "CORE").unwrap();
+        let agent = Agent::new(
+            agent_id.clone(),
+            org_id.clone(),
+            team_id,
+            "Architect",
+            "architect",
+            RuntimeKind::Codex,
+        )
+        .unwrap();
+        let room = CommsRoomRecord {
+            id: room_id.clone(),
+            org_id: org_id.clone(),
+            title: "Design Sync".to_string(),
+            topic: "API review".to_string(),
+            kind: CommsRoomKind::IntraTeam,
+            status: CommsRoomStatus::Active,
+            pause_reason: None,
+            created_by_agent_id: None,
+            created_by_owner: true,
+            parent_chat_session_id: None,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            turn_count: 1,
+            turn_limit: DEFAULT_COMMS_ROOM_TURN_LIMIT,
+            escalation_card_id: None,
+            created_at: now,
+            updated_at: now,
+            closed_at: None,
+        };
+        let participants = vec![CommsParticipantRecord {
+            room_id,
+            agent_id,
+            org_id,
+            invited_by_agent_id: None,
+            invited_by_owner: true,
+            joined_at: now,
+        }];
+
+        let (workspace_context, _prompt, _history) = build_room_turn_prompt(
+            &ai_service,
+            &room,
+            &agent,
+            &participants,
+            &[agent.clone()],
+            &[team],
+            &[],
+        );
+
+        assert!(
+            workspace_context.contains("strictly READ-ONLY discussion"),
+            "workspace context must retain read-only discussion directive: {workspace_context}"
+        );
+        assert!(
+            workspace_context.contains("PlanReadOnly"),
+            "workspace context must explicitly state rooms run under PlanReadOnly: {workspace_context}"
+        );
+        assert!(
+            workspace_context.contains("shell/terminal commands"),
+            "workspace context must explicitly warn against running shell/terminal commands: {workspace_context}"
+        );
+        assert!(
+            workspace_context.contains("post_room_message"),
+            "workspace context must instruct agents to reply with post_room_message: {workspace_context}"
+        );
+    }
+
+    #[test]
+    fn build_silent_empty_turn_error_message_formats_redacts_and_bounds_diagnostics() {
+        let ai_service = WorkspaceAiService::unconfigured();
+
+        // 1. Failed tool call diagnostic names tool + read-only mode and redacts secrets.
+        let tool_msg = build_silent_empty_turn_error_message(
+            &ai_service,
+            &[json!({
+                "tool_name": "run_command",
+                "succeeded": false,
+                "summary": "ls -la with token ghp_123456789012345678901234567890123456",
+            })],
+            &["declined_read_only: permission request blocked".to_string()],
+        );
+        assert!(tool_msg.contains("run_command"));
+        assert!(tool_msg.contains("read-only mode"));
+        assert!(!tool_msg.contains("ghp_123456789012345678901234567890123456"));
+        assert!(tool_msg.len() <= 512);
+
+        // 2. Declined approval alone (no failed tool entry) names declined reason + read-only mode.
+        let declined_msg = build_silent_empty_turn_error_message(
+            &ai_service,
+            &[],
+            &[
+                "declined_read_only: permission request blocked under plan_read_only autonomy"
+                    .to_string(),
+            ],
+        );
+        assert!(declined_msg.contains("declined_read_only"));
+        assert!(declined_msg.contains("read-only mode"));
+        assert!(declined_msg.len() <= 512);
+
+        // 3. No failed tools and no declined approvals uses concise fallback message.
+        let empty_msg = build_silent_empty_turn_error_message(&ai_service, &[], &[]);
+        assert_eq!(empty_msg, "Agent turn ended without posting a response.");
     }
 }

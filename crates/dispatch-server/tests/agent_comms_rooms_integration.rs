@@ -3659,3 +3659,577 @@ async fn remote_running_turn_schedules_deduplicated_lease_expiry_wake_and_auto_d
         "queued sibling agent must execute and post its reply after automatic lease-expiry recovery"
     );
 }
+
+#[tokio::test]
+async fn silent_empty_turns_fail_with_diagnostics_while_worker_room_actions_complete() {
+    use dispatch_core::CommsTurnStatus;
+    use dispatch_server::owner::OwnerBackend;
+    use dispatch_server::owner::backend::AppendCommsEventInput;
+    use std::collections::VecDeque;
+
+    enum ScriptedTurnBehavior {
+        FailedToolAndDeclinedPermission,
+        DeclinedPermissionOnly,
+        SilentEmptyNoTools,
+        WorkerPostAction {
+            path: String,
+            body: Value,
+            expected_status: StatusCode,
+        },
+    }
+
+    struct ScriptedCommsHarness {
+        behaviors: Arc<Mutex<VecDeque<ScriptedTurnBehavior>>>,
+        router_slot: Arc<Mutex<Option<Router>>>,
+    }
+
+    #[async_trait]
+    impl HarnessProvider for ScriptedCommsHarness {
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Codex
+        }
+
+        fn descriptor(&self) -> HarnessProviderDescriptor {
+            HarnessProviderDescriptor {
+                runtime_kind: RuntimeKind::Codex,
+                provider_id: "codex-scripted-empty-turn-mock".to_string(),
+                display_name: "Codex Scripted Empty Turn Mock".to_string(),
+                configured: true,
+                models: vec!["gpt-5.3-codex".to_string()],
+                capabilities: HarnessCapabilities {
+                    supports_streaming: true,
+                    supports_session_resume: false,
+                    supports_mcp: true,
+                    supports_steer: false,
+                    supports_interrupt: true,
+                    supports_worktree_edits: false,
+                },
+            }
+        }
+
+        async fn run_turn(
+            &self,
+            req: ChatProviderTurnRequest,
+            events: mpsc::Sender<ChatTurnEvent>,
+        ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+            let behavior = self
+                .behaviors
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted behavior queued for turn");
+
+            match behavior {
+                ScriptedTurnBehavior::FailedToolAndDeclinedPermission => {
+                    let _ = events
+                        .send(ChatTurnEvent::ToolCallStarted {
+                            call_id: "call_shell_1".to_string(),
+                            tool_name: "run_command".to_string(),
+                            summary: Some("ls -la".to_string()),
+                        })
+                        .await;
+                    let _ = events
+                        .send(ChatTurnEvent::ApprovalResolved {
+                            decision_card_id: None,
+                            approved: false,
+                            resolution: "declined_read_only".to_string(),
+                            reason: Some(
+                                "permission request blocked under plan_read_only autonomy"
+                                    .to_string(),
+                            ),
+                        })
+                        .await;
+                    let _ = events
+                        .send(ChatTurnEvent::ToolCallCompleted {
+                            call_id: "call_shell_1".to_string(),
+                            tool_name: "run_command".to_string(),
+                            succeeded: false,
+                            summary: Some("ls -la".to_string()),
+                        })
+                        .await;
+                }
+                ScriptedTurnBehavior::DeclinedPermissionOnly => {
+                    let _ = events
+                        .send(ChatTurnEvent::ApprovalResolved {
+                            decision_card_id: None,
+                            approved: false,
+                            resolution: "declined_read_only".to_string(),
+                            reason: Some(
+                                "approval request blocked under plan_read_only autonomy"
+                                    .to_string(),
+                            ),
+                        })
+                        .await;
+                }
+                ScriptedTurnBehavior::SilentEmptyNoTools => {}
+                ScriptedTurnBehavior::WorkerPostAction {
+                    path,
+                    body,
+                    expected_status,
+                } => {
+                    let bridge = req.mcp_bridge.expect("room turn must carry MCP bridge");
+                    let token = bridge.worker_token.expose().to_string();
+                    let router = self
+                        .router_slot
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .expect("router initialized");
+                    let (st, resp) =
+                        json_request(&router, Method::POST, &path, &token, Some(body)).await;
+                    assert_eq!(
+                        st, expected_status,
+                        "worker action {path} failed unexpectedly: {resp}"
+                    );
+                }
+            }
+
+            Ok(ChatProviderTurnOutput {
+                new_handle: None,
+                final_text: None,
+                model: Some("gpt-5.3-codex".to_string()),
+                interrupted: false,
+            })
+        }
+
+        async fn interrupt_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _reason: &str,
+        ) -> Result<(), ChatProviderError> {
+            Ok(())
+        }
+
+        async fn steer_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _instruction: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::UnsupportedCapability("steer"))
+        }
+    }
+
+    let mut env = HashMap::new();
+    env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    env.insert("DISPATCH_WEB_ORIGIN".into(), WEB_ORIGIN.into());
+    let config = Arc::new(ServerConfig::from_map(&env).expect("valid config"));
+
+    let session_store = Arc::new(InMemorySessionStore::new());
+    let worker_store = Arc::new(InMemoryWorkerTokenStore::new());
+    let now = Utc::now();
+    let owner_bearer = format!("{NATIVE_OWNER_TOKEN_PREFIX}comms_empty_turn_owner");
+    session_store
+        .create(OwnerSession::new(
+            "sess_empty_turn_owner".into(),
+            hash_native_owner_token(&owner_bearer),
+            SessionKind::NativeBearer,
+            "owner-empty-turn".into(),
+            None,
+            None,
+            None,
+            now,
+            now + ChronoDuration::hours(4),
+        ))
+        .await
+        .unwrap();
+
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        session_store,
+        worker_store,
+        AuthPolicy::default(),
+        system_clock(),
+    );
+
+    let backend = Arc::new(InMemoryOwnerBackend::new());
+    let org_id = OrgId::new("org_empty_turn").unwrap();
+    let team_a = TeamId::new("team_empty_a").unwrap();
+    let lead_a = AgentId::new("agent_empty_lead").unwrap();
+    let ic_a1 = AgentId::new("agent_empty_ic1").unwrap();
+    let ic_a2 = AgentId::new("agent_empty_ic2").unwrap();
+
+    backend
+        .seed_organization(
+            Organization::new(org_id.clone(), "Empty Turn Org", "empty-org").unwrap(),
+        )
+        .await
+        .unwrap();
+    backend
+        .seed_team(Team::new(team_a.clone(), org_id.clone(), "Alpha", "ALP").unwrap())
+        .await
+        .unwrap();
+    backend
+        .seed_agent(
+            Agent::new(
+                lead_a.clone(),
+                org_id.clone(),
+                team_a.clone(),
+                "Lead Alpha",
+                "lead",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    backend
+        .seed_agent(
+            Agent::new(
+                ic_a1.clone(),
+                org_id.clone(),
+                team_a.clone(),
+                "IC Alpha 1",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap()
+            .with_manager(lead_a.clone())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    backend
+        .seed_agent(
+            Agent::new(
+                ic_a2.clone(),
+                org_id.clone(),
+                team_a.clone(),
+                "IC Alpha 2",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap()
+            .with_manager(lead_a.clone())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    // Designate lead_a as Team Lead so it is authorized to call `invite_to_room`.
+    backend
+        .mutate_team(
+            &org_id,
+            &team_a,
+            &dispatch_server::owner::backend::TeamMutation {
+                name: None,
+                lead_agent_id: Some(Some(lead_a.clone())),
+            },
+        )
+        .await
+        .unwrap();
+
+    let behaviors: Arc<Mutex<VecDeque<ScriptedTurnBehavior>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let router_slot: Arc<Mutex<Option<Router>>> = Arc::new(Mutex::new(None));
+    let provider = ScriptedCommsHarness {
+        behaviors: Arc::clone(&behaviors),
+        router_slot: Arc::clone(&router_slot),
+    };
+
+    let state = AppState::with_auth(config, auth)
+        .with_owner_backend(backend.clone())
+        .with_chat_provider(Arc::new(provider));
+    let app = build_router(state.clone()).expect("build router");
+    *router_slot.lock().unwrap() = Some(app.clone());
+
+    let wait_settled = |room_id: RoomId| {
+        let app = app.clone();
+        let owner_bearer = owner_bearer.clone();
+        async move {
+            for _ in 0..80 {
+                let (st, detail) = json_request(
+                    &app,
+                    Method::GET,
+                    &format!("/api/v1/comms/rooms/{room_id}"),
+                    &owner_bearer,
+                    None,
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK);
+                if detail["room"]["active_turn_count"].as_u64().unwrap_or(0) == 0 {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("room turns did not settle in time");
+        }
+    };
+
+    // --- Case 1: Failed tool call + declined_read_only with empty text -> Failed ---
+    let (st, created) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Silent Empty Turn Diagnostics Room",
+            "participant_agent_ids": [lead_a, ic_a1]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room1_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+
+    behaviors
+        .lock()
+        .unwrap()
+        .push_back(ScriptedTurnBehavior::FailedToolAndDeclinedPermission);
+    let (st, posted) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room1_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "Please inspect status.",
+            "mentioned_agent_ids": [ic_a1]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let turn1_id = RoomTurnId::new(posted["enqueued_turns"][0]["id"].as_str().unwrap()).unwrap();
+    let _ = wait_settled(room1_id.clone()).await;
+
+    let turns = backend.list_comms_turns(&org_id, &room1_id).await.unwrap();
+    let turn1 = turns.iter().find(|t| t.id == turn1_id).unwrap();
+    assert_eq!(turn1.status, CommsTurnStatus::Failed);
+    let err1 = turn1
+        .error_message
+        .as_deref()
+        .expect("failed silent turn must persist error_message");
+    assert!(
+        err1.contains("run_command"),
+        "error_message must name failed tool: {err1}"
+    );
+    assert!(
+        err1.contains("read-only mode"),
+        "error_message must explain read-only mode: {err1}"
+    );
+    let events1 = backend
+        .list_comms_events(&org_id, &room1_id, 0)
+        .await
+        .unwrap();
+    assert!(
+        events1
+            .iter()
+            .any(|e| e.event_type == "turn_failed" && e.turn_id.as_ref() == Some(&turn1_id)),
+        "failed silent turn must emit persisted turn_failed event"
+    );
+
+    // --- Case 2: Declined permission only (no failed tool entry) with empty text -> Failed ---
+    behaviors
+        .lock()
+        .unwrap()
+        .push_back(ScriptedTurnBehavior::DeclinedPermissionOnly);
+    let (st, posted2) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room1_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "Try again.",
+            "mentioned_agent_ids": [ic_a1]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let turn2_id = RoomTurnId::new(posted2["enqueued_turns"][0]["id"].as_str().unwrap()).unwrap();
+    let _ = wait_settled(room1_id.clone()).await;
+
+    let turns = backend.list_comms_turns(&org_id, &room1_id).await.unwrap();
+    let turn2 = turns.iter().find(|t| t.id == turn2_id).unwrap();
+    assert_eq!(turn2.status, CommsTurnStatus::Failed);
+    let err2 = turn2.error_message.as_deref().unwrap();
+    assert!(err2.contains("declined_read_only"), "got: {err2}");
+    assert!(err2.contains("read-only mode"), "got: {err2}");
+
+    // --- Case 3: Silent empty turn with no tools and no room action -> Failed ---
+    behaviors
+        .lock()
+        .unwrap()
+        .push_back(ScriptedTurnBehavior::SilentEmptyNoTools);
+    let (st, posted3) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room1_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "Any update?",
+            "mentioned_agent_ids": [ic_a1]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let turn3_id = RoomTurnId::new(posted3["enqueued_turns"][0]["id"].as_str().unwrap()).unwrap();
+    let _ = wait_settled(room1_id.clone()).await;
+
+    let turns = backend.list_comms_turns(&org_id, &room1_id).await.unwrap();
+    let turn3 = turns.iter().find(|t| t.id == turn3_id).unwrap();
+    assert_eq!(turn3.status, CommsTurnStatus::Failed);
+    assert_eq!(
+        turn3.error_message.as_deref(),
+        Some("Agent turn ended without posting a response.")
+    );
+    let events3 = backend
+        .list_comms_events(&org_id, &room1_id, 0)
+        .await
+        .unwrap();
+    assert!(
+        events3
+            .iter()
+            .any(|e| e.event_type == "turn_failed" && e.turn_id.as_ref() == Some(&turn3_id))
+    );
+
+    // --- Case 4a: Worker `invite_to_room` with empty final_text & >200 prior events -> Completed ---
+    for i in 0..220 {
+        backend
+            .append_comms_event(&AppendCommsEventInput {
+                org_id: org_id.clone(),
+                room_id: room1_id.clone(),
+                turn_id: None,
+                event_type: "message_posted".to_string(),
+                payload_json: json!({ "historical_idx": i }),
+            })
+            .await
+            .unwrap();
+    }
+    behaviors
+        .lock()
+        .unwrap()
+        .push_back(ScriptedTurnBehavior::WorkerPostAction {
+            path: format!("/api/v1/worker/comms/rooms/{room1_id}/invite"),
+            body: json!({ "agent_id": ic_a2 }),
+            expected_status: StatusCode::CREATED,
+        });
+    let (st, posted_inv) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room1_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "Please invite IC Alpha 2.",
+            "mentioned_agent_ids": [lead_a]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let turn_inv_id =
+        RoomTurnId::new(posted_inv["enqueued_turns"][0]["id"].as_str().unwrap()).unwrap();
+    let _ = wait_settled(room1_id.clone()).await;
+
+    let turns = backend.list_comms_turns(&org_id, &room1_id).await.unwrap();
+    let turn_inv = turns.iter().find(|t| t.id == turn_inv_id).unwrap();
+    assert_eq!(
+        turn_inv.status,
+        CommsTurnStatus::Completed,
+        "invite_to_room turn with empty final_text must still complete even with >200 historical events"
+    );
+    assert!(turn_inv.error_message.is_none());
+    let events_inv = backend
+        .list_comms_events(&org_id, &room1_id, 0)
+        .await
+        .unwrap();
+    assert!(
+        events_inv.iter().any(|e| {
+            e.event_type == "participant_invited" && e.turn_id.as_ref() == Some(&turn_inv_id)
+        }),
+        "worker participant_invited event must be attributed to worker.comms_turn_id"
+    );
+
+    // --- Case 4b: Worker `escalate_to_owner` with empty final_text -> Completed ---
+    behaviors
+        .lock()
+        .unwrap()
+        .push_back(ScriptedTurnBehavior::WorkerPostAction {
+            path: format!("/api/v1/worker/comms/rooms/{room1_id}/escalate"),
+            body: json!({
+                "reason": "Need owner sign-off on rollout window",
+                "question": "Approve deployment window?"
+            }),
+            expected_status: StatusCode::OK,
+        });
+    let (st, posted_esc) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room1_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "Escalate if blocked.",
+            "mentioned_agent_ids": [lead_a]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let turn_esc_id =
+        RoomTurnId::new(posted_esc["enqueued_turns"][0]["id"].as_str().unwrap()).unwrap();
+    let _ = wait_settled(room1_id.clone()).await;
+
+    let turns = backend.list_comms_turns(&org_id, &room1_id).await.unwrap();
+    let turn_esc = turns.iter().find(|t| t.id == turn_esc_id).unwrap();
+    assert_eq!(turn_esc.status, CommsTurnStatus::Completed);
+    assert!(turn_esc.error_message.is_none());
+    let events_esc = backend
+        .list_comms_events(&org_id, &room1_id, 0)
+        .await
+        .unwrap();
+    assert!(
+        events_esc.iter().any(|e| {
+            e.event_type == "room_escalated" && e.turn_id.as_ref() == Some(&turn_esc_id)
+        }),
+        "worker room_escalated event must be attributed to worker.comms_turn_id"
+    );
+
+    // --- Case 4c: Worker `close_agent_room` (no summary) with empty final_text -> Completed ---
+    let (st, created2) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Close Action Empty Turn Room",
+            "participant_agent_ids": [lead_a, ic_a1]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room2_id = RoomId::new(created2["room"]["id"].as_str().unwrap()).unwrap();
+
+    behaviors
+        .lock()
+        .unwrap()
+        .push_back(ScriptedTurnBehavior::WorkerPostAction {
+            path: format!("/api/v1/worker/comms/rooms/{room2_id}/close"),
+            body: json!({}),
+            expected_status: StatusCode::OK,
+        });
+    let (st, posted_close) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room2_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "Close this room if resolved.",
+            "mentioned_agent_ids": [lead_a]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let turn_close_id =
+        RoomTurnId::new(posted_close["enqueued_turns"][0]["id"].as_str().unwrap()).unwrap();
+    let _ = wait_settled(room2_id.clone()).await;
+
+    let turns2 = backend.list_comms_turns(&org_id, &room2_id).await.unwrap();
+    let turn_close = turns2.iter().find(|t| t.id == turn_close_id).unwrap();
+    assert_eq!(turn_close.status, CommsTurnStatus::Completed);
+    assert!(turn_close.error_message.is_none());
+    let events_close = backend
+        .list_comms_events(&org_id, &room2_id, 0)
+        .await
+        .unwrap();
+    assert!(
+        events_close.iter().any(|e| {
+            e.event_type == "room_closed" && e.turn_id.as_ref() == Some(&turn_close_id)
+        }),
+        "worker room_closed event must be attributed to worker.comms_turn_id"
+    );
+}
