@@ -7,7 +7,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { ActionIcon } from "../components/ActionIcon";
@@ -170,6 +170,7 @@ export function InboxView({
 } = {}) {
   const api = useWorkspaceApi();
   const navigate = useNavigate();
+  const router = useRouter();
   const queryClient = useQueryClient();
 
   const [statusFilter, setStatusFilter] =
@@ -180,9 +181,16 @@ export function InboxView({
   );
   // The `?card=` id whose starting filter is already decided. A card that leaves
   // Pending after that was resolved, and must not pull the view over to All.
-  const settledDeepLinkRef = useRef<string | null>(null);
-  // Set when resolving a card replaces it, so focus follows to what is shown next.
-  const focusNextCardRef = useRef(false);
+  const [settledDeepLink, setSettledDeepLink] = useState<string | null>(null);
+  // The `?card=` id that the last completed Pending request was started for.
+  // Cached lists never set it, so they cannot decide where a new link opens.
+  const pendingFetchedForRef = useRef<string | null>(null);
+  // Queue order after the submitted card, nearest first, as it was on submit. A
+  // refetch can drop that card before the response arrives.
+  const [successorIds, setSuccessorIds] = useState<string[]>([]);
+  // Id of the card that was just resolved, until focus has moved to what replaced it.
+  const focusAfterCardRef = useRef<string | null>(null);
+  const mountedRef = useRef(false);
   const viewerHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const [selectedOption, setSelectedOption] = useState<string>("");
   // Separate drafts: text typed into a reply form can never become the Accept note.
@@ -204,21 +212,38 @@ export function InboxView({
   );
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Every new link starts over from an unfiltered Pending list.
+  useEffect(() => {
+    pendingFetchedForRef.current = null;
+    setSettledDeepLink(null);
     if (initialCardId) {
       setSelectedCardId(initialCardId);
+      setStatusFilter("pending");
+      setKindFilter("");
     }
   }, [initialCardId]);
 
   const inboxQuery = useQuery({
     queryKey: ["inbox", statusFilter, kindFilter],
-    queryFn: ({ signal }) =>
-      api.listInbox(
+    queryFn: async ({ signal }) => {
+      const list = await api.listInbox(
         {
           status: statusFilter,
           kind: kindFilter || undefined,
         },
         signal,
-      ),
+      );
+      if (statusFilter === "pending" && !kindFilter) {
+        pendingFetchedForRef.current = initialCardId ?? null;
+      }
+      return list;
+    },
     staleTime: 10_000,
     retry: false,
   });
@@ -229,35 +254,53 @@ export function InboxView({
 
   const deepLinkIsPending = cards.some((c) => c.id === initialCardId);
   const inboxSettled = inboxQuery.isSuccess && !inboxQuery.isFetching;
+  const deepLinkUndecided =
+    Boolean(initialCardId) &&
+    settledDeepLink !== initialCardId &&
+    statusFilter === "pending" &&
+    !kindFilter;
+  // Hold the view rather than offer an unrelated card's buttons in the meantime.
+  const isLocatingDeepLink =
+    deepLinkUndecided &&
+    !deepLinkIsPending &&
+    selectedCardId === initialCardId &&
+    !inboxQuery.isError;
 
   // A link to an already-resolved card opens under All. This is decided once per
-  // link, from the first up-to-date Pending list.
+  // link, from a Pending list requested after the link was followed.
+  const refetchInbox = inboxQuery.refetch;
   useEffect(() => {
-    if (!initialCardId) {
-      settledDeepLinkRef.current = null;
+    if (!initialCardId || !deepLinkUndecided || !inboxSettled) return;
+    if (pendingFetchedForRef.current !== initialCardId) {
+      void refetchInbox();
       return;
     }
+    setSettledDeepLink(initialCardId);
     if (
-      settledDeepLinkRef.current === initialCardId ||
-      statusFilter !== "pending" ||
-      !inboxSettled
+      !deepLinkIsPending &&
+      resolvedCount > 0 &&
+      selectedCardId === initialCardId
     ) {
-      return;
-    }
-    settledDeepLinkRef.current = initialCardId;
-    if (!deepLinkIsPending && resolvedCount > 0) {
       setStatusFilter("all");
     }
   }, [
     deepLinkIsPending,
+    deepLinkUndecided,
     inboxSettled,
     initialCardId,
+    refetchInbox,
     resolvedCount,
-    statusFilter,
+    selectedCardId,
   ]);
 
+  const firstSuccessorId = successorIds.find((id) =>
+    cards.some((c) => c.id === id),
+  );
   const activeCard: InboxCardItem | null =
-    cards.find((c) => c.id === selectedCardId) ?? cards[0] ?? null;
+    cards.find((c) => c.id === selectedCardId) ??
+    cards.find((c) => c.id === firstSuccessorId) ??
+    cards[0] ??
+    null;
   const activeQuestions = activeCard ? promotedQuestions(activeCard) : [];
   const detailEvidence =
     activeCard?.evidence.filter((ev) => !isQuestionEvidence(ev)) ?? [];
@@ -274,11 +317,16 @@ export function InboxView({
     }
   }, [activeCard?.id]);
 
+  // Runs on every render: the replacement card may already be on screen when the
+  // response arrives, or may only appear once the list updates.
   useEffect(() => {
-    if (!focusNextCardRef.current) return;
-    focusNextCardRef.current = false;
+    const resolvedId = focusAfterCardRef.current;
+    if (!resolvedId || activeCard?.id === resolvedId) return;
+    focusAfterCardRef.current = null;
+    // Never pull the owner out of a field they have since started typing in.
+    if (document.activeElement?.matches("input, textarea, select")) return;
     viewerHeadingRef.current?.focus();
-  }, [activeCard?.id]);
+  });
 
   // Move focus into a reply form as it opens so keyboard owners can answer at once.
   useEffect(() => {
@@ -355,14 +403,10 @@ export function InboxView({
    * there until the refetch lands, and moves the selection to its neighbour.
    */
   function retireResolvedCard(resolved: InboxCardItem) {
-    if (
-      statusFilter === "pending" &&
-      activeCardIdRef.current === resolved.id
-    ) {
-      const index = cards.findIndex((c) => c.id === resolved.id);
-      const next = cards[index + 1] ?? cards[index - 1];
-      setSelectedCardId(next?.id ?? null);
-      focusNextCardRef.current = true;
+    // Submitting selects the card, so any other selection is the owner's own.
+    if (statusFilter === "pending" && selectedCardId === resolved.id) {
+      setSelectedCardId(firstSuccessorId ?? null);
+      focusAfterCardRef.current = resolved.id;
     }
     for (const [queryKey, data] of queryClient.getQueriesData<InboxListResponse>(
       { queryKey: ["inbox", "pending"] },
@@ -376,8 +420,13 @@ export function InboxView({
         resolved_count: data.resolved_count + 1,
       });
     }
-    if (initialCardId === resolved.id) {
-      settledDeepLinkRef.current = resolved.id;
+    // The owner may have left, or followed another link, while this was in flight.
+    const { pathname, search } = router.latestLocation;
+    if (
+      mountedRef.current &&
+      pathname === "/inbox" &&
+      (search as { card?: string }).card === resolved.id
+    ) {
       void navigate({ to: "/inbox", search: {}, replace: true });
     }
   }
@@ -438,6 +487,24 @@ export function InboxView({
     },
   });
 
+  type ResolvePayload = Parameters<typeof resolveMutation.mutate>[0];
+
+  function submitResolution(
+    card: InboxCardItem,
+    payload: Omit<ResolvePayload, "cardId">,
+  ) {
+    const index = cards.findIndex((c) => c.id === card.id);
+    setSuccessorIds(
+      [...cards.slice(index + 1), ...cards.slice(0, index).reverse()].map(
+        (c) => c.id,
+      ),
+    );
+    setSelectedCardId(card.id);
+    // Once answered here, its leaving Pending must not open All.
+    if (card.id === initialCardId) setSettledDeepLink(card.id);
+    resolveMutation.mutate({ cardId: card.id, ...payload });
+  }
+
   function submitAction(action: InboxResolutionAction) {
     if (!activeCard) return;
     setActionError(null);
@@ -455,8 +522,7 @@ export function InboxView({
         setActionError("Select an alternative before submitting.");
         return;
       }
-      resolveMutation.mutate({
-        cardId: activeCard.id,
+      submitResolution(activeCard, {
         action,
         selected_option: selectedOption,
         note: trimmedNote || undefined,
@@ -490,8 +556,7 @@ export function InboxView({
         );
         return;
       }
-      resolveMutation.mutate({
-        cardId: activeCard.id,
+      submitResolution(activeCard, {
         action,
         note: trimmedNote || undefined,
         terminal_outcome: terminalOutcome,
@@ -499,8 +564,7 @@ export function InboxView({
       return;
     }
 
-    resolveMutation.mutate({
-      cardId: activeCard.id,
+    submitResolution(activeCard, {
       action,
       note: trimmedNote || undefined,
     });
@@ -544,7 +608,7 @@ export function InboxView({
                 className={`segmented-btn${statusFilter === tab.id ? " active" : ""}`}
                 onClick={() => {
                   // The owner's own choice of filter outranks the link's.
-                  settledDeepLinkRef.current = initialCardId ?? null;
+                  setSettledDeepLink(initialCardId ?? null);
                   setStatusFilter(tab.id);
                   setActionError(null);
                   setActionSuccess(null);
@@ -559,9 +623,10 @@ export function InboxView({
             className="field-select inbox-kind-select"
             aria-label="Filter by decision kind"
             value={kindFilter}
-            onChange={(event) =>
-              setKindFilter(event.target.value as OwnerDecisionCardKind | "")
-            }
+            onChange={(event) => {
+              setSettledDeepLink(initialCardId ?? null);
+              setKindFilter(event.target.value as OwnerDecisionCardKind | "");
+            }}
           >
             <option value="">All decision types</option>
             <option value="clarification_question">Clarification</option>
@@ -642,7 +707,7 @@ export function InboxView({
         </div>
       ) : null}
 
-      {inboxQuery.isLoading && !inboxQuery.data ? (
+      {(inboxQuery.isLoading && !inboxQuery.data) || isLocatingDeepLink ? (
         <section className="inbox-empty-card">
           <p className="inbox-empty-sub">Loading Decision Inbox cards...</p>
         </section>

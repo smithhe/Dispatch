@@ -6,7 +6,7 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { DispatchApiClient } from "../api/client";
@@ -40,8 +40,31 @@ const resolvedCard = makeCard("old", {
   resolution: { action: "accept", summary: "Approved" },
 });
 
-function renderInbox(initial: InboxCardItem[], url = "/inbox") {
+/** Lets a test decide when a request is allowed to finish. */
+function makeGate() {
+  let open = () => {};
+  const opened = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { open, opened };
+}
+
+function renderInbox(
+  initial: InboxCardItem[],
+  url = "/inbox",
+  cachedPending?: InboxCardItem[],
+) {
   let cards = initial;
+  const queryClient = new QueryClient();
+  if (cachedPending) {
+    queryClient.setQueryData(["inbox", "pending", ""], {
+      org_id: "org_demo",
+      cards: cachedPending,
+      total: cachedPending.length,
+      pending_count: cachedPending.length,
+      resolved_count: 1,
+    });
+  }
   const client = {
     listInbox: vi.fn<DispatchApiClient["listInbox"]>(async (params) => {
       const status = params?.status ?? "pending";
@@ -95,13 +118,21 @@ function renderInbox(initial: InboxCardItem[], url = "/inbox") {
   });
   render(
     <WorkspaceApiProvider client={client as unknown as DispatchApiClient}>
-      <QueryClientProvider client={new QueryClient()}>
+      <QueryClientProvider client={queryClient}>
         {/* This router is local to the test, not the app's registered one. */}
         <RouterProvider router={router as never} />
       </QueryClientProvider>
     </WorkspaceApiProvider>,
   );
-  return { user: userEvent.setup(), client, history };
+  return {
+    user: userEvent.setup(),
+    client,
+    history,
+    queryClient,
+    setCards: (next: InboxCardItem[]) => {
+      cards = next;
+    },
+  };
 }
 
 const viewer = (id: string) =>
@@ -228,6 +259,154 @@ describe("InboxView resolving cards", () => {
     await viewer("b");
     expect(tab(/^Pending \(1\)/)).toHaveAttribute("aria-selected", "true");
     expect(queueTitles()).toEqual(["Title b"]);
+  });
+});
+
+describe("InboxView links opened over a cached Pending list", () => {
+  it("refetches Pending to find a new card, then retires it cleanly", async () => {
+    const { user, client, history } = renderInbox(
+      [makeCard("a"), makeCard("new"), resolvedCard],
+      "/inbox?card=new",
+      [makeCard("a")],
+    );
+    const gate = makeGate();
+    const list = client.listInbox.getMockImplementation()!;
+    client.listInbox.mockImplementationOnce(async (...args) => {
+      await gate.opened;
+      return list(...args);
+    });
+    // The cached list alone must not offer another card's buttons.
+    expect(
+      await screen.findByText("Loading Decision Inbox cards..."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+
+    gate.open();
+    await viewer("new");
+    expect(tab(/^Pending \(2\)/)).toHaveAttribute("aria-selected", "true");
+    expect(client.listInbox).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole("button", { name: "Accept" }));
+    await viewer("a");
+    expect(queueTitles()).toEqual(["Title a"]);
+    await waitFor(() => expect(history.location.search).not.toContain("card="));
+    await waitFor(() => expect(client.listInbox).toHaveBeenCalledTimes(2));
+    expect(tab(/^Pending \(1\)/)).toHaveAttribute("aria-selected", "true");
+    expect(
+      client.listInbox.mock.calls.every(([p]) => p?.status === "pending"),
+    ).toBe(true);
+  });
+
+  it("does the same for a link followed while the inbox is open", async () => {
+    const { client, history, setCards } = renderInbox([
+      makeCard("a"),
+      resolvedCard,
+    ]);
+    await viewer("a");
+    setCards([makeCard("a"), makeCard("new"), resolvedCard]);
+    act(() => history.push("/inbox?card=new"));
+    await viewer("new");
+    expect(tab(/^Pending \(2\)/)).toHaveAttribute("aria-selected", "true");
+    expect(
+      client.listInbox.mock.calls.every(([p]) => p?.status === "pending"),
+    ).toBe(true);
+  });
+
+  it("opens a card under All when the refetch shows it was resolved elsewhere", async () => {
+    const { client } = renderInbox(
+      [makeCard("a"), resolvedCard],
+      "/inbox?card=old",
+      [makeCard("a"), makeCard("old")],
+    );
+    await waitFor(() =>
+      expect(tab(/^All/)).toHaveAttribute("aria-selected", "true"),
+    );
+    await viewer("old");
+    expect(screen.getByLabelText("Resolution summary")).toBeInTheDocument();
+    expect(client.listInbox.mock.calls.map(([p]) => p?.status)).toEqual([
+      "pending",
+      "all",
+    ]);
+  });
+
+  it("falls back to the cached list when the refetch fails, without looping", async () => {
+    const { client } = renderInbox([], "/inbox?card=new", [makeCard("a")]);
+    client.listInbox.mockRejectedValue(new Error("offline"));
+    await viewer("a");
+    expect(tab(/^Pending/)).toHaveAttribute("aria-selected", "true");
+    expect(client.listInbox).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("InboxView slow resolutions", () => {
+  /** Holds the response back after the server has already recorded the answer. */
+  function delayResolve(client: ReturnType<typeof renderInbox>["client"]) {
+    const gate = makeGate();
+    const resolve = client.resolveInboxCard.getMockImplementation()!;
+    client.resolveInboxCard.mockImplementation(async (...args) => {
+      const result = await resolve(...args);
+      await gate.opened;
+      return result;
+    });
+    return gate;
+  }
+
+  it("does not return to the inbox after the owner has left it", async () => {
+    const { user, client, history, queryClient } = renderInbox(
+      [makeCard("a"), makeCard("b", { comms_room_id: "room_1" })],
+      "/inbox?card=b",
+    );
+    const gate = delayResolve(client);
+    await viewer("b");
+    await user.click(screen.getByRole("button", { name: "Accept" }));
+    await user.click(screen.getByRole("button", { name: "Open Agent Room" }));
+    await screen.findByText("Comms page");
+
+    await act(async () => gate.open());
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    expect(history.location.pathname).toBe("/comms");
+    expect(history.location.search).toContain("room_1");
+    expect(screen.getByText("Comms page")).toBeInTheDocument();
+  });
+
+  it("keeps a newer link when an earlier card's response arrives", async () => {
+    const { user, client, history, queryClient } = renderInbox(
+      [makeCard("a"), makeCard("b"), makeCard("c")],
+      "/inbox?card=b",
+    );
+    const gate = delayResolve(client);
+    await viewer("b");
+    await user.click(screen.getByRole("button", { name: "Accept" }));
+    act(() => history.push("/inbox?card=a"));
+    await viewer("a");
+
+    await act(async () => gate.open());
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+    await waitFor(() => expect(queueTitles()).toEqual(["Title a", "Title c"]));
+    await viewer("a");
+    expect(history.location.search).toContain("card=a");
+  });
+
+  it("moves to the neighbour when a refetch drops the card first", async () => {
+    const { user, client } = renderInbox([
+      makeCard("a"),
+      makeCard("b"),
+      makeCard("c"),
+    ]);
+    const gate = delayResolve(client);
+    await viewer("a");
+    await user.click(screen.getByRole("option", { name: /Title b/ }));
+    await user.click(screen.getByRole("button", { name: "Accept" }));
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(queueTitles()).toEqual(["Title a", "Title c"]));
+    await viewer("c");
+
+    await act(async () => gate.open());
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Title c" })).toHaveFocus(),
+    );
+    expect(queueTitles()).toEqual(["Title a", "Title c"]);
   });
 });
 

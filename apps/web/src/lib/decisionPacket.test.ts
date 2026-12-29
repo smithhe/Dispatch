@@ -29,8 +29,40 @@ describe("formatDecisionPacket", () => {
     "1. Scope.\n2. Budget.",
     "- Nested: 1. Scope. 2. Budget.",
     "Run `a: 1. b. 2. c` now.",
+    "Run ``a: 1. b ` c. 2. d`` now.",
+    "Run ``a: 1. b. 2. c`` now.",
+    "Run ``1. a. 2. b`` now.",
+    "Run ```a: 1. b `` c. 2. d``` now.",
+    "Run `a: 1. b. 2. c\nand more` now.",
+    "[Checklist: 1. Scope. 2. Budget](https://example.com)",
+    "See ![Plan: 1. Scope. 2. Budget](https://example.com/a_(b).png).",
+    "See [`]` list: 1. Scope. 2. [Budget]](https://example.com) first.",
+    '[Plan](https://example.com "Steps :) 1. Scope. 2. Budget.")',
+    "[Checklist: 1. Scope. 2. Budget][plan]",
     "```\nlog: 1. a. 2. b.\n```",
   ])("leaves %j unchanged", (text) => {
     expect(formatDecisionPacket(text)).toBe(text);
+  });
+
+  it("still splits around links and code spans", () => {
+    expect(
+      formatDecisionPacket(
+        "See [notes: 1. x. 2. y](https://example.com) 1. Run ``a ` 2. b``. 2. [Budget](https://example.com).",
+      ),
+    ).toBe(
+      "See [notes: 1. x. 2. y](https://example.com)\n\n1. Run ``a ` 2. b``.\n2. [Budget](https://example.com).",
+    );
+  });
+
+  it.each([
+    ["an unclosed backtick", "Use the ` key: 1. Scope. 2. Budget."],
+    ["escaped backticks", "Use \\` keys: 1. Scope. 2. Budget \\`."],
+    ["an unclosed bracket", "Use [ keys: 1. Scope. 2. Budget."],
+    ["plain brackets", "Use [any] keys: 1. Scope. 2. Budget."],
+    ["a backtick in another paragraph", "A ` b\n\nKeys: 1. Scope. 2. Budget `."],
+  ])("is not confused by %s", (_, text) => {
+    expect(formatDecisionPacket(text)).toContain(
+      ":\n\n1. Scope.\n2. Budget",
+    );
   });
 });

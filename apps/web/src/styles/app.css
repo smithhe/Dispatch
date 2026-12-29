@@ -3979,7 +3979,9 @@ a {
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
+  min-width: 0;
   overflow: hidden;
+  overflow-wrap: anywhere;
 }
 
 .inbox-queue-meta {
@@ -6771,7 +6773,7 @@ a {
   }
 
   .inbox-split {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .mapping-row {
@@ -8043,7 +8045,7 @@ a {
   }
 
   .inbox-split {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .sidebar {
