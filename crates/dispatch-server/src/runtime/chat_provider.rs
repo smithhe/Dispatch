@@ -4193,15 +4193,22 @@ fn parse_verified_dispatch_mcp_tool_name(
         return None;
     }
     let normalized = trimmed.to_ascii_lowercase();
-    let candidate = normalized
-        .strip_prefix("mcp__dispatch__")
-        .or_else(|| normalized.strip_prefix("dispatch__"))
-        .or_else(|| normalized.strip_prefix("dispatch:"))
-        .or_else(|| normalized.strip_prefix("dispatch/"))
-        .or_else(|| normalized.strip_prefix("dispatch."))
-        .or_else(|| normalized.strip_prefix("mcp:dispatch:"))
-        .or_else(|| normalized.strip_prefix("mcp/dispatch/"))
+    let after_label = normalized
+        .strip_prefix("mcp tool:")
+        .or_else(|| normalized.strip_prefix("mcp tool "))
+        .or_else(|| normalized.strip_prefix("mcp_tool "))
+        .or_else(|| normalized.strip_prefix("mcp: "))
+        .map(str::trim_start)
         .unwrap_or(normalized.as_str());
+    let candidate = after_label
+        .strip_prefix("mcp__dispatch__")
+        .or_else(|| after_label.strip_prefix("dispatch__"))
+        .or_else(|| after_label.strip_prefix("dispatch:").map(str::trim_start))
+        .or_else(|| after_label.strip_prefix("dispatch/"))
+        .or_else(|| after_label.strip_prefix("dispatch."))
+        .or_else(|| after_label.strip_prefix("mcp:dispatch:"))
+        .or_else(|| after_label.strip_prefix("mcp/dispatch/"))
+        .unwrap_or(after_label);
     allowed_tools
         .iter()
         .copied()
@@ -6627,6 +6634,30 @@ impl HarnessProvider for AcpChatProvider {
                             true
                         }
                         ChatAutonomyMode::PlanReadOnly => {
+                            let mut tool_call_keys: Vec<&str> = params
+                                .get("toolCall")
+                                .and_then(Value::as_object)
+                                .map(|obj| obj.keys().map(String::as_str).collect())
+                                .unwrap_or_default();
+                            tool_call_keys.sort_unstable();
+                            let raw_title = params
+                                .get("toolCall")
+                                .and_then(|tc| tc.get("title"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let safe_title: String =
+                                sanitize_provider_text(raw_title, &secret_refs)
+                                    .chars()
+                                    .take(120)
+                                    .collect();
+                            tracing::warn!(
+                                runtime = %self.diagnostic_label,
+                                comms_room_scoped = is_comms_room_scoped_mcp,
+                                tool_kind = %tool_kind,
+                                tool_call_keys = ?tool_call_keys,
+                                title = %safe_title,
+                                "declined ACP permission request under plan_read_only"
+                            );
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
                                     decision_card_id: None,
@@ -21721,6 +21752,94 @@ done
                 "expected denied_cases[{i}] to be rejected fail-closed: {payload}"
             );
         }
+    }
+
+    #[test]
+    fn acp_mcp_tool_title_prefix_parsing_allows_verified_and_rejects_fail_closed() {
+        for title in [
+            "MCP Tool post_room_message",
+            "MCP Tool list_reachable_agents",
+            "MCP Tool: dispatch:post_room_message",
+            "MCP Tool: dispatch: post_room_message",
+            "MCP Tool mcp__dispatch__escalate_to_owner",
+            "MCP: post_room_message",
+            "mcp_tool post_room_message",
+            "dispatch: post_room_message",
+        ] {
+            let payload = json!({
+                "toolCall": {
+                    "kind": "other",
+                    "title": title,
+                    "rawInput": { "room_id": "room_1", "content": "ok" }
+                }
+            });
+            assert!(
+                is_verified_comms_room_mcp_permission_request(&payload, Some("room_1")),
+                "expected comms room MCP title `{title}` to be accepted"
+            );
+            assert!(
+                is_verified_dispatch_chat_mcp_permission_request(&payload),
+                "expected dispatch chat MCP title `{title}` to be accepted"
+            );
+        }
+
+        // `open_agent_room` is allowed in `/chat` but strictly rejected in `/comms`.
+        let open_room_payload = json!({
+            "toolCall": {
+                "kind": "other",
+                "title": "MCP Tool open_agent_room",
+                "rawInput": {}
+            }
+        });
+        assert!(
+            is_verified_dispatch_chat_mcp_permission_request(&open_room_payload),
+            "expected `MCP Tool open_agent_room` to be accepted for /chat"
+        );
+        assert!(
+            !is_verified_comms_room_mcp_permission_request(&open_room_payload, Some("room_1")),
+            "expected `MCP Tool open_agent_room` to be rejected for /comms"
+        );
+
+        // Fail-closed rejections across both `/comms` and `/chat`.
+        for title in [
+            "MCP Tool run_command",
+            "MCP Tool other__post_room_message",
+            "MCP Tool post_room_message extra",
+            "MCP Tool post_room_message; rm -rf /",
+            "MCP Tool MCP Tool post_room_message",
+        ] {
+            let payload = json!({
+                "toolCall": {
+                    "kind": "other",
+                    "title": title,
+                    "rawInput": { "room_id": "room_1", "content": "ok" }
+                }
+            });
+            assert!(
+                !is_verified_comms_room_mcp_permission_request(&payload, Some("room_1")),
+                "expected comms room MCP title `{title}` to be rejected"
+            );
+            assert!(
+                !is_verified_dispatch_chat_mcp_permission_request(&payload),
+                "expected dispatch chat MCP title `{title}` to be rejected"
+            );
+        }
+
+        // Mismatched `rawInput.room_id` must still be rejected on prefixed titles.
+        let mismatched_room_payload = json!({
+            "toolCall": {
+                "kind": "other",
+                "title": "MCP Tool post_room_message",
+                "rawInput": { "room_id": "room_other", "content": "wrong room" }
+            }
+        });
+        assert!(
+            !is_verified_comms_room_mcp_permission_request(
+                &mismatched_room_payload,
+                Some("room_1"),
+            ),
+            "expected mismatched rawInput.room_id to be rejected"
+        );
     }
 
     #[tokio::test]
