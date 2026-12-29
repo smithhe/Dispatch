@@ -84,6 +84,9 @@ interface LiveCommsTurnOverlay {
   startedAt: string;
 }
 
+/** Turns the server adds when an owner continues a room that hit its limit. */
+const CONTINUE_TURN_INCREMENT = 20;
+
 const COMMS_BUILTIN_SLASH_COMMANDS: readonly SlashPaletteEntry[] = [
   {
     kind: "command",
@@ -94,7 +97,7 @@ const COMMS_BUILTIN_SLASH_COMMANDS: readonly SlashPaletteEntry[] = [
   {
     kind: "command",
     name: "continue",
-    description: "Resume room or extend turn budget (+10 turns)",
+    description: `Resume room or extend turn budget (+${CONTINUE_TURN_INCREMENT} turns)`,
     badge: "Room",
   },
   {
@@ -122,7 +125,7 @@ const COMMS_BUILTIN_SLASH_COMMAND_NAMES: ReadonlySet<string> = new Set(
 );
 
 const COMMS_HELP_HINT_TEXT =
-  "Room slash commands: /pause (pause turns), /continue (resume or extend +10 turns), /close (close room), /skills (browse skills), /help (show this hint).";
+  `Room slash commands: /pause (pause turns), /continue (resume or extend +${CONTINUE_TURN_INCREMENT} turns), /close (close room), /skills (browse skills), /help (show this hint).`;
 
 function isRoomTurnLimitHit(room: CommsRoomSummary): boolean {
   return room.status === "paused" && room.turn_count >= room.turn_limit;
@@ -2374,7 +2377,9 @@ export function AgentCommsView({
                       onClick={() => continueMutation.mutate(activeRoom.id)}
                     >
                       <ActionIcon name="play" />
-                      {isTurnLimitPaused ? "Continue (+10 turns)" : "Resume"}
+                      {isTurnLimitPaused
+                        ? `Continue (+${CONTINUE_TURN_INCREMENT} turns)`
+                        : "Resume"}
                     </button>
                   ) : null}
                   {activeRoom.status !== "closed" ? (
@@ -2470,8 +2475,8 @@ export function AgentCommsView({
                   activeLiveTurns.length === 0 &&
                   terminalNoticeTurns.length === 0 ? (
                     <div className="comms-transcript-empty">
-                      No messages yet. Post a message below and @mention up to 2
-                      participants to kick off the conversation.
+                      No messages yet. Post a message below and @mention up to{" "}
+                      {MAX_MENTIONS} participants to kick off the conversation.
                     </div>
                   ) : (
                     detail.messages.map((msg) => {
@@ -2845,7 +2850,9 @@ export function AgentCommsView({
                         disabled={isBusyAction}
                         onClick={() => continueMutation.mutate(activeRoom.id)}
                       >
-                        {isTurnLimitPaused ? "Continue (+10 turns)" : "Resume"}
+                        {isTurnLimitPaused
+                        ? `Continue (+${CONTINUE_TURN_INCREMENT} turns)`
+                        : "Resume"}
                       </button>
                     </div>
                   </div>

@@ -389,11 +389,14 @@ describe("completeMention", () => {
 });
 
 describe("mentionProblem", () => {
-  it("allows two distinct agents and rejects a third", () => {
-    expect(mentionProblem("@Lead @QA Lead @Lead", room)).toBeNull();
-    expect(mentionProblem("@Lead @QA Lead @Lead Engineer", room)).toBe(
-      "Mention at most 2 agents per message",
-    );
+  it("allows three distinct agents and rejects a fourth", () => {
+    const four = [...room, twinA];
+    expect(
+      mentionProblem("@Lead @QA Lead @Lead Engineer @Lead", four),
+    ).toBeNull();
+    expect(
+      mentionProblem("@Lead @QA Lead @Lead Engineer @Builder", four),
+    ).toBe("Mention at most 3 agents per message");
   });
 
   it("explains how to resolve a shared name", () => {

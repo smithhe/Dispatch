@@ -3803,7 +3803,11 @@ a {
 }
 
 /* Decision Inbox */
+/* Queue and card share one centred measure, so wide panes gain even margins. */
 .inbox-page {
+  width: 100%;
+  max-width: 1540px;
+  margin-inline: auto;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -3850,6 +3854,13 @@ a {
   width: auto;
   background-color: var(--bg-surface);
   border-color: var(--border-subtle);
+}
+
+.inbox-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 12px;
 }
 
 .inbox-banner-dismiss {
@@ -3908,8 +3919,8 @@ a {
 
 .inbox-split {
   display: grid;
-  grid-template-columns: clamp(260px, 28%, 340px) minmax(0, 1fr);
-  gap: 18px;
+  grid-template-columns: clamp(260px, 27%, 400px) minmax(0, 1fr);
+  gap: 20px;
   align-items: start;
 }
 
@@ -4014,7 +4025,7 @@ a {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
-  padding: 22px 28px 14px;
+  padding: clamp(20px, 2vw, 30px) clamp(24px, 2.6vw, 40px) 16px;
   display: flex;
   flex-direction: column;
   gap: 22px;
@@ -4046,12 +4057,11 @@ a {
 .decision-question {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 14px;
 }
 
 .decision-title {
   margin: 0;
-  max-width: 44ch;
   font-size: 25px;
   font-weight: 650;
   line-height: 1.24;
@@ -4061,24 +4071,69 @@ a {
   overflow-wrap: anywhere;
 }
 
-/* What the agent actually asked, when the title is only a generic heading. */
-.decision-asked {
-  margin: 0;
-  max-width: 62ch;
-  font-size: 17px;
-  font-weight: 550;
-  line-height: 1.5;
-  color: var(--text-primary);
+/*
+ * What the agent actually asked, when the title is only a generic heading, and
+ * why it needs the owner. Both are Markdown: the lead-in carries the weight and
+ * any list under it is set to be read item by item.
+ */
+.decision-asked,
+.decision-summary {
+  max-width: 96ch;
+  gap: 12px;
   overflow-wrap: anywhere;
 }
 
+.decision-asked {
+  font-size: 17px;
+  font-weight: 550;
+  color: var(--text-primary);
+}
+
 .decision-summary {
-  margin: 0;
-  max-width: 68ch;
   font-size: 15px;
+  color: var(--text-prose);
+}
+
+/* Agents often break lines without a blank line between; keep those breaks. */
+.decision-question .md-p {
+  line-height: 1.6;
+  white-space: pre-line;
+}
+
+.decision-question .md-list {
+  margin: 0;
+  padding-left: 28px;
+  gap: 10px;
+  font-size: 15.5px;
+  font-weight: 400;
   line-height: 1.6;
   color: var(--text-prose);
-  overflow-wrap: anywhere;
+}
+
+.decision-summary .md-list {
+  font-size: inherit;
+}
+
+.decision-question .md-list .md-list {
+  margin-top: 6px;
+  gap: 6px;
+}
+
+.decision-question .md-list li {
+  padding-left: 4px;
+}
+
+.decision-question .md-list li::marker {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.decision-question .md-list-ordered > li::marker {
+  font-weight: 600;
+}
+
+.decision-question .md-inline-code {
+  font-size: 0.88em;
 }
 
 /*
@@ -4109,7 +4164,7 @@ a {
 
 .decision-recommendation p {
   margin: 0;
-  max-width: 62ch;
+  max-width: 96ch;
   font-size: 17px;
   font-weight: 500;
   line-height: 1.5;
@@ -4317,7 +4372,7 @@ a {
 
 .decision-resolution p {
   margin: 0;
-  max-width: 68ch;
+  max-width: 96ch;
   font-size: 14px;
   line-height: 1.55;
   color: var(--text-prose);
@@ -4384,7 +4439,7 @@ a {
 
 .decision-facts dd {
   margin: 0;
-  max-width: 68ch;
+  max-width: 96ch;
   color: var(--text-prose);
   overflow-wrap: anywhere;
 }

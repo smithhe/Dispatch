@@ -11,6 +11,8 @@ import { useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { ActionIcon } from "../components/ActionIcon";
+import { SafeMarkdown } from "../components/SafeMarkdown";
+import { formatDecisionPacket } from "../lib/decisionPacket";
 import {
   formatRelativeTime,
   formatStageLabel,
@@ -19,6 +21,7 @@ import {
 import type {
   InboxCardItem,
   InboxEvidenceItem,
+  InboxListResponse,
   InboxResolutionAction,
   InboxStatusFilter,
   OwnerDecisionCardKind,
@@ -64,6 +67,12 @@ function formatResolutionActionLabel(action: InboxResolutionAction): string {
     case "ask_question":
       return "Question Asked";
   }
+}
+
+interface ActionSuccess {
+  message: string;
+  /** Set when the resolved card came from an agent room the owner may want to open. */
+  roomId?: string;
 }
 
 /** Which reply form is open. With none open the card shows its decision buttons. */
@@ -169,7 +178,12 @@ export function InboxView({
   const [selectedCardId, setSelectedCardId] = useState<string | null>(
     initialCardId ?? null,
   );
-  const deepLinkedCardRef = useRef<string | null>(null);
+  // The `?card=` id whose starting filter is already decided. A card that leaves
+  // Pending after that was resolved, and must not pull the view over to All.
+  const settledDeepLinkRef = useRef<string | null>(null);
+  // Set when resolving a card replaces it, so focus follows to what is shown next.
+  const focusNextCardRef = useRef(false);
+  const viewerHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const [selectedOption, setSelectedOption] = useState<string>("");
   // Separate drafts: text typed into a reply form can never become the Accept note.
   const [acceptNote, setAcceptNote] = useState<string>("");
@@ -185,7 +199,9 @@ export function InboxView({
   >({});
   const fieldIdBase = useId();
   const [actionError, setActionError] = useState<string | null>(null);
-  const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [actionSuccess, setActionSuccess] = useState<ActionSuccess | null>(
+    null,
+  );
 
   useEffect(() => {
     if (initialCardId) {
@@ -211,19 +227,34 @@ export function InboxView({
   const pendingCount = inboxQuery.data?.pending_count ?? 0;
   const resolvedCount = inboxQuery.data?.resolved_count ?? 0;
 
+  const deepLinkIsPending = cards.some((c) => c.id === initialCardId);
+  const inboxSettled = inboxQuery.isSuccess && !inboxQuery.isFetching;
+
+  // A link to an already-resolved card opens under All. This is decided once per
+  // link, from the first up-to-date Pending list.
   useEffect(() => {
+    if (!initialCardId) {
+      settledDeepLinkRef.current = null;
+      return;
+    }
     if (
-      initialCardId &&
-      deepLinkedCardRef.current !== initialCardId &&
-      inboxQuery.isSuccess &&
-      statusFilter === "pending" &&
-      !cards.some((c) => c.id === initialCardId) &&
-      resolvedCount > 0
+      settledDeepLinkRef.current === initialCardId ||
+      statusFilter !== "pending" ||
+      !inboxSettled
     ) {
-      deepLinkedCardRef.current = initialCardId;
+      return;
+    }
+    settledDeepLinkRef.current = initialCardId;
+    if (!deepLinkIsPending && resolvedCount > 0) {
       setStatusFilter("all");
     }
-  }, [cards, inboxQuery.isSuccess, initialCardId, resolvedCount, statusFilter]);
+  }, [
+    deepLinkIsPending,
+    inboxSettled,
+    initialCardId,
+    resolvedCount,
+    statusFilter,
+  ]);
 
   const activeCard: InboxCardItem | null =
     cards.find((c) => c.id === selectedCardId) ?? cards[0] ?? null;
@@ -241,6 +272,12 @@ export function InboxView({
       resetDrafts();
       setActionError(null);
     }
+  }, [activeCard?.id]);
+
+  useEffect(() => {
+    if (!focusNextCardRef.current) return;
+    focusNextCardRef.current = false;
+    viewerHeadingRef.current?.focus();
   }, [activeCard?.id]);
 
   // Move focus into a reply form as it opens so keyboard owners can answer at once.
@@ -313,6 +350,38 @@ export function InboxView({
     }
   }
 
+  /**
+   * Takes a resolved card out of the Pending list at once instead of leaving it
+   * there until the refetch lands, and moves the selection to its neighbour.
+   */
+  function retireResolvedCard(resolved: InboxCardItem) {
+    if (
+      statusFilter === "pending" &&
+      activeCardIdRef.current === resolved.id
+    ) {
+      const index = cards.findIndex((c) => c.id === resolved.id);
+      const next = cards[index + 1] ?? cards[index - 1];
+      setSelectedCardId(next?.id ?? null);
+      focusNextCardRef.current = true;
+    }
+    for (const [queryKey, data] of queryClient.getQueriesData<InboxListResponse>(
+      { queryKey: ["inbox", "pending"] },
+    )) {
+      if (!data?.cards.some((c) => c.id === resolved.id)) continue;
+      queryClient.setQueryData<InboxListResponse>(queryKey, {
+        ...data,
+        cards: data.cards.filter((c) => c.id !== resolved.id),
+        total: Math.max(0, data.total - 1),
+        pending_count: Math.max(0, data.pending_count - 1),
+        resolved_count: data.resolved_count + 1,
+      });
+    }
+    if (initialCardId === resolved.id) {
+      settledDeepLinkRef.current = resolved.id;
+      void navigate({ to: "/inbox", search: {}, replace: true });
+    }
+  }
+
   const resolveMutation = useMutation({
     mutationFn: (payload: {
       cardId: string;
@@ -333,9 +402,10 @@ export function InboxView({
         resetDrafts();
       }
       if (res.card.status === "pending") {
-        setActionSuccess(
-          "Follow-up question recorded — card remains pending in your Decision Inbox.",
-        );
+        setActionSuccess({
+          message:
+            "Follow-up question recorded — card remains pending in your Decision Inbox.",
+        });
       } else {
         const extras: string[] = [];
         if (res.answered_questions > 0) {
@@ -344,9 +414,12 @@ export function InboxView({
         if (res.ticket_unblocked) {
           extras.push("blocked ticket restored to prior stage");
         }
-        setActionSuccess(
-          `Decision recorded (${formatResolutionActionLabel(res.card.resolution?.action ?? "accept")})${extras.length > 0 ? ` — ${extras.join(", ")}` : ""}.`,
-        );
+        const roomId = res.card.comms_room_id;
+        setActionSuccess({
+          message: `Decision recorded (${formatResolutionActionLabel(res.card.resolution?.action ?? variables.action)})${extras.length > 0 ? ` — ${extras.join(", ")}` : ""}.${roomId ? " Your answer was sent back to the room." : ""}`,
+          roomId,
+        });
+        retireResolvedCard(res.card);
       }
       void queryClient.invalidateQueries({ queryKey: ["inbox"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
@@ -470,6 +543,8 @@ export function InboxView({
                 aria-selected={statusFilter === tab.id}
                 className={`segmented-btn${statusFilter === tab.id ? " active" : ""}`}
                 onClick={() => {
+                  // The owner's own choice of filter outranks the link's.
+                  settledDeepLinkRef.current = initialCardId ?? null;
                   setStatusFilter(tab.id);
                   setActionError(null);
                   setActionSuccess(null);
@@ -539,15 +614,31 @@ export function InboxView({
 
       {actionSuccess ? (
         <div className="success-banner" role="status">
-          <span>{actionSuccess}</span>
-          <button
-            type="button"
-            className="inbox-banner-dismiss"
-            aria-label="Dismiss notification"
-            onClick={() => setActionSuccess(null)}
-          >
-            ×
-          </button>
+          <span>{actionSuccess.message}</span>
+          <span className="inbox-banner-actions">
+            {actionSuccess.roomId ? (
+              <button
+                type="button"
+                className="decision-link"
+                onClick={() =>
+                  void navigate({
+                    to: "/comms",
+                    search: { room: actionSuccess.roomId },
+                  })
+                }
+              >
+                Open room
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="inbox-banner-dismiss"
+              aria-label="Dismiss notification"
+              onClick={() => setActionSuccess(null)}
+            >
+              ×
+            </button>
+          </span>
         </div>
       ) : null}
 
@@ -584,7 +675,13 @@ export function InboxView({
               />
             </svg>
           </div>
-          <h2 className="inbox-empty-title">Inbox Zero</h2>
+          <h2
+            ref={viewerHeadingRef}
+            tabIndex={-1}
+            className="inbox-empty-title"
+          >
+            Inbox Zero
+          </h2>
           <p className="inbox-empty-sub">
             No {statusFilter === "all" ? "" : `${statusFilter} `}decision cards
             require your attention right now.
@@ -679,13 +776,24 @@ export function InboxView({
               </header>
 
               <div className="decision-question">
-                <h2 className="decision-title">{activeCard.title}</h2>
+                <h2
+                  ref={viewerHeadingRef}
+                  tabIndex={-1}
+                  className="decision-title"
+                >
+                  {activeCard.title}
+                </h2>
                 {activeQuestions.map((question) => (
-                  <p key={question} className="decision-asked">
-                    {question}
-                  </p>
+                  <SafeMarkdown
+                    key={question}
+                    className="decision-asked"
+                    content={formatDecisionPacket(question)}
+                  />
                 ))}
-                <p className="decision-summary">{activeCard.why_you}</p>
+                <SafeMarkdown
+                  className="decision-summary"
+                  content={formatDecisionPacket(activeCard.why_you)}
+                />
               </div>
 
               <div

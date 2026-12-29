@@ -1,7 +1,7 @@
 import { formatAgentRoleLabel } from "./formatRole";
 
 /** Server-side cap on distinct agents a single room message can mention. */
-export const MAX_MENTIONS = 2;
+export const MAX_MENTIONS = 3;
 
 export interface MentionParticipant {
   agent_id: string;

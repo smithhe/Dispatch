@@ -827,7 +827,7 @@ function createCommsMockHarness(): CommsTestHarness {
       const existing = roomsById.get(roomId)!;
       const extendedLimit =
         existing.room.turn_count >= existing.room.turn_limit
-          ? existing.room.turn_limit + 10
+          ? existing.room.turn_limit + 20
           : existing.room.turn_limit;
       const updatedRoom: CommsRoomSummary = {
         ...existing.room,
@@ -937,6 +937,27 @@ function createCommsMockHarness(): CommsTestHarness {
       inboxCards = cards;
     },
   };
+}
+
+/** Brings the default room up to one agent more than a message may mention. */
+function addFourthParticipant(
+  harness: ReturnType<typeof createCommsMockHarness>,
+) {
+  const detail = harness.getRoomDetail("room_active_1")!;
+  harness.setRoomDetail("room_active_1", {
+    ...detail,
+    participants: [
+      ...detail.participants,
+      {
+        ...detail.participants[0]!,
+        agent_id: "agent_qa_auto",
+        agent_name: "QA Specialist",
+        agent_role: "qa",
+        is_team_lead: false,
+      },
+    ],
+  });
+  return harness;
 }
 
 describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Controls", () => {
@@ -1518,9 +1539,11 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     expect(cardColor("Second note from the lead.")).toBe(lead);
   });
 
-  it("supports owner controls (Pause, Continue +10 turns, Close, Invite) and human chime-in with max-2 @mention enforcement", async () => {
+  it("supports owner controls (Pause, Continue +20 turns, Close, Invite) and human chime-in with max-3 @mention enforcement", async () => {
     const user = userEvent.setup();
-    const { client } = createCommsMockHarness();
+    const harness = createCommsMockHarness();
+    addFourthParticipant(harness);
+    const { client } = harness;
     const history = createMemoryHistory({
       initialEntries: ["/comms?room=room_active_1"],
     });
@@ -1531,16 +1554,16 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       await screen.findByRole("heading", { name: "Release Readiness Sync" }),
     ).toBeInTheDocument();
 
-    // Max-2 @mention enforcement in human chime-in composer
+    // Max-3 @mention enforcement in human chime-in composer
     const composer = screen.getByRole("form", { name: "Chime in to room" });
     const send = within(composer).getByRole("button", { name: "Send" });
     const input = within(composer).getByLabelText("Room message");
     await user.type(
       input,
-      "@Lead Engineer, @qa lead and @Chief Executive: please run the final checklist.",
+      "@Lead Engineer, @qa lead, @Chief Executive and @QA Specialist: please run the final checklist.",
     );
     expect(
-      screen.getByText("Mention at most 2 agents per message"),
+      screen.getByText("Mention at most 3 agents per message"),
     ).toBeVisible();
     expect(send).toBeDisabled();
     await user.keyboard("{Enter}");
@@ -1549,10 +1572,10 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     await user.clear(input);
     await user.type(
       input,
-      "@Lead Engineer, @qa lead: please run the final checklist.",
+      "@Lead Engineer, @qa lead, @Chief Executive: please run the final checklist.",
     );
     expect(
-      screen.queryByText("Mention at most 2 agents per message"),
+      screen.queryByText("Mention at most 3 agents per message"),
     ).not.toBeInTheDocument();
     await user.click(within(composer).getByRole("button", { name: "Send" }));
 
@@ -1560,8 +1583,8 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       expect(client.postCommsRoomMessage).toHaveBeenCalledWith(
         "room_active_1",
         {
-          content: "@Lead Engineer, @qa lead: please run the final checklist.",
-          mentioned_agent_ids: ["agent_lead", "agent_qa_lead"],
+          content: "@Lead Engineer, @qa lead, @Chief Executive: please run the final checklist.",
+          mentioned_agent_ids: ["agent_lead", "agent_qa_lead", "agent_ceo"],
         },
         { orgId: "org_demo" },
       );
@@ -1595,14 +1618,14 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       });
     });
 
-    // Switch to turn-capped paused room -> Continue (+10 turns) extends budget to 30
+    // Switch to turn-capped paused room -> Continue (+20 turns) extends budget to 40
     await user.click(screen.getByText("Architecture Budget Review"));
     expect(
       await screen.findByText("Turn limit reached (20 / 20)"),
     ).toBeInTheDocument();
     const banner = screen.getByLabelText("Room attention banner");
     await user.click(
-      within(banner).getByRole("button", { name: "Continue (+10 turns)" }),
+      within(banner).getByRole("button", { name: "Continue (+20 turns)" }),
     );
     await waitFor(() => {
       expect(client.continueCommsRoom).toHaveBeenCalledWith(
@@ -1610,7 +1633,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         { orgId: "org_demo" },
       );
     });
-    expect(await screen.findByText("Turn 20 / 30")).toBeInTheDocument();
+    expect(await screen.findByText("Turn 20 / 40")).toBeInTheDocument();
 
     // Close room
     await user.click(screen.getByRole("button", { name: "Close Room" }));
@@ -3111,24 +3134,27 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       );
     });
 
-    it("blocks a third agent but lets a mentioned one be repeated", async () => {
-      const { user, input } = await openRoom();
-      await user.type(input, "@Lead Engineer and @QA Lead, @");
+    it("blocks a fourth agent but lets a mentioned one be repeated", async () => {
+      const { user, input } = await openRoom(
+        addFourthParticipant(createCommsMockHarness()),
+      );
+      const draft = "@Lead Engineer, @Chief Executive and @QA Lead, @";
+      await user.type(input, draft);
       expect(
-        within(popover()!).getByText("Max 2 mentions per message"),
+        within(popover()!).getByText("Max 3 mentions per message"),
       ).toBeVisible();
-      const ceo = within(popover()!).getByRole("option", {
-        name: /@Chief Executive/,
+      const fourth = within(popover()!).getByRole("option", {
+        name: /@QA Specialist/,
       });
-      expect(ceo).toHaveAttribute("aria-disabled", "true");
-      await user.click(ceo);
-      expect(input).toHaveValue("@Lead Engineer and @QA Lead, @");
+      expect(fourth).toHaveAttribute("aria-disabled", "true");
+      await user.click(fourth);
+      expect(input).toHaveValue(draft);
 
       // Arrow keys skip the unavailable agent.
-      await user.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}");
+      await user.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}{ArrowDown}");
       expect(activeOption(input)).toHaveTextContent("@QA Lead");
       await user.keyboard("{Enter}");
-      expect(input).toHaveValue("@Lead Engineer and @QA Lead, @QA Lead ");
+      expect(input).toHaveValue(`${draft}QA Lead `);
       expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
     });
 
@@ -3595,7 +3621,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       await screen.findByRole("heading", { name: "Architecture Budget Review" })
     ).closest("header")!;
     expect(
-      within(header).getByRole("button", { name: "Continue (+10 turns)" }),
+      within(header).getByRole("button", { name: "Continue (+20 turns)" }),
     ).toHaveClass("header-action", "is-primary");
     expect(
       within(header).getByRole("button", { name: "Invite Agent" }),
