@@ -46,7 +46,8 @@ use super::backend::{
     COMMS_ERR_ESCALATION_CARD_MISMATCH, COMMS_ERR_ROOM_CLOSED, ClaimNextCommsTurnResult,
     CommsEventRecord, CommsMessageRecord, CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord,
     CompleteCommsTurnInput, DecisionCardRecord, EnqueueCommsTurnInput, EscalateCommsRoomInput,
-    NewCommsRoomInput, OwnerBackend, format_chat_message_preview, terminal_outcome_str,
+    NewCommsRoomInput, OWNER_ERR_TRANSIENT_DB_CONFLICT, OwnerBackend, format_chat_message_preview,
+    terminal_outcome_str,
 };
 use super::chat_engine::{ChatRuntimeEngine, format_chat_event};
 use super::comms_types::{
@@ -235,6 +236,9 @@ fn classify_delivery_error(err: OwnerError) -> DeliveryAttemptOutcome {
             if msg == COMMS_ERR_ROOM_CLOSED || msg == COMMS_ERR_ESCALATION_CARD_MISMATCH =>
         {
             DeliveryAttemptOutcome::CleanSkip(msg)
+        }
+        OwnerError::Conflict(msg) if msg == OWNER_ERR_TRANSIENT_DB_CONFLICT => {
+            DeliveryAttemptOutcome::RetryableError(err)
         }
         OwnerError::Conflict(msg) => DeliveryAttemptOutcome::DeliveryBlocked(msg),
         OwnerError::Internal | OwnerError::ServiceUnavailable(_) => {
@@ -1963,6 +1967,99 @@ impl CommsRuntimeEngine {
         };
 
         if append_res.already_existed {
+            // Reconcile SSE/history events if the previous attempt committed the message and room
+            // resume in the database before a transient commit-ack drop prevented event publishing.
+            let msg_id_str = append_res.message.id.as_str();
+            let card_id_str = record.card.id().as_str();
+            let (has_message_posted, needs_room_resumed) = match backend
+                .list_comms_events_filtered(org_id, room_id, 0, true, MAX_ROOM_DETAIL_EVENTS)
+                .await
+            {
+                Ok(events) => {
+                    let has_msg = events.iter().any(|ev| {
+                        ev.event_type == "message_posted"
+                            && ev
+                                .payload_json
+                                .get("message")
+                                .and_then(|m| m.get("id"))
+                                .and_then(Value::as_str)
+                                == Some(msg_id_str)
+                    });
+                    let escalated_seq = events
+                        .iter()
+                        .rev()
+                        .find(|ev| {
+                            ev.event_type == "room_escalated"
+                                && ev
+                                    .payload_json
+                                    .get("escalation_card_id")
+                                    .and_then(Value::as_str)
+                                    == Some(card_id_str)
+                        })
+                        .map(|ev| ev.seq);
+                    let has_resumed = match escalated_seq {
+                        Some(esc_seq) => events
+                            .iter()
+                            .any(|ev| ev.seq > esc_seq && ev.event_type == "room_resumed"),
+                        None => events.iter().any(|ev| {
+                            ev.event_type == "room_resumed"
+                                && ev
+                                    .payload_json
+                                    .get("decision_card_id")
+                                    .and_then(Value::as_str)
+                                    == Some(card_id_str)
+                        }),
+                    };
+                    (
+                        has_msg,
+                        append_res.room.status == CommsRoomStatus::Active && !has_resumed,
+                    )
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        room_id = %room_id,
+                        message_id = %append_res.message.id,
+                        error = ?err,
+                        "failed to inspect room events while reconciling idempotent decision card delivery"
+                    );
+                    (true, false)
+                }
+            };
+
+            if !has_message_posted {
+                if needs_room_resumed {
+                    let _ = self
+                        .record_and_publish_event(
+                            backend.as_ref(),
+                            org_id,
+                            room_id,
+                            None,
+                            "room_resumed",
+                            json!({
+                                "room_id": room_id,
+                                "status": append_res.room.status,
+                                "resumed_by": "decision_card_resolved",
+                                "decision_card_id": record.card.id(),
+                            }),
+                        )
+                        .await;
+                }
+                let msg_item = format_message_item(&append_res.message, &agents);
+                let _ = self
+                    .record_and_publish_event(
+                        backend.as_ref(),
+                        org_id,
+                        room_id,
+                        None,
+                        "message_posted",
+                        json!({
+                            "message": msg_item,
+                        }),
+                    )
+                    .await;
+            }
+
             if append_res.room.status == CommsRoomStatus::Active {
                 self.ensure_room_worker(
                     owner.clone(),
@@ -3313,7 +3410,7 @@ impl CommsRuntimeEngine {
             return;
         }
 
-        let turn_started_seq = match self
+        let _ = self
             .record_and_publish_event(
                 backend.as_ref(),
                 org_id,
@@ -3329,11 +3426,7 @@ impl CommsRuntimeEngine {
                     "turn_limit": room.turn_limit,
                 }),
             )
-            .await
-        {
-            Ok(ev) => ev.seq,
-            Err(_) => 0,
-        };
+            .await;
 
         let Some(provider) = live_provider else {
             self.finish_turn(
@@ -3980,29 +4073,23 @@ impl CommsRuntimeEngine {
 
                     // Multi-replica fallback: if a worker MCP room action (such as inviting a
                     // participant) landed on a different server replica, the in-process
-                    // `performed_room_action` AtomicBool will remain false; check persisted
-                    // events for this turn before failing closed.
+                    // `performed_room_action` AtomicBool will remain false; run a targeted
+                    // existence check for this turn's room-action events before failing closed.
                     let persisted_room_action = if recorded_room_action || room_no_longer_active {
                         false
                     } else {
                         match backend
-                            .list_comms_events(org_id, room_id, turn_started_seq)
+                            .has_comms_turn_room_action_event(org_id, room_id, &turn.id)
                             .await
                         {
-                            Ok(events) => events.iter().any(|ev| {
-                                ev.turn_id.as_ref() == Some(&turn.id)
-                                    && matches!(
-                                        ev.event_type.as_str(),
-                                        "participant_invited" | "room_escalated" | "room_closed"
-                                    )
-                            }),
+                            Ok(found) => found,
                             Err(err) => {
                                 tracing::warn!(
                                     org_id = %org_id,
                                     room_id = %room_id,
                                     turn_id = %turn.id,
                                     error = ?err,
-                                    "failed to check persisted room events after turn ended without posting a message"
+                                    "failed to check persisted room action events after turn ended without posting a message"
                                 );
                                 false
                             }
@@ -6747,6 +6834,11 @@ mod tests {
             DeliveryAttemptOutcome::DeliveryBlocked(_)
         ));
         assert!(matches!(
+            classify_delivery_error(OwnerError::Conflict(OWNER_ERR_TRANSIENT_DB_CONFLICT)),
+            DeliveryAttemptOutcome::RetryableError(OwnerError::Conflict(msg))
+                if msg == OWNER_ERR_TRANSIENT_DB_CONFLICT
+        ));
+        assert!(matches!(
             classify_delivery_error(OwnerError::Conflict("unexpected conflict")),
             DeliveryAttemptOutcome::DeliveryBlocked(_)
         ));
@@ -6758,5 +6850,204 @@ mod tests {
             classify_delivery_error(OwnerError::ServiceUnavailable("busy")),
             DeliveryAttemptOutcome::RetryableError(OwnerError::ServiceUnavailable(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn idempotent_retry_reconciles_missing_delivery_events_without_duplicating() {
+        let fixture = setup_wake_test_fixture(false).await;
+        let engine = CommsRuntimeEngine::new();
+        let prod_id = ProductId::new("prod_reconcile_events").unwrap();
+        fixture
+            .backend
+            .seed_product(
+                dispatch_core::Product::new(
+                    prod_id.clone(),
+                    fixture.org_id.clone(),
+                    "Reconcile Product",
+                    "reconcile-product",
+                    "Test product",
+                    dispatch_core::ProductStatus::Active,
+                )
+                .unwrap(),
+            )
+            .await;
+        let card_id = DecisionCardId::new("card_reconcile_01").unwrap();
+
+        let mut card = DecisionCard::new(
+            card_id.clone(),
+            fixture.org_id.clone(),
+            prod_id,
+            "Need confirmation",
+            DecisionCardKind::ClarificationQuestion {
+                question: "Proceed?".into(),
+                options: Vec::new(),
+            },
+        )
+        .unwrap();
+        card.answer_clarification("Yes, proceed.", "owner-1")
+            .unwrap();
+
+        // Escalate the room and emit its `room_escalated` event.
+        fixture
+            .backend
+            .escalate_comms_room(&EscalateCommsRoomInput {
+                org_id: fixture.org_id.clone(),
+                room_id: fixture.room_id.clone(),
+                pause_reason: "Waiting on owner".to_string(),
+                decision_card: Some(card.clone()),
+                inbox_metadata: json!({
+                    "source": "agent_comms_room",
+                    "comms_room_id": fixture.room_id,
+                }),
+            })
+            .await
+            .unwrap();
+        fixture
+            .backend
+            .append_comms_event(&AppendCommsEventInput {
+                org_id: fixture.org_id.clone(),
+                room_id: fixture.room_id.clone(),
+                turn_id: None,
+                event_type: "room_escalated".to_string(),
+                payload_json: json!({
+                    "room_id": fixture.room_id,
+                    "escalation_card_id": card_id,
+                }),
+            })
+            .await
+            .unwrap();
+
+        // Simulate attempt 1 committing the message and resuming the room in persistence, then
+        // dropping the commit-ack BEFORE `room_resumed` or `message_posted` events were emitted.
+        let msg_id = RoomMessageId::new("rmsg_reconcile_ack_drop").unwrap();
+        let persisted = fixture
+            .backend
+            .append_comms_message_and_enqueue_turns(
+                &AppendCommsMessageInput {
+                    id: msg_id.clone(),
+                    org_id: fixture.org_id.clone(),
+                    room_id: fixture.room_id.clone(),
+                    sender_kind: CommsMessageSenderKind::Owner,
+                    sender_agent_id: None,
+                    turn_id: None,
+                    content: "Owner responded: Yes, proceed.".to_string(),
+                    mentioned_agent_ids: Vec::new(),
+                    model: None,
+                    tool_summary_json: None,
+                    resume_from_owner_input: true,
+                    expected_escalation_card_id: Some(card_id.clone()),
+                    allow_non_active_for_close: false,
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(!persisted.already_existed);
+        assert!(persisted.resumed_from_owner_input);
+
+        let record = DecisionCardRecord {
+            card,
+            inbox_metadata: json!({
+                "source": "agent_comms_room",
+                "comms_room_id": fixture.room_id,
+            }),
+            created_at: Utc::now(),
+            resolved_at: Some(Utc::now()),
+        };
+
+        // Retry 1: hits `already_existed == true` and reconciles missing `room_resumed` and
+        // `message_posted` events.
+        let outcome_1 = engine
+            .try_deliver_decision_card_resolution(
+                &fixture.owner,
+                &fixture.auth,
+                &fixture.ai_service,
+                &fixture.chat_runtime,
+                &fixture.hosts,
+                &record,
+                &fixture.org_id,
+                &fixture.room_id,
+                &msg_id,
+                "Owner responded: Yes, proceed.",
+            )
+            .await;
+        assert!(matches!(outcome_1, DeliveryAttemptOutcome::Delivered));
+
+        let events_after_1 = fixture
+            .backend
+            .list_comms_events(&fixture.org_id, &fixture.room_id, 0)
+            .await
+            .unwrap();
+        let resumed_count_1 = events_after_1
+            .iter()
+            .filter(|ev| ev.event_type == "room_resumed")
+            .count();
+        let posted_count_1 = events_after_1
+            .iter()
+            .filter(|ev| {
+                ev.event_type == "message_posted"
+                    && ev
+                        .payload_json
+                        .get("message")
+                        .and_then(|m| m.get("id"))
+                        .and_then(Value::as_str)
+                        == Some(msg_id.as_str())
+            })
+            .count();
+        assert_eq!(
+            resumed_count_1, 1,
+            "missing room_resumed event must be reconciled once"
+        );
+        assert_eq!(
+            posted_count_1, 1,
+            "missing message_posted event must be reconciled once"
+        );
+
+        // Retry 2: both events already exist, so no duplicates are emitted.
+        let outcome_2 = engine
+            .try_deliver_decision_card_resolution(
+                &fixture.owner,
+                &fixture.auth,
+                &fixture.ai_service,
+                &fixture.chat_runtime,
+                &fixture.hosts,
+                &record,
+                &fixture.org_id,
+                &fixture.room_id,
+                &msg_id,
+                "Owner responded: Yes, proceed.",
+            )
+            .await;
+        assert!(matches!(outcome_2, DeliveryAttemptOutcome::Delivered));
+
+        let events_after_2 = fixture
+            .backend
+            .list_comms_events(&fixture.org_id, &fixture.room_id, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            events_after_2
+                .iter()
+                .filter(|ev| ev.event_type == "room_resumed")
+                .count(),
+            1,
+            "subsequent retry must not duplicate room_resumed"
+        );
+        assert_eq!(
+            events_after_2
+                .iter()
+                .filter(|ev| {
+                    ev.event_type == "message_posted"
+                        && ev
+                            .payload_json
+                            .get("message")
+                            .and_then(|m| m.get("id"))
+                            .and_then(Value::as_str)
+                            == Some(msg_id.as_str())
+                })
+                .count(),
+            1,
+            "subsequent retry must not duplicate message_posted"
+        );
     }
 }

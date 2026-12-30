@@ -6445,4 +6445,229 @@ async fn multi_replica_persisted_room_action_event_completes_empty_turn_cleanly(
         CommsTurnStatus::Failed,
         "unrelated participant_invited event with turn_id == None must NOT suppress fail-closed detection: {t2:?}"
     );
+
+    // Verify targeted backend check ignores delta_text and matches room-action events by turn_id.
+    backend
+        .append_comms_event(&AppendCommsEventInput {
+            org_id: org_id.clone(),
+            room_id: room_id.clone(),
+            turn_id: Some(t2.id.clone()),
+            event_type: "delta_text".to_string(),
+            payload_json: json!({ "delta": "streamed chunk" }),
+        })
+        .await
+        .unwrap();
+    assert!(
+        backend
+            .has_comms_turn_room_action_event(&org_id, &room_id, &t1.id)
+            .await
+            .unwrap(),
+        "turn 1 persisted participant_invited must return true"
+    );
+    assert!(
+        !backend
+            .has_comms_turn_room_action_event(&org_id, &room_id, &t2.id)
+            .await
+            .unwrap(),
+        "turn 2 with only delta_text (and unrelated None-turn invite) must return false"
+    );
+}
+
+#[tokio::test]
+async fn needs_owner_input_at_turn_limit_extends_or_blocks_at_max_on_card_resolution() {
+    use dispatch_core::{
+        COMMS_ROOM_CONTINUE_TURN_INCREMENT, CommsRoomKind, CommsRoomStatus,
+        MAX_COMMS_ROOM_TURN_LIMIT,
+    };
+    use dispatch_server::owner::backend::{
+        CommsParticipantRecord, CommsRoomRecord, NewCommsRoomInput,
+    };
+
+    let h = setup_comms_harness().await;
+    let now = Utc::now();
+
+    // -----------------------------------------------------------------------
+    // 1. NeedsOwnerInput room at `turn_count == turn_limit < MAX_COMMS_ROOM_TURN_LIMIT`:
+    //    resolving the escalation card MUST extend `turn_limit` so the follow-up turn
+    //    actually runs instead of immediately auto-pausing on `TurnLimitReached`.
+    // -----------------------------------------------------------------------
+    let ext_room_id = RoomId::new("room_needs_input_at_limit_ext").unwrap();
+    h.state
+        .owner
+        .backend()
+        .create_comms_room(&NewCommsRoomInput {
+            room: CommsRoomRecord {
+                id: ext_room_id.clone(),
+                org_id: h.org_id.clone(),
+                title: "Needs Owner Input At Limit".to_string(),
+                topic: "Testing turn limit extension on NeedsOwnerInput resume".to_string(),
+                kind: CommsRoomKind::IntraTeam,
+                status: CommsRoomStatus::Active,
+                pause_reason: None,
+                created_by_agent_id: None,
+                created_by_owner: true,
+                parent_chat_session_id: None,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                turn_count: 10,
+                turn_limit: 10,
+                escalation_card_id: None,
+                created_at: now,
+                updated_at: now,
+                closed_at: None,
+            },
+            participants: vec![CommsParticipantRecord {
+                room_id: ext_room_id.clone(),
+                agent_id: h.lead_a_id.clone(),
+                org_id: h.org_id.clone(),
+                invited_by_agent_id: None,
+                invited_by_owner: true,
+                joined_at: now,
+            }],
+        })
+        .await
+        .expect("seed needs_owner_input room at limit");
+
+    let (st, esc_ext) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{ext_room_id}/escalate"),
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "reason": "Escalated on final turn of budget",
+            "question": "Should we proceed?"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "escalate failed: {esc_ext}");
+    assert_eq!(esc_ext["room"]["status"], "needs_owner_input");
+    let ext_card_id = esc_ext["escalation_card_id"].as_str().unwrap().to_string();
+
+    let (st, resolved_ext) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{ext_card_id}/resolve"),
+        &h.owner_bearer,
+        Some(json!({
+            "action": "accept",
+            "note": "Proceed with next step"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "resolve failed: {resolved_ext}");
+    assert_eq!(resolved_ext["comms_room_delivered"], json!(true));
+
+    let settled_ext = wait_until_turns_settled(&h, &ext_room_id).await;
+    assert_eq!(
+        settled_ext["room"]["status"], "active",
+        "room must remain active instead of auto-pausing on TurnLimitReached: {settled_ext}"
+    );
+    assert_eq!(
+        settled_ext["room"]["turn_limit"],
+        10 + COMMS_ROOM_CONTINUE_TURN_INCREMENT
+    );
+    assert_eq!(
+        settled_ext["room"]["turn_count"], 11,
+        "follow-up turn must actually execute and increment turn_count past the previous limit"
+    );
+    assert!(settled_ext["room"]["escalation_card_id"].is_null());
+    assert!(
+        !h.recorded_turns.lock().unwrap().is_empty(),
+        "follow-up agent turn must have executed"
+    );
+
+    // -----------------------------------------------------------------------
+    // 2. NeedsOwnerInput room already at `turn_count == turn_limit == MAX_COMMS_ROOM_TURN_LIMIT`:
+    //    resolving the escalation card MUST return `comms_room_delivered: false` and leave the
+    //    room in `needs_owner_input` with its escalation card intact.
+    // -----------------------------------------------------------------------
+    let max_room_id = RoomId::new("room_needs_input_at_max_limit").unwrap();
+    h.state
+        .owner
+        .backend()
+        .create_comms_room(&NewCommsRoomInput {
+            room: CommsRoomRecord {
+                id: max_room_id.clone(),
+                org_id: h.org_id.clone(),
+                title: "Needs Owner Input At Max Limit".to_string(),
+                topic: "Testing max ceiling on NeedsOwnerInput resume".to_string(),
+                kind: CommsRoomKind::IntraTeam,
+                status: CommsRoomStatus::Active,
+                pause_reason: None,
+                created_by_agent_id: None,
+                created_by_owner: true,
+                parent_chat_session_id: None,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                turn_count: MAX_COMMS_ROOM_TURN_LIMIT,
+                turn_limit: MAX_COMMS_ROOM_TURN_LIMIT,
+                escalation_card_id: None,
+                created_at: now,
+                updated_at: now,
+                closed_at: None,
+            },
+            participants: vec![CommsParticipantRecord {
+                room_id: max_room_id.clone(),
+                agent_id: h.lead_a_id.clone(),
+                org_id: h.org_id.clone(),
+                invited_by_agent_id: None,
+                invited_by_owner: true,
+                joined_at: now,
+            }],
+        })
+        .await
+        .expect("seed needs_owner_input room at max limit");
+
+    let (st, esc_max) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{max_room_id}/escalate"),
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "reason": "Escalated at max ceiling",
+            "question": "Wrap up?"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "escalate max failed: {esc_max}");
+    assert_eq!(esc_max["room"]["status"], "needs_owner_input");
+    let max_card_id = esc_max["escalation_card_id"].as_str().unwrap().to_string();
+
+    let (st, resolved_max) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{max_card_id}/resolve"),
+        &h.owner_bearer,
+        Some(json!({
+            "action": "accept",
+            "note": "Try to continue past hard cap"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "resolve max failed: {resolved_max}");
+    assert_eq!(
+        resolved_max["comms_room_delivered"],
+        json!(false),
+        "needs_owner_input room already at MAX_COMMS_ROOM_TURN_LIMIT must return comms_room_delivered = false"
+    );
+
+    let max_room_after = h
+        .state
+        .owner
+        .backend()
+        .get_comms_room(&h.org_id, &max_room_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(max_room_after.status, CommsRoomStatus::NeedsOwnerInput);
+    assert_eq!(max_room_after.turn_limit, MAX_COMMS_ROOM_TURN_LIMIT);
+    assert_eq!(
+        max_room_after
+            .escalation_card_id
+            .as_ref()
+            .map(|id| id.as_str()),
+        Some(max_card_id.as_str())
+    );
 }

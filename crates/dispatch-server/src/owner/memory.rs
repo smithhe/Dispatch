@@ -10,12 +10,12 @@ use dispatch_core::{
     ChatMessageStatus, ChatSessionId, ChatSessionStatus, ChatTurnId, ChatTurnStatus,
     CommsMessageSenderKind, CommsRoomKind, CommsRoomStatus, CommsTurnStatus, DecisionCard,
     DecisionCardId, ExecutionId, ExecutionOutcome, ExecutionRecord, HostId,
-    MAX_ACTIVE_COMMS_ROOMS_PER_AGENT, MAX_COMMS_ROOM_TURN_LIMIT, OrgId, OrgRoster, Organization,
-    Product, ProductId, ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope,
-    RepoIdentifier, ReviewGate, RoomId, RoomTurnId, RosterError, RuntimeKind, StopControl,
-    StopScope, Team, TeamId, TicketId, TicketStage, default_product_name_from_id,
-    slugify_product_name, validate_chat_base_ref, validate_chat_message_content,
-    validate_chat_scope_binding, validate_chat_session_title, validate_session_autonomy_override,
+    MAX_ACTIVE_COMMS_ROOMS_PER_AGENT, OrgId, OrgRoster, Organization, Product, ProductId,
+    ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope, RepoIdentifier,
+    ReviewGate, RoomId, RoomTurnId, RosterError, RuntimeKind, StopControl, StopScope, Team, TeamId,
+    TicketId, TicketStage, default_product_name_from_id, slugify_product_name,
+    validate_chat_base_ref, validate_chat_message_content, validate_chat_scope_binding,
+    validate_chat_session_title, validate_session_autonomy_override,
 };
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
@@ -32,17 +32,17 @@ use super::backend::{
     AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentHarnessAuthRecord,
     AgentMetadata, AppendChatEventInput, AppendChatMessageInput, AppendCommsEventInput,
     AppendCommsMessageInput, AppendCommsMessageResult, COMMS_ERR_ESCALATION_CARD_MISMATCH,
-    COMMS_ERR_MAX_TURN_LIMIT_REACHED, COMMS_ERR_ROOM_CLOSED, COMMS_ERR_ROOM_NOT_ACTIVE,
-    ChatSessionMutation, ClaimNextChatTurnResult, ClaimNextCommsTurnResult, CommsEventRecord,
-    CommsMessageRecord, CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord,
-    CompleteChatTurnInput, CompleteCommsTurnInput, ConsumeHostPairingInput, DecisionCardRecord,
-    DecisionCardResolutionPlan, EnqueueChatTurnInput, EnqueueCommsTurnInput,
-    EscalateCommsRoomInput, EscalateCommsRoomResult, HostPairingTokenRecord, LinkedHostRecord,
-    NewChatSessionInput, NewCommsRoomInput, OrgRuntimeModelPolicyRecord, OwnerBackend,
-    ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
-    RoutineMutation, RuntimeProviderConfigRecord, TeamMutation, TicketMutation,
-    UpdateLinkedHostInput, UpdateLinkedHostPresenceInput, format_chat_message_preview,
-    merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
+    COMMS_ERR_ROOM_CLOSED, COMMS_ERR_ROOM_NOT_ACTIVE, ChatSessionMutation, ClaimNextChatTurnResult,
+    ClaimNextCommsTurnResult, CommsEventRecord, CommsMessageRecord, CommsParticipantRecord,
+    CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput, CompleteCommsTurnInput,
+    ConsumeHostPairingInput, DecisionCardRecord, DecisionCardResolutionPlan, EnqueueChatTurnInput,
+    EnqueueCommsTurnInput, EscalateCommsRoomInput, EscalateCommsRoomResult, HostPairingTokenRecord,
+    LinkedHostRecord, NewChatSessionInput, NewCommsRoomInput, OrgRuntimeModelPolicyRecord,
+    OwnerBackend, ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput,
+    ResolveDecisionCardOutcome, RoutineMutation, RuntimeProviderConfigRecord, TeamMutation,
+    TicketMutation, UpdateLinkedHostInput, UpdateLinkedHostPresenceInput,
+    extend_turn_limit_if_exhausted, format_chat_message_preview, merge_locked_product_policy,
+    resolve_locked_decision_card, resolve_locked_workflow,
 };
 
 #[derive(Default)]
@@ -4032,6 +4032,11 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 {
                     return Err(OwnerError::Conflict(COMMS_ERR_ESCALATION_CARD_MISMATCH));
                 }
+                room.turn_limit = extend_turn_limit_if_exhausted(
+                    room.turn_count,
+                    room.turn_limit,
+                    COMMS_ROOM_CONTINUE_TURN_INCREMENT,
+                )?;
                 room.status = CommsRoomStatus::Active;
                 room.pause_reason = None;
                 room.escalation_card_id = None;
@@ -4042,14 +4047,11 @@ impl OwnerBackend for InMemoryOwnerBackend {
             {
                 match room.escalation_card_id.as_ref() {
                     Some(current_card_id) if current_card_id == expected_card_id => {
-                        if room.turn_count >= room.turn_limit {
-                            if room.turn_limit >= MAX_COMMS_ROOM_TURN_LIMIT {
-                                return Err(OwnerError::Conflict(COMMS_ERR_MAX_TURN_LIMIT_REACHED));
-                            }
-                            room.turn_limit = (room.turn_limit
-                                + COMMS_ROOM_CONTINUE_TURN_INCREMENT)
-                                .min(MAX_COMMS_ROOM_TURN_LIMIT);
-                        }
+                        room.turn_limit = extend_turn_limit_if_exhausted(
+                            room.turn_count,
+                            room.turn_limit,
+                            COMMS_ROOM_CONTINUE_TURN_INCREMENT,
+                        )?;
                         room.status = CommsRoomStatus::Active;
                         room.pause_reason = None;
                         room.escalation_card_id = None;
@@ -4442,12 +4444,8 @@ impl OwnerBackend for InMemoryOwnerBackend {
         if room.status.is_closed() {
             return Err(OwnerError::Conflict("closed room cannot be continued"));
         }
-        if room.turn_count >= room.turn_limit {
-            if room.turn_limit >= MAX_COMMS_ROOM_TURN_LIMIT {
-                return Err(OwnerError::Conflict(COMMS_ERR_MAX_TURN_LIMIT_REACHED));
-            }
-            room.turn_limit = (room.turn_limit + extend_by).min(MAX_COMMS_ROOM_TURN_LIMIT);
-        }
+        room.turn_limit =
+            extend_turn_limit_if_exhausted(room.turn_count, room.turn_limit, extend_by)?;
         let now = Utc::now();
         room.status = CommsRoomStatus::Active;
         room.pause_reason = None;
@@ -4593,6 +4591,27 @@ impl OwnerBackend for InMemoryOwnerBackend {
         non_delta_events.extend(active_delta_events);
         non_delta_events.sort_by_key(|e| e.seq);
         Ok(non_delta_events)
+    }
+
+    async fn has_comms_turn_room_action_event(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+    ) -> Result<bool, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .comms_events
+            .get(&(org_id.clone(), room_id.clone()))
+            .is_some_and(|list| {
+                list.iter().any(|ev| {
+                    ev.turn_id.as_ref() == Some(turn_id)
+                        && matches!(
+                            ev.event_type.as_str(),
+                            "participant_invited" | "room_escalated" | "room_closed"
+                        )
+                })
+            }))
     }
 
     async fn prune_comms_turn_deltas(

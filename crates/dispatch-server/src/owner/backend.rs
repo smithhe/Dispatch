@@ -9,11 +9,11 @@ use dispatch_core::{
     ChatMessageRole, ChatMessageStatus, ChatScopeKind, ChatSessionId, ChatSessionStatus,
     ChatTurnId, ChatTurnMode, ChatTurnStatus, CommsMessageSenderKind, CommsRoomKind,
     CommsRoomStatus, CommsTurnStatus, DecisionCard, DecisionCardId, DecisionCardKind,
-    DecisionError, DecisionResolution, ExecutionGuardrails, ExecutionId, HostId, OrgId,
-    Organization, PolicyScope, Product, ProductId, ProductPolicy, ProductStatus, ProjectGuardrails,
-    ProjectId, ProjectScope, RepoIdentifier, ReviewGate, RoomId, RoomMessageId, RoomTurnId,
-    RuntimeKind, StopControl, TargetEnvironment, Team, TeamId, TerminalOutcome, TicketId,
-    TicketKind, TicketStage, TicketWorkflow, WorkflowError,
+    DecisionError, DecisionResolution, ExecutionGuardrails, ExecutionId, HostId,
+    MAX_COMMS_ROOM_TURN_LIMIT, OrgId, Organization, PolicyScope, Product, ProductId, ProductPolicy,
+    ProductStatus, ProjectGuardrails, ProjectId, ProjectScope, RepoIdentifier, ReviewGate, RoomId,
+    RoomMessageId, RoomTurnId, RuntimeKind, StopControl, TargetEnvironment, Team, TeamId,
+    TerminalOutcome, TicketId, TicketKind, TicketStage, TicketWorkflow, WorkflowError,
 };
 use serde_json::{Value, json};
 
@@ -1044,6 +1044,16 @@ pub trait OwnerBackend: Send + Sync {
         limit: usize,
     ) -> Result<Vec<CommsEventRecord>, OwnerError>;
 
+    /// Checks whether a specific turn persisted a room-level action event
+    /// (`participant_invited`, `room_escalated`, or `room_closed`) without loading or cloning
+    /// streamed `delta_text` rows.
+    async fn has_comms_turn_room_action_event(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+    ) -> Result<bool, OwnerError>;
+
     /// Deletes persisted `delta_text` rows for a finalized turn after its terminal lifecycle
     /// event has been recorded, preserving monotonic `MAX(seq)` while bounding table growth.
     async fn prune_comms_turn_deltas(
@@ -1148,6 +1158,10 @@ pub struct NewCommsRoomInput {
     pub participants: Vec<CommsParticipantRecord>,
 }
 
+/// Conflict error returned on transient Postgres serialization/deadlock failures that callers
+/// should retry rather than treating as permanent business-rule conflicts.
+pub const OWNER_ERR_TRANSIENT_DB_CONFLICT: &str = "transient database conflict, please retry";
+
 /// Conflict error returned when attempting to append to a closed communication room.
 pub const COMMS_ERR_ROOM_CLOSED: &str = "comms room is closed";
 
@@ -1164,6 +1178,25 @@ pub const COMMS_ERR_MAX_TURN_LIMIT_REACHED: &str =
 /// Conflict error returned when posting to a room that is not active (e.g. manually paused).
 pub const COMMS_ERR_ROOM_NOT_ACTIVE: &str =
     "comms room is not active; resume or continue before posting";
+
+/// Extends a room's `turn_limit` by `extend_by` (capped at [`MAX_COMMS_ROOM_TURN_LIMIT`]) when
+/// `turn_count >= turn_limit`, or rejects with [`COMMS_ERR_MAX_TURN_LIMIT_REACHED`] when the room
+/// is already at the hard ceiling.
+pub(crate) fn extend_turn_limit_if_exhausted(
+    turn_count: i32,
+    turn_limit: i32,
+    extend_by: i32,
+) -> Result<i32, OwnerError> {
+    if turn_count >= turn_limit {
+        if turn_limit >= MAX_COMMS_ROOM_TURN_LIMIT {
+            return Err(OwnerError::Conflict(COMMS_ERR_MAX_TURN_LIMIT_REACHED));
+        }
+        return Ok(turn_limit
+            .saturating_add(extend_by)
+            .min(MAX_COMMS_ROOM_TURN_LIMIT));
+    }
+    Ok(turn_limit)
+}
 
 /// Input for appending a message to a room (optionally resuming `needs_owner_input` or a
 /// matching-card `paused` room on owner chime-in / decision card resolution).

@@ -9,12 +9,12 @@ use dispatch_core::{
     ChatMessageId, ChatMessageRole, ChatMessageStatus, ChatScopeKind, ChatSessionId,
     ChatSessionStatus, ChatTurnId, ChatTurnMode, ChatTurnStatus, CommsMessageSenderKind,
     CommsRoomKind, CommsRoomStatus, CommsTurnStatus, DecisionCard, DecisionCardId,
-    DecisionCardKind, HostId, MAX_ACTIVE_COMMS_ROOMS_PER_AGENT, MAX_COMMS_ROOM_TURN_LIMIT, OrgId,
-    OrgRoster, Organization, Product, ProductId, ProductPolicy, ProductStatus, ProjectGuardrails,
-    ProjectId, ProjectScope, RepoIdentifier, ReviewGate, RoomId, RoomMessageId, RoomTurnId,
-    RuntimeKind, StopControl, Team, TeamId, TicketId, TicketStage, WorkflowError,
-    validate_chat_base_ref, validate_chat_message_content, validate_chat_scope_binding,
-    validate_chat_session_title, validate_session_autonomy_override,
+    DecisionCardKind, HostId, MAX_ACTIVE_COMMS_ROOMS_PER_AGENT, OrgId, OrgRoster, Organization,
+    Product, ProductId, ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope,
+    RepoIdentifier, ReviewGate, RoomId, RoomMessageId, RoomTurnId, RuntimeKind, StopControl, Team,
+    TeamId, TicketId, TicketStage, WorkflowError, validate_chat_base_ref,
+    validate_chat_message_content, validate_chat_scope_binding, validate_chat_session_title,
+    validate_session_autonomy_override,
 };
 use serde_json::{Value, json};
 
@@ -34,18 +34,18 @@ use super::backend::{
     AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentHarnessAuthRecord,
     AgentMetadata, AppendChatEventInput, AppendChatMessageInput, AppendCommsEventInput,
     AppendCommsMessageInput, AppendCommsMessageResult, COMMS_ERR_ESCALATION_CARD_MISMATCH,
-    COMMS_ERR_MAX_TURN_LIMIT_REACHED, COMMS_ERR_ROOM_CLOSED, COMMS_ERR_ROOM_NOT_ACTIVE,
-    ChatSessionMutation, ClaimNextChatTurnResult, ClaimNextCommsTurnResult, CommsEventRecord,
-    CommsMessageRecord, CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord,
-    CompleteChatTurnInput, CompleteCommsTurnInput, ConsumeHostPairingInput,
-    DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord, DecisionCardResolutionPlan,
-    EnqueueChatTurnInput, EnqueueCommsTurnInput, EscalateCommsRoomInput, EscalateCommsRoomResult,
-    HostPairingTokenRecord, LinkedHostRecord, NewChatSessionInput, NewCommsRoomInput,
+    COMMS_ERR_ROOM_CLOSED, COMMS_ERR_ROOM_NOT_ACTIVE, ChatSessionMutation, ClaimNextChatTurnResult,
+    ClaimNextCommsTurnResult, CommsEventRecord, CommsMessageRecord, CommsParticipantRecord,
+    CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput, CompleteCommsTurnInput,
+    ConsumeHostPairingInput, DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord,
+    DecisionCardResolutionPlan, EnqueueChatTurnInput, EnqueueCommsTurnInput,
+    EscalateCommsRoomInput, EscalateCommsRoomResult, HostPairingTokenRecord, LinkedHostRecord,
+    NewChatSessionInput, NewCommsRoomInput, OWNER_ERR_TRANSIENT_DB_CONFLICT,
     OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation, ProductPolicyMutation,
     ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
     RuntimeProviderConfigRecord, TeamMutation, TicketMutation, UpdateLinkedHostInput,
-    UpdateLinkedHostPresenceInput, format_chat_message_preview, merge_locked_product_policy,
-    resolve_locked_decision_card, resolve_locked_workflow,
+    UpdateLinkedHostPresenceInput, extend_turn_limit_if_exhausted, format_chat_message_preview,
+    merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
 };
 use super::memory::map_roster_err_to_owner;
 
@@ -81,7 +81,7 @@ fn map_db_err(err: DbError) -> OwnerError {
                 OwnerError::Conflict("database constraint conflict")
             }
         }
-        DbError::Retryable(_) => OwnerError::Conflict("transient database conflict, please retry"),
+        DbError::Retryable(_) => OwnerError::Conflict(OWNER_ERR_TRANSIENT_DB_CONFLICT),
         DbError::Workflow(wf_err) => match wf_err {
             WorkflowError::IncompleteBlockerMetadata
             | WorkflowError::BlockedRequiresMetadata
@@ -6302,6 +6302,11 @@ impl OwnerBackend for PostgresOwnerBackend {
             {
                 return Err(OwnerError::Conflict(COMMS_ERR_ESCALATION_CARD_MISMATCH));
             }
+            room.turn_limit = extend_turn_limit_if_exhausted(
+                room.turn_count,
+                room.turn_limit,
+                COMMS_ROOM_CONTINUE_TURN_INCREMENT,
+            )?;
             room.status = CommsRoomStatus::Active;
             room.pause_reason = None;
             room.escalation_card_id = None;
@@ -6312,13 +6317,11 @@ impl OwnerBackend for PostgresOwnerBackend {
         {
             match room.escalation_card_id.as_ref() {
                 Some(current_card_id) if current_card_id == expected_card_id => {
-                    if room.turn_count >= room.turn_limit {
-                        if room.turn_limit >= MAX_COMMS_ROOM_TURN_LIMIT {
-                            return Err(OwnerError::Conflict(COMMS_ERR_MAX_TURN_LIMIT_REACHED));
-                        }
-                        room.turn_limit = (room.turn_limit + COMMS_ROOM_CONTINUE_TURN_INCREMENT)
-                            .min(MAX_COMMS_ROOM_TURN_LIMIT);
-                    }
+                    room.turn_limit = extend_turn_limit_if_exhausted(
+                        room.turn_count,
+                        room.turn_limit,
+                        COMMS_ROOM_CONTINUE_TURN_INCREMENT,
+                    )?;
                     room.status = CommsRoomStatus::Active;
                     room.pause_reason = None;
                     room.escalation_card_id = None;
@@ -7099,16 +7102,11 @@ impl OwnerBackend for PostgresOwnerBackend {
         let turn_count: i32 = existing
             .try_get("turn_count")
             .map_err(|e| map_db_err(e.into()))?;
-        let mut turn_limit: i32 = existing
+        let turn_limit: i32 = existing
             .try_get("turn_limit")
             .map_err(|e| map_db_err(e.into()))?;
 
-        if turn_count >= turn_limit {
-            if turn_limit >= MAX_COMMS_ROOM_TURN_LIMIT {
-                return Err(OwnerError::Conflict(COMMS_ERR_MAX_TURN_LIMIT_REACHED));
-            }
-            turn_limit = (turn_limit + extend_by).min(MAX_COMMS_ROOM_TURN_LIMIT);
-        }
+        let turn_limit = extend_turn_limit_if_exhausted(turn_count, turn_limit, extend_by)?;
 
         let row = sqlx::query(
             r#"
@@ -7353,6 +7351,32 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map(map_comms_event_row)
             .collect::<Result<Vec<_>, _>>()
             .map_err(map_db_err)
+    }
+
+    async fn has_comms_turn_room_action_event(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+    ) -> Result<bool, OwnerError> {
+        sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM agent_comms_events
+                WHERE org_id = $1
+                  AND room_id = $2
+                  AND turn_id = $3
+                  AND event_type IN ('participant_invited', 'room_escalated', 'room_closed')
+            )
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(turn_id.as_str())
+        .fetch_one(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))
     }
 
     async fn prune_comms_turn_deltas(
