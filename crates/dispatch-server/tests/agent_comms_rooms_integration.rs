@@ -7929,21 +7929,8 @@ async fn cross_replica_approval_resolution_reconciles_and_wakes_owning_replica()
     );
     assert_eq!(resolve_res["approved"], true);
 
-    // Replica B must immediately persist `approval_resolved` on the room stream.
-    let events_right_after = backend
-        .list_comms_events(&org_id, &room_id, 0)
-        .await
-        .unwrap();
-    assert!(
-        events_right_after.iter().any(|e| {
-            e.event_type == "approval_resolved"
-                && e.payload_json["decision_card_id"] == card_id.as_str()
-                && e.payload_json["approved"] == true
-        }),
-        "Replica B must persist approval_resolved immediately for SSE clients"
-    );
-
-    // Replica A's heartbeat reconciler must detect the terminal card, wake the turn, and post the reply.
+    // Replica A's heartbeat reconciler must detect the terminal card, confirm the turn lease,
+    // emit the single authoritative `approval_resolved` event, wake the turn, and post the reply.
     let completed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let turns = backend.list_comms_turns(&org_id, &room_id).await.unwrap();
@@ -7959,6 +7946,24 @@ async fn cross_replica_approval_resolution_reconciles_and_wakes_owning_replica()
     .await
     .expect("Replica A turn must wake and complete via cross-replica reconciliation");
     assert!(completed);
+
+    let events_after_complete = backend
+        .list_comms_events(&org_id, &room_id, 0)
+        .await
+        .unwrap();
+    let matching_resolved: Vec<_> = events_after_complete
+        .iter()
+        .filter(|e| {
+            e.event_type == "approval_resolved"
+                && e.payload_json["decision_card_id"] == card_id.as_str()
+        })
+        .collect();
+    assert_eq!(
+        matching_resolved.len(),
+        1,
+        "owning replica must emit a single authoritative approval_resolved event: {matching_resolved:?}"
+    );
+    assert_eq!(matching_resolved[0].payload_json["approved"], true);
 
     let messages = backend
         .list_comms_messages(&org_id, &room_id)

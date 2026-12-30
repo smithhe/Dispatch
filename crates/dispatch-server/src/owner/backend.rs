@@ -1079,6 +1079,15 @@ pub trait OwnerBackend: Send + Sync {
         limit: usize,
     ) -> Result<Vec<CommsEventRecord>, OwnerError>;
 
+    /// Returns the latest persisted `approval_resolved` event (highest `seq`) for a specific
+    /// `decision_card_id` within a comms room, without truncating to a recent-event window.
+    async fn get_latest_comms_approval_resolved_event(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        card_id: &DecisionCardId,
+    ) -> Result<Option<CommsEventRecord>, OwnerError>;
+
     /// Checks whether a specific turn persisted a room-level action event
     /// (`participant_invited`, `room_escalated`, or `room_closed`) without loading or cloning
     /// streamed `delta_text` rows.

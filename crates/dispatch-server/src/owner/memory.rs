@@ -4727,6 +4727,31 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(non_delta_events)
     }
 
+    async fn get_latest_comms_approval_resolved_event(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        card_id: &DecisionCardId,
+    ) -> Result<Option<CommsEventRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .comms_events
+            .get(&(org_id.clone(), room_id.clone()))
+            .and_then(|list| {
+                list.iter()
+                    .rev()
+                    .find(|ev| {
+                        ev.event_type == "approval_resolved"
+                            && ev
+                                .payload_json
+                                .get("decision_card_id")
+                                .and_then(Value::as_str)
+                                == Some(card_id.as_str())
+                    })
+                    .cloned()
+            }))
+    }
+
     async fn has_comms_turn_room_action_event(
         &self,
         org_id: &OrgId,

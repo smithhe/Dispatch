@@ -350,6 +350,7 @@ enum DeliveryAttemptOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommsApprovalDeliveryOutcome {
     Delivered,
+    PendingOwnerReconcile,
     DeferredTransient,
     TurnInactive,
     LeaseError,
@@ -435,6 +436,8 @@ pub struct CommsRuntimeEngine {
     #[cfg(test)]
     test_fail_approval_list_comms_turns_remaining: Arc<StdMutex<usize>>,
     #[cfg(test)]
+    test_fail_latest_approval_event_remaining: Arc<StdMutex<usize>>,
+    #[cfg(test)]
     test_fail_renew_lease_skip: Arc<StdMutex<usize>>,
     #[cfg(test)]
     test_fail_renew_lease_remaining: Arc<StdMutex<usize>>,
@@ -496,6 +499,8 @@ impl CommsRuntimeEngine {
             test_fail_approval_list_comms_turns_skip: Arc::new(StdMutex::new(0)),
             #[cfg(test)]
             test_fail_approval_list_comms_turns_remaining: Arc::new(StdMutex::new(0)),
+            #[cfg(test)]
+            test_fail_latest_approval_event_remaining: Arc::new(StdMutex::new(0)),
             #[cfg(test)]
             test_fail_renew_lease_skip: Arc::new(StdMutex::new(0)),
             #[cfg(test)]
@@ -1233,28 +1238,39 @@ impl CommsRuntimeEngine {
             // Because we won the DB CAS (`resolve_decision_card_atomic` succeeded), emit
             // `approval_resolved` even if `PendingChatApproval` was already dropped early,
             // guarding against duplicates via persisted event check.
-            if self
+            match self
                 .latest_approval_resolved_event_for_card(backend, org_id, room_id, decision_card_id)
                 .await
-                .is_none()
             {
-                let _ = self
-                    .record_and_publish_event(
-                        backend,
-                        org_id,
-                        room_id,
-                        ev_turn_id.clone(),
-                        "approval_resolved",
-                        json!({
-                            "turn_id": ev_turn_id,
-                            "target_agent_id": ev_agent_id,
-                            "decision_card_id": decision_card_id,
-                            "approved": false,
-                            "resolution": resolution,
-                            "reason": safe_reason,
-                        }),
-                    )
-                    .await;
+                Ok(None) => {
+                    let _ = self
+                        .record_and_publish_event(
+                            backend,
+                            org_id,
+                            room_id,
+                            ev_turn_id.clone(),
+                            "approval_resolved",
+                            json!({
+                                "turn_id": ev_turn_id,
+                                "target_agent_id": ev_agent_id,
+                                "decision_card_id": decision_card_id,
+                                "approved": false,
+                                "resolution": resolution,
+                                "reason": safe_reason,
+                            }),
+                        )
+                        .await;
+                }
+                Ok(Some(_)) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        room_id = %room_id,
+                        card_id = %decision_card_id,
+                        error = ?err,
+                        "failed to inspect latest approval_resolved event after cancelling approval card; skipping blind write"
+                    );
+                }
             }
         }
         outcome
@@ -2884,6 +2900,7 @@ impl CommsRuntimeEngine {
                     if req.approve {
                         match outcome {
                             CommsApprovalDeliveryOutcome::Delivered
+                            | CommsApprovalDeliveryOutcome::PendingOwnerReconcile
                             | CommsApprovalDeliveryOutcome::DeferredTransient => {}
                             CommsApprovalDeliveryOutcome::TurnInactive => {
                                 return Err(OwnerError::Conflict("comms turn is no longer active"));
@@ -2958,6 +2975,7 @@ impl CommsRuntimeEngine {
                 self.handle_comms_approval_card_resolved(owner, record)
                     .await,
                 CommsApprovalDeliveryOutcome::Delivered
+                    | CommsApprovalDeliveryOutcome::PendingOwnerReconcile
             ));
         }
 
@@ -3067,42 +3085,41 @@ impl CommsRuntimeEngine {
         org_id: &OrgId,
         room_id: &RoomId,
         card_id: &DecisionCardId,
-    ) -> Option<RecordedApprovalResolution> {
-        let Ok(events) = backend
-            .list_comms_events_filtered(org_id, room_id, 0, true, 100)
-            .await
-        else {
-            return None;
-        };
-        events
-            .into_iter()
-            .filter(|ev| {
-                ev.event_type == "approval_resolved"
-                    && ev
-                        .payload_json
-                        .get("decision_card_id")
-                        .and_then(Value::as_str)
-                        == Some(card_id.as_str())
-            })
-            .max_by_key(|ev| ev.seq)
-            .map(|ev| RecordedApprovalResolution {
-                approved: ev
-                    .payload_json
-                    .get("approved")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                resolution: ev
-                    .payload_json
-                    .get("resolution")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                reason: ev
-                    .payload_json
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
-            })
+    ) -> Result<Option<RecordedApprovalResolution>, OwnerError> {
+        #[cfg(test)]
+        {
+            let mut rem = self
+                .test_fail_latest_approval_event_remaining
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *rem > 0 {
+                *rem -= 1;
+                return Err(OwnerError::ServiceUnavailable(
+                    "injected transient get_latest_comms_approval_resolved_event error",
+                ));
+            }
+        }
+        let latest = backend
+            .get_latest_comms_approval_resolved_event(org_id, room_id, card_id)
+            .await?;
+        Ok(latest.map(|ev| RecordedApprovalResolution {
+            approved: ev
+                .payload_json
+                .get("approved")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            resolution: ev
+                .payload_json
+                .get("resolution")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            reason: ev
+                .payload_json
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3115,12 +3132,26 @@ impl CommsRuntimeEngine {
         target_agent_id: Option<AgentId>,
         card_id: &DecisionCardId,
         reason: &str,
+        local_waiter_claimed: bool,
     ) {
-        let already_cancelled = self
+        let should_emit = match self
             .latest_approval_resolved_event_for_card(backend, org_id, room_id, card_id)
             .await
-            .is_some_and(|latest| !latest.approved && latest.resolution == "cancelled");
-        if !already_cancelled {
+        {
+            Ok(None) => true,
+            Ok(Some(latest)) => local_waiter_claimed && latest.approved,
+            Err(err) => {
+                tracing::warn!(
+                    org_id = %org_id,
+                    room_id = %room_id,
+                    card_id = %card_id,
+                    error = ?err,
+                    "failed to inspect latest approval_resolved event before recording cancellation; skipping blind write"
+                );
+                false
+            }
+        };
+        if should_emit {
             let _ = self
                 .record_and_publish_event(
                     backend,
@@ -3218,11 +3249,16 @@ impl CommsRuntimeEngine {
                             Some(target_agent_id.clone()),
                             record.card.id(),
                             "comms turn is no longer active",
+                            true,
                         )
                         .await;
-                        return CommsApprovalDeliveryOutcome::TurnInactive;
+                        return if approved {
+                            CommsApprovalDeliveryOutcome::TurnInactive
+                        } else {
+                            CommsApprovalDeliveryOutcome::Delivered
+                        };
                     }
-                    if let Some(latest) = self
+                    match self
                         .latest_approval_resolved_event_for_card(
                             owner.backend().as_ref(),
                             &org_id,
@@ -3231,9 +3267,28 @@ impl CommsRuntimeEngine {
                         )
                         .await
                     {
-                        return approval_outcome_from_recorded_event(approved, &latest);
+                        Ok(Some(latest)) => {
+                            return approval_outcome_from_recorded_event(approved, &latest);
+                        }
+                        Ok(None) => {
+                            return if approved {
+                                CommsApprovalDeliveryOutcome::TurnInactive
+                            } else {
+                                CommsApprovalDeliveryOutcome::Delivered
+                            };
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                org_id = %org_id,
+                                room_id = %room_id,
+                                turn_id = %turn_id,
+                                card_id = %record.card.id(),
+                                error = ?err,
+                                "failed to inspect latest approval_resolved event after losing local waiter race on lease loss; deferring"
+                            );
+                            return CommsApprovalDeliveryOutcome::DeferredTransient;
+                        }
                     }
-                    return CommsApprovalDeliveryOutcome::TurnInactive;
                 }
                 Err(err) => {
                     let removed = {
@@ -3273,11 +3328,16 @@ impl CommsRuntimeEngine {
                             Some(target_agent_id.clone()),
                             record.card.id(),
                             "unable to confirm comms turn lease",
+                            true,
                         )
                         .await;
-                        return CommsApprovalDeliveryOutcome::LeaseError;
+                        return if approved {
+                            CommsApprovalDeliveryOutcome::LeaseError
+                        } else {
+                            CommsApprovalDeliveryOutcome::Delivered
+                        };
                     }
-                    if let Some(latest) = self
+                    match self
                         .latest_approval_resolved_event_for_card(
                             owner.backend().as_ref(),
                             &org_id,
@@ -3286,9 +3346,28 @@ impl CommsRuntimeEngine {
                         )
                         .await
                     {
-                        return approval_outcome_from_recorded_event(approved, &latest);
+                        Ok(Some(latest)) => {
+                            return approval_outcome_from_recorded_event(approved, &latest);
+                        }
+                        Ok(None) => {
+                            return if approved {
+                                CommsApprovalDeliveryOutcome::LeaseError
+                            } else {
+                                CommsApprovalDeliveryOutcome::Delivered
+                            };
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                org_id = %org_id,
+                                room_id = %room_id,
+                                turn_id = %turn_id,
+                                card_id = %record.card.id(),
+                                error = ?err,
+                                "failed to inspect latest approval_resolved event after losing local waiter race on lease error; deferring"
+                            );
+                            return CommsApprovalDeliveryOutcome::DeferredTransient;
+                        }
                     }
-                    return CommsApprovalDeliveryOutcome::LeaseError;
                 }
             }
         }
@@ -3300,7 +3379,7 @@ impl CommsRuntimeEngine {
             if !sent {
                 return CommsApprovalDeliveryOutcome::Delivered;
             }
-            if self
+            match self
                 .latest_approval_resolved_event_for_card(
                     owner.backend().as_ref(),
                     &org_id,
@@ -3308,33 +3387,46 @@ impl CommsRuntimeEngine {
                     record.card.id(),
                 )
                 .await
-                .is_none()
             {
-                let _ = self
-                    .record_and_publish_event(
-                        owner.backend().as_ref(),
-                        &org_id,
-                        &room_id,
-                        Some(turn_id.clone()),
-                        "approval_resolved",
-                        json!({
-                            "turn_id": turn_id,
-                            "target_agent_id": target_agent_id,
-                            "decision_card_id": record.card.id(),
-                            "approved": approved,
-                            "resolution": resolution_label,
-                            "reason": safe_rejection_reason,
-                        }),
-                    )
-                    .await;
+                Ok(None) => {
+                    let _ = self
+                        .record_and_publish_event(
+                            owner.backend().as_ref(),
+                            &org_id,
+                            &room_id,
+                            Some(turn_id.clone()),
+                            "approval_resolved",
+                            json!({
+                                "turn_id": turn_id,
+                                "target_agent_id": target_agent_id,
+                                "decision_card_id": record.card.id(),
+                                "approved": approved,
+                                "resolution": resolution_label,
+                                "reason": safe_rejection_reason,
+                            }),
+                        )
+                        .await;
+                }
+                Ok(Some(_)) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        room_id = %room_id,
+                        turn_id = %turn_id,
+                        card_id = %record.card.id(),
+                        error = ?err,
+                        "failed to inspect latest approval_resolved event after local waiter delivery; deferring"
+                    );
+                    return CommsApprovalDeliveryOutcome::DeferredTransient;
+                }
             }
             return CommsApprovalDeliveryOutcome::Delivered;
         }
 
         // Cross-replica case: the paused turn and its local waiter live on another replica.
-        // Still persist and publish `approval_resolved` on the room stream so SSE clients see
-        // the resolution immediately while the owning replica's heartbeat reconciler picks up
-        // the persisted terminal card state and wakes the waiting turn.
+        // Never publish an optimistic `approval_resolved` event from a non-owning replica while
+        // the linked turn is still `Running`; the owning replica's reconciler confirms the turn
+        // lease and acts as the single authoritative writer for the room stream.
         let Some(room_id) = record
             .inbox_metadata
             .get("comms_room_id")
@@ -3357,7 +3449,7 @@ impl CommsRuntimeEngine {
                 return CommsApprovalDeliveryOutcome::DeferredTransient;
             }
         }
-        if let Some(latest) = self
+        match self
             .latest_approval_resolved_event_for_card(
                 owner.backend().as_ref(),
                 &org_id,
@@ -3366,7 +3458,20 @@ impl CommsRuntimeEngine {
             )
             .await
         {
-            return approval_outcome_from_recorded_event(approved, &latest);
+            Ok(Some(latest)) => {
+                return approval_outcome_from_recorded_event(approved, &latest);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    org_id = %org_id,
+                    room_id = %room_id,
+                    card_id = %record.card.id(),
+                    error = ?err,
+                    "transient error loading latest approval_resolved event while handling cross-replica approval resolution; deferring"
+                );
+                return CommsApprovalDeliveryOutcome::DeferredTransient;
+            }
         }
         let turn_id = record
             .inbox_metadata
@@ -3380,39 +3485,31 @@ impl CommsRuntimeEngine {
             .and_then(|raw| AgentId::new(raw).ok())
             .or_else(|| record.card.requested_by().cloned());
 
-        // Independently verify the linked turn is still `Running` before emitting
-        // `approval_resolved(approved: true)` from a non-owning replica so an orphaned card
-        // resolved after turn failure/interruption never publishes a false `approved: true`.
-        // On transient `list_comms_turns` error, defer without persisting a premature
-        // `cancelled` event so the owning replica can still reconcile and emit the real outcome.
-        if approved {
-            let turn_still_running = match turn_id.as_ref() {
-                Some(tid) => match self
-                    .list_comms_turns_for_approval_guard(
-                        owner.backend().as_ref(),
-                        &org_id,
-                        &room_id,
-                    )
-                    .await
-                {
-                    Ok(turns) => turns
-                        .iter()
-                        .any(|t| &t.id == tid && t.status == CommsTurnStatus::Running),
-                    Err(err) => {
-                        tracing::warn!(
-                            org_id = %org_id,
-                            room_id = %room_id,
-                            turn_id = %tid,
-                            card_id = %record.card.id(),
-                            error = ?err,
-                            "transient error loading comms turns while guarding cross-replica approval resolution; deferring event publication to owning replica"
-                        );
-                        return CommsApprovalDeliveryOutcome::DeferredTransient;
-                    }
-                },
-                None => false,
-            };
-            if !turn_still_running {
+        let linked_turn_status = match turn_id.as_ref() {
+            Some(tid) => match self
+                .list_comms_turns_for_approval_guard(owner.backend().as_ref(), &org_id, &room_id)
+                .await
+            {
+                Ok(turns) => turns.iter().find(|t| &t.id == tid).map(|t| t.status),
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        room_id = %room_id,
+                        turn_id = %tid,
+                        card_id = %record.card.id(),
+                        error = ?err,
+                        "transient error loading comms turns while guarding cross-replica approval resolution; deferring event publication to owning replica"
+                    );
+                    return CommsApprovalDeliveryOutcome::DeferredTransient;
+                }
+            },
+            None => None,
+        };
+
+        match linked_turn_status {
+            Some(CommsTurnStatus::Running) => CommsApprovalDeliveryOutcome::PendingOwnerReconcile,
+            Some(CommsTurnStatus::Completed) => CommsApprovalDeliveryOutcome::Delivered,
+            _ => {
                 self.record_cancelled_approval_resolved_if_missing(
                     owner.backend().as_ref(),
                     &org_id,
@@ -3421,31 +3518,16 @@ impl CommsRuntimeEngine {
                     target_agent_id,
                     record.card.id(),
                     "comms turn is no longer active",
+                    false,
                 )
                 .await;
-                return CommsApprovalDeliveryOutcome::TurnInactive;
+                if approved {
+                    CommsApprovalDeliveryOutcome::TurnInactive
+                } else {
+                    CommsApprovalDeliveryOutcome::Delivered
+                }
             }
         }
-
-        let _ = self
-            .record_and_publish_event(
-                owner.backend().as_ref(),
-                &org_id,
-                &room_id,
-                turn_id.clone(),
-                "approval_resolved",
-                json!({
-                    "turn_id": turn_id,
-                    "target_agent_id": target_agent_id,
-                    "decision_card_id": record.card.id(),
-                    "approved": approved,
-                    "resolution": resolution_label,
-                    "reason": safe_rejection_reason,
-                }),
-            )
-            .await;
-
-        CommsApprovalDeliveryOutcome::Delivered
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6416,6 +6498,7 @@ impl CommsRoomApprovalBridge {
                                                 Some(entry.target_agent_id),
                                                 card_id,
                                                 "comms turn is no longer active",
+                                                true,
                                             )
                                             .await;
                                     }
@@ -6462,6 +6545,7 @@ impl CommsRoomApprovalBridge {
                                                 Some(entry.target_agent_id),
                                                 card_id,
                                                 "unable to confirm comms turn lease",
+                                                true,
                                             )
                                             .await;
                                     }
@@ -6471,7 +6555,8 @@ impl CommsRoomApprovalBridge {
                             if let Some((r_id, t_id, agent_id, sent)) = engine
                                 .deliver_pending_room_approval_decision(&org_id, card_id, decision)
                                 && sent
-                                && engine
+                            {
+                                match engine
                                     .latest_approval_resolved_event_for_card(
                                         backend.as_ref(),
                                         &org_id,
@@ -6479,25 +6564,38 @@ impl CommsRoomApprovalBridge {
                                         card_id,
                                     )
                                     .await
-                                    .is_none()
-                            {
-                                let _ = engine
-                                    .record_and_publish_event(
-                                        backend.as_ref(),
-                                        &org_id,
-                                        &r_id,
-                                        Some(t_id.clone()),
-                                        "approval_resolved",
-                                        json!({
-                                            "turn_id": t_id,
-                                            "target_agent_id": agent_id,
-                                            "decision_card_id": card_id,
-                                            "approved": approved,
-                                            "resolution": resolution_label,
-                                            "reason": safe_reason,
-                                        }),
-                                    )
-                                    .await;
+                                {
+                                    Ok(None) => {
+                                        let _ = engine
+                                            .record_and_publish_event(
+                                                backend.as_ref(),
+                                                &org_id,
+                                                &r_id,
+                                                Some(t_id.clone()),
+                                                "approval_resolved",
+                                                json!({
+                                                    "turn_id": t_id,
+                                                    "target_agent_id": agent_id,
+                                                    "decision_card_id": card_id,
+                                                    "approved": approved,
+                                                    "resolution": resolution_label,
+                                                    "reason": safe_reason,
+                                                }),
+                                            )
+                                            .await;
+                                    }
+                                    Ok(Some(_)) => {}
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            org_id = %org_id,
+                                            room_id = %r_id,
+                                            turn_id = %t_id,
+                                            card_id = %card_id,
+                                            error = ?err,
+                                            "failed to inspect latest approval_resolved event during approval reconciliation; skipping blind write"
+                                        );
+                                    }
+                                }
                             }
                             break;
                         }
@@ -6728,13 +6826,15 @@ impl ChatApprovalBridge for CommsRoomApprovalBridge {
                 map.remove(&key).is_some()
             };
             // Ensure an early drop (e.g. turn future cancellation/panic) NEVER orphans a persisted
-            // `Pending` Decision Inbox card in storage.
+            // `Pending` Decision Inbox card in storage, and if the card was already resolved
+            // externally before delivery (`AlreadyResolved`), still emit a terminal `cancelled`
+            // event so the room stream never stalls.
             if was_unclaimed
                 && card_persisted_drop.load(Ordering::SeqCst)
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
                 handle.spawn(async move {
-                    let _ = engine_drop
+                    let outcome = engine_drop
                         .cancel_single_comms_approval(
                             backend_drop.as_ref(),
                             &ai_drop,
@@ -6747,6 +6847,20 @@ impl ChatApprovalBridge for CommsRoomApprovalBridge {
                             "approval cancelled because turn ended",
                         )
                         .await;
+                    if outcome == CancelApprovalOutcome::AlreadyResolved {
+                        engine_drop
+                            .record_cancelled_approval_resolved_if_missing(
+                                backend_drop.as_ref(),
+                                &org_id_drop,
+                                &room_id_drop,
+                                Some(turn_id_drop),
+                                Some(agent_id_drop),
+                                &card_id_drop,
+                                "approval wait ended before decision delivery",
+                                true,
+                            )
+                            .await;
+                    }
                 });
             }
             was_unclaimed
@@ -10360,7 +10474,17 @@ mod tests {
             "transient list_comms_turns error must NOT persist premature approval_resolved(cancelled): {events:?}"
         );
 
-        // Once the transient error clears, the real resolution can still emit `approved: true`.
+        // Once the transient error clears on a non-owning replica while the turn is still
+        // `Running`, `handle_comms_approval_card_resolved` returns `PendingOwnerReconcile`
+        // (`on_decision_card_resolved` -> `Some(true)`) without publishing an optimistic
+        // `approval_resolved(approved: true)` event; the owning replica emits the single
+        // authoritative event once it confirms the lease and delivers to the waiter.
+        assert_eq!(
+            engine
+                .handle_comms_approval_card_resolved(&f.owner, &record)
+                .await,
+            CommsApprovalDeliveryOutcome::PendingOwnerReconcile
+        );
         let retry_res = engine
             .on_decision_card_resolved(
                 &f.owner,
@@ -10377,17 +10501,11 @@ mod tests {
             .list_comms_events_filtered(&f.org_id, &f.room_id, 0, true, 100)
             .await
             .unwrap();
-        let resolved: Vec<_> = events_after
-            .iter()
-            .filter(|ev| ev.event_type == "approval_resolved")
-            .collect();
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(
-            resolved[0]
-                .payload_json
-                .get("approved")
-                .and_then(Value::as_bool),
-            Some(true)
+        assert!(
+            !events_after
+                .iter()
+                .any(|ev| ev.event_type == "approval_resolved"),
+            "non-owning replica must NOT publish optimistic approval_resolved while turn is Running: {events_after:?}"
         );
     }
 
@@ -11328,27 +11446,44 @@ mod tests {
             .unwrap()
             .expect("resolved card exists");
 
-        // 1. Non-owning replica (no local waiter) optimistically records `approved: true`.
+        // 1. Non-owning replica (no local waiter) sees `Running` turn -> returns
+        //    `PendingOwnerReconcile` (`Some(true)`) and does NOT emit an optimistic
+        //    `approval_resolved(approved: true)` event.
         assert_eq!(
             non_owner_engine
                 .handle_comms_approval_card_resolved(&f.owner, &resolved_record)
                 .await,
-            CommsApprovalDeliveryOutcome::Delivered
+            CommsApprovalDeliveryOutcome::PendingOwnerReconcile
         );
-        let initial_latest = non_owner_engine
-            .latest_approval_resolved_event_for_card(
-                f.backend.as_ref(),
-                &f.org_id,
-                &f.room_id,
-                &card_id,
-            )
-            .await
-            .expect("optimistic approval_resolved event recorded");
-        assert!(initial_latest.approved);
-        assert_eq!(initial_latest.resolution, "approved");
+        assert_eq!(
+            non_owner_engine
+                .on_decision_card_resolved(
+                    &f.owner,
+                    &f.auth,
+                    &f.ai_service,
+                    &f.chat_runtime,
+                    &f.hosts,
+                    &resolved_record,
+                )
+                .await,
+            Some(true)
+        );
+        assert!(
+            non_owner_engine
+                .latest_approval_resolved_event_for_card(
+                    f.backend.as_ref(),
+                    &f.org_id,
+                    &f.room_id,
+                    &card_id,
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "non-owning replica must not emit optimistic approval_resolved while turn is Running"
+        );
 
         // 2. Owning replica's reconciler claims its local waiter and fails lease confirmation;
-        //    it must emit an overriding `cancelled` event despite the prior `approved: true`.
+        //    it emits the single authoritative `cancelled` event.
         let (tx, rx) = oneshot::channel::<ChatApprovalDecision>();
         owner_engine.pending_inbox_approvals.lock().unwrap().insert(
             (f.org_id.clone(), card_id.clone()),
@@ -11386,9 +11521,9 @@ mod tests {
             } if resolution == "cancelled" && reason == "unable to confirm comms turn lease"
         ));
 
-        let mut overridden = false;
+        let mut recorded = false;
         for _ in 0..100 {
-            if let Some(latest) = owner_engine
+            if let Ok(Some(latest)) = owner_engine
                 .latest_approval_resolved_event_for_card(
                     f.backend.as_ref(),
                     &f.org_id,
@@ -11400,18 +11535,31 @@ mod tests {
                 && latest.resolution == "cancelled"
                 && latest.reason.as_deref() == Some("unable to confirm comms turn lease")
             {
-                overridden = true;
+                recorded = true;
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         drop(stop);
         assert!(
-            overridden,
-            "owning-replica reconciler lease failure must emit overriding cancelled approval_resolved event"
+            recorded,
+            "owning-replica reconciler lease failure must emit authoritative cancelled approval_resolved event"
+        );
+        let all_resolved: Vec<_> = f
+            .backend
+            .list_comms_events(&f.org_id, &f.room_id, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|ev| ev.event_type == "approval_resolved")
+            .collect();
+        assert_eq!(
+            all_resolved.len(),
+            1,
+            "only the single authoritative cancelled event should exist: {all_resolved:?}"
         );
 
-        // 3. Subsequent cross-replica inspection reflects the overriding `LeaseError` outcome.
+        // 3. Subsequent cross-replica inspection reflects the authoritative `LeaseError` outcome.
         assert_eq!(
             non_owner_engine
                 .handle_comms_approval_card_resolved(&f.owner, &resolved_record)
@@ -11588,10 +11736,534 @@ mod tests {
                 &card_id,
             )
             .await
+            .unwrap()
             .expect("winning approval_resolved event must remain present");
         assert!(
             latest.approved && latest.resolution == "approved",
             "losing reconciler must NOT overwrite winning approved: true event, got: {latest:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn round6_targeted_latest_approval_event_query_past_100_events_and_propagates_errors() {
+        let f = setup_wake_test_fixture(true).await;
+        let engine = CommsRuntimeEngine::new();
+        let agent_a = AgentId::new("agent_wake_a").unwrap();
+        let prod_id = ProductId::new("prod_r6_targeted").unwrap();
+
+        let card_id = DecisionCardId::new("card_r6_old_resolved").unwrap();
+        engine
+            .record_and_publish_event(
+                f.backend.as_ref(),
+                &f.org_id,
+                &f.room_id,
+                Some(f.remote_turn_id.clone()),
+                "approval_resolved",
+                json!({
+                    "turn_id": f.remote_turn_id,
+                    "target_agent_id": agent_a,
+                    "decision_card_id": card_id,
+                    "approved": false,
+                    "resolution": "cancelled",
+                    "reason": "unable to confirm comms turn lease",
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Append 150 subsequent non-delta events so the old 100-event tail window would miss it.
+        for idx in 0..150 {
+            f.backend
+                .append_comms_event(&AppendCommsEventInput {
+                    org_id: f.org_id.clone(),
+                    room_id: f.room_id.clone(),
+                    turn_id: None,
+                    event_type: "message_posted".to_string(),
+                    payload_json: json!({ "idx": idx }),
+                })
+                .await
+                .unwrap();
+        }
+
+        let latest = engine
+            .latest_approval_resolved_event_for_card(
+                f.backend.as_ref(),
+                &f.org_id,
+                &f.room_id,
+                &card_id,
+            )
+            .await
+            .unwrap()
+            .expect("targeted lookup must find approval_resolved past 150 later events");
+        assert!(!latest.approved);
+        assert_eq!(latest.resolution, "cancelled");
+        assert_eq!(
+            latest.reason.as_deref(),
+            Some("unable to confirm comms turn lease")
+        );
+
+        let mut card = DecisionCard::new(
+            card_id.clone(),
+            f.org_id.clone(),
+            prod_id,
+            "Approve guarded command",
+            DecisionCardKind::PlanActionApproval {
+                summary: "Run guarded command".to_string(),
+                action: ActionType::RunTests,
+                target_environment: None,
+                repository: Some(RepoIdentifier::parse("acme/core").unwrap()),
+            },
+        )
+        .unwrap();
+        card.approve_plan_action(None, "owner-r6").unwrap();
+        let now = Utc::now();
+        let record = DecisionCardRecord {
+            card,
+            created_at: now,
+            resolved_at: Some(now),
+            inbox_metadata: json!({
+                "comms_approval": true,
+                "comms_room_id": f.room_id.as_str(),
+                "comms_turn_id": f.remote_turn_id.as_str(),
+                "comms_agent_id": agent_a.as_str(),
+                "resolution_action": "accept",
+            }),
+        };
+
+        // Cross-replica lookup must still see the old `cancelled` (lease error) event and return
+        // `LeaseError` rather than missing it past the 100-event window.
+        assert_eq!(
+            engine
+                .handle_comms_approval_card_resolved(&f.owner, &record)
+                .await,
+            CommsApprovalDeliveryOutcome::LeaseError
+        );
+
+        // Injecting a transient lookup error must propagate `DeferredTransient` and `Some(false)`
+        // without swallowing `Err` into `None` or emitting a bogus event.
+        *engine
+            .test_fail_latest_approval_event_remaining
+            .lock()
+            .unwrap() = 2;
+        assert_eq!(
+            engine
+                .handle_comms_approval_card_resolved(&f.owner, &record)
+                .await,
+            CommsApprovalDeliveryOutcome::DeferredTransient
+        );
+        assert_eq!(
+            engine
+                .on_decision_card_resolved(
+                    &f.owner,
+                    &f.auth,
+                    &f.ai_service,
+                    &f.chat_runtime,
+                    &f.hosts,
+                    &record,
+                )
+                .await,
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn round6_cross_replica_completed_turn_does_not_emit_cancelled() {
+        let f = setup_wake_test_fixture(true).await;
+        let non_owner_engine = CommsRuntimeEngine::new();
+        let agent_a = AgentId::new("agent_wake_a").unwrap();
+        let prod_id = ProductId::new("prod_r6_completed").unwrap();
+
+        // Transition the linked turn to `Completed` without a recorded `approval_resolved` event.
+        f.backend
+            .complete_comms_turn(&CompleteCommsTurnInput {
+                org_id: f.org_id.clone(),
+                room_id: f.room_id.clone(),
+                turn_id: f.remote_turn_id.clone(),
+                status: CommsTurnStatus::Completed,
+                error_message: None,
+            })
+            .await
+            .unwrap();
+
+        let card_id = DecisionCardId::new("card_r6_completed_turn").unwrap();
+        let mut card = DecisionCard::new(
+            card_id.clone(),
+            f.org_id.clone(),
+            prod_id,
+            "Approve guarded command",
+            DecisionCardKind::PlanActionApproval {
+                summary: "Run guarded command".to_string(),
+                action: ActionType::RunTests,
+                target_environment: None,
+                repository: Some(RepoIdentifier::parse("acme/core").unwrap()),
+            },
+        )
+        .unwrap();
+        card.approve_plan_action(None, "owner-r6").unwrap();
+        let now = Utc::now();
+        let record = DecisionCardRecord {
+            card,
+            created_at: now,
+            resolved_at: Some(now),
+            inbox_metadata: json!({
+                "comms_approval": true,
+                "comms_room_id": f.room_id.as_str(),
+                "comms_turn_id": f.remote_turn_id.as_str(),
+                "comms_agent_id": agent_a.as_str(),
+                "resolution_action": "accept",
+            }),
+        };
+
+        assert_eq!(
+            non_owner_engine
+                .handle_comms_approval_card_resolved(&f.owner, &record)
+                .await,
+            CommsApprovalDeliveryOutcome::Delivered
+        );
+        assert_eq!(
+            non_owner_engine
+                .on_decision_card_resolved(
+                    &f.owner,
+                    &f.auth,
+                    &f.ai_service,
+                    &f.chat_runtime,
+                    &f.hosts,
+                    &record,
+                )
+                .await,
+            Some(true)
+        );
+        assert!(
+            non_owner_engine
+                .latest_approval_resolved_event_for_card(
+                    f.backend.as_ref(),
+                    &f.org_id,
+                    &f.room_id,
+                    &card_id,
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "cross-replica handler must NOT emit cancelled for an already-Completed turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn round6_dropping_unclaimed_pending_approval_after_already_resolved_emits_cancelled() {
+        let f = setup_wake_test_fixture(true).await;
+        let engine = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_secs(120))
+            .with_approval_timeout(Duration::from_secs(30));
+        let agent_a = AgentId::new("agent_wake_a").unwrap();
+
+        // Bind a product to the room so `request_approval` creates a real Decision Inbox card.
+        let prod_id = ProductId::new("prod_r6_drop").unwrap();
+        let product = dispatch_core::Product::new(
+            prod_id.clone(),
+            f.org_id.clone(),
+            "Core Product",
+            "core-product-r6-drop",
+            "Core product for drop hook tests",
+            dispatch_core::ProductStatus::Active,
+        )
+        .unwrap();
+        let policy = dispatch_core::ProductPolicy {
+            org_id: f.org_id.clone(),
+            product_id: prod_id.clone(),
+            scope: dispatch_core::PolicyScope::new(vec![], vec![], vec![]).unwrap(),
+            execution_guardrails: dispatch_core::ExecutionGuardrails::default(),
+            project_guardrails: dispatch_core::ProjectGuardrails::default(),
+        };
+        f.backend
+            .create_product_with_policy(&product, &policy, &[])
+            .await
+            .unwrap();
+
+        let mut room = f
+            .backend
+            .get_comms_room(&f.org_id, &f.room_id)
+            .await
+            .unwrap()
+            .expect("room exists");
+        room.product_id = Some(prod_id);
+
+        let bridge = CommsRoomApprovalBridge {
+            engine: engine.clone(),
+            backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+            ai_service: f.ai_service.clone(),
+            org_id: f.org_id.clone(),
+            room,
+            turn_id: f.remote_turn_id.clone(),
+            target_agent_id: agent_a,
+            approval_timeout: Duration::from_secs(30),
+            interrupt_flag: Arc::new(AtomicBool::new(false)),
+            interrupt_reason: Arc::new(StdMutex::new(None)),
+        };
+
+        let pending = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Run guarded command".to_string(),
+                repository: Some("acme/core".to_string()),
+            })
+            .await
+            .expect("request_approval should return PendingChatApproval");
+        let card_id = pending.decision_card_id().clone();
+
+        // Simulate a non-owning replica approving the Inbox card in storage while the owning
+        // replica's waiter is still unclaimed (and before the reconciler runs).
+        f.backend
+            .resolve_decision_card_atomic(
+                &f.org_id,
+                &card_id,
+                &ResolveDecisionCardInput {
+                    action: InboxResolutionAction::Accept,
+                    selected_option: None,
+                    note: None,
+                    terminal_outcome: None,
+                    operator_id: "owner-r6".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Drop the unclaimed `PendingChatApproval` (e.g. turn cancelled/panicked before delivery).
+        drop(pending);
+
+        let mut emitted = None;
+        for _ in 0..100 {
+            if let Some(latest) = engine
+                .latest_approval_resolved_event_for_card(
+                    f.backend.as_ref(),
+                    &f.org_id,
+                    &f.room_id,
+                    &card_id,
+                )
+                .await
+                .unwrap()
+            {
+                emitted = Some(latest);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let emitted = emitted.expect(
+            "dropping unclaimed PendingChatApproval after AlreadyResolved must emit approval_resolved(cancelled)",
+        );
+        assert!(!emitted.approved);
+        assert_eq!(emitted.resolution, "cancelled");
+        assert_eq!(
+            emitted.reason.as_deref(),
+            Some("approval wait ended before decision delivery")
+        );
+
+        // Also verify that if an explicit owner rejection (`approved: false, resolution: "rejected"`)
+        // was already recorded for a card, dropping an unclaimed `PendingChatApproval` does NOT
+        // overwrite it with `cancelled`.
+        let pending2 = bridge
+            .request_approval(ChatApprovalRequest {
+                action: ActionType::RunTests,
+                summary: "Run guarded command 2".to_string(),
+                repository: Some("acme/core".to_string()),
+            })
+            .await
+            .expect("request_approval should return second PendingChatApproval");
+        let card_id2 = pending2.decision_card_id().clone();
+        f.backend
+            .resolve_decision_card_atomic(
+                &f.org_id,
+                &card_id2,
+                &ResolveDecisionCardInput {
+                    action: InboxResolutionAction::RequestChanges,
+                    selected_option: None,
+                    note: Some("Explicit owner rejection".to_string()),
+                    terminal_outcome: None,
+                    operator_id: "owner-r6".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        engine
+            .record_and_publish_event(
+                f.backend.as_ref(),
+                &f.org_id,
+                &f.room_id,
+                Some(f.remote_turn_id.clone()),
+                "approval_resolved",
+                json!({
+                    "turn_id": f.remote_turn_id,
+                    "target_agent_id": bridge.target_agent_id,
+                    "decision_card_id": card_id2,
+                    "approved": false,
+                    "resolution": "rejected",
+                    "reason": "Explicit owner rejection",
+                }),
+            )
+            .await
+            .unwrap();
+        drop(pending2);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let latest2 = engine
+            .latest_approval_resolved_event_for_card(
+                f.backend.as_ref(),
+                &f.org_id,
+                &f.room_id,
+                &card_id2,
+            )
+            .await
+            .unwrap()
+            .expect("explicit rejection event must remain");
+        assert!(!latest2.approved);
+        assert_eq!(latest2.resolution, "rejected");
+        assert_eq!(latest2.reason.as_deref(), Some("Explicit owner rejection"));
+    }
+
+    #[tokio::test]
+    async fn round6_rejection_on_lease_loss_or_error_returns_delivered_consistently() {
+        let f = setup_wake_test_fixture(true).await;
+        let engine = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_secs(120))
+            .with_approval_timeout(Duration::from_secs(30));
+        let agent_a = AgentId::new("agent_wake_a").unwrap();
+        let prod_id = ProductId::new("prod_r6_reject").unwrap();
+
+        // 1. Explicit owner rejection hitting persistent lease error (`Err`) returns `Delivered`
+        //    on both first call and subsequent replay.
+        let card_err_id = DecisionCardId::new("card_r6_reject_lease_err").unwrap();
+        let mut card_err = DecisionCard::new(
+            card_err_id.clone(),
+            f.org_id.clone(),
+            prod_id.clone(),
+            "Approve guarded command",
+            DecisionCardKind::PlanActionApproval {
+                summary: "Run guarded command".to_string(),
+                action: ActionType::RunTests,
+                target_environment: None,
+                repository: Some(RepoIdentifier::parse("acme/core").unwrap()),
+            },
+        )
+        .unwrap();
+        card_err.reject("No thanks", "owner-r6").unwrap();
+        let now = Utc::now();
+        let rec_err = DecisionCardRecord {
+            card: card_err,
+            created_at: now,
+            resolved_at: Some(now),
+            inbox_metadata: json!({
+                "comms_approval": true,
+                "comms_room_id": f.room_id.as_str(),
+                "comms_turn_id": f.remote_turn_id.as_str(),
+                "comms_agent_id": agent_a.as_str(),
+                "resolution_action": "request_changes",
+            }),
+        };
+        let (tx1, mut rx1) = oneshot::channel::<ChatApprovalDecision>();
+        engine.pending_inbox_approvals.lock().unwrap().insert(
+            (f.org_id.clone(), card_err_id.clone()),
+            PendingInboxApprovalEntry {
+                room_id: f.room_id.clone(),
+                turn_id: f.remote_turn_id.clone(),
+                target_agent_id: agent_a.clone(),
+                tx: tx1,
+            },
+        );
+        *engine.test_fail_renew_lease_remaining.lock().unwrap() = 5;
+        assert_eq!(
+            engine
+                .handle_comms_approval_card_resolved(&f.owner, &rec_err)
+                .await,
+            CommsApprovalDeliveryOutcome::Delivered
+        );
+        assert!(matches!(
+            rx1.try_recv(),
+            Ok(ChatApprovalDecision::Rejected { resolution, .. }) if resolution == "cancelled"
+        ));
+        *engine.test_fail_renew_lease_remaining.lock().unwrap() = 0;
+        // Replay agrees with first call (`Delivered` / `Some(true)`).
+        assert_eq!(
+            engine
+                .handle_comms_approval_card_resolved(&f.owner, &rec_err)
+                .await,
+            CommsApprovalDeliveryOutcome::Delivered
+        );
+        assert_eq!(
+            engine
+                .on_decision_card_resolved(
+                    &f.owner,
+                    &f.auth,
+                    &f.ai_service,
+                    &f.chat_runtime,
+                    &f.hosts,
+                    &rec_err,
+                )
+                .await,
+            Some(true)
+        );
+
+        // 2. Explicit owner rejection hitting lease loss (`Ok(false)`) also returns `Delivered`
+        //    on both first call and subsequent replay.
+        f.backend
+            .complete_comms_turn(&CompleteCommsTurnInput {
+                org_id: f.org_id.clone(),
+                room_id: f.room_id.clone(),
+                turn_id: f.remote_turn_id.clone(),
+                status: CommsTurnStatus::Failed,
+                error_message: Some("lease lost".to_string()),
+            })
+            .await
+            .unwrap();
+        let card_lost_id = DecisionCardId::new("card_r6_reject_lease_lost").unwrap();
+        let mut card_lost = DecisionCard::new(
+            card_lost_id.clone(),
+            f.org_id.clone(),
+            prod_id,
+            "Approve guarded command",
+            DecisionCardKind::PlanActionApproval {
+                summary: "Run guarded command".to_string(),
+                action: ActionType::RunTests,
+                target_environment: None,
+                repository: Some(RepoIdentifier::parse("acme/core").unwrap()),
+            },
+        )
+        .unwrap();
+        card_lost.reject("Declined", "owner-r6").unwrap();
+        let rec_lost = DecisionCardRecord {
+            card: card_lost,
+            created_at: now,
+            resolved_at: Some(now),
+            inbox_metadata: json!({
+                "comms_approval": true,
+                "comms_room_id": f.room_id.as_str(),
+                "comms_turn_id": f.remote_turn_id.as_str(),
+                "comms_agent_id": agent_a.as_str(),
+                "resolution_action": "request_changes",
+            }),
+        };
+        let (tx2, mut rx2) = oneshot::channel::<ChatApprovalDecision>();
+        engine.pending_inbox_approvals.lock().unwrap().insert(
+            (f.org_id.clone(), card_lost_id.clone()),
+            PendingInboxApprovalEntry {
+                room_id: f.room_id.clone(),
+                turn_id: f.remote_turn_id.clone(),
+                target_agent_id: agent_a,
+                tx: tx2,
+            },
+        );
+        assert_eq!(
+            engine
+                .handle_comms_approval_card_resolved(&f.owner, &rec_lost)
+                .await,
+            CommsApprovalDeliveryOutcome::Delivered
+        );
+        assert!(matches!(
+            rx2.try_recv(),
+            Ok(ChatApprovalDecision::Rejected { resolution, .. }) if resolution == "cancelled"
+        ));
+        assert_eq!(
+            engine
+                .handle_comms_approval_card_resolved(&f.owner, &rec_lost)
+                .await,
+            CommsApprovalDeliveryOutcome::Delivered
         );
     }
 }

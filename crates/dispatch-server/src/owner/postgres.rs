@@ -7516,6 +7516,36 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(map_db_err)
     }
 
+    async fn get_latest_comms_approval_resolved_event(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        card_id: &DecisionCardId,
+    ) -> Result<Option<CommsEventRecord>, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            SELECT org_id, room_id, seq, turn_id, event_type, payload_json, created_at
+            FROM agent_comms_events
+            WHERE org_id = $1
+              AND room_id = $2
+              AND event_type = 'approval_resolved'
+              AND payload_json->>'decision_card_id' = $3
+            ORDER BY seq DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(card_id.as_str())
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        row.as_ref()
+            .map(map_comms_event_row)
+            .transpose()
+            .map_err(map_db_err)
+    }
+
     async fn has_comms_turn_room_action_event(
         &self,
         org_id: &OrgId,

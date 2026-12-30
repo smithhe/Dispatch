@@ -9303,6 +9303,72 @@ async fn migration_0015_agent_comms_rooms_and_team_leads_postgres_parity() {
     );
     let last_detail_seq = detail_filtered.last().unwrap().seq;
 
+    // Targeted latest `approval_resolved` query finds an early event even past >200 later events
+    // and returns the highest-seq matching row for a card.
+    let target_card = dispatch_core::DecisionCardId::new("card_pg_latest_approval").unwrap();
+    let other_card = dispatch_core::DecisionCardId::new("card_pg_other_approval").unwrap();
+    let first_resolved = backend
+        .append_comms_event(&dispatch_server::owner::backend::AppendCommsEventInput {
+            org_id: org_id.clone(),
+            room_id: room_id.clone(),
+            turn_id: Some(turn2_id.clone()),
+            event_type: "approval_resolved".to_string(),
+            payload_json: serde_json::json!({
+                "decision_card_id": target_card.as_str(),
+                "approved": true,
+                "resolution": "approved",
+            }),
+        })
+        .await
+        .unwrap();
+    let _other_resolved = backend
+        .append_comms_event(&dispatch_server::owner::backend::AppendCommsEventInput {
+            org_id: org_id.clone(),
+            room_id: room_id.clone(),
+            turn_id: Some(turn2_id.clone()),
+            event_type: "approval_resolved".to_string(),
+            payload_json: serde_json::json!({
+                "decision_card_id": other_card.as_str(),
+                "approved": false,
+                "resolution": "rejected",
+            }),
+        })
+        .await
+        .unwrap();
+    let second_resolved = backend
+        .append_comms_event(&dispatch_server::owner::backend::AppendCommsEventInput {
+            org_id: org_id.clone(),
+            room_id: room_id.clone(),
+            turn_id: Some(turn2_id.clone()),
+            event_type: "approval_resolved".to_string(),
+            payload_json: serde_json::json!({
+                "decision_card_id": target_card.as_str(),
+                "approved": false,
+                "resolution": "cancelled",
+            }),
+        })
+        .await
+        .unwrap();
+    assert!(second_resolved.seq > first_resolved.seq);
+    let latest_for_target = backend
+        .get_latest_comms_approval_resolved_event(&org_id, &room_id, &target_card)
+        .await
+        .unwrap()
+        .expect("latest approval_resolved event must be found");
+    assert_eq!(latest_for_target.seq, second_resolved.seq);
+    assert_eq!(latest_for_target.payload_json["resolution"], "cancelled");
+    assert!(
+        backend
+            .get_latest_comms_approval_resolved_event(
+                &org_id,
+                &room_id,
+                &dispatch_core::DecisionCardId::new("card_pg_missing").unwrap(),
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+
     // Pruning turn1 deltas removes only turn1's delta_text row and keeps seq monotonic.
     let pruned = backend
         .prune_comms_turn_deltas(&org_id, &room_id, &turn1_id)
