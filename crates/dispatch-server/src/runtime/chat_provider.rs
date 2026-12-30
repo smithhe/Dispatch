@@ -312,6 +312,14 @@ pub trait ChatApprovalBridge: Send + Sync {
     ) -> CancelApprovalOutcome {
         CancelApprovalOutcome::Cancelled
     }
+
+    /// Invoked immediately after an approval wait finishes and before the turn resumes its
+    /// restored execution budget (e.g. to refresh a durable DB lease for the resumed run).
+    /// Returns `false` if the turn's durable lease was lost and the turn must decline/abort
+    /// rather than resuming execution.
+    async fn on_approval_wait_finished(&self) -> bool {
+        true
+    }
 }
 
 /// Input context supplied to [`HarnessProvider::run_turn`].
@@ -1000,7 +1008,7 @@ fn extract_command_value(val: &Value) -> Option<String> {
     }
     if let Some(obj) = val.as_object() {
         let mut obj_cmds = Vec::new();
-        for key in ["command", "cmd"] {
+        for key in ["command", "cmd", "CommandLine"] {
             if let Some(extracted) = obj.get(key).and_then(extract_command_value)
                 && !obj_cmds.contains(&extracted)
             {
@@ -2302,7 +2310,7 @@ const ACP_CHAT_OPT_IN_USER_HOME_ENV: &[&str] = &[
     "XDG_RUNTIME_DIR",
 ];
 const ACP_CHAT_FORBIDDEN_EXTRA_ENV_EXACT: &[&str] = &["HOME", "TMPDIR", "USER"];
-const ACP_CHAT_FORBIDDEN_EXTRA_ENV_PREFIXES: &[&str] = &["XDG_", "LD_", "DYLD_"];
+const ACP_CHAT_FORBIDDEN_EXTRA_ENV_PREFIXES: &[&str] = &["XDG_", "LD_", "DYLD_", "GIT_"];
 const ACP_CHAT_FORBIDDEN_ENV_SUBSTRINGS: &[&str] = &[
     "TOKEN",
     "SECRET",
@@ -2472,9 +2480,12 @@ pub trait AcpChatConnection: Send {
 pub trait AcpChatTransport: Send + Sync {
     /// Spawns a new ACP v1 stdio connection rooted at `working_directory` (or a fresh ephemeral
     /// `0700` directory when `working_directory` is `None`), returning `(connection, resolved_cwd)`.
+    /// When `isolate_git_config` is `true`, host Git configuration (`GIT_CONFIG_GLOBAL`,
+    /// `GIT_CONFIG_SYSTEM`, `GIT_PAGER`) is neutralized for `/comms` read-only inspection safety.
     async fn connect(
         &self,
         working_directory: Option<&Path>,
+        isolate_git_config: bool,
     ) -> Result<(Box<dyn AcpChatConnection>, PathBuf), ChatProviderError>;
 }
 
@@ -2687,6 +2698,7 @@ impl AcpChatTransport for StdAcpChatTransport {
     async fn connect(
         &self,
         working_directory: Option<&Path>,
+        isolate_git_config: bool,
     ) -> Result<(Box<dyn AcpChatConnection>, PathBuf), ChatProviderError> {
         let config = self.config.clone();
         let diagnostic_label = self.diagnostic_label;
@@ -2700,7 +2712,8 @@ impl AcpChatTransport for StdAcpChatTransport {
                 // `AcpHarnessConfig.working_directory` is configured.
                 let cwd_path = match explicit_wd.as_deref() {
                     Some(explicit) => resolve_acp_abs_path(explicit)?,
-                    None => sandbox.work.clone(),
+                    None => std::fs::canonicalize(&sandbox.work)
+                        .unwrap_or_else(|_| sandbox.work.clone()),
                 };
 
                 let mut cmd = Command::new(&config.binary);
@@ -2759,6 +2772,17 @@ impl AcpChatTransport for StdAcpChatTransport {
                     {
                         cmd.env(trimmed, val);
                     }
+                }
+                if isolate_git_config {
+                    // Prevent host `/etc/gitconfig` and `~/.gitconfig` from injecting external
+                    // helpers (`fsmonitor`, `pager`, `diff.external`, `textconv`, `gpg.program`)
+                    // into read-only git commands executed by the ACP harness during `/comms`
+                    // turns, and neutralize `BASH_ENV` so non-interactive `bash -c` cannot source
+                    // arbitrary scripts, while keeping personal `/chat` git config intact.
+                    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+                    cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
+                    cmd.env("GIT_PAGER", "cat");
+                    cmd.env("BASH_ENV", "/dev/null");
                 }
 
                 #[cfg(unix)]
@@ -2938,6 +2962,7 @@ struct LiveAcpSession {
     conn: Box<dyn AcpChatConnection>,
     acp_session_id: String,
     handle_cwd: Option<String>,
+    resolved_cwd: String,
     has_mcp: bool,
     autonomy: ChatAutonomyMode,
     mcp_fingerprint: Option<[u8; 32]>,
@@ -3361,6 +3386,40 @@ fn build_acp_chat_mcp_servers(mcp_bin: &str, bridge: Option<&McpBridgeConfig>) -
             "env": env_entries,
         }
     ])
+}
+
+/// Returns the first explicit single-use `allow_once` `optionId` advertised in ACP
+/// `session/request_permission` `params.options`, strictly ignoring `allow_always`.
+fn select_acp_allow_once_option(params: &Value) -> Option<String> {
+    params
+        .get("options")
+        .and_then(Value::as_array)
+        .and_then(|opts| {
+            opts.iter().find_map(|opt| {
+                let kind = opt.get("kind").and_then(Value::as_str)?;
+                if kind == "allow_once" {
+                    opt.get("optionId")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.trim().is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        })
+}
+
+fn build_acp_chat_permission_selected_response(id: &Value, option_id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "outcome": {
+                "outcome": "selected",
+                "optionId": option_id,
+            }
+        },
+    })
 }
 
 fn build_acp_chat_permission_response(id: &Value, params: &Value, allow: bool) -> Value {
@@ -4058,7 +4117,7 @@ fn classify_acp_permission_request(
     cmd_containers.extend(tool_calls.iter().copied());
     cmd_containers.extend(normalized_raw_inputs.iter());
     for container in cmd_containers {
-        for key in ["command", "cmd"] {
+        for key in ["command", "cmd", "CommandLine"] {
             if let Some(c) = container.get(key).and_then(extract_command_value)
                 && !unique_commands.contains(&c)
             {
@@ -4913,26 +4972,37 @@ fn is_verified_dispatch_mcp_permission_request_inner(
     }
 
     let mut input_objs: Vec<Value> = Vec::new();
-    for input_key in ["rawInput", "args"] {
-        if let Some(raw_input) = tool_call.get(input_key)
-            && !raw_input.is_null()
-        {
-            let valid_raw_input_shape = raw_input.is_object()
-                || raw_input.as_str().is_some_and(|s| {
-                    serde_json::from_str::<Value>(s)
-                        .map(|v| v.is_object())
-                        .unwrap_or(false)
-                });
-            if !valid_raw_input_shape {
+    for container in [tool_call, params_obj] {
+        for input_key in ["rawInput", "input", "args"] {
+            if let Some(raw_input) = container.get(input_key)
+                && !raw_input.is_null()
+            {
+                let valid_raw_input_shape = raw_input.is_object()
+                    || raw_input.as_str().is_some_and(|s| {
+                        serde_json::from_str::<Value>(s)
+                            .map(|v| v.is_object())
+                            .unwrap_or(false)
+                    });
+                if !valid_raw_input_shape {
+                    return false;
+                }
+            }
+
+            let (objs, input_err) = normalize_acp_raw_input_objects(container.get(input_key));
+            if input_err || objs.iter().any(contains_whitespace_padded_key) {
                 return false;
             }
+            input_objs.extend(objs);
         }
+    }
 
-        let (objs, input_err) = normalize_acp_raw_input_objects(tool_call.get(input_key));
-        if input_err || objs.iter().any(contains_whitespace_padded_key) {
+    for input_obj in &input_objs {
+        if collect_acp_target_paths_and_cwds("", input_obj, &mut paths, &mut cwds).is_err() {
             return false;
         }
-        input_objs.extend(objs);
+        if !paths.is_empty() || !cwds.is_empty() {
+            return false;
+        }
     }
 
     let mut matched_tool: Option<&'static str> = None;
@@ -5069,7 +5139,17 @@ fn is_verified_dispatch_mcp_permission_request_inner(
             for (k, v) in map {
                 if matches!(
                     k.to_ascii_lowercase().as_str(),
-                    "command" | "cmd" | "shell" | "script" | "argv" | "locations" | "changes"
+                    "command"
+                        | "cmd"
+                        | "commandline"
+                        | "command_line"
+                        | "parsedcmd"
+                        | "parsed_cmd"
+                        | "shell"
+                        | "script"
+                        | "argv"
+                        | "locations"
+                        | "changes"
                 ) {
                     let is_empty_collection = matches!(v, Value::Null)
                         || v.as_array().is_some_and(Vec::is_empty)
@@ -5249,32 +5329,4078 @@ fn is_verified_dispatch_chat_mcp_permission_request(params: &Value) -> bool {
     is_verified_dispatch_chat_mcp_permission_request_for_runtime(params, RuntimeKind::CursorCloud)
 }
 
+/// Explicitly disallowed shell/interpreter/network/mutation commands (in addition to the strict
+/// read-only command allowlist below).
+const FORBIDDEN_READ_ONLY_SHELL_COMMANDS: &[&str] = &[
+    "eval", "exec", "sh", "bash", "zsh", "dash", "fish", "python", "python3", "node", "perl",
+    "ruby", "sed", "awk", "xargs", "env", "printenv", "set", "export", "curl", "wget", "ssh",
+    "scp", "rsync", "chmod", "chown", "rm", "mv", "cp", "touch", "mkdir", "tee", "dd", "sudo",
+    "su",
+];
+
+/// Positive allowlist of native ACP read/search tool names when `toolCall.name` / `toolName` is
+/// explicitly populated on a `read` or `search` permission request.
+const ALLOWED_NATIVE_READ_SEARCH_TOOL_NAMES: &[&str] = &[
+    "read",
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "get_file",
+    "open_file",
+    "cat",
+    "list_dir",
+    "list_directory",
+    "ls",
+    "glob",
+    "find_by_name",
+    "find_files",
+    "search",
+    "grep",
+    "grep_search",
+    "ripgrep",
+    "rg",
+    "codebase_search",
+    "search_files",
+    "file_search",
+    "text_search",
+    "find",
+];
+
+/// Positive allowlist of native ACP command-execution tool names when `toolCall.name` / `toolName`
+/// is explicitly populated on an `execute` / `terminal` permission request.
+const ALLOWED_NATIVE_EXECUTE_TOOL_NAMES: &[&str] = &[
+    "execute",
+    "run_command",
+    "terminal",
+    "shell",
+    "bash",
+    "exec_command",
+    "command",
+];
+
+fn contains_forbidden_raw_shell_chars(raw: &str) -> bool {
+    if raw
+        .bytes()
+        .any(|b| b == 0 || b == b'\n' || b == b'\r' || (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return true;
+    }
+    if raw.contains("$(") || raw.contains("${") {
+        return true;
+    }
+    raw.bytes()
+        .any(|b| matches!(b, b';' | b'|' | b'&' | b'`' | b'<' | b'>' | b'\\'))
+}
+
+/// Simple fail-closed POSIX-like tokenizer for read-only shell command inspection.
+///
+/// Rejects empty input, control characters, shell metacharacters (`;`, `|`, `&`, `` ` ``,
+/// `$(`, `${`, `<`, `>`, `\`), unclosed quotes, unquoted `$`/`(`/`)`/`*`/`?`/`[`/`]`/`{`/`}`/`~`/`!`/`#`,
+/// and `$`/`` ` ``/`\` inside double quotes.
+fn parse_simple_posix_tokens(command: &str) -> Option<Vec<String>> {
+    if command.trim().is_empty() || contains_forbidden_raw_shell_chars(command) {
+        return None;
+    }
+
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+
+    for ch in command.chars() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '$' || ch == '`' || ch == '\\' {
+                    return None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                c if c.is_ascii_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                '$' | '(' | ')' | '*' | '?' | '[' | ']' | '{' | '}' | '~' | '!' | '#' => {
+                    return None;
+                }
+                c => {
+                    current.push(c);
+                    in_token = true;
+                }
+            },
+            Some(_) => return None,
+        }
+    }
+
+    if quote.is_some() {
+        return None;
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens)
+    }
+}
+
+fn is_windows_drive_or_unc_path(trimmed: &str) -> bool {
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") || trimmed.starts_with('\\') {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_absolute_or_home_path(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.starts_with('/')
+        || trimmed.starts_with('~')
+        || is_windows_drive_or_unc_path(trimmed)
+        || Path::new(trimmed).is_absolute()
+}
+
+fn is_sensitive_path_segment(seg_lower: &str) -> bool {
+    if seg_lower.is_empty() {
+        return false;
+    }
+    // Reject hidden dotfile/dotdir inspection targets (`.git`, `.env*`, `.ssh`, `.netrc`,
+    // `.pgpass`, `.npmrc`, `.secrets`, `.aws`, etc.) while keeping `.` and `..` handled
+    // explicitly by traversal/confinement checks.
+    if seg_lower.starts_with('.') && seg_lower != "." && seg_lower != ".." {
+        return true;
+    }
+    if seg_lower.ends_with(".env")
+        || seg_lower == "id_rsa"
+        || seg_lower.starts_with("id_rsa.")
+        || seg_lower == "id_ed25519"
+        || seg_lower.starts_with("id_ed25519.")
+        || seg_lower == "id_ecdsa"
+        || seg_lower.starts_with("id_ecdsa.")
+        || seg_lower == "auth.json"
+        || seg_lower == "host.json"
+        || seg_lower.contains("credential")
+        || seg_lower.contains("oauth")
+        || seg_lower.contains("token")
+        || seg_lower.contains("secret")
+        || seg_lower.contains("private_key")
+        || seg_lower.contains("private-key")
+        || seg_lower.ends_with(".pem")
+        || seg_lower.ends_with(".key")
+        || seg_lower.ends_with(".p12")
+        || seg_lower.ends_with(".pfx")
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when `candidate` targets a sensitive secret/credential/dotfile path, contains
+/// `..` traversal, uses home/Windows-drive expansion, or escapes `workspace_root` (or uses ANY
+/// absolute path when `workspace_root` is `None`).
+fn is_sensitive_path_or_arg(candidate: &str, workspace_root: Option<&str>) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b == 0 || b == b'\n' || b == b'\r' || (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return true;
+    }
+
+    // Reject home-directory expansion (`~`, `~/...`, `~user/...`) and Windows drive/UNC paths.
+    if trimmed.starts_with('~') || is_windows_drive_or_unc_path(trimmed) {
+        return true;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "/etc/shadow"
+        || lower == "/etc/passwd"
+        || lower.ends_with("/etc/shadow")
+        || lower.ends_with("/etc/passwd")
+        || lower == "etc/shadow"
+        || lower == "etc/passwd"
+    {
+        return true;
+    }
+
+    // Reject `..` traversal in any segment unconditionally.
+    if lower.split(['/', '\\']).any(|seg| seg == "..") {
+        return true;
+    }
+
+    // Check confinement BEFORE checking dotfile/sensitive segments so an absolute path strictly
+    // inside a workspace root whose own parent path contains a hidden directory (e.g.
+    // `/tmp/.tmpXXXXXX/...` or `/.../.t3/worktrees/...`) inspects the workspace-relative suffix
+    // rather than rejecting the workspace root's own ancestors.
+    let inspect_target_owned: Option<String> = if let Some(ws_str) = workspace_root {
+        let ws = Path::new(ws_str);
+        if is_absolute_or_home_path(trimmed) {
+            if !is_path_strictly_within_workspace(trimmed, ws) {
+                return true;
+            }
+            let norm_root = normalize_absolute_lexical_path(ws);
+            let norm_target = normalize_absolute_lexical_path(Path::new(trimmed));
+            match (norm_root, norm_target) {
+                (Some(r), Some(t)) => match t.strip_prefix(&r) {
+                    Ok(rel) => Some(rel.to_string_lossy().into_owned()),
+                    Err(_) => return true,
+                },
+                _ => return true,
+            }
+        } else {
+            None
+        }
+    } else if is_absolute_or_home_path(trimmed) {
+        // When no workspace root is bound, reject ALL absolute paths fail-closed.
+        return true;
+    } else {
+        None
+    };
+
+    let inspect_lower = inspect_target_owned
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or(lower);
+    for seg in inspect_lower.split(['/', '\\']) {
+        if seg == ".." || is_sensitive_path_segment(seg) {
+            return true;
+        }
+    }
+
+    // Also inspect git revision-qualified file specs such as `HEAD:.env`, `HEAD:.git/config`,
+    // `HEAD:/etc/passwd`, or `main:config/auth.json`.
+    if let Some((_, rhs)) = trimmed.split_once(':')
+        && !rhs.is_empty()
+        && !trimmed.starts_with('/')
+    {
+        if is_absolute_or_home_path(rhs.trim()) {
+            return true;
+        }
+        let rhs_lower = rhs.to_ascii_lowercase();
+        for seg in rhs_lower.split(['/', '\\']) {
+            if seg == ".." || is_sensitive_path_segment(seg) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Returns `true` when `s` contains shell glob or brace-expansion metacharacters that must
+/// never appear in a read-only path operand (even when quoted or passed via argv).
+fn contains_path_glob_or_brace_chars(s: &str) -> bool {
+    s.bytes()
+        .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}'))
+}
+
+/// Validates that `workspace_root` is `Some` and points to an existing absolute directory on disk,
+/// returning its canonicalized path. Always returns `None` (fail closed) when `workspace_root` is
+/// absent, relative, missing, or not a directory.
+fn canonical_existing_workspace_root(workspace_root: Option<&str>) -> Option<PathBuf> {
+    let raw = workspace_root?.trim();
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let ws = Path::new(raw);
+    if !ws.is_absolute() {
+        return None;
+    }
+    let meta = std::fs::metadata(ws).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    std::fs::canonicalize(ws).ok()
+}
+
+/// Strictly verifies a path operand resolved relative to `effective_cwd` inside an existing
+/// `workspace_root` directory:
+/// - Rejects empty/control/glob/brace/sensitive/dotfile/`..`/home/Windows-drive paths.
+/// - Requires `workspace_root` to exist as a canonical directory on disk.
+/// - Resolves relative paths against `effective_cwd` (not blindly `workspace_root`) and verifies
+///   strict lexical + canonical confinement within `workspace_root` (catching both escaping
+///   symlinks AND in-workspace symlinks targeting sensitive dotfiles such as `.env` or `.git`).
+fn is_confined_read_only_path_in_cwd(
+    candidate: &str,
+    ws_path: &Path,
+    effective_cwd: &Path,
+) -> bool {
+    if candidate.is_empty()
+        || candidate != candidate.trim()
+        || candidate.starts_with('=')
+        || contains_path_glob_or_brace_chars(candidate)
+    {
+        return false;
+    }
+    let Some(ws_str) = ws_path.to_str() else {
+        return false;
+    };
+    let Some(canon_root) = canonical_existing_workspace_root(Some(ws_str)) else {
+        return false;
+    };
+    if is_sensitive_path_or_arg(candidate, Some(ws_str)) {
+        return false;
+    }
+    let Some(norm_root) = normalize_absolute_lexical_path(ws_path) else {
+        return false;
+    };
+    let Some(norm_cwd) = normalize_absolute_lexical_path(effective_cwd) else {
+        return false;
+    };
+    if !norm_cwd.starts_with(&norm_root) {
+        return false;
+    }
+
+    let p = Path::new(candidate);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        norm_cwd.join(p)
+    };
+    let Some(norm_target) = normalize_absolute_lexical_path(&joined) else {
+        return false;
+    };
+    let Ok(rel_lexical) = norm_target.strip_prefix(&norm_root) else {
+        return false;
+    };
+    for comp in rel_lexical.components() {
+        match comp {
+            std::path::Component::ParentDir => return false,
+            std::path::Component::Normal(seg)
+                if is_sensitive_path_segment(&seg.to_string_lossy().to_ascii_lowercase()) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    let Some(target_str) = norm_target.to_str() else {
+        return false;
+    };
+    if !is_path_strictly_within_workspace(target_str, ws_path) {
+        return false;
+    }
+
+    // Also verify canonical target (or nearest existing ancestor) stays inside `canon_root` AND
+    // does not resolve through a symlink to a sensitive dotfile/secret inside the workspace.
+    let mut probe = norm_target.as_path();
+    loop {
+        match std::fs::symlink_metadata(probe) {
+            Ok(_) => {
+                let Ok(canon_probe) = std::fs::canonicalize(probe) else {
+                    return false;
+                };
+                let Ok(rel_canon) = canon_probe.strip_prefix(&canon_root) else {
+                    return false;
+                };
+                for comp in rel_canon.components() {
+                    if let std::path::Component::Normal(seg) = comp
+                        && is_sensitive_path_segment(&seg.to_string_lossy().to_ascii_lowercase())
+                    {
+                        return false;
+                    }
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = probe.parent() else {
+                    return false;
+                };
+                probe = parent;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Resolves `raw_dir` (against `base_cwd`) as an existing, non-escaping, non-sensitive directory
+/// strictly within `ws_path`, returning its normalized absolute path inside `ws_path`.
+fn resolve_confined_existing_dir(
+    raw_dir: &str,
+    ws_path: &Path,
+    base_cwd: &Path,
+) -> Option<PathBuf> {
+    if raw_dir.is_empty() || raw_dir != raw_dir.trim() {
+        return None;
+    }
+    if !is_confined_read_only_path_in_cwd(raw_dir, ws_path, base_cwd) {
+        return None;
+    }
+    let ws_str = ws_path.to_str()?;
+    let canon_root = canonical_existing_workspace_root(Some(ws_str))?;
+    let norm_root = normalize_absolute_lexical_path(ws_path)?;
+    let norm_base = normalize_absolute_lexical_path(base_cwd)?;
+    let p = Path::new(raw_dir);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        norm_base.join(p)
+    };
+    let norm_dir = normalize_absolute_lexical_path(&joined)?;
+    if !norm_dir.starts_with(&norm_root) {
+        return None;
+    }
+    let meta = std::fs::metadata(&norm_dir).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(&norm_dir).ok()?;
+    let rel_canon = canon_dir.strip_prefix(&canon_root).ok()?;
+    for comp in rel_canon.components() {
+        if let std::path::Component::Normal(seg) = comp
+            && is_sensitive_path_segment(&seg.to_string_lossy().to_ascii_lowercase())
+        {
+            return None;
+        }
+    }
+    Some(norm_dir)
+}
+
+/// Strictly verifies a path argument for read-only inspection:
+/// - Always fails closed when `workspace_root` is `None` or does not exist as a directory.
+/// - Rejects empty/control/glob/brace/sensitive/dotfile/`..`/home/Windows-drive paths.
+/// - Enforces strict canonical/lexical confinement inside `workspace_root`.
+#[cfg(test)]
+fn is_confined_read_only_path(candidate: &str, workspace_root: Option<&str>) -> bool {
+    let Some(ws_str) = workspace_root else {
+        return false;
+    };
+    if canonical_existing_workspace_root(Some(ws_str)).is_none() {
+        return false;
+    }
+    let ws_path = Path::new(ws_str.trim());
+    is_confined_read_only_path_in_cwd(candidate, ws_path, ws_path)
+}
+
+/// Verifies an explicit non-root path operand for search commands (`rg`, `grep`/`egrep`/`fgrep`,
+/// `git grep`): must be confined inside `workspace_root`, not `-`, not a `:`-prefixed git magic
+/// pathspec (e.g. `:(top)`, `:!foo`), not `.`/`./`, and not resolve to `workspace_root` itself
+/// (preventing root-wide scans over dotfiles/secrets).
+fn is_explicit_non_root_search_path(candidate: &str, ws_path: &Path, effective_cwd: &Path) -> bool {
+    if candidate.is_empty()
+        || candidate != candidate.trim()
+        || candidate == "-"
+        || candidate.starts_with(':')
+    {
+        return false;
+    }
+    let p = Path::new(candidate);
+    if p.components()
+        .all(|c| matches!(c, std::path::Component::CurDir))
+    {
+        return false;
+    }
+    if !is_confined_read_only_path_in_cwd(candidate, ws_path, effective_cwd) {
+        return false;
+    }
+    let Some(norm_root) = normalize_absolute_lexical_path(ws_path) else {
+        return false;
+    };
+    let Some(norm_cwd) = normalize_absolute_lexical_path(effective_cwd) else {
+        return false;
+    };
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        norm_cwd.join(p)
+    };
+    let Some(norm_target) = normalize_absolute_lexical_path(&joined) else {
+        return false;
+    };
+    if norm_target == norm_root {
+        return false;
+    }
+    match std::fs::symlink_metadata(&norm_target) {
+        Ok(_) => {
+            let Some(canon_root) = ws_path
+                .to_str()
+                .and_then(|s| canonical_existing_workspace_root(Some(s)))
+            else {
+                return false;
+            };
+            std::fs::canonicalize(&norm_target).is_ok_and(|canon| canon != canon_root)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Verifies a `git grep` path operand strictly:
+/// - Rejects `:`-prefixed git magic pathspecs (`:(top)`, `:!foo`, etc.) and any root/escaping path.
+/// - Before `--`, rejects git revision syntax (`HEAD`, `..`, `~`, `^`, `@`, `:`, etc.) so `<tree>`
+///   revisions can never masquerade as path operands and trigger whole-repo tree scans.
+/// - Requires the resolved target to exist on disk under `git_cwd` / `ws_path` so nonexistent
+///   branch/tag/commit names (e.g. `main`, `v1.0`) never count as path operands.
+fn is_existing_non_root_git_grep_path(
+    candidate: &str,
+    ws_path: &Path,
+    git_cwd: &Path,
+    before_sep: bool,
+) -> bool {
+    if candidate.starts_with(':') || !is_explicit_non_root_search_path(candidate, ws_path, git_cwd)
+    {
+        return false;
+    }
+    if before_sep
+        && (candidate.eq_ignore_ascii_case("HEAD")
+            || candidate.eq_ignore_ascii_case("FETCH_HEAD")
+            || candidate.eq_ignore_ascii_case("ORIG_HEAD")
+            || candidate.eq_ignore_ascii_case("MERGE_HEAD")
+            || candidate.eq_ignore_ascii_case("CHERRY_PICK_HEAD")
+            || candidate.eq_ignore_ascii_case("REVERT_HEAD")
+            || candidate.contains("..")
+            || candidate.contains('~')
+            || candidate.contains('^')
+            || candidate.contains('@')
+            || candidate.contains(':'))
+    {
+        return false;
+    }
+    let Some(norm_cwd) = normalize_absolute_lexical_path(git_cwd) else {
+        return false;
+    };
+    let p = Path::new(candidate);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        norm_cwd.join(p)
+    };
+    let Some(norm_target) = normalize_absolute_lexical_path(&joined) else {
+        return false;
+    };
+    std::fs::symlink_metadata(&norm_target).is_ok()
+}
+
+/// Positive allowlist for ripgrep `--glob` / `--iglob` / `-g` values.
+/// Permits ONLY simple safe code/doc extension or subdir globs (e.g. `*.rs`, `*.ts`, `*.tsx`,
+/// `*.md`, `src/*.rs`) with zero dotfiles, traversal, sensitive keywords, or catch-all `*`.
+fn is_safe_rg_glob(raw: &str) -> bool {
+    const SAFE_RG_GLOB_EXTENSIONS: &[&str] = &[
+        "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "md", "toml", "sql", "css", "scss", "html",
+        "py", "go", "java", "kt", "swift", "c", "h", "cpp", "hpp", "cc", "rb", "php", "proto",
+        "graphql", "vue", "svelte",
+    ];
+    const FORBIDDEN_GLOB_SUBSTRINGS: &[&str] = &[
+        "env",
+        "key",
+        "pem",
+        "p12",
+        "pfx",
+        "secret",
+        "token",
+        "cred",
+        "oauth",
+        "auth",
+        "host",
+        "git",
+        "ssh",
+        "netrc",
+        "pgpass",
+        "npmrc",
+        "passwd",
+        "shadow",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+    ];
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('!')
+        || trimmed.contains("..")
+        || trimmed.bytes().any(|b| {
+            b == 0
+                || b < 0x20
+                || b == 0x7f
+                || matches!(b, b'\\' | b'?' | b'[' | b']' | b'{' | b'}' | b'~' | b'!')
+        })
+    {
+        return false;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if FORBIDDEN_GLOB_SUBSTRINGS
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return false;
+    }
+
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    let Some((last, dirs)) = parts.split_last() else {
+        return false;
+    };
+    for dir in dirs {
+        if dir.is_empty()
+            || dir.starts_with('.')
+            || !dir
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return false;
+        }
+    }
+    let Some(ext) = last.strip_prefix("*.") else {
+        return false;
+    };
+    let ext_lower = ext.to_ascii_lowercase();
+    SAFE_RG_GLOB_EXTENSIONS.contains(&ext_lower.as_str())
+}
+
+/// Fail-closed check ensuring `<git_dir>/config` inside `workspace_root` does not configure
+/// helper binaries (`fsmonitor`, `external`, `textconv`, `pager`, `sshcommand`, `askpass`,
+/// `hookspath`, `editor`, `sequenceeditor`, `filter`, `include`, etc.) and that `.git` is a
+/// real directory strictly within `workspace_root` (never walking above `workspace_root` and
+/// rejecting `.git` symlinks or `.git` files pointing outside).
+fn is_workspace_git_config_safe_for_read_only(workspace_root: &Path, git_cwd: &Path) -> bool {
+    const FORBIDDEN_GIT_CONFIG_SECTIONS: &[&str] = &[
+        "blame",
+        "extensions",
+        "pager",
+        "gpg",
+        "diff",
+        "merge",
+        "include",
+        "includeif",
+        "credential",
+        "filter",
+        "alias",
+        "url",
+        "insteadof",
+        "submodule",
+        "http",
+    ];
+    const FORBIDDEN_GIT_CONFIG_KEYS: &[&str] = &[
+        "ignorerevsfile",
+        "ignore_revs_file",
+        "program",
+        "showsignature",
+        "worktree",
+        "fsmonitor",
+        "external",
+        "textconv",
+        "pager",
+        "sshcommand",
+        "askpass",
+        "hookspath",
+        "editor",
+        "sequenceeditor",
+        "filter",
+        "command",
+        "proxy",
+        "include",
+        "clean",
+        "smudge",
+        "process",
+        "helper",
+        "driver",
+        "uploadpack",
+        "receivepack",
+    ];
+
+    let Ok(canon_root) = std::fs::canonicalize(workspace_root) else {
+        return false;
+    };
+    let Ok(root_meta) = std::fs::metadata(&canon_root) else {
+        return false;
+    };
+    if !root_meta.is_dir() {
+        return false;
+    }
+    let Ok(canon_cwd) = std::fs::canonicalize(git_cwd) else {
+        return false;
+    };
+    let Ok(cwd_meta) = std::fs::metadata(&canon_cwd) else {
+        return false;
+    };
+    if !cwd_meta.is_dir() || !canon_cwd.starts_with(&canon_root) {
+        return false;
+    }
+
+    let mut cur = canon_cwd.as_path();
+    let git_dir = loop {
+        let candidate = cur.join(".git");
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return false;
+                }
+                let Ok(canon_git) = std::fs::canonicalize(&candidate) else {
+                    return false;
+                };
+                if !canon_git.starts_with(&canon_root) {
+                    return false;
+                }
+                break canon_git;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if cur == canon_root {
+                    return false;
+                }
+                let Some(parent) = cur.parent() else {
+                    return false;
+                };
+                if !parent.starts_with(&canon_root) {
+                    return false;
+                }
+                cur = parent;
+            }
+            Err(_) => return false,
+        }
+    };
+
+    // Fail closed if `<git_dir>/config.worktree` exists, is a symlink, or cannot be inspected.
+    let worktree_config_path = git_dir.join("config.worktree");
+    match std::fs::symlink_metadata(&worktree_config_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+
+    // Fail closed if `<git_dir>/commondir` exists, is a symlink, or cannot be inspected, since
+    // Git resolves shared config/objects/hooks via `commondir` outside `<git_dir>`.
+    let commondir_path = git_dir.join("commondir");
+    match std::fs::symlink_metadata(&commondir_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+
+    let config_path = git_dir.join("config");
+    let Ok(cfg_meta) = std::fs::symlink_metadata(&config_path) else {
+        return false;
+    };
+    if cfg_meta.file_type().is_symlink() || !cfg_meta.is_file() {
+        return false;
+    }
+    let Ok(canon_cfg) = std::fs::canonicalize(&config_path) else {
+        return false;
+    };
+    if !canon_cfg.starts_with(&git_dir) {
+        return false;
+    }
+    let Ok(contents) = std::fs::read_to_string(&canon_cfg) else {
+        return false;
+    };
+
+    for raw_line in contents.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        // Fail closed on NUL bytes, key-line continuations, or ANY line containing more than one
+        // `[` character (blocking multi-section header lines like `[core] [include]`).
+        if trimmed.contains('\0')
+            || (!trimmed.contains('=') && trimmed.ends_with('\\'))
+            || trimmed.bytes().filter(|&b| b == b'[').count() > 1
+        {
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let remainder = if lower.starts_with('[') {
+            let Some(end_bracket) = lower.find(']') else {
+                return false;
+            };
+            let section_inner = lower[1..end_bracket].trim();
+            if section_inner.is_empty()
+                || FORBIDDEN_GIT_CONFIG_SECTIONS
+                    .iter()
+                    .any(|bad| section_inner.starts_with(bad))
+            {
+                return false;
+            }
+            lower[end_bracket + 1..].trim()
+        } else {
+            if lower.contains('[') {
+                return false;
+            }
+            lower.as_str()
+        };
+        if remainder.is_empty() || remainder.starts_with('#') || remainder.starts_with(';') {
+            continue;
+        }
+        let key_part = remainder
+            .split_once('=')
+            .map(|(lhs, _)| lhs)
+            .unwrap_or(remainder)
+            .trim();
+        if FORBIDDEN_GIT_CONFIG_KEYS
+            .iter()
+            .any(|bad| key_part.contains(bad))
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn token_arg_has_sensitive_value(token: &str, workspace_root: Option<&str>) -> bool {
+    if is_sensitive_path_or_arg(token, workspace_root) {
+        return true;
+    }
+    if let Some((_, val)) = token.split_once('=')
+        && is_sensitive_path_or_arg(val, workspace_root)
+    {
+        return true;
+    }
+    // Check attached short-flag path forms such as `-C/etc/shadow` or `-f.env` using UTF-8-safe
+    // char iteration (never byte-slicing `&token[2..]`, which panics on multi-byte flags like `-é`).
+    let mut chars = token.chars();
+    if chars.next() == Some('-')
+        && let Some(flag_ch) = chars.next()
+        && flag_ch != '-'
+    {
+        let rest = chars.as_str();
+        if !rest.is_empty() && is_sensitive_path_or_arg(rest, workspace_root) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether `arg` is a short ASCII flag cluster (`-la`, `-rn`) where every flag char is in
+/// `allowed_chars`. UTF-8 safe (never panics on non-ASCII inputs like `-é` or `-🦀`).
+fn is_short_flag_cluster(arg: &str, allowed_chars: &[char]) -> bool {
+    let Some(rest) = arg.strip_prefix('-') else {
+        return false;
+    };
+    !rest.is_empty() && !rest.starts_with('-') && rest.chars().all(|c| allowed_chars.contains(&c))
+}
+
+fn is_ascii_uint(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_safe_git_ref_or_confined_path_in_cwd(arg: &str, ws_path: &Path, git_cwd: &Path) -> bool {
+    if arg.is_empty() || arg != arg.trim() {
+        return false;
+    }
+    let Some(ws_str) = ws_path.to_str() else {
+        return false;
+    };
+    if contains_path_glob_or_brace_chars(arg) || is_sensitive_path_or_arg(arg, Some(ws_str)) {
+        return false;
+    }
+    if let Some((lhs, rhs)) = arg.split_once(':') {
+        if lhs.trim().is_empty() && rhs.trim().is_empty() {
+            return false;
+        }
+        if !lhs.trim().is_empty()
+            && (contains_path_glob_or_brace_chars(lhs)
+                || is_sensitive_path_or_arg(lhs, Some(ws_str)))
+        {
+            return false;
+        }
+        return rhs.is_empty() || is_confined_read_only_path_in_cwd(rhs, ws_path, git_cwd);
+    }
+    is_confined_read_only_path_in_cwd(arg, ws_path, git_cwd)
+}
+
+fn is_safe_git_read_only_argv_in_cwd(
+    args: &[String],
+    ws_path: &Path,
+    effective_cwd: &Path,
+) -> bool {
+    let Some(ws_str) = ws_path.to_str() else {
+        return false;
+    };
+    let mut git_cwd = effective_cwd.to_path_buf();
+
+    // Parse git global flags strictly before the subcommand, resolving each `-C <dir>`
+    // sequentially strictly within `ws_path`.
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let tok = args[idx].as_str();
+        if !tok.starts_with('-') {
+            break;
+        }
+        match tok {
+            "--no-pager" | "--literal-pathspecs" | "--no-optional-locks" | "--bare" => {
+                idx += 1;
+            }
+            "-C" => {
+                let Some(dir) = args.get(idx + 1) else {
+                    return false;
+                };
+                let Some(next_cwd) = resolve_confined_existing_dir(dir, ws_path, &git_cwd) else {
+                    return false;
+                };
+                git_cwd = next_cwd;
+                idx += 2;
+            }
+            _ => {
+                if let Some(dir) = tok.strip_prefix("-C")
+                    && !dir.is_empty()
+                {
+                    let Some(next_cwd) = resolve_confined_existing_dir(dir, ws_path, &git_cwd)
+                    else {
+                        return false;
+                    };
+                    git_cwd = next_cwd;
+                    idx += 1;
+                    continue;
+                }
+                // Reject `-c`, `--config-env`, `--git-dir`, `--work-tree`, `--exec-path`,
+                // `--upload-pack`, `--receive-pack`, and any other unknown global option.
+                return false;
+            }
+        }
+    }
+
+    // Fail closed if `.git` is missing/symlinked/escaping or `<git_dir>/config` configures any
+    // helper binary (`fsmonitor`, `external`, `textconv`, `pager`, `sshcommand`, `askpass`,
+    // `hookspath`, `editor`, `sequenceeditor`, `filter`, `include`, etc.).
+    if !is_workspace_git_config_safe_for_read_only(ws_path, &git_cwd) {
+        return false;
+    }
+
+    let Some(subcmd) = args.get(idx).map(String::as_str) else {
+        return false;
+    };
+    let sub_args = &args[idx + 1..];
+
+    // Universally reject dangerous git options in any subcommand position.
+    for arg in sub_args {
+        let a = arg.as_str();
+        if a == "-c"
+            || a == "--config-env"
+            || a.starts_with("--config-env=")
+            || a == "--git-dir"
+            || a.starts_with("--git-dir=")
+            || a == "--work-tree"
+            || a.starts_with("--work-tree=")
+            || a == "--exec-path"
+            || a.starts_with("--exec-path=")
+            || a == "--upload-pack"
+            || a.starts_with("--upload-pack=")
+            || a == "--receive-pack"
+            || a.starts_with("--receive-pack=")
+            || a == "--output"
+            || a.starts_with("--output=")
+            || a == "-o"
+            || (a.starts_with("-o") && !a.starts_with("--"))
+            || a == "--ext-diff"
+            || a == "--textconv"
+            || a == "--no-index"
+            || a == "--open-files-in-pager"
+            || a == "-O"
+            || a == "--paginate"
+        {
+            return false;
+        }
+    }
+
+    match subcmd {
+        "status" => {
+            let mut after_sep = false;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if after_sep {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
+                        return false;
+                    }
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "-s" | "--short"
+                            | "-b"
+                            | "--branch"
+                            | "--show-stash"
+                            | "--porcelain"
+                            | "--porcelain=v1"
+                            | "--porcelain=v2"
+                            | "--long"
+                            | "-v"
+                            | "--verbose"
+                            | "-u"
+                            | "-uno"
+                            | "-unormal"
+                            | "-uall"
+                            | "--untracked-files"
+                            | "--untracked-files=no"
+                            | "--untracked-files=normal"
+                            | "--untracked-files=all"
+                            | "--ignored"
+                            | "--ignored=no"
+                            | "--ignored=traditional"
+                            | "--ignored=matching"
+                            | "--ahead-behind"
+                            | "--no-ahead-behind"
+                            | "--renames"
+                            | "--no-renames"
+                            | "--find-renames"
+                            | "-z"
+                            | "--column"
+                            | "--no-column"
+                    ) || is_short_flag_cluster(a, &['s', 'b', 'v', 'z']);
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
+                    return false;
+                }
+            }
+            true
+        }
+        "log" => {
+            let mut after_sep = false;
+            let mut saw_patch_flag = false;
+            let mut saw_no_ext_diff = false;
+            let mut saw_no_textconv = false;
+            let mut i = 0usize;
+            while i < sub_args.len() {
+                let a = sub_args[i].as_str();
+                if after_sep {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if a == "-n" || a == "--max-count" || a == "--skip" {
+                    let Some(val) = sub_args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_ascii_uint(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if matches!(
+                    a,
+                    "--since"
+                        | "--after"
+                        | "--until"
+                        | "--before"
+                        | "--author"
+                        | "--committer"
+                        | "--grep"
+                        | "--pretty"
+                        | "--format"
+                        | "--date"
+                        | "-S"
+                        | "-G"
+                ) {
+                    let Some(val) = sub_args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.trim().is_empty() || val.starts_with('-') {
+                        return false;
+                    }
+                    if matches!(a, "-S" | "-G") {
+                        saw_patch_flag = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    if matches!(a, "-p" | "--patch" | "-u" | "--cc" | "-c" | "-m") {
+                        saw_patch_flag = true;
+                    }
+                    if a == "--no-ext-diff" {
+                        saw_no_ext_diff = true;
+                    }
+                    if a == "--no-textconv" {
+                        saw_no_textconv = true;
+                    }
+                    let ok = matches!(
+                        a,
+                        "--oneline"
+                            | "--stat"
+                            | "--numstat"
+                            | "--shortstat"
+                            | "--name-only"
+                            | "--name-status"
+                            | "--graph"
+                            | "--decorate"
+                            | "--decorate=short"
+                            | "--decorate=full"
+                            | "--decorate=auto"
+                            | "--decorate=no"
+                            | "--no-decorate"
+                            | "--all"
+                            | "--branches"
+                            | "--tags"
+                            | "--remotes"
+                            | "--first-parent"
+                            | "--merges"
+                            | "--no-merges"
+                            | "--reverse"
+                            | "--abbrev-commit"
+                            | "--no-abbrev-commit"
+                            | "--follow"
+                            | "-p"
+                            | "--patch"
+                            | "--no-patch"
+                            | "-s"
+                            | "--no-textconv"
+                            | "--no-ext-diff"
+                            | "--color"
+                            | "--no-color"
+                    ) || a.strip_prefix('-').is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-n").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--max-count=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--skip=").is_some_and(is_ascii_uint)
+                        || a.starts_with("--pretty=")
+                        || a.starts_with("--format=")
+                        || a.starts_with("--date=")
+                        || a.starts_with("--since=")
+                        || a.starts_with("--after=")
+                        || a.starts_with("--until=")
+                        || a.starts_with("--before=")
+                        || a.starts_with("--author=")
+                        || a.starts_with("--committer=")
+                        || a.starts_with("--grep=")
+                        || a.starts_with("--color=");
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
+                    return false;
+                }
+                i += 1;
+            }
+            !saw_patch_flag || (saw_no_ext_diff && saw_no_textconv)
+        }
+        "diff" => {
+            let mut after_sep = false;
+            let mut saw_no_ext_diff = false;
+            let mut saw_no_textconv = false;
+            let mut i = 0usize;
+            while i < sub_args.len() {
+                let a = sub_args[i].as_str();
+                if after_sep {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if a == "-U" {
+                    let Some(val) = sub_args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_ascii_uint(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    if a == "--no-ext-diff" {
+                        saw_no_ext_diff = true;
+                    }
+                    if a == "--no-textconv" {
+                        saw_no_textconv = true;
+                    }
+                    let ok = matches!(
+                        a,
+                        "--cached"
+                            | "--staged"
+                            | "--stat"
+                            | "--numstat"
+                            | "--shortstat"
+                            | "--summary"
+                            | "--name-only"
+                            | "--name-status"
+                            | "--check"
+                            | "--compact-summary"
+                            | "--raw"
+                            | "--patch"
+                            | "-p"
+                            | "-w"
+                            | "--ignore-all-space"
+                            | "-b"
+                            | "--ignore-space-change"
+                            | "--ignore-space-at-eol"
+                            | "--ignore-blank-lines"
+                            | "--word-diff"
+                            | "--color"
+                            | "--no-color"
+                            | "--no-ext-diff"
+                            | "--no-textconv"
+                            | "--no-prefix"
+                            | "--submodule"
+                            | "--find-renames"
+                            | "-M"
+                            | "--find-copies"
+                            | "-C"
+                            | "--relative"
+                    ) || a.strip_prefix("-U").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--unified=").is_some_and(is_ascii_uint)
+                        || a.starts_with("--word-diff=")
+                        || a.starts_with("--color=")
+                        || a.starts_with("--submodule=")
+                        || a.starts_with("--find-renames=")
+                        || a.starts_with("--diff-filter=")
+                        || a.starts_with("--relative=");
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
+                    return false;
+                }
+                i += 1;
+            }
+            saw_no_ext_diff && saw_no_textconv
+        }
+        "show" => {
+            let mut after_sep = false;
+            let mut saw_no_ext_diff = false;
+            let mut saw_no_textconv = false;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if after_sep {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
+                        return false;
+                    }
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    if a == "--no-ext-diff" {
+                        saw_no_ext_diff = true;
+                    }
+                    if a == "--no-textconv" {
+                        saw_no_textconv = true;
+                    }
+                    let ok = matches!(
+                        a,
+                        "--stat"
+                            | "--numstat"
+                            | "--shortstat"
+                            | "--name-only"
+                            | "--name-status"
+                            | "--oneline"
+                            | "--no-patch"
+                            | "-s"
+                            | "-p"
+                            | "--patch"
+                            | "--color"
+                            | "--no-color"
+                            | "--no-ext-diff"
+                            | "--no-textconv"
+                            | "--abbrev-commit"
+                            | "--no-abbrev-commit"
+                    ) || a.starts_with("--pretty=")
+                        || a.starts_with("--format=")
+                        || a.starts_with("--date=")
+                        || a.starts_with("--color=");
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
+                    return false;
+                }
+            }
+            saw_no_ext_diff && saw_no_textconv
+        }
+        "rev-parse" => {
+            for arg in sub_args {
+                let a = arg.as_str();
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--abbrev-ref"
+                            | "--short"
+                            | "--verify"
+                            | "--show-toplevel"
+                            | "--show-prefix"
+                            | "--show-cdup"
+                            | "--is-inside-work-tree"
+                            | "--is-bare-repository"
+                            | "--symbolic"
+                            | "--symbolic-full-name"
+                            | "--quiet"
+                            | "-q"
+                            | "--"
+                    ) || a.strip_prefix("--short=").is_some_and(is_ascii_uint)
+                        || a.starts_with("--abbrev-ref=");
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
+                    return false;
+                }
+            }
+            true
+        }
+        "ls-files" => {
+            let mut after_sep = false;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if after_sep {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
+                        return false;
+                    }
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--cached"
+                            | "-d"
+                            | "--deleted"
+                            | "-m"
+                            | "--modified"
+                            | "--others"
+                            | "--ignored"
+                            | "-s"
+                            | "--stage"
+                            | "-u"
+                            | "--unmerged"
+                            | "-k"
+                            | "--killed"
+                            | "--exclude-standard"
+                            | "-z"
+                            | "--full-name"
+                            | "--error-unmatch"
+                    ) || is_short_flag_cluster(a, &['d', 'm', 's', 'u', 'k', 'z']);
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
+                    return false;
+                }
+            }
+            true
+        }
+        "ls-tree" => {
+            let mut after_sep = false;
+            let mut positional = 0usize;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if after_sep {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
+                        return false;
+                    }
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "-d" | "-r"
+                            | "-t"
+                            | "-l"
+                            | "--long"
+                            | "-z"
+                            | "--name-only"
+                            | "--name-status"
+                            | "--full-name"
+                            | "--full-tree"
+                            | "--abbrev"
+                    ) || is_short_flag_cluster(a, &['d', 'r', 't', 'l', 'z'])
+                        || a.strip_prefix("--abbrev=").is_some_and(is_ascii_uint)
+                        || a.starts_with("--format=");
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if positional == 0 {
+                        if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
+                            return false;
+                        }
+                    } else if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
+                        return false;
+                    }
+                    positional += 1;
+                }
+            }
+            positional >= 1
+        }
+        "describe" => {
+            for arg in sub_args {
+                let a = arg.as_str();
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--tags"
+                            | "--all"
+                            | "--long"
+                            | "--exact-match"
+                            | "--always"
+                            | "--dirty"
+                            | "--broken"
+                            | "--first-parent"
+                            | "--contains"
+                            | "--"
+                    ) || a.strip_prefix("--abbrev=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--candidates=").is_some_and(is_ascii_uint)
+                        || a.starts_with("--dirty=")
+                        || a.starts_with("--match=")
+                        || a.starts_with("--exclude=");
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
+                    return false;
+                }
+            }
+            true
+        }
+        "blame" => {
+            let mut after_sep = false;
+            let mut saw_no_textconv = false;
+            let mut i = 0usize;
+            let mut positional = 0usize;
+            while i < sub_args.len() {
+                let a = sub_args[i].as_str();
+                if after_sep {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
+                        return false;
+                    }
+                    positional += 1;
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if a == "-L" {
+                    let Some(val) = sub_args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.trim().is_empty() || val.starts_with('-') {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    if a == "--no-textconv" {
+                        saw_no_textconv = true;
+                    }
+                    let ok = matches!(
+                        a,
+                        "-n" | "--show-number"
+                            | "-e"
+                            | "--show-email"
+                            | "-w"
+                            | "-s"
+                            | "-l"
+                            | "-t"
+                            | "-f"
+                            | "--show-name"
+                            | "--line-porcelain"
+                            | "--porcelain"
+                            | "--incremental"
+                            | "--color-lines"
+                            | "--no-textconv"
+                    ) || a.strip_prefix("-L").is_some_and(|v| !v.is_empty())
+                        || a.starts_with("--date=")
+                        || a.strip_prefix("--abbrev=").is_some_and(is_ascii_uint);
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
+                        return false;
+                    }
+                    positional += 1;
+                }
+                i += 1;
+            }
+            saw_no_textconv && positional >= 1
+        }
+        "shortlog" => {
+            let mut after_sep = false;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if after_sep {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
+                        return false;
+                    }
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--summary"
+                            | "--numbered"
+                            | "--email"
+                            | "--committer"
+                            | "--no-merges"
+                            | "--all"
+                            | "--branches"
+                            | "--tags"
+                    ) || is_short_flag_cluster(a, &['s', 'n', 'e'])
+                        || a.starts_with("--since=")
+                        || a.starts_with("--until=");
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
+                    return false;
+                }
+            }
+            true
+        }
+        "grep" => {
+            let mut after_sep = false;
+            let mut saw_explicit_pattern = false;
+            let mut saw_positional_pattern = false;
+            let mut path_count = 0usize;
+            let mut i = 0usize;
+            while i < sub_args.len() {
+                let a = sub_args[i].as_str();
+                if after_sep {
+                    if !is_existing_non_root_git_grep_path(a, ws_path, &git_cwd, false) {
+                        return false;
+                    }
+                    path_count += 1;
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    if path_count > 0 {
+                        return false;
+                    }
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if a == "-e" {
+                    if saw_positional_pattern {
+                        return false;
+                    }
+                    let Some(val) = sub_args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.is_empty() {
+                        return false;
+                    }
+                    saw_explicit_pattern = true;
+                    i += 2;
+                    continue;
+                }
+                if matches!(a, "-A" | "-B" | "-C" | "--max-depth") {
+                    let Some(val) = sub_args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_ascii_uint(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--line-number"
+                            | "--ignore-case"
+                            | "--word-regexp"
+                            | "--fixed-strings"
+                            | "--extended-regexp"
+                            | "--perl-regexp"
+                            | "--invert-match"
+                            | "--files-with-matches"
+                            | "--files-without-match"
+                            | "--count"
+                            | "--quiet"
+                            | "--heading"
+                            | "--break"
+                            | "--cached"
+                            | "--color"
+                            | "--no-color"
+                    ) || is_short_flag_cluster(
+                        a,
+                        &['n', 'i', 'w', 'F', 'E', 'P', 'v', 'l', 'L', 'h', 'H', 'q'],
+                    ) || a.strip_prefix("-A").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-B").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-C").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--max-depth=").is_some_and(is_ascii_uint)
+                        || a.starts_with("--color=");
+                    if !ok {
+                        return false;
+                    }
+                } else if !saw_explicit_pattern && !saw_positional_pattern {
+                    saw_positional_pattern = true;
+                } else {
+                    if !is_existing_non_root_git_grep_path(a, ws_path, &git_cwd, true) {
+                        return false;
+                    }
+                    path_count += 1;
+                }
+                i += 1;
+            }
+            (saw_explicit_pattern || saw_positional_pattern) && path_count >= 1
+        }
+        "cat-file" => {
+            let mut positional = 0usize;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if a.starts_with('-') {
+                    let ok = matches!(a, "-t" | "-s" | "-e" | "-p");
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
+                        return false;
+                    }
+                    positional += 1;
+                }
+            }
+            positional >= 1
+        }
+        "merge-base" => {
+            let mut positional = 0usize;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--is-ancestor" | "--all" | "--octopus" | "--independent" | "--fork-point"
+                    );
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
+                        return false;
+                    }
+                    positional += 1;
+                }
+            }
+            positional >= 2
+        }
+        "rev-list" => {
+            let mut after_sep = false;
+            let mut i = 0usize;
+            let mut positional = 0usize;
+            while i < sub_args.len() {
+                let a = sub_args[i].as_str();
+                if after_sep {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if a == "-n" || a == "--max-count" {
+                    let Some(val) = sub_args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_ascii_uint(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--count"
+                            | "--first-parent"
+                            | "--merges"
+                            | "--no-merges"
+                            | "--left-right"
+                            | "--left-only"
+                            | "--right-only"
+                            | "--reverse"
+                            | "--all"
+                            | "--branches"
+                            | "--tags"
+                            | "--remotes"
+                            | "--abbrev-commit"
+                            | "--oneline"
+                    ) || a.strip_prefix("-n").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--max-count=").is_some_and(is_ascii_uint)
+                        || a.starts_with("--since=")
+                        || a.starts_with("--until=");
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
+                        return false;
+                    }
+                    positional += 1;
+                }
+                i += 1;
+            }
+            positional >= 1
+                || sub_args
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "--all" | "--branches" | "--tags" | "--remotes"))
+        }
+        "branch" => {
+            let mut expect_ref_val = false;
+            let mut saw_list = false;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if expect_ref_val {
+                    if a.starts_with('-')
+                        || !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd)
+                    {
+                        return false;
+                    }
+                    expect_ref_val = false;
+                    continue;
+                }
+                match a {
+                    "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--verbose"
+                    | "--show-current" | "--color" | "--no-color" | "--abbrev" | "--no-abbrev"
+                    | "-i" | "--ignore-case" | "--no-merged" | "--merged" => {}
+                    "--list" => {
+                        saw_list = true;
+                    }
+                    "--contains" | "--no-contains" | "--points-at" => {
+                        expect_ref_val = true;
+                    }
+                    _ if a.starts_with("--contains=")
+                        || a.starts_with("--no-contains=")
+                        || a.starts_with("--merged=")
+                        || a.starts_with("--no-merged=")
+                        || a.starts_with("--points-at=")
+                        || a.starts_with("--sort=")
+                        || a.starts_with("--format=")
+                        || a.starts_with("--color=")
+                        || a.starts_with("--abbrev=") => {}
+                    _ if a.starts_with('-') => return false,
+                    // Bare positional args are only permitted as filter patterns after `--list`.
+                    _ => {
+                        if !saw_list || is_sensitive_path_or_arg(a, Some(ws_str)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            !expect_ref_val
+        }
+        "tag" => {
+            let mut saw_list = false;
+            let mut expect_val = false;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if expect_val {
+                    if a.starts_with('-')
+                        || !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd)
+                    {
+                        return false;
+                    }
+                    expect_val = false;
+                    continue;
+                }
+                match a {
+                    "-l" | "--list" => saw_list = true,
+                    "-i" | "--ignore-case" | "--no-merged" | "--merged" | "--color"
+                    | "--no-color" => {}
+                    "-n" | "--contains" | "--no-contains" | "--points-at" => {
+                        expect_val = true;
+                    }
+                    _ if a.strip_prefix("-n").is_some_and(is_ascii_uint)
+                        || a.starts_with("--sort=")
+                        || a.starts_with("--format=")
+                        || a.starts_with("--contains=")
+                        || a.starts_with("--no-contains=")
+                        || a.starts_with("--merged=")
+                        || a.starts_with("--no-merged=")
+                        || a.starts_with("--points-at=") => {}
+                    _ if a.starts_with('-') => return false,
+                    _ => {
+                        if !saw_list || is_sensitive_path_or_arg(a, Some(ws_str)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            saw_list && !expect_val
+        }
+        // Explicitly disallow network-capable `git remote show`: allow ONLY `git remote` with no
+        // args or `-v` / `--verbose`.
+        "remote" => match sub_args {
+            [] => true,
+            [only] => matches!(only.as_str(), "-v" | "--verbose"),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_safe_head_tail_count(val: &str, allow_plus: bool) -> bool {
+    if let Some(rest) = val.strip_prefix('+') {
+        allow_plus && is_ascii_uint(rest)
+    } else {
+        is_ascii_uint(val)
+    }
+}
+
+fn is_safe_find_numeric_arg(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let body = trimmed
+        .strip_prefix('+')
+        .or_else(|| trimmed.strip_prefix('-'))
+        .unwrap_or(trimmed);
+    if body.is_empty() {
+        return false;
+    }
+    let digits = body
+        .strip_suffix(|c: char| matches!(c, 'b' | 'c' | 'w' | 'k' | 'M' | 'G'))
+        .unwrap_or(body);
+    is_ascii_uint(digits)
+}
+
+/// Fail-closed verifier for pre-tokenized shell argv slices (`Vec<String>` / `&[String]`)
+/// permitting ONLY curated read-only inspection commands with explicit positive option allowlists
+/// and strict path confinement within `ws_path` (resolving relative path operands against
+/// `effective_cwd`).
+fn is_safe_read_only_shell_argv_in_cwd(
+    argv: &[String],
+    ws_path: &Path,
+    effective_cwd: &Path,
+    allow_git_read_only: bool,
+) -> bool {
+    let Some(ws_str) = ws_path.to_str() else {
+        return false;
+    };
+    if canonical_existing_workspace_root(Some(ws_str)).is_none() {
+        return false;
+    }
+    if argv.is_empty() {
+        return false;
+    }
+
+    for tok in argv {
+        if tok.is_empty() || contains_forbidden_raw_shell_chars(tok) {
+            return false;
+        }
+    }
+
+    let program = argv[0].as_str();
+    // Reject path-qualified binaries (e.g. `./ls`, `/bin/sh`) and whitespace-padded names.
+    if program != program.trim() || program.contains('/') || program.contains('\\') {
+        return false;
+    }
+    let program_lower = program.to_ascii_lowercase();
+    if FORBIDDEN_READ_ONLY_SHELL_COMMANDS.contains(&program_lower.as_str()) {
+        return false;
+    }
+
+    let args = &argv[1..];
+    for arg in args {
+        if token_arg_has_sensitive_value(arg, Some(ws_str)) {
+            return false;
+        }
+    }
+
+    match program {
+        "pwd" => args
+            .iter()
+            .all(|a| matches!(a.as_str(), "-L" | "-P" | "--logical" | "--physical")),
+        "whoami" => args.is_empty(),
+        "id" => args.iter().all(|a| {
+            matches!(
+                a.as_str(),
+                "--user" | "--group" | "--groups" | "--name" | "--real"
+            ) || is_short_flag_cluster(a.as_str(), &['u', 'g', 'G', 'n', 'r'])
+        }),
+        "uname" => args.iter().all(|a| {
+            matches!(
+                a.as_str(),
+                "--all"
+                    | "--kernel-name"
+                    | "--nodename"
+                    | "--kernel-release"
+                    | "--kernel-version"
+                    | "--machine"
+                    | "--processor"
+                    | "--hardware-platform"
+                    | "--operating-system"
+            ) || is_short_flag_cluster(a.as_str(), &['a', 's', 'n', 'r', 'v', 'm', 'p', 'i', 'o'])
+        }),
+        "which" => {
+            let mut count = 0usize;
+            for arg in args {
+                let a = arg.as_str();
+                if matches!(a, "-a" | "--all") {
+                    continue;
+                }
+                if a.starts_with('-')
+                    || a.starts_with('.')
+                    || a.contains('/')
+                    || a.contains('\\')
+                    || !a.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-')
+                    })
+                {
+                    return false;
+                }
+                count += 1;
+            }
+            count >= 1
+        }
+        "ls" => {
+            let mut after_sep = false;
+            for arg in args {
+                let a = arg.as_str();
+                if after_sep {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--all"
+                            | "--almost-all"
+                            | "--human-readable"
+                            | "--recursive"
+                            | "--reverse"
+                            | "--directory"
+                            | "--classify"
+                            | "--no-group"
+                            | "--numeric-uid-gid"
+                            | "--color"
+                            | "--color=auto"
+                            | "--color=always"
+                            | "--color=never"
+                            | "--group-directories-first"
+                            | "--full-time"
+                            | "--sort=none"
+                            | "--sort=size"
+                            | "--sort=time"
+                            | "--sort=version"
+                            | "--sort=extension"
+                    ) || is_short_flag_cluster(
+                        a,
+                        &[
+                            'l', 'a', 'A', 'h', '1', 'r', 'S', 't', 'F', 'R', 'd', 'C', 'i', 'm',
+                            'n', 'p', 'q', 's', 'u', 'U', 'X', 'v',
+                        ],
+                    );
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                    return false;
+                }
+            }
+            true
+        }
+        "cat" => {
+            let mut after_sep = false;
+            let mut paths = 0usize;
+            for arg in args {
+                let a = arg.as_str();
+                if after_sep {
+                    if a == "-" || !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--number"
+                            | "--number-nonblank"
+                            | "--squeeze-blank"
+                            | "--show-ends"
+                            | "--show-tabs"
+                            | "--show-all"
+                            | "--show-nonprinting"
+                    ) || is_short_flag_cluster(
+                        a,
+                        &['n', 'b', 'E', 'T', 's', 'v', 'A', 'e', 't'],
+                    );
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                }
+            }
+            paths >= 1
+        }
+        "head" | "tail" => {
+            let is_tail = program == "tail";
+            let mut after_sep = false;
+            let mut paths = 0usize;
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if after_sep {
+                    if a == "-" || !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(a, "-n" | "--lines" | "-c" | "--bytes") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_safe_head_tail_count(val, is_tail) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(a, "-q" | "--quiet" | "--silent" | "-v" | "--verbose")
+                        || a.strip_prefix('-')
+                            .is_some_and(|v| is_safe_head_tail_count(v, false))
+                        || a.strip_prefix("-n")
+                            .is_some_and(|v| is_safe_head_tail_count(v, is_tail))
+                        || a.strip_prefix("-c")
+                            .is_some_and(|v| is_safe_head_tail_count(v, is_tail))
+                        || a.strip_prefix("--lines=")
+                            .is_some_and(|v| is_safe_head_tail_count(v, is_tail))
+                        || a.strip_prefix("--bytes=")
+                            .is_some_and(|v| is_safe_head_tail_count(v, is_tail));
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                }
+                i += 1;
+            }
+            paths >= 1
+        }
+        "wc" => {
+            let mut after_sep = false;
+            let mut paths = 0usize;
+            for arg in args {
+                let a = arg.as_str();
+                if after_sep {
+                    if a == "-" || !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--lines" | "--words" | "--bytes" | "--chars" | "--max-line-length"
+                    ) || is_short_flag_cluster(a, &['l', 'w', 'c', 'L', 'm']);
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                }
+            }
+            paths >= 1
+        }
+        "stat" => {
+            let mut after_sep = false;
+            let mut paths = 0usize;
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if after_sep {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(a, "-c" | "--format" | "--printf") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.trim().is_empty() {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(a, "-t" | "--terse" | "-x")
+                        || a.starts_with("--format=")
+                        || a.starts_with("--printf=");
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                }
+                i += 1;
+            }
+            paths >= 1
+        }
+        "file" => {
+            let mut after_sep = false;
+            let mut paths = 0usize;
+            for arg in args {
+                let a = arg.as_str();
+                if after_sep {
+                    if a == "-" || !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--brief"
+                            | "--mime"
+                            | "--mime-type"
+                            | "--mime-encoding"
+                            | "--no-pad"
+                            | "--no-dereference"
+                    ) || is_short_flag_cluster(a, &['b', 'i', 'I', 'N', 'h']);
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                }
+            }
+            paths >= 1
+        }
+        "tree" => {
+            let mut after_sep = false;
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if after_sep {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if a == "-L" {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_ascii_uint(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if matches!(a, "-I" | "-P") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.trim().is_empty() || is_sensitive_path_or_arg(val, Some(ws_str)) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(a, "--dirsfirst" | "--noreport" | "--gitignore" | "--prune")
+                        || is_short_flag_cluster(
+                            a,
+                            &['d', 'f', 'i', 'D', 'F', 'p', 'h', 's', 'u', 'C', 'n', 'r'],
+                        );
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        "grep" | "egrep" | "fgrep" => {
+            // Strictly non-recursive: disallow `-r`, `-R`, `--recursive`, `-S`, `-d`,
+            // `--directories`, `--devices`, `-f`, `--file`, and require at least one explicit,
+            // confined, non-sensitive, non-root file path operand.
+            let mut after_sep = false;
+            let mut saw_explicit_pattern = false;
+            let mut saw_positional_pattern = false;
+            let mut path_count = 0usize;
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if after_sep {
+                    if !saw_explicit_pattern && !saw_positional_pattern {
+                        saw_positional_pattern = true;
+                    } else if !is_explicit_non_root_search_path(a, ws_path, effective_cwd) {
+                        return false;
+                    } else {
+                        path_count += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(a, "-e" | "--regexp") {
+                    if saw_positional_pattern {
+                        return false;
+                    }
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.is_empty() {
+                        return false;
+                    }
+                    saw_explicit_pattern = true;
+                    i += 2;
+                    continue;
+                }
+                if matches!(
+                    a,
+                    "-A" | "--after-context"
+                        | "-B"
+                        | "--before-context"
+                        | "-C"
+                        | "--context"
+                        | "-m"
+                        | "--max-count"
+                ) {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_ascii_uint(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    if let Some(val) = a.strip_prefix("--regexp=") {
+                        if saw_positional_pattern || val.is_empty() {
+                            return false;
+                        }
+                        saw_explicit_pattern = true;
+                        i += 1;
+                        continue;
+                    }
+                    let ok = matches!(
+                        a,
+                        "--line-number"
+                            | "--ignore-case"
+                            | "--fixed-strings"
+                            | "--word-regexp"
+                            | "--line-regexp"
+                            | "--invert-match"
+                            | "--files-with-matches"
+                            | "--files-without-match"
+                            | "--count"
+                            | "--with-filename"
+                            | "--no-filename"
+                            | "--quiet"
+                            | "--silent"
+                            | "--extended-regexp"
+                            | "--perl-regexp"
+                            | "--only-matching"
+                            | "--color=never"
+                            | "--color=auto"
+                            | "--color=always"
+                            | "--binary-files=without-match"
+                    ) || is_short_flag_cluster(
+                        a,
+                        &[
+                            'n', 'i', 'w', 'x', 'F', 'E', 'P', 'v', 'l', 'L', 'c', 'H', 'h', 'q',
+                            's', 'o', 'I',
+                        ],
+                    ) || a.strip_prefix("-A").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-B").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-C").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-m").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--after-context=")
+                            .is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--before-context=")
+                            .is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--context=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--max-count=").is_some_and(is_ascii_uint);
+                    if !ok {
+                        return false;
+                    }
+                } else if !saw_explicit_pattern && !saw_positional_pattern {
+                    saw_positional_pattern = true;
+                } else {
+                    if !is_explicit_non_root_search_path(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    path_count += 1;
+                }
+                i += 1;
+            }
+            (saw_explicit_pattern || saw_positional_pattern) && path_count >= 1
+        }
+        "rg" => {
+            // Strictly separate ripgrep verifier: disallow `-r`/`--replace`, `-u`/`--unrestricted`,
+            // `--no-ignore*`, `--hidden`/`-.`, `-L`/`--follow`, `--pre`, `--pre-glob`, `-f`/`--file`,
+            // validate `-g`/`--glob`/`--iglob` against `is_safe_rg_glob`, and require at least one
+            // explicit, confined, non-root path operand (never omitted path or `.`).
+            let mut after_sep = false;
+            let mut saw_explicit_pattern = false;
+            let mut saw_positional_pattern = false;
+            let mut files_only = false;
+            let mut path_count = 0usize;
+            let mut i = 0usize;
+            let is_safe_rg_type = |v: &str| {
+                !v.is_empty()
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            };
+            while i < args.len() {
+                let a = args[i].as_str();
+                if after_sep {
+                    if !files_only && !saw_explicit_pattern && !saw_positional_pattern {
+                        saw_positional_pattern = true;
+                    } else if !is_explicit_non_root_search_path(a, ws_path, effective_cwd) {
+                        return false;
+                    } else {
+                        path_count += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(a, "-e" | "--regexp") {
+                    if saw_positional_pattern {
+                        return false;
+                    }
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.is_empty() {
+                        return false;
+                    }
+                    saw_explicit_pattern = true;
+                    i += 2;
+                    continue;
+                }
+                if matches!(
+                    a,
+                    "-A" | "--after-context"
+                        | "-B"
+                        | "--before-context"
+                        | "-C"
+                        | "--context"
+                        | "-m"
+                        | "--max-count"
+                        | "--max-depth"
+                        | "--max-columns"
+                ) {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_ascii_uint(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if matches!(a, "-t" | "--type" | "-T" | "--type-not") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_safe_rg_type(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if matches!(a, "-g" | "--glob" | "--iglob") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_safe_rg_glob(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    if a == "--files" {
+                        if saw_positional_pattern {
+                            return false;
+                        }
+                        files_only = true;
+                        i += 1;
+                        continue;
+                    }
+                    if let Some(val) = a.strip_prefix("--regexp=") {
+                        if saw_positional_pattern || val.is_empty() {
+                            return false;
+                        }
+                        saw_explicit_pattern = true;
+                        i += 1;
+                        continue;
+                    }
+                    let ok = matches!(
+                        a,
+                        "--line-number"
+                            | "--no-line-number"
+                            | "--ignore-case"
+                            | "--smart-case"
+                            | "--case-sensitive"
+                            | "--fixed-strings"
+                            | "--word-regexp"
+                            | "--line-regexp"
+                            | "--invert-match"
+                            | "--files-with-matches"
+                            | "--files-without-match"
+                            | "--count"
+                            | "--count-matches"
+                            | "--with-filename"
+                            | "--no-filename"
+                            | "--no-heading"
+                            | "--heading"
+                            | "--quiet"
+                            | "--silent"
+                            | "--only-matching"
+                            | "--color=never"
+                            | "--color=auto"
+                            | "--color=always"
+                            | "--vimgrep"
+                            | "--json"
+                            | "--stats"
+                            | "--multiline"
+                            | "--sort=path"
+                            | "--sortr=path"
+                    ) || is_short_flag_cluster(
+                        a,
+                        &[
+                            'n', 'N', 'i', 'S', 's', 'F', 'w', 'x', 'v', 'l', 'c', 'H', 'I', 'q',
+                            'o', 'U',
+                        ],
+                    ) || a.strip_prefix("-A").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-B").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-C").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-m").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--after-context=")
+                            .is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--before-context=")
+                            .is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--context=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--max-count=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--max-depth=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--max-columns=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--type=").is_some_and(is_safe_rg_type)
+                        || a.strip_prefix("--type-not=").is_some_and(is_safe_rg_type)
+                        || a.strip_prefix("-g").is_some_and(is_safe_rg_glob)
+                        || a.strip_prefix("--glob=").is_some_and(is_safe_rg_glob)
+                        || a.strip_prefix("--iglob=").is_some_and(is_safe_rg_glob);
+                    if !ok {
+                        return false;
+                    }
+                } else if !files_only && !saw_explicit_pattern && !saw_positional_pattern {
+                    saw_positional_pattern = true;
+                } else {
+                    if !is_explicit_non_root_search_path(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    path_count += 1;
+                }
+                i += 1;
+            }
+            (files_only || saw_explicit_pattern || saw_positional_pattern) && path_count >= 1
+        }
+        "find" => {
+            let mut i = 0usize;
+            // Optional leading `-P` (never follow symlinks); explicitly reject `-L`/`-H`.
+            while i < args.len() && args[i] == "-P" {
+                i += 1;
+            }
+            // Leading search paths before the first predicate/expression.
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a.starts_with('-') || a == "!" {
+                    break;
+                }
+                if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                    return false;
+                }
+                i += 1;
+            }
+            // Strict positive predicate allowlist.
+            while i < args.len() {
+                let a = args[i].as_str();
+                match a {
+                    "-print" | "-print0" | "-ls" | "-empty" | "-readable" | "-not" | "!"
+                    | "-and" | "-a" | "-or" | "-depth" | "-prune" | "-xdev" | "-mount" => {
+                        i += 1;
+                    }
+                    "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename"
+                    | "-regex" | "-iregex" => {
+                        let Some(val) = args.get(i + 1) else {
+                            return false;
+                        };
+                        if val.trim().is_empty() || is_sensitive_path_or_arg(val, Some(ws_str)) {
+                            return false;
+                        }
+                        i += 2;
+                    }
+                    "-type" => {
+                        let Some(val) = args.get(i + 1) else {
+                            return false;
+                        };
+                        if val.is_empty()
+                            || !val
+                                .split(',')
+                                .all(|part| matches!(part, "f" | "d" | "l" | "p" | "s"))
+                        {
+                            return false;
+                        }
+                        i += 2;
+                    }
+                    "-maxdepth" | "-mindepth" => {
+                        let Some(val) = args.get(i + 1) else {
+                            return false;
+                        };
+                        if !is_ascii_uint(val) {
+                            return false;
+                        }
+                        i += 2;
+                    }
+                    "-size" | "-mtime" | "-mmin" | "-ctime" | "-cmin" | "-atime" | "-amin" => {
+                        let Some(val) = args.get(i + 1) else {
+                            return false;
+                        };
+                        if !is_safe_find_numeric_arg(val) {
+                            return false;
+                        }
+                        i += 2;
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
+        "git" => {
+            allow_git_read_only && is_safe_git_read_only_argv_in_cwd(args, ws_path, effective_cwd)
+        }
+        _ => false,
+    }
+}
+
+/// Fail-closed verifier for pre-tokenized shell argv slices (`Vec<String>` / `&[String]`)
+/// permitting ONLY curated read-only inspection commands with explicit positive option allowlists
+/// and strict path confinement within an existing `workspace_root` directory (always returning
+/// `false` when `workspace_root` is `None`).
+#[cfg(test)]
+pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Option<&str>) -> bool {
+    let Some(ws_str) = workspace_root else {
+        return false;
+    };
+    if canonical_existing_workspace_root(Some(ws_str)).is_none() {
+        return false;
+    }
+    let ws_path = Path::new(ws_str.trim());
+    is_safe_read_only_shell_argv_in_cwd(argv, ws_path, ws_path, true)
+}
+
+#[cfg(test)]
+fn is_safe_read_only_shell_command_in_cwd(
+    command: &str,
+    ws_path: &Path,
+    effective_cwd: &Path,
+) -> bool {
+    let Some(tokens) = parse_simple_posix_tokens(command) else {
+        return false;
+    };
+    is_safe_read_only_shell_argv_in_cwd(&tokens, ws_path, effective_cwd, true)
+}
+
+/// Pure fail-closed verifier for single-string shell commands permitting ONLY curated read-only
+/// inspection commands without shell chaining, redirections, expansions, globs, or sensitive paths,
+/// strictly confined within an existing `workspace_root` directory (always returning `false` when
+/// `workspace_root` is `None`).
+#[cfg(test)]
+pub(crate) fn is_safe_read_only_shell_command(command: &str, workspace_root: Option<&str>) -> bool {
+    let Some(ws_str) = workspace_root else {
+        return false;
+    };
+    if canonical_existing_workspace_root(Some(ws_str)).is_none() {
+        return false;
+    }
+    let ws_path = Path::new(ws_str.trim());
+    is_safe_read_only_shell_command_in_cwd(command, ws_path, ws_path)
+}
+
+fn is_shell_wrapper_binary(program: &str) -> bool {
+    matches!(
+        program,
+        "/bin/bash" | "bash" | "/usr/bin/bash" | "/bin/sh" | "sh" | "/usr/bin/sh"
+    )
+}
+
+/// Strictly non-recursive (max 1 unwrap) single-command shell wrapper verifier for provider
+/// execute payloads (e.g. isolated Codex wrapping commands in `/bin/bash -lc 'ls -la'`).
+///
+/// Only unwraps an exact 3-token `<shell> <flag> <inner>` invocation where `<shell>` is in the
+/// POSIX shell allowlist, `<flag>` is `-c` (or `-lc` ONLY when `allow_login_shell_wrapper` is
+/// `true`), and `<inner>` tokenizes via [`parse_simple_posix_tokens`] into a non-shell command
+/// verified directly by [`is_safe_read_only_shell_argv_in_cwd`].
+fn is_safe_read_only_shell_argv_or_single_wrapper_in_cwd(
+    argv: &[String],
+    ws_path: &Path,
+    effective_cwd: &Path,
+    allow_login_shell_wrapper: bool,
+    allow_git_read_only: bool,
+) -> bool {
+    let flag_allowed = argv
+        .get(1)
+        .is_some_and(|flag| flag == "-c" || (allow_login_shell_wrapper && flag == "-lc"));
+    if argv.len() == 3 && is_shell_wrapper_binary(argv[0].as_str()) && flag_allowed {
+        let inner = argv[2].as_str();
+        if inner.trim().is_empty() {
+            return false;
+        }
+        let Some(inner_argv) = parse_simple_posix_tokens(inner) else {
+            return false;
+        };
+        if inner_argv.is_empty() || is_shell_wrapper_binary(inner_argv[0].as_str()) {
+            return false;
+        }
+        return is_safe_read_only_shell_argv_in_cwd(
+            &inner_argv,
+            ws_path,
+            effective_cwd,
+            allow_git_read_only,
+        );
+    }
+    is_safe_read_only_shell_argv_in_cwd(argv, ws_path, effective_cwd, allow_git_read_only)
+}
+
+fn is_safe_read_only_command_value_in_cwd(
+    val: &Value,
+    ws_path: &Path,
+    effective_cwd: &Path,
+    allow_login_shell_wrapper: bool,
+    allow_git_read_only: bool,
+) -> bool {
+    match val {
+        Value::String(s) => {
+            let Some(tokens) = parse_simple_posix_tokens(s) else {
+                return false;
+            };
+            is_safe_read_only_shell_argv_or_single_wrapper_in_cwd(
+                &tokens,
+                ws_path,
+                effective_cwd,
+                allow_login_shell_wrapper,
+                allow_git_read_only,
+            )
+        }
+        Value::Array(arr) if !arr.is_empty() => {
+            let mut argv = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return false;
+                };
+                argv.push(s.to_string());
+            }
+            is_safe_read_only_shell_argv_or_single_wrapper_in_cwd(
+                &argv,
+                ws_path,
+                effective_cwd,
+                allow_login_shell_wrapper,
+                allow_git_read_only,
+            )
+        }
+        _ => false,
+    }
+}
+
+const CODEX_READ_ONLY_COMMAND_VALUE_KEYS: &[&str] = &["command", "cmd", "parsedCmd", "argv"];
+
+const ACP_READ_ONLY_COMMAND_VALUE_KEYS: &[&str] =
+    &["command", "cmd", "parsedCmd", "argv", "CommandLine"];
+
+const CODEX_READ_ONLY_CWD_KEYS: &[&str] =
+    &["cwd", "workingDirectory", "working_directory", "workdir"];
+
+const ACP_READ_ONLY_CWD_KEYS: &[&str] = &[
+    "cwd",
+    "Cwd",
+    "workingDirectory",
+    "working_directory",
+    "workdir",
+];
+
+/// Permissible non-null keys in Codex `item/commandExecution/requestApproval` payloads.
+/// ACP/Antigravity-only execute keys (`CommandLine`, `Cwd`, `WaitMsBeforeAsync`,
+/// `NotificationTimeoutSeconds`, `toolSummary`, `IsDaemon`) are intentionally EXCLUDED here so
+/// Codex rejects them fail-closed.
+/// `"rawInput"` and `"input"` are intentionally EXCLUDED here and permitted ONLY via
+/// `extra_allowed` on top-level `params` so depth-2 nested payloads are always rejected
+/// fail-closed.
+const ALLOWED_CODEX_READ_ONLY_COMMAND_KEYS: &[&str] = &[
+    "command",
+    "cmd",
+    "parsedCmd",
+    "argv",
+    "cwd",
+    "workingDirectory",
+    "working_directory",
+    "workdir",
+    "timeout",
+    "timeoutMs",
+    "timeout_ms",
+    "description",
+    "reason",
+    "title",
+    "kind",
+    "name",
+    "toolCallId",
+    "callId",
+    "id",
+    "status",
+    "locations",
+];
+
+/// Permissible non-null keys in ACP command/execute approval payloads.
+/// Note: top-level `params.args` is permitted ONLY when absent or `Value::Null`; `toolCall.args`
+/// is permitted ONLY on ACP `toolCall` objects when `null` or a JSON object validated identically
+/// to `rawInput`. Any non-null `arguments`, `env`, `environment`, `shell`, `script`,
+/// `commandLine`, `command_line`, `grantRoot`, `stdin`, `networkApprovalContext`, or unknown key
+/// is rejected fail-closed. `"CommandLine"` is validated through the command verifier, `"Cwd"`
+/// through strict cwd confinement, `"IsDaemon"` must be `false`/null, `"WaitMsBeforeAsync"` and
+/// `"NotificationTimeoutSeconds"` must be non-negative integers/null, and `"toolSummary"` must be
+/// a string/null.
+/// `"rawInput"` and `"input"` are intentionally EXCLUDED here and permitted ONLY via
+/// `extra_allowed` on top-level `params` and `toolCall` objects so depth-2 nested payloads are
+/// always rejected fail-closed.
+const ALLOWED_ACP_READ_ONLY_COMMAND_KEYS: &[&str] = &[
+    "command",
+    "cmd",
+    "parsedCmd",
+    "argv",
+    "CommandLine",
+    "cwd",
+    "Cwd",
+    "workingDirectory",
+    "working_directory",
+    "workdir",
+    "timeout",
+    "timeoutMs",
+    "timeout_ms",
+    "WaitMsBeforeAsync",
+    "NotificationTimeoutSeconds",
+    "toolSummary",
+    "IsDaemon",
+    "description",
+    "reason",
+    "title",
+    "kind",
+    "name",
+    "toolCallId",
+    "callId",
+    "id",
+    "status",
+    "locations",
+];
+
+const ALLOWED_ACP_READ_SEARCH_KEYS: &[&str] = &[
+    "path",
+    "paths",
+    "file_path",
+    "filePath",
+    "filepath",
+    "target_file",
+    "targetFile",
+    "file",
+    "files",
+    "directory",
+    "dir",
+    "root",
+    "search_path",
+    "searchPath",
+    "cwd",
+    "workingDirectory",
+    "working_directory",
+    "workdir",
+    "query",
+    "pattern",
+    "regex",
+    "glob",
+    "startLine",
+    "endLine",
+    "start_line",
+    "end_line",
+    "offset",
+    "limit",
+    "maxResults",
+    "max_results",
+    "line",
+    "lines",
+    "caseSensitive",
+    "case_sensitive",
+    "include",
+    "exclude",
+    "description",
+    "reason",
+    "title",
+    "kind",
+    "name",
+    "toolName",
+    "tool",
+    "toolCallId",
+    "callId",
+    "id",
+    "status",
+    "locations",
+];
+
+const READ_ONLY_SINGLE_PATH_KEYS: &[&str] = &[
+    "path",
+    "file",
+    "file_path",
+    "filePath",
+    "filepath",
+    "target_file",
+    "targetFile",
+    "directory",
+    "dir",
+    "root",
+    "search_path",
+    "searchPath",
+];
+
+const READ_ONLY_LOCATION_EXTRA_KEYS: &[&str] = &[
+    "line",
+    "lines",
+    "startLine",
+    "endLine",
+    "start_line",
+    "end_line",
+    "column",
+    "col",
+    "range",
+    "cwd",
+    "workingDirectory",
+    "working_directory",
+    "workdir",
+];
+
+fn extract_read_only_location_object_paths(
+    loc_map: &serde_json::Map<String, Value>,
+    ws_path: &Path,
+    default_cwd: &Path,
+    out_paths: &mut Vec<(String, PathBuf)>,
+) -> bool {
+    let mut loc_cwd: Option<PathBuf> = None;
+    for key in ["cwd", "workingDirectory", "working_directory", "workdir"] {
+        if let Some(val) = loc_map.get(key)
+            && !val.is_null()
+        {
+            let Some(s) = val.as_str() else {
+                return false;
+            };
+            let Some(dir) = resolve_confined_existing_dir(s, ws_path, ws_path) else {
+                return false;
+            };
+            let Ok(canon_dir) = std::fs::canonicalize(&dir) else {
+                return false;
+            };
+            match &loc_cwd {
+                None => loc_cwd = Some(dir),
+                Some(prev) => {
+                    let Ok(prev_canon) = std::fs::canonicalize(prev) else {
+                        return false;
+                    };
+                    if prev_canon != canon_dir {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    let effective_loc_cwd = loc_cwd.unwrap_or_else(|| default_cwd.to_path_buf());
+    let mut found_path = false;
+    for (k, v) in loc_map {
+        if v.is_null() {
+            continue;
+        }
+        if READ_ONLY_SINGLE_PATH_KEYS.contains(&k.as_str()) {
+            let Some(s) = v.as_str() else {
+                return false;
+            };
+            if s.is_empty() || s != s.trim() {
+                return false;
+            }
+            out_paths.push((s.to_string(), effective_loc_cwd.clone()));
+            found_path = true;
+        } else if !READ_ONLY_LOCATION_EXTRA_KEYS.contains(&k.as_str()) {
+            return false;
+        }
+    }
+    found_path
+}
+
+/// Uniformly extracts ALL declared path/directory/file/location operands across ALL containers
+/// (`params`, `tool_calls`, `params.rawInput`, `params.input`, `toolCall.rawInput`,
+/// `toolCall.input`), failing closed on non-string/invalid shapes, empty strings, or
+/// leading/trailing whitespace without silently trimming POSIX filenames.
+fn extract_read_only_container_paths(
+    containers: &[&Value],
+    ws_path: &Path,
+    effective_cwd: &Path,
+) -> Option<Vec<(String, PathBuf)>> {
+    let mut paths = Vec::new();
+    for container in containers {
+        let map = container.as_object()?;
+        if let Some(kind_val) = map.get("kind")
+            && !kind_val.is_null()
+            && !kind_val.is_string()
+        {
+            return None;
+        }
+        for key in READ_ONLY_SINGLE_PATH_KEYS {
+            if let Some(val) = map.get(*key)
+                && !val.is_null()
+            {
+                let s = val.as_str()?;
+                if s.is_empty() || s != s.trim() {
+                    return None;
+                }
+                paths.push((s.to_string(), effective_cwd.to_path_buf()));
+            }
+        }
+        for batch_key in ["files", "paths"] {
+            if let Some(val) = map.get(batch_key)
+                && !val.is_null()
+            {
+                match val {
+                    Value::String(s) => {
+                        if s.is_empty() || s != s.trim() {
+                            return None;
+                        }
+                        paths.push((s.clone(), effective_cwd.to_path_buf()));
+                    }
+                    Value::Array(arr) => {
+                        for elem in arr {
+                            match elem {
+                                Value::String(s) => {
+                                    if s.is_empty() || s != s.trim() {
+                                        return None;
+                                    }
+                                    paths.push((s.clone(), effective_cwd.to_path_buf()));
+                                }
+                                Value::Object(obj) => {
+                                    if !extract_read_only_location_object_paths(
+                                        obj,
+                                        ws_path,
+                                        effective_cwd,
+                                        &mut paths,
+                                    ) {
+                                        return None;
+                                    }
+                                }
+                                _ => return None,
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        if let Some(locs) = map.get("locations")
+            && !locs.is_null()
+        {
+            match locs {
+                Value::String(s) => {
+                    if s.is_empty() || s != s.trim() {
+                        return None;
+                    }
+                    paths.push((s.clone(), effective_cwd.to_path_buf()));
+                }
+                Value::Array(arr) => {
+                    for elem in arr {
+                        match elem {
+                            Value::String(s) => {
+                                if s.is_empty() || s != s.trim() {
+                                    return None;
+                                }
+                                paths.push((s.clone(), effective_cwd.to_path_buf()));
+                            }
+                            Value::Object(obj) => {
+                                if !extract_read_only_location_object_paths(
+                                    obj,
+                                    ws_path,
+                                    effective_cwd,
+                                    &mut paths,
+                                ) {
+                                    return None;
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                Value::Object(obj) => {
+                    if !extract_read_only_location_object_paths(
+                        obj,
+                        ws_path,
+                        effective_cwd,
+                        &mut paths,
+                    ) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(paths)
+}
+
+fn validate_read_only_search_globs(containers: &[&Value]) -> bool {
+    for container in containers {
+        let Some(map) = container.as_object() else {
+            return false;
+        };
+        for key in ["glob", "include"] {
+            let Some(val) = map.get(key) else {
+                continue;
+            };
+            if val.is_null() {
+                continue;
+            }
+            match val {
+                Value::String(s) => {
+                    if s.is_empty() || s != s.trim() || !is_safe_rg_glob(s) {
+                        return false;
+                    }
+                }
+                Value::Array(arr) => {
+                    for elem in arr {
+                        let Some(s) = elem.as_str() else {
+                            return false;
+                        };
+                        if s.is_empty() || s != s.trim() || !is_safe_rg_glob(s) {
+                            return false;
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+fn object_non_null_keys_allowed(
+    obj: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    extra_allowed: &[&str],
+) -> bool {
+    for (k, v) in obj {
+        if v.is_null() {
+            continue;
+        }
+        if !allowed.contains(&k.as_str()) && !extra_allowed.contains(&k.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resolves any declared cwd key in `cwd_keys` across `containers` strictly inside `ws_path`,
+/// rejecting symlinks/escapes, non-existent directories, or conflicting multi-container cwds.
+/// Defaults to `ws_path` when no cwd key is declared.
+fn resolve_declared_payload_cwd(
+    containers: &[&Value],
+    ws_path: &Path,
+    cwd_keys: &[&str],
+) -> Option<PathBuf> {
+    let mut resolved: Option<(PathBuf, PathBuf)> = None;
+    for container in containers {
+        let Some(map) = container.as_object() else {
+            continue;
+        };
+        for key in cwd_keys {
+            if let Some(val) = map.get(*key)
+                && !val.is_null()
+            {
+                let cwd_str = val.as_str()?;
+                let dir = resolve_confined_existing_dir(cwd_str, ws_path, ws_path)?;
+                let canon_dir = std::fs::canonicalize(&dir).ok()?;
+                match &resolved {
+                    None => resolved = Some((dir, canon_dir)),
+                    Some((_, prev_canon)) if *prev_canon == canon_dir => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+    }
+    match resolved {
+        Some((dir, _)) => Some(dir),
+        None => normalize_absolute_lexical_path(ws_path),
+    }
+}
+
+/// Validates ACP harness-specific execute metadata keys (`WaitMsBeforeAsync`,
+/// `NotificationTimeoutSeconds`, `toolSummary`, `IsDaemon`) across all containers.
+/// Fails closed if `IsDaemon` is `true` or non-boolean, if timeout fields are negative/non-integer,
+/// or if `toolSummary` is not a string.
+fn validate_read_only_command_metadata_values(containers: &[&Value]) -> bool {
+    for container in containers {
+        let Some(map) = container.as_object() else {
+            return false;
+        };
+        for key in ["WaitMsBeforeAsync", "NotificationTimeoutSeconds"] {
+            if let Some(val) = map.get(key)
+                && !val.is_null()
+                && val.as_u64().is_none()
+            {
+                return false;
+            }
+        }
+        if let Some(val) = map.get("toolSummary")
+            && !val.is_null()
+            && !val.is_string()
+        {
+            return false;
+        }
+        if let Some(val) = map.get("IsDaemon")
+            && !val.is_null()
+            && !matches!(val, Value::Bool(false))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_codex_execpolicy_amendment(
+    val: &Value,
+    ws_path: &Path,
+    effective_cwd: &Path,
+    allow_git_read_only: bool,
+) -> bool {
+    let Some(arr) = val.as_array() else {
+        return false;
+    };
+    if arr.is_empty() {
+        return false;
+    }
+    let mut argv = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return false;
+        };
+        argv.push(s.to_string());
+    }
+    is_safe_read_only_shell_argv_in_cwd(&argv, ws_path, effective_cwd, allow_git_read_only)
+}
+
+fn validate_codex_top_level_metadata(
+    map: &serde_json::Map<String, Value>,
+    ws_path: &Path,
+    effective_cwd: &Path,
+    expected_thread_id: Option<&str>,
+    expected_turn_id: Option<&str>,
+    allow_login_shell_wrapper: bool,
+    allow_git_read_only: bool,
+) -> bool {
+    let Some(ws_str) = ws_path.to_str() else {
+        return false;
+    };
+    if let Some(val) = map.get("threadId")
+        && !val.is_null()
+    {
+        let Some(tid) = val.as_str() else {
+            return false;
+        };
+        if tid.trim().is_empty() {
+            return false;
+        }
+        if let Some(exp) = expected_thread_id
+            && tid != exp
+        {
+            return false;
+        }
+    } else if expected_thread_id.is_some() {
+        return false;
+    }
+    if let Some(val) = map.get("turnId")
+        && !val.is_null()
+    {
+        let Some(tid) = val.as_str() else {
+            return false;
+        };
+        if tid.trim().is_empty() {
+            return false;
+        }
+        if let Some(exp) = expected_turn_id
+            && tid != exp
+        {
+            return false;
+        }
+    } else if expected_turn_id.is_some() {
+        return false;
+    }
+    if let Some(val) = map.get("startedAtMs")
+        && !val.is_null()
+        && val.as_u64().is_none()
+    {
+        return false;
+    }
+    if let Some(val) = map.get("environmentId")
+        && !val.is_null()
+    {
+        let Some(env_id) = val.as_str() else {
+            return false;
+        };
+        if env_id != "local" {
+            return false;
+        }
+    }
+    if let Some(val) = map.get("proposedExecpolicyAmendment")
+        && !val.is_null()
+        && !validate_codex_execpolicy_amendment(val, ws_path, effective_cwd, allow_git_read_only)
+    {
+        return false;
+    }
+    if let Some(val) = map.get("availableDecisions")
+        && !val.is_null()
+    {
+        let Some(arr) = val.as_array() else {
+            return false;
+        };
+        if arr.is_empty() {
+            return false;
+        }
+        let mut has_accept = false;
+        for item in arr {
+            match item {
+                Value::String(s)
+                    if matches!(
+                        s.as_str(),
+                        "accept" | "acceptForSession" | "decline" | "cancel"
+                    ) =>
+                {
+                    if s == "accept" {
+                        has_accept = true;
+                    }
+                }
+                Value::Object(obj) if obj.len() == 1 => {
+                    let Some(amend_obj) = obj
+                        .get("acceptWithExecpolicyAmendment")
+                        .and_then(Value::as_object)
+                    else {
+                        return false;
+                    };
+                    if amend_obj.len() != 1 {
+                        return false;
+                    }
+                    let Some(amend_val) = amend_obj.get("execpolicy_amendment") else {
+                        return false;
+                    };
+                    if !validate_codex_execpolicy_amendment(
+                        amend_val,
+                        ws_path,
+                        effective_cwd,
+                        allow_git_read_only,
+                    ) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        if !has_accept {
+            return false;
+        }
+    }
+    if let Some(val) = map.get("commandActions")
+        && !val.is_null()
+    {
+        let Some(arr) = val.as_array() else {
+            return false;
+        };
+        for item in arr {
+            if contains_whitespace_padded_key(item) {
+                return false;
+            }
+            let Some(action_map) = item.as_object() else {
+                return false;
+            };
+            if !action_map
+                .keys()
+                .all(|k| matches!(k.as_str(), "type" | "command" | "path" | "name" | "query"))
+            {
+                return false;
+            }
+            let Some(action_type) = action_map.get("type").and_then(Value::as_str) else {
+                return false;
+            };
+            match action_type {
+                "listFiles" | "read" | "search" => {
+                    if let Some(cmd_val) = action_map.get("command")
+                        && !cmd_val.is_null()
+                        && !is_safe_read_only_command_value_in_cwd(
+                            cmd_val,
+                            ws_path,
+                            effective_cwd,
+                            allow_login_shell_wrapper,
+                            allow_git_read_only,
+                        )
+                    {
+                        return false;
+                    }
+                    if let Some(path_val) = action_map.get("path")
+                        && !path_val.is_null()
+                    {
+                        let Some(p) = path_val.as_str() else {
+                            return false;
+                        };
+                        if !is_confined_read_only_path_in_cwd(p, ws_path, effective_cwd) {
+                            return false;
+                        }
+                    }
+                    for text_key in ["name", "query"] {
+                        if let Some(text_val) = action_map.get(text_key)
+                            && !text_val.is_null()
+                        {
+                            let Some(s) = text_val.as_str() else {
+                                return false;
+                            };
+                            if is_sensitive_path_or_arg(s, Some(ws_str)) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                "unknown" => {
+                    if ["path", "name", "query"]
+                        .iter()
+                        .any(|k| action_map.get(*k).is_some_and(|v| !v.is_null()))
+                    {
+                        return false;
+                    }
+                    let Some(cmd_val) = action_map.get("command").filter(|v| !v.is_null()) else {
+                        return false;
+                    };
+                    if !is_safe_read_only_command_value_in_cwd(
+                        cmd_val,
+                        ws_path,
+                        effective_cwd,
+                        allow_login_shell_wrapper,
+                        allow_git_read_only,
+                    ) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+fn json_value_contains_sensitive_string(val: &Value, workspace_root: Option<&str>) -> bool {
+    match val {
+        Value::String(s) => is_sensitive_path_or_arg(s, workspace_root),
+        Value::Array(arr) => arr
+            .iter()
+            .any(|v| json_value_contains_sensitive_string(v, workspace_root)),
+        Value::Object(map) => map
+            .values()
+            .any(|v| json_value_contains_sensitive_string(v, workspace_root)),
+        _ => false,
+    }
+}
+
+fn tool_name_looks_like_mcp(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower == "call_mcp_tool"
+        || lower == "dispatch"
+        || lower.starts_with("mcp_")
+        || lower.starts_with("mcp:")
+        || lower.starts_with("mcp-")
+        || lower.starts_with("mcp/")
+        || lower.starts_with("dispatch-")
+        || lower.starts_with("dispatch_")
+        || lower.starts_with("dispatch:")
+        || lower.starts_with("dispatch/")
+        || lower.contains("mcp")
+}
+
+fn title_looks_like_mcp(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower == "call_mcp_tool"
+        || lower.contains("call_mcp_tool")
+        || lower.starts_with("mcp")
+        || lower.contains("mcp_")
+        || lower.contains("mcp:")
+        || lower.contains("mcp/")
+        || lower.contains(" mcp ")
+        || lower.ends_with(" mcp")
+        || lower.starts_with("dispatch:")
+        || lower.starts_with("dispatch-")
+        || lower.starts_with("dispatch_")
+        || lower.starts_with("dispatch/")
+        || lower.contains("dispatch-mcp")
+        || lower.contains("dispatch_mcp")
+}
+
+/// Fail-closed verifier for ACP `session/request_permission` requests permitting ONLY verified
+/// native safe read-only file/search inspection or curated read-only inspection commands strictly
+/// confined within an existing `workspace_root` directory (always returns `false` when
+/// `workspace_root` is `None`).
+///
+/// Mutually exclusive with MCP-shaped requests: any request that looks like an MCP tool call is
+/// unconditionally rejected here so unverified MCP requests always escalate to `approval_bridge`.
+/// Read-only `git` inspection commands are permitted ONLY when `allow_git_read_only` is `true`
+/// (i.e. when the ACP harness was launched with isolated Git configuration).
+fn is_safe_read_only_acp_permission_request_with_git_policy(
+    params: &Value,
+    tool_kind: &str,
+    _runtime_kind: RuntimeKind,
+    workspace_root: Option<&str>,
+    allow_git_read_only: bool,
+) -> bool {
+    let Some(ws_str) = workspace_root else {
+        return false;
+    };
+    if canonical_existing_workspace_root(Some(ws_str)).is_none() {
+        return false;
+    }
+    let ws_path = Path::new(ws_str.trim());
+
+    if contains_whitespace_padded_key(params) || acp_permission_looks_like_mcp(params, tool_kind) {
+        return false;
+    }
+    let Some(params_map) = params.as_object() else {
+        return false;
+    };
+    let tc_val = params.get("toolCall");
+    if tc_val.is_some_and(Value::is_array) {
+        return false;
+    }
+    let mut tool_calls = Vec::new();
+    collect_object_values(tc_val, &mut tool_calls);
+    if tool_calls.is_empty() {
+        return false;
+    }
+
+    let lower_kind = tool_kind.trim().to_ascii_lowercase();
+    // Explicitly reject mutating and non-inspection tool kinds fail-closed.
+    if !matches!(
+        lower_kind.as_str(),
+        "read" | "search" | "execute" | "terminal" | "command" | "shell" | "run_command"
+    ) {
+        return false;
+    }
+
+    // Reject ANY non-null `args` on top-level params. On `toolCall` objects ONLY, permit
+    // `sessionUpdate` (`"tool_call"` | `"tool_call_update"`), `content` (null or `[]`), and
+    // `args` ONLY when null or a JSON object (never an array or primitive), validating
+    // `toolCall.args` identically to `rawInput`/`input`.
+    if params_map.get("args").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
+
+    let mut normalized_inputs: Vec<Value> = Vec::new();
+    for tc in &tool_calls {
+        if let Some(su) = tc.get("sessionUpdate")
+            && !su.is_null()
+            && !matches!(su.as_str(), Some("tool_call" | "tool_call_update"))
+        {
+            return false;
+        }
+        if let Some(content) = tc.get("content")
+            && !content.is_null()
+            && !content.as_array().is_some_and(Vec::is_empty)
+        {
+            return false;
+        }
+        if let Some(args_val) = tc.get("args")
+            && !args_val.is_null()
+        {
+            if !args_val.is_object() || contains_whitespace_padded_key(args_val) {
+                return false;
+            }
+            normalized_inputs.push(args_val.clone());
+        }
+    }
+    for container in std::iter::once(params).chain(tool_calls.iter().copied()) {
+        for input_key in ["rawInput", "input"] {
+            let Some(raw_val) = container.get(input_key) else {
+                continue;
+            };
+            if raw_val.is_null() {
+                continue;
+            }
+            let (objs, had_err) = normalize_acp_raw_input_objects(Some(raw_val));
+            if had_err || objs.is_empty() {
+                return false;
+            }
+            for obj in objs {
+                if contains_whitespace_padded_key(&obj) {
+                    return false;
+                }
+                normalized_inputs.push(obj);
+            }
+        }
+    }
+
+    let mut containers: Vec<&Value> =
+        Vec::with_capacity(1 + tool_calls.len() + normalized_inputs.len());
+    containers.push(params);
+    containers.extend(tool_calls.iter().copied());
+    containers.extend(normalized_inputs.iter());
+
+    // Collect any declared tool names across ALL containers (`params`, `toolCall`,
+    // `params.rawInput`, `params.input`, `toolCall.rawInput`, `toolCall.input`) so spoofed or
+    // unknown tool names cannot piggyback on `kind: "read"` / `"search"` / `"execute"`.
+    let mut declared_tool_names: Vec<String> = Vec::new();
+    for container in &containers {
+        let Some(map) = container.as_object() else {
+            continue;
+        };
+        for key in ["toolName", "name", "tool", "ToolName", "tool_name"] {
+            if let Some(val) = map.get(key)
+                && !val.is_null()
+            {
+                let Some(name_str) = val.as_str() else {
+                    return false;
+                };
+                let trimmed = name_str.trim();
+                if !trimmed.is_empty() {
+                    declared_tool_names.push(trimmed.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    // Branch 1: Native Read or Search tool kinds (strict key allowlist, no command keys, and
+    // BOTH `read` and `search` MUST declare at least one explicit confined path).
+    if matches!(lower_kind.as_str(), "read" | "search") {
+        if declared_tool_names
+            .iter()
+            .any(|n| !ALLOWED_NATIVE_READ_SEARCH_TOOL_NAMES.contains(&n.as_str()))
+        {
+            return false;
+        }
+        if !object_non_null_keys_allowed(
+            params_map,
+            ALLOWED_ACP_READ_SEARCH_KEYS,
+            &["sessionId", "toolCall", "options", "rawInput", "input"],
+        ) {
+            return false;
+        }
+        for tc in &tool_calls {
+            let Some(tc_map) = tc.as_object() else {
+                return false;
+            };
+            if !object_non_null_keys_allowed(
+                tc_map,
+                ALLOWED_ACP_READ_SEARCH_KEYS,
+                &["rawInput", "input", "args", "sessionUpdate", "content"],
+            ) {
+                return false;
+            }
+        }
+        for raw_in in &normalized_inputs {
+            let Some(in_map) = raw_in.as_object() else {
+                return false;
+            };
+            if !object_non_null_keys_allowed(in_map, ALLOWED_ACP_READ_SEARCH_KEYS, &[]) {
+                return false;
+            }
+            if json_value_contains_sensitive_string(raw_in, Some(ws_str)) {
+                return false;
+            }
+        }
+
+        if !validate_read_only_search_globs(&containers) {
+            return false;
+        }
+
+        let Some(effective_cwd) =
+            resolve_declared_payload_cwd(&containers, ws_path, CODEX_READ_ONLY_CWD_KEYS)
+        else {
+            return false;
+        };
+
+        let Some(extracted_paths) =
+            extract_read_only_container_paths(&containers, ws_path, &effective_cwd)
+        else {
+            return false;
+        };
+
+        // BOTH native `read` and `search` MUST declare at least one explicit confined path
+        // (never auto-approve pathless `search` / `codebase_search`). Enforce `is_search` rules
+        // whenever `kind == "search"` OR a search tool name / search input key appears under
+        // `kind == "read"`.
+        if extracted_paths.is_empty() {
+            return false;
+        }
+        const SEARCH_TOOL_NAMES: &[&str] = &[
+            "grep",
+            "grep_search",
+            "rg",
+            "ripgrep",
+            "find",
+            "find_files",
+            "find_by_name",
+            "glob",
+            "search",
+            "search_files",
+            "codebase_search",
+            "file_search",
+            "text_search",
+        ];
+        const SEARCH_INPUT_KEYS: &[&str] =
+            &["query", "pattern", "regex", "glob", "include", "exclude"];
+        let has_search_tool_name = declared_tool_names
+            .iter()
+            .any(|n| SEARCH_TOOL_NAMES.contains(&n.as_str()));
+        let has_search_key = containers.iter().any(|container| {
+            container.as_object().is_some_and(|map| {
+                map.iter().any(|(k, v)| {
+                    !v.is_null()
+                        && SEARCH_INPUT_KEYS.contains(&k.trim().to_ascii_lowercase().as_str())
+                })
+            })
+        });
+        let is_search = lower_kind == "search" || has_search_tool_name || has_search_key;
+        for (p, p_cwd) in &extracted_paths {
+            if is_search {
+                if !is_explicit_non_root_search_path(p, ws_path, p_cwd) {
+                    return false;
+                }
+            } else if !is_confined_read_only_path_in_cwd(p, ws_path, p_cwd) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Branch 2: Native Execute / terminal / command-bearing request with strict positive payload
+    // key allowlist and declared-cwd-aware command verification.
+    if declared_tool_names
+        .iter()
+        .any(|n| !ALLOWED_NATIVE_EXECUTE_TOOL_NAMES.contains(&n.as_str()))
+    {
+        return false;
+    }
+    if !object_non_null_keys_allowed(
+        params_map,
+        ALLOWED_ACP_READ_ONLY_COMMAND_KEYS,
+        &["sessionId", "toolCall", "options", "rawInput", "input"],
+    ) {
+        return false;
+    }
+    for tc in &tool_calls {
+        let Some(tc_map) = tc.as_object() else {
+            return false;
+        };
+        if !object_non_null_keys_allowed(
+            tc_map,
+            ALLOWED_ACP_READ_ONLY_COMMAND_KEYS,
+            &[
+                "toolName",
+                "tool",
+                "rawInput",
+                "input",
+                "args",
+                "sessionUpdate",
+                "content",
+            ],
+        ) {
+            return false;
+        }
+    }
+    for raw_in in &normalized_inputs {
+        let Some(in_map) = raw_in.as_object() else {
+            return false;
+        };
+        if !object_non_null_keys_allowed(in_map, ALLOWED_ACP_READ_ONLY_COMMAND_KEYS, &[]) {
+            return false;
+        }
+    }
+
+    if !validate_read_only_command_metadata_values(&containers) {
+        return false;
+    }
+
+    let Some(effective_cwd) =
+        resolve_declared_payload_cwd(&containers, ws_path, ACP_READ_ONLY_CWD_KEYS)
+    else {
+        return false;
+    };
+
+    let mut found_command = false;
+    for container in &containers {
+        let Some(map) = container.as_object() else {
+            continue;
+        };
+        for key in ACP_READ_ONLY_COMMAND_VALUE_KEYS {
+            if let Some(val) = map.get(*key)
+                && !val.is_null()
+            {
+                if !is_safe_read_only_command_value_in_cwd(
+                    val,
+                    ws_path,
+                    &effective_cwd,
+                    false,
+                    allow_git_read_only,
+                ) {
+                    return false;
+                }
+                found_command = true;
+            }
+        }
+    }
+    if !found_command {
+        return false;
+    }
+
+    // Uniformly verify any declared paths/locations across ALL containers remain non-sensitive and
+    // workspace-confined under `effective_cwd`.
+    let Some(extracted_paths) =
+        extract_read_only_container_paths(&containers, ws_path, &effective_cwd)
+    else {
+        return false;
+    };
+    for (p, p_cwd) in &extracted_paths {
+        if !is_confined_read_only_path_in_cwd(p, ws_path, p_cwd) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+fn is_safe_read_only_acp_permission_request(
+    params: &Value,
+    tool_kind: &str,
+    runtime_kind: RuntimeKind,
+    workspace_root: Option<&str>,
+) -> bool {
+    is_safe_read_only_acp_permission_request_with_git_policy(
+        params,
+        tool_kind,
+        runtime_kind,
+        workspace_root,
+        true,
+    )
+}
+
+/// Fail-closed verifier for Codex `item/commandExecution/requestApproval` payloads permitting ONLY
+/// curated read-only inspection commands strictly confined within an existing `workspace_root`
+/// directory (always returns `false` when `workspace_root` is `None`), enforcing a strict
+/// positive payload key allowlist, active thread/turn/environment binding, and declared-`cwd`
+/// path resolution.
+fn is_safe_read_only_codex_command_approval_for_turn(
+    params: &Value,
+    workspace_root: Option<&str>,
+    expected_thread_id: Option<&str>,
+    expected_turn_id: Option<&str>,
+    allow_login_shell_wrapper: bool,
+    allow_git_read_only: bool,
+) -> bool {
+    let Some(ws_str) = workspace_root else {
+        return false;
+    };
+    if canonical_existing_workspace_root(Some(ws_str)).is_none() {
+        return false;
+    }
+    let ws_path = Path::new(ws_str.trim());
+
+    if contains_whitespace_padded_key(params) {
+        return false;
+    }
+    let Some(map) = params.as_object() else {
+        return false;
+    };
+    if !object_non_null_keys_allowed(
+        map,
+        ALLOWED_CODEX_READ_ONLY_COMMAND_KEYS,
+        &[
+            "threadId",
+            "turnId",
+            "itemId",
+            "rawInput",
+            "input",
+            "startedAtMs",
+            "environmentId",
+            "commandActions",
+            "proposedExecpolicyAmendment",
+            "availableDecisions",
+        ],
+    ) {
+        return false;
+    }
+
+    let mut nested_inputs: Vec<Value> = Vec::new();
+    for input_key in ["rawInput", "input"] {
+        let Some(raw_val) = map.get(input_key) else {
+            continue;
+        };
+        if raw_val.is_null() {
+            continue;
+        }
+        let Some(obj) = raw_val.as_object() else {
+            return false;
+        };
+        if contains_whitespace_padded_key(raw_val)
+            || !object_non_null_keys_allowed(obj, ALLOWED_CODEX_READ_ONLY_COMMAND_KEYS, &[])
+        {
+            return false;
+        }
+        nested_inputs.push(raw_val.clone());
+    }
+
+    let mut containers: Vec<&Value> = Vec::with_capacity(1 + nested_inputs.len());
+    containers.push(params);
+    containers.extend(nested_inputs.iter());
+
+    let Some(effective_cwd) =
+        resolve_declared_payload_cwd(&containers, ws_path, CODEX_READ_ONLY_CWD_KEYS)
+    else {
+        return false;
+    };
+
+    if !validate_codex_top_level_metadata(
+        map,
+        ws_path,
+        &effective_cwd,
+        expected_thread_id,
+        expected_turn_id,
+        allow_login_shell_wrapper,
+        allow_git_read_only,
+    ) {
+        return false;
+    }
+
+    // Uniformly verify any declared locations/paths across all containers remain strictly confined.
+    let Some(extracted_paths) =
+        extract_read_only_container_paths(&containers, ws_path, &effective_cwd)
+    else {
+        return false;
+    };
+    for (p, p_cwd) in &extracted_paths {
+        if !is_confined_read_only_path_in_cwd(p, ws_path, p_cwd) {
+            return false;
+        }
+    }
+
+    let mut found_command = false;
+    for container in &containers {
+        let Some(c_map) = container.as_object() else {
+            continue;
+        };
+        for key in CODEX_READ_ONLY_COMMAND_VALUE_KEYS {
+            if let Some(val) = c_map.get(*key)
+                && !val.is_null()
+            {
+                if !is_safe_read_only_command_value_in_cwd(
+                    val,
+                    ws_path,
+                    &effective_cwd,
+                    allow_login_shell_wrapper,
+                    allow_git_read_only,
+                ) {
+                    return false;
+                }
+                found_command = true;
+            }
+        }
+    }
+    found_command
+}
+
+#[cfg(test)]
+fn is_safe_read_only_codex_command_approval(params: &Value, workspace_root: Option<&str>) -> bool {
+    is_safe_read_only_codex_command_approval_for_turn(
+        params,
+        workspace_root,
+        None,
+        None,
+        true,
+        true,
+    )
+}
+
 fn acp_permission_looks_like_mcp(params: &Value, tool_kind: &str) -> bool {
     let lower_kind = tool_kind.trim().to_ascii_lowercase();
     if matches!(lower_kind.as_str(), "mcp" | "mcp_tool" | "tool" | "other") {
         return true;
     }
-    let Some(tc) = params.get("toolCall").and_then(Value::as_object) else {
-        return false;
-    };
-    if [
-        "serverName",
-        "server",
-        "mcpServer",
-        "server_name",
-        "mcp_server",
-    ]
-    .iter()
-    .any(|key| tc.get(*key).is_some_and(|v| !v.is_null()))
-    {
-        return true;
+    let mut containers: Vec<Value> = vec![params.clone()];
+    for input_key in ["rawInput", "input", "args"] {
+        let (objs, _) = normalize_acp_raw_input_objects(params.get(input_key));
+        containers.extend(objs);
     }
-    for key in ["title", "toolName", "name", "tool"] {
-        if let Some(s) = tc.get(key).and_then(Value::as_str) {
-            let lower = s.to_ascii_lowercase();
-            if lower.contains("mcp") || lower.contains("dispatch") {
+    if let Some(tc_val) = params.get("toolCall") {
+        let mut tool_calls = Vec::new();
+        collect_object_values(Some(tc_val), &mut tool_calls);
+        for tc in tool_calls {
+            containers.push(tc.clone());
+            for input_key in ["rawInput", "input", "args"] {
+                let (objs, _) = normalize_acp_raw_input_objects(tc.get(input_key));
+                containers.extend(objs);
+            }
+        }
+    }
+
+    for container in &containers {
+        let Some(map) = container.as_object() else {
+            continue;
+        };
+        for (k, v) in map {
+            if v.is_null() {
+                continue;
+            }
+            let key_lower = k.trim().to_ascii_lowercase();
+            if matches!(
+                key_lower.as_str(),
+                "servername"
+                    | "server"
+                    | "mcpserver"
+                    | "server_name"
+                    | "mcp_server"
+                    | "mcptool"
+                    | "mcp_tool"
+            ) {
                 return true;
             }
+            if matches!(
+                key_lower.as_str(),
+                "toolname" | "name" | "tool" | "tool_name"
+            ) && v.as_str().is_some_and(tool_name_looks_like_mcp)
+            {
+                return true;
+            }
+            if key_lower == "title" && v.as_str().is_some_and(title_looks_like_mcp) {
+                return true;
+            }
+        }
+        // Detect Antigravity's `call_mcp_tool` wrapper body (`ToolName` + `Arguments`).
+        if map.get("ToolName").is_some_and(|v| !v.is_null())
+            && map.get("Arguments").is_some_and(|v| !v.is_null())
+        {
+            return true;
         }
     }
     false
@@ -5683,7 +9809,7 @@ impl HarnessProvider for AcpChatProvider {
         let session_pool_key = (req.org_id.clone(), req.session_id.clone());
         let pooled = self.take_pooled_and_sweep(&session_pool_key).await;
 
-        let deadline = tokio::time::Instant::now() + req.timeout;
+        let mut deadline = tokio::time::Instant::now() + req.timeout;
         let handshake_deadline =
             (tokio::time::Instant::now() + config.handshake_timeout).min(deadline);
 
@@ -5713,7 +9839,11 @@ impl HarnessProvider for AcpChatProvider {
                     stale.conn.terminate().await;
                 }
                 let connect_wd = effective_handle_cwd.as_deref().map(Path::new);
-                let (mut conn, resolved_cwd_path) = transport.connect(connect_wd).await?;
+                let (mut conn, resolved_cwd_path) = transport
+                    .connect(connect_wd, is_comms_room_scoped_mcp)
+                    .await?;
+                let resolved_cwd_path =
+                    std::fs::canonicalize(&resolved_cwd_path).unwrap_or(resolved_cwd_path);
                 let Some(resolved_cwd) = resolved_cwd_path.to_str().map(str::to_string) else {
                     conn.terminate().await;
                     return Err(ChatProviderError::Unavailable {
@@ -5920,6 +10050,7 @@ impl HarnessProvider for AcpChatProvider {
                         conn,
                         acp_session_id,
                         handle_cwd: effective_handle_cwd.clone(),
+                        resolved_cwd,
                         has_mcp: desired_has_mcp,
                         autonomy: req.effective_autonomy,
                         mcp_fingerprint: current_mcp_fp,
@@ -6927,22 +11058,28 @@ impl HarnessProvider for AcpChatProvider {
                 if req_method == "session/request_permission" {
                     let (tool_kind, action, summary) =
                         classify_acp_permission_request(&params, &secret_refs);
+                    let looks_like_mcp = acp_permission_looks_like_mcp(&params, &tool_kind);
+                    let mut waited_on_approval_bridge = false;
+                    let mut approval_bridge_card_id: Option<DecisionCardId> = None;
+                    let mut suspended_turn_budget: Option<Duration> = None;
+                    let mut forced_allow_option_id: Option<String> = None;
                     let allow = match req.effective_autonomy {
-                        ChatAutonomyMode::PlanReadOnly
-                            if is_comms_room_scoped_mcp
-                                && is_verified_comms_room_mcp_permission_request_for_runtime(
-                                    &params,
-                                    expected_comms_room_id,
-                                    self.runtime_kind,
-                                ) =>
+                        _ if is_comms_room_scoped_mcp
+                            && is_verified_comms_room_mcp_permission_request_for_runtime(
+                                &params,
+                                expected_comms_room_id,
+                                self.runtime_kind,
+                            )
+                            && select_acp_allow_once_option(&params).is_some() =>
                         {
+                            forced_allow_option_id = select_acp_allow_once_option(&params);
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
                                     decision_card_id: None,
                                     approved: true,
                                     resolution: "auto_approved_comms_room_mcp".to_string(),
                                     reason: Some(
-                                        "verified room-scoped Dispatch MCP tool permitted under plan_read_only"
+                                        "verified room-scoped Dispatch MCP tool permitted"
                                             .to_string(),
                                     ),
                                 })
@@ -6979,8 +11116,10 @@ impl HarnessProvider for AcpChatProvider {
                             && is_verified_dispatch_chat_mcp_permission_request_for_runtime(
                                 &params,
                                 self.runtime_kind,
-                            ) =>
+                            )
+                            && select_acp_allow_once_option(&params).is_some() =>
                         {
+                            forced_allow_option_id = select_acp_allow_once_option(&params);
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
                                     decision_card_id: None,
@@ -6988,6 +11127,33 @@ impl HarnessProvider for AcpChatProvider {
                                     resolution: "auto_approved_dispatch_mcp".to_string(),
                                     reason: Some(
                                         "verified Dispatch MCP tool permitted".to_string(),
+                                    ),
+                                })
+                                .await;
+                            true
+                        }
+                        ChatAutonomyMode::ApprovalRequired
+                            if is_comms_room_scoped_mcp
+                                && !looks_like_mcp
+                                && !is_privileged_or_deploy_action(action)
+                                && is_safe_read_only_acp_permission_request_with_git_policy(
+                                    &params,
+                                    &tool_kind,
+                                    self.runtime_kind,
+                                    Some(live.resolved_cwd.as_str()),
+                                    is_comms_room_scoped_mcp,
+                                )
+                                && select_acp_allow_once_option(&params).is_some() =>
+                        {
+                            forced_allow_option_id = select_acp_allow_once_option(&params);
+                            let _ = event_tx
+                                .send(ChatTurnEvent::ApprovalResolved {
+                                    decision_card_id: None,
+                                    approved: true,
+                                    resolution: "auto_approved_read_only_inspection".to_string(),
+                                    reason: Some(
+                                        "safe read-only inspection permitted under approval_required autonomy"
+                                            .to_string(),
                                     ),
                                 })
                                 .await;
@@ -7014,7 +11180,9 @@ impl HarnessProvider for AcpChatProvider {
                             ) && acp_permission_paths_confined(
                                 &tool_kind,
                                 &params,
-                                effective_handle_cwd.as_deref(),
+                                effective_handle_cwd
+                                    .as_ref()
+                                    .map(|_| live.resolved_cwd.as_str()),
                             ) =>
                         {
                             let _ = event_tx
@@ -7030,9 +11198,7 @@ impl HarnessProvider for AcpChatProvider {
                             true
                         }
                         _ => {
-                            if effective_mcp_bridge.is_some()
-                                && acp_permission_looks_like_mcp(&params, &tool_kind)
-                            {
+                            if effective_mcp_bridge.is_some() && looks_like_mcp {
                                 let (tool_call_keys, safe_tool_name, safe_title) =
                                     redacted_acp_permission_log_fields(&params, &secret_refs);
                                 tracing::warn!(
@@ -7057,10 +11223,20 @@ impl HarnessProvider for AcpChatProvider {
                                 {
                                     None => false,
                                     Some(mut pending) => {
+                                        waited_on_approval_bridge = true;
                                         let card_id = pending.decision_card_id().clone();
-                                        let appr_deadline = (tokio::time::Instant::now()
-                                            + approval_timeout)
-                                            .min(deadline);
+                                        approval_bridge_card_id = Some(card_id.clone());
+                                        let appr_deadline = if is_comms_room_scoped_mcp {
+                                            let remaining_turn_budget = deadline
+                                                .saturating_duration_since(
+                                                    tokio::time::Instant::now(),
+                                                );
+                                            suspended_turn_budget = Some(remaining_turn_budget);
+                                            tokio::time::Instant::now() + approval_timeout
+                                        } else {
+                                            (tokio::time::Instant::now() + approval_timeout)
+                                                .min(deadline)
+                                        };
                                         enum AcpApprovalWaitOutcome {
                                             Decided(bool),
                                             TimedOut,
@@ -7230,11 +11406,16 @@ impl HarnessProvider for AcpChatProvider {
                                                 let mut interrupted_during_drain: Option<String> =
                                                     None;
                                                 let owner_decision = if should_drain {
-                                                    let drain_wait = deadline
-                                                        .saturating_duration_since(
-                                                            tokio::time::Instant::now(),
-                                                        )
-                                                        .min(Duration::from_secs(10));
+                                                    let drain_wait =
+                                                        if suspended_turn_budget.is_some() {
+                                                            Duration::from_secs(10)
+                                                        } else {
+                                                            deadline
+                                                                .saturating_duration_since(
+                                                                    tokio::time::Instant::now(),
+                                                                )
+                                                                .min(Duration::from_secs(10))
+                                                        };
                                                     if drain_wait.is_zero() {
                                                         None
                                                     } else {
@@ -7290,8 +11471,11 @@ impl HarnessProvider for AcpChatProvider {
                                                     )
                                                     .await);
                                                 }
+                                                let within_turn_deadline = suspended_turn_budget
+                                                    .is_some()
+                                                    || tokio::time::Instant::now() < deadline;
                                                 if let Some(decision) = owner_decision
-                                                    && tokio::time::Instant::now() < deadline
+                                                    && within_turn_deadline
                                                 {
                                                     decision.is_approved()
                                                 } else {
@@ -7308,7 +11492,15 @@ impl HarnessProvider for AcpChatProvider {
                                                             })
                                                             .await;
                                                     }
-                                                    if tokio::time::Instant::now() >= deadline {
+                                                    let turn_budget_exhausted =
+                                                        match suspended_turn_budget {
+                                                            Some(rem) => rem.is_zero(),
+                                                            None => {
+                                                                tokio::time::Instant::now()
+                                                                    >= deadline
+                                                            }
+                                                        };
+                                                    if turn_budget_exhausted {
                                                         let reject_reply =
                                                             build_acp_chat_permission_response(
                                                                 req_id, &params, false,
@@ -7354,10 +11546,60 @@ impl HarnessProvider for AcpChatProvider {
                             }
                         }
                     };
-                    let reply = build_acp_chat_permission_response(req_id, &params, allow);
+                    let mut lease_lost_on_resume = false;
+                    if waited_on_approval_bridge
+                        && let Some(ref bridge) = req.approval_bridge
+                        && !bridge.on_approval_wait_finished().await
+                    {
+                        lease_lost_on_resume = true;
+                    }
+                    let mut effective_allow = allow && !lease_lost_on_resume;
+                    if effective_allow
+                        && waited_on_approval_bridge
+                        && req.effective_autonomy == ChatAutonomyMode::ApprovalRequired
+                    {
+                        if let Some(opt_id) = select_acp_allow_once_option(&params) {
+                            forced_allow_option_id = Some(opt_id);
+                        } else {
+                            effective_allow = false;
+                            let _ = event_tx
+                                .send(ChatTurnEvent::ApprovalResolved {
+                                    decision_card_id: approval_bridge_card_id,
+                                    approved: false,
+                                    resolution: "declined_missing_allow_once".to_string(),
+                                    reason: Some(
+                                        "persistent allow_always grants are not permitted for single-action approvals under approval_required autonomy"
+                                            .to_string(),
+                                    ),
+                                })
+                                .await;
+                        }
+                    }
+                    let reply =
+                        if effective_allow && let Some(ref option_id) = forced_allow_option_id {
+                            build_acp_chat_permission_selected_response(req_id, option_id)
+                        } else {
+                            build_acp_chat_permission_response(req_id, &params, effective_allow)
+                        };
                     if let Err(err) = live.conn.send_frame(reply).await {
                         live.conn.terminate().await;
                         return Err(err);
+                    }
+                    if lease_lost_on_resume {
+                        return Err(graceful_acp_cancel(
+                            &mut live,
+                            prompt_rpc_id,
+                            cancel_grace,
+                            &mut accumulated,
+                            &mut needs_paragraph_break,
+                            &event_tx,
+                            &secret_refs,
+                            "Turn lease lost when resuming after approval".to_string(),
+                        )
+                        .await);
+                    }
+                    if let Some(remaining_budget) = suspended_turn_budget {
+                        deadline = tokio::time::Instant::now() + remaining_budget;
                     }
                 } else {
                     let unsupported = json!({
@@ -8299,19 +12541,52 @@ impl HarnessProvider for CodexChatProvider {
             _ => req.mcp_bridge.as_ref(),
         };
         let desired_has_mcp = effective_mcp_bridge.is_some();
-        let desired_comms_room_scoped = effective_mcp_bridge.is_some_and(|b| b.comms_room_scoped);
-        let existing_thread_id = req.existing_handle.as_ref().and_then(|v| {
-            let tid = v.get("thread_id").and_then(Value::as_str)?;
-            let handle_cwd = v.get("cwd").and_then(Value::as_str);
-            let cwd_matches = handle_cwd == req.working_directory.as_deref();
-            let mcp_matches = v.get("has_mcp").and_then(Value::as_bool) == Some(desired_has_mcp);
-            let autonomy_matches =
-                v.get("autonomy").and_then(Value::as_str) == Some(req.effective_autonomy.as_str());
-            let comms_scoped_matches = v.get("comms_room_scoped").and_then(Value::as_bool)
-                == Some(desired_comms_room_scoped);
-            (cwd_matches && mcp_matches && autonomy_matches && comms_scoped_matches)
-                .then(|| tid.to_string())
-        });
+        let is_comms_room_scoped_mcp = effective_mcp_bridge
+            .and_then(comms_room_scoped_bridge_room_id)
+            .is_some();
+
+        // When an unbound comms-room turn runs under `ApprovalRequired`, provision a fresh
+        // ephemeral `0700` sandbox directory kept alive for the lifetime of this turn so Codex has
+        // a real confined working directory for safe read-only inspection without elevating
+        // `has_worktree` or persisting a thread handle tied to a deleted temp directory.
+        let _codex_ephemeral_sandbox = if req.working_directory.is_none()
+            && is_comms_room_scoped_mcp
+            && req.effective_autonomy == ChatAutonomyMode::ApprovalRequired
+        {
+            Some(AcpChatSandboxDir::create()?)
+        } else {
+            None
+        };
+        let ephemeral_codex_cwd = match _codex_ephemeral_sandbox.as_ref() {
+            Some(sandbox) => {
+                let canon_work =
+                    std::fs::canonicalize(&sandbox.work).unwrap_or_else(|_| sandbox.work.clone());
+                Some(canon_work.to_str().map(str::to_string).ok_or_else(|| {
+                    ChatProviderError::Unavailable {
+                        reason: "Codex ephemeral sandbox path is not valid UTF-8".to_string(),
+                        retryable: false,
+                    }
+                })?)
+            }
+            None => None,
+        };
+        let existing_thread_id = if ephemeral_codex_cwd.is_some() {
+            None
+        } else {
+            req.existing_handle.as_ref().and_then(|v| {
+                let tid = v.get("thread_id").and_then(Value::as_str)?;
+                let handle_cwd = v.get("cwd").and_then(Value::as_str);
+                let cwd_matches = handle_cwd == req.working_directory.as_deref();
+                let mcp_matches =
+                    v.get("has_mcp").and_then(Value::as_bool) == Some(desired_has_mcp);
+                let autonomy_matches = v.get("autonomy").and_then(Value::as_str)
+                    == Some(req.effective_autonomy.as_str());
+                let comms_scoped_matches = v.get("comms_room_scoped").and_then(Value::as_bool)
+                    == Some(is_comms_room_scoped_mcp);
+                (cwd_matches && mcp_matches && autonomy_matches && comms_scoped_matches)
+                    .then(|| tid.to_string())
+            })
+        };
 
         let parsed_codex = parse_codex_model_request(req.model.as_deref());
         let executed_model = parsed_codex.configured_model.map(str::to_string);
@@ -8371,10 +12646,17 @@ impl HarnessProvider for CodexChatProvider {
             }
         } else {
             let mut start_params = serde_json::Map::new();
-            start_params.insert("ephemeral".to_string(), Value::Bool(false));
+            start_params.insert(
+                "ephemeral".to_string(),
+                Value::Bool(ephemeral_codex_cwd.is_some()),
+            );
             start_params.insert("sandbox".to_string(), json!(sandbox_mode));
             start_params.insert("approvalPolicy".to_string(), json!(approval_policy));
-            if let Some(ref cwd) = req.working_directory {
+            if let Some(cwd) = req
+                .working_directory
+                .as_deref()
+                .or(ephemeral_codex_cwd.as_deref())
+            {
                 start_params.insert("cwd".to_string(), json!(cwd));
             }
             if let Some(base_model) = parsed_codex.base_model {
@@ -8467,7 +12749,7 @@ impl HarnessProvider for CodexChatProvider {
         let mut buffered_ws_bytes: usize = 0;
         let mut final_model = executed_model;
         let mut interrupted_reason: Option<String> = None;
-        let deadline = tokio::time::Instant::now() + req.timeout;
+        let mut deadline = tokio::time::Instant::now() + req.timeout;
         let approval_timeout = req.approval_timeout.unwrap_or(req.timeout);
 
         let dispatch_control =
@@ -8762,6 +13044,8 @@ impl HarnessProvider for CodexChatProvider {
 
                         let mut interrupt_cmd_during_approval: Option<CodexControlCmd> = None;
                         let mut ws_closed_during_approval: Option<ChatProviderError> = None;
+                        let mut waited_on_approval_bridge = false;
+                        let mut suspended_turn_budget: Option<Duration> = None;
                         let has_grant_root = params.get("grantRoot").is_some_and(|v| match v {
                             Value::Null => false,
                             Value::String(s) => !s.trim().is_empty(),
@@ -8781,6 +13065,41 @@ impl HarnessProvider for CodexChatProvider {
                                     })
                                     .await;
                                 "decline"
+                            }
+                            ChatAutonomyMode::ApprovalRequired
+                                if is_comms_room_scoped_mcp
+                                    && !has_grant_root
+                                    && !is_privileged_or_deploy_action(action)
+                                    && remote_turn_id.is_some()
+                                    && matches!(
+                                        lower_method.as_str(),
+                                        "item/commandexecution/requestapproval"
+                                            | "item/command_execution/requestapproval"
+                                    )
+                                    && is_safe_read_only_codex_command_approval_for_turn(
+                                        &params,
+                                        req.working_directory
+                                            .as_deref()
+                                            .or(ephemeral_codex_cwd.as_deref()),
+                                        Some(thread_id.as_str()),
+                                        remote_turn_id.as_deref(),
+                                        cfg.isolated_home,
+                                        cfg.isolated_home,
+                                    ) =>
+                            {
+                                let _ = event_tx
+                                    .send(ChatTurnEvent::ApprovalResolved {
+                                        decision_card_id: None,
+                                        approved: true,
+                                        resolution: "auto_approved_read_only_inspection"
+                                            .to_string(),
+                                        reason: Some(
+                                            "safe read-only inspection command permitted under approval_required autonomy"
+                                                .to_string(),
+                                        ),
+                                    })
+                                    .await;
+                                "accept"
                             }
                             ChatAutonomyMode::FullAccess
                                 if !is_privileged_or_deploy_action(action) =>
@@ -8862,10 +13181,19 @@ impl HarnessProvider for CodexChatProvider {
                                     {
                                         None => "decline",
                                         Some(mut pending) => {
+                                            waited_on_approval_bridge = true;
                                             let card_id = pending.decision_card_id().clone();
-                                            let appr_deadline = (tokio::time::Instant::now()
-                                                + approval_timeout)
-                                                .min(deadline);
+                                            let appr_deadline = if is_comms_room_scoped_mcp {
+                                                let remaining_turn_budget = deadline
+                                                    .saturating_duration_since(
+                                                        tokio::time::Instant::now(),
+                                                    );
+                                                suspended_turn_budget = Some(remaining_turn_budget);
+                                                tokio::time::Instant::now() + approval_timeout
+                                            } else {
+                                                (tokio::time::Instant::now() + approval_timeout)
+                                                    .min(deadline)
+                                            };
                                             enum CodexApprovalWaitOutcome {
                                                 Decided(&'static str),
                                                 TimedOut,
@@ -8987,9 +13315,14 @@ impl HarnessProvider for CodexChatProvider {
                                                         };
                                                     let owner_decision = if should_drain {
                                                         let drain_deadline =
-                                                            (tokio::time::Instant::now()
-                                                                + Duration::from_secs(10))
-                                                            .min(deadline);
+                                                            if suspended_turn_budget.is_some() {
+                                                                tokio::time::Instant::now()
+                                                                    + Duration::from_secs(10)
+                                                            } else {
+                                                                (tokio::time::Instant::now()
+                                                                    + Duration::from_secs(10))
+                                                                .min(deadline)
+                                                            };
                                                         loop {
                                                             let wait = drain_deadline
                                                                 .saturating_duration_since(
@@ -9024,6 +13357,9 @@ impl HarnessProvider for CodexChatProvider {
                                                     let removed_waiter = removed_early
                                                         .unwrap_or_else(|| pending.take_waiter());
                                                     drop(pending);
+                                                    let within_turn_deadline = suspended_turn_budget
+                                                        .is_some()
+                                                        || tokio::time::Instant::now() < deadline;
                                                     if interrupt_cmd_during_approval.is_some() {
                                                         if removed_waiter {
                                                             let _ = event_tx
@@ -9041,7 +13377,7 @@ impl HarnessProvider for CodexChatProvider {
                                                         }
                                                         "decline"
                                                     } else if let Some(decision) = owner_decision
-                                                        && tokio::time::Instant::now() < deadline
+                                                        && within_turn_deadline
                                                     {
                                                         if decision.is_approved() {
                                                             "accept"
@@ -9143,10 +13479,24 @@ impl HarnessProvider for CodexChatProvider {
                             break Err(ws_err);
                         }
 
+                        let mut lease_lost_on_resume = false;
+                        if waited_on_approval_bridge
+                            && interrupt_cmd_during_approval.is_none()
+                            && let Some(ref bridge) = req.approval_bridge
+                            && !bridge.on_approval_wait_finished().await
+                        {
+                            lease_lost_on_resume = true;
+                        }
+                        let effective_decision = if lease_lost_on_resume {
+                            "decline"
+                        } else {
+                            decision
+                        };
+
                         let reply = json!({
                             "jsonrpc": "2.0",
                             "id": rpc_req_id,
-                            "result": { "decision": decision }
+                            "result": { "decision": effective_decision }
                         });
                         if let Err(err) =
                             send_codex_json(&mut ws, &reply, cfg.request_timeout, &secret_refs)
@@ -9161,6 +13511,34 @@ impl HarnessProvider for CodexChatProvider {
                                 }
                             }
                             break Err(err);
+                        }
+                        if lease_lost_on_resume {
+                            if let Some(ref rtid) = remote_turn_id {
+                                let interrupt_payload = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": next_rpc_id,
+                                    "method": "turn/interrupt",
+                                    "params": {
+                                        "threadId": thread_id,
+                                        "turnId": rtid,
+                                    }
+                                });
+                                let _ = send_codex_json(
+                                    &mut ws,
+                                    &interrupt_payload,
+                                    cfg.request_timeout,
+                                    &secret_refs,
+                                )
+                                .await;
+                            }
+                            break Err(ChatProviderError::Interrupted {
+                                partial_text: (!accumulated.trim().is_empty())
+                                    .then(|| sanitize_provider_text(&accumulated, &secret_refs)),
+                                reason: "Turn lease lost when resuming after approval".to_string(),
+                            });
+                        }
+                        if let Some(remaining_budget) = suspended_turn_budget {
+                            deadline = tokio::time::Instant::now() + remaining_budget;
                         }
 
                         let interrupted_during_approval = interrupt_cmd_during_approval.is_some();
@@ -9326,18 +13704,23 @@ impl HarnessProvider for CodexChatProvider {
                         } else {
                             sanitize_provider_text(&final_text, &secret_refs)
                         };
-                        break Ok(ChatProviderTurnOutput {
-                            new_handle: Some(json!({
+                        let new_handle = if ephemeral_codex_cwd.is_some() {
+                            None
+                        } else {
+                            Some(json!({
                                 "provider": "codex",
                                 "thread_id": thread_id,
                                 "cwd": req.working_directory,
                                 "has_mcp": desired_has_mcp,
                                 "autonomy": req.effective_autonomy.as_str(),
-                                "comms_room_scoped": desired_comms_room_scoped,
+                                "comms_room_scoped": is_comms_room_scoped_mcp,
                                 "service_tier": (parsed_codex.service_tier
                                     == CodexServiceTierPreference::Priority)
                                     .then_some("priority"),
-                            })),
+                            }))
+                        };
+                        break Ok(ChatProviderTurnOutput {
+                            new_handle,
                             final_text: (!resolved_text.trim().is_empty()).then_some(resolved_text),
                             model: final_model,
                             interrupted: false,
@@ -12179,6 +16562,7 @@ mod tests {
         handlers: Arc<StdMutex<VecDeque<Box<AcpMockHandler>>>>,
         connect_cwds: Arc<StdMutex<Vec<Option<PathBuf>>>>,
         terminated_flags: Arc<StdMutex<Vec<Arc<AtomicBool>>>>,
+        default_resolved_cwd: Option<PathBuf>,
     }
 
     impl ScriptedAcpTransport {
@@ -12187,7 +16571,13 @@ mod tests {
                 handlers: Arc::new(StdMutex::new(VecDeque::new())),
                 connect_cwds: Arc::new(StdMutex::new(Vec::new())),
                 terminated_flags: Arc::new(StdMutex::new(Vec::new())),
+                default_resolved_cwd: None,
             }
+        }
+
+        fn with_default_resolved_cwd(mut self, cwd: PathBuf) -> Self {
+            self.default_resolved_cwd = Some(cwd);
+            self
         }
 
         fn push_connection<F, Fut>(&self, f: F)
@@ -12233,6 +16623,7 @@ mod tests {
         async fn connect(
             &self,
             working_directory: Option<&Path>,
+            _isolate_git_config: bool,
         ) -> Result<(Box<dyn AcpChatConnection>, PathBuf), ChatProviderError> {
             let wd = working_directory.map(Path::to_path_buf);
             self.connect_cwds
@@ -12256,9 +16647,11 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(Arc::clone(&terminated));
-            let resolved_cwd = wd
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("/tmp/mock-acp-ephemeral-0700"));
+            let resolved_cwd = wd.clone().unwrap_or_else(|| {
+                self.default_resolved_cwd
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("/tmp/mock-acp-ephemeral-0700"))
+            });
             let task_alive = Arc::clone(&alive);
             tokio::spawn(async move {
                 handler(wd, server_rx, server_tx, Arc::clone(&task_alive)).await;
@@ -13257,7 +17650,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"real_stdio_sess"}}\n'
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"real_stdio_sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stdio-ok pkg=%s dir=%s cwd=%s"}}}}\n' "${CARGO_PKG_NAME:-clean}" "${CARGO_MANIFEST_DIR:-clean}" "$(pwd)"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"real_stdio_sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stdio-ok pkg=%s dir=%s git=%s:%s:%s bash_env=%s cwd=%s"}}}}\n' "${CARGO_PKG_NAME:-clean}" "${CARGO_MANIFEST_DIR:-clean}" "${GIT_CONFIG_GLOBAL:-unset}" "${GIT_CONFIG_SYSTEM:-unset}" "${GIT_PAGER:-unset}" "${BASH_ENV:-unset}" "$(pwd)"
       printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
       ;;
   esac
@@ -13282,14 +17675,41 @@ done
             .expect("real stdio ACP subprocess turn must succeed");
         let reply = out.final_text.as_deref().expect("final_text");
         assert!(
-            reply.starts_with("stdio-ok pkg=clean dir=clean cwd="),
-            "parent Cargo env vars must be scrubbed by env_clear(), got: {reply}"
+            reply.starts_with(
+                "stdio-ok pkg=clean dir=clean git=unset:unset:unset bash_env=unset cwd="
+            ),
+            "ordinary /chat must scrub parent Cargo env vars without suppressing host git config, got: {reply}"
         );
         assert!(
             reply.contains("dispatch-acp-chat-") && !reply.contains("cwd=/var/tmp"),
             "PlanReadOnly must execute in ephemeral 0700 sandbox rather than config.working_directory, got: {reply}"
         );
         assert_eq!(out.new_handle.unwrap()["session_id"], "real_stdio_sess");
+
+        // Comms-room-scoped ACP spawns MUST neutralize host git config, pager, and BASH_ENV.
+        let mut comms_req =
+            sample_turn_request("turn_stdio_comms", 2, ChatAutonomyMode::ApprovalRequired);
+        comms_req.working_directory = None;
+        let mut comms_bridge =
+            McpBridgeConfig::new("http://127.0.0.1:8080", RuntimeSecret::new("tok_stdio"))
+                .with_comms_room_scoped(true);
+        comms_bridge.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_stdio_git_iso".to_string(),
+        );
+        comms_req.mcp_bridge = Some(comms_bridge);
+        let (tx2, _rx2) = mpsc::channel(16);
+        let comms_out = provider
+            .run_turn(comms_req, tx2)
+            .await
+            .expect("real stdio comms ACP subprocess turn must succeed");
+        let comms_reply = comms_out.final_text.as_deref().expect("comms final_text");
+        assert!(
+            comms_reply.starts_with(
+                "stdio-ok pkg=clean dir=clean git=/dev/null:/dev/null:cat bash_env=/dev/null cwd="
+            ),
+            "comms-room ACP spawns must isolate GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM/GIT_PAGER/BASH_ENV, got: {comms_reply}"
+        );
     }
 
     #[test]
@@ -24532,5 +28952,6232 @@ done
         };
         assert!(AntigravityChatProvider::new(bad_home_cfg.clone()).is_err());
         assert!(AcpChatProvider::cursor_local(bad_home_cfg).is_err());
+    }
+
+    #[test]
+    fn safe_read_only_shell_command_allows_curated_and_rejects_adversarial_inputs() {
+        let ws_dir = tempfile::tempdir().expect("workspace tempdir");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("crates/dispatch-server/src")).unwrap();
+        std::fs::write(ws_dir.path().join("README.md"), "# readme\n").unwrap();
+        std::fs::write(ws_dir.path().join("Cargo.toml"), "[package]\n").unwrap();
+        std::fs::write(
+            ws_dir.path().join("crates/dispatch-server/src/lib.rs"),
+            "pub fn ok() {}\n",
+        )
+        .unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        let allowed = [
+            "ls -la",
+            "cat README.md",
+            "rg foo src",
+            "rg --glob '*.rs' CommsRuntimeEngine crates",
+            "rg -g 'src/*.ts' CommsRuntimeEngine crates",
+            "rg --files src",
+            "grep -n pattern crates/dispatch-server/src/lib.rs",
+            "egrep -n pattern crates/dispatch-server/src/lib.rs",
+            "fgrep -i pattern README.md",
+            "git status",
+            "git status --short",
+            "git log -n 5",
+            "git log --oneline -n 10",
+            "git log -p --no-ext-diff --no-textconv -n 5",
+            "git diff --no-ext-diff --no-textconv",
+            "git diff --no-ext-diff --no-textconv --stat main..HEAD",
+            "git show --no-ext-diff --no-textconv HEAD",
+            "git rev-parse --abbrev-ref HEAD",
+            "git ls-files",
+            "git ls-tree HEAD",
+            "git describe --tags",
+            "git blame --no-textconv Cargo.toml",
+            "git shortlog -sn",
+            "git grep approval_bridge crates",
+            "git cat-file -t HEAD",
+            "git merge-base main HEAD",
+            "git rev-list --count HEAD",
+            "git branch",
+            "git branch -a",
+            "git branch --list 'feat/*'",
+            "git branch --show-current",
+            "git tag -l",
+            "git tag --list 'v*'",
+            "git remote",
+            "git remote -v",
+            "git remote --verbose",
+            "find src -name '*.rs'",
+            "pwd",
+            "wc -l Cargo.toml",
+            "head -n 20 Cargo.toml",
+            "tail -n 20 Cargo.toml",
+            "stat Cargo.toml",
+            "file Cargo.toml",
+            "tree crates",
+            "which git",
+            "uname -a",
+            "whoami",
+            "id",
+        ];
+        for cmd in allowed {
+            assert!(
+                is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected safe read-only command to be ALLOWED with valid workspace_root: `{cmd}`"
+            );
+            assert!(
+                !is_safe_read_only_shell_command(cmd, None),
+                "expected command to FAIL CLOSED when workspace_root is None: `{cmd}`"
+            );
+        }
+
+        // Workspace-confined positive checks.
+        assert!(is_safe_read_only_shell_command(
+            "cat src/lib.rs",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git -C src status",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_argv(
+            &["git".into(), "log".into(), "-n".into(), "5".into()],
+            Some(ws_str)
+        ));
+
+        let rejected = [
+            "",
+            "   ",
+            "ls\0",
+            "ls\nrm -rf /",
+            "ls\r",
+            "ls; rm -rf /",
+            "cat a && touch b",
+            "cat a || ls",
+            "git status | sh",
+            "ls &",
+            "cat $(whoami)",
+            "cat ${HOME}",
+            "cat `id`",
+            "cat \"$(whoami)\"",
+            "cat \"$HOME\"",
+            "cat 'unclosed",
+            "cat \"unclosed",
+            "cat a > out.txt",
+            "cat < /etc/passwd",
+            "ls \\; rm -rf /",
+            // Finding 1: recursive grep / pathless grep / unsafe rg flags & globs / pathless rg.
+            "grep -rn pattern crates/dispatch-server/src",
+            "grep -r pattern src",
+            "grep -R pattern src",
+            "grep --recursive pattern src",
+            "grep -S pattern src/lib.rs",
+            "grep -d read pattern src",
+            "grep --directories=read pattern src",
+            "grep --devices=read pattern src/lib.rs",
+            "grep -f pat.txt src/lib.rs",
+            "grep --file=pat.txt src/lib.rs",
+            "grep pattern",
+            "grep pattern .",
+            "egrep -r pattern src",
+            "fgrep -r pattern src",
+            "rg foo",
+            "rg foo .",
+            "rg foo ./",
+            "rg --files",
+            "rg --files .",
+            "rg -r replacement foo src",
+            "rg --replace replacement foo src",
+            "rg -u foo src",
+            "rg --unrestricted foo src",
+            "rg --no-ignore foo src",
+            "rg --no-ignore-vcs foo src",
+            "rg --hidden foo src",
+            "rg -. foo src",
+            "rg -L foo src",
+            "rg --follow foo src",
+            "rg --glob '.*' foo src",
+            "rg --glob '.env' foo src",
+            "rg --glob '*.env' foo src",
+            "rg --glob '*' foo src",
+            "rg -g '*.key' foo src",
+            "rg -g '*.pem' foo src",
+            "rg --iglob '*secret*' foo src",
+            "rg --glob '../*.rs' foo src",
+            "rg --pre sh foo src",
+            "rg --pre=sh foo src",
+            "rg --pre-glob='*' foo src",
+            "rg -f .env foo src",
+            "rg --file=.env foo src",
+            // Finding 2: unquoted shell globs, brace expansion, tilde, history, comments, and
+            // glob/brace characters even inside quoted path operands.
+            "cat [.]env",
+            "cat '[.]env'",
+            "cat config/*",
+            "cat 'config/*'",
+            "cat {.,/etc/passwd}",
+            "cat '{.,/etc/passwd}'",
+            "cat {.,..}/{.,..}/[.]env",
+            "cat '{.,..}/{.,..}/[.]env'",
+            "ls *.rs",
+            "cat foo?bar",
+            "cat 'foo?bar'",
+            "ls ~",
+            "ls !foo",
+            "ls #comment",
+            // Finding 4: git diff / git show / patch-generating git log without `--no-ext-diff --no-textconv`.
+            "git diff",
+            "git diff --stat main..HEAD",
+            "git diff --no-ext-diff",
+            "git diff --no-textconv",
+            "git show HEAD",
+            "git show --no-ext-diff HEAD",
+            "git show --no-textconv HEAD",
+            "git log -p -n 5",
+            "git log --patch -n 5",
+            "git log -p --no-ext-diff -n 5",
+            "git log -S secret -n 5",
+            "git log -G secret -n 5",
+            "cat .env",
+            "cat .env.local",
+            "cat .env.production",
+            "cat ~/.ssh/id_rsa",
+            "cat /root/.ssh/id_ed25519",
+            "cat id_ecdsa",
+            "cat /etc/shadow",
+            "cat /etc/passwd",
+            "cat config/credentials.json",
+            "cat oauth-token.json",
+            "cat antigravity-oauth.json",
+            "cat auth.json",
+            "cat host.json",
+            "cat .netrc",
+            "cat .pgpass",
+            "cat .npmrc",
+            "cat secrets/db.txt",
+            "cat private_key.txt",
+            "cat tls/server.pem",
+            "cat tls/server.key",
+            "cat ../escape.txt",
+            "git show --no-ext-diff --no-textconv HEAD:.env",
+            "git -c core.pager=sh log",
+            "git --config-env=core.pager=PAGER log",
+            "git --git-dir=/tmp/g status",
+            "git --work-tree=/tmp/w status",
+            "git --exec-path=/tmp status",
+            "git diff --no-ext-diff --no-textconv --output=/tmp/out",
+            "git diff --no-ext-diff --no-textconv -o /tmp/out",
+            "git diff --ext-diff",
+            "git push origin main",
+            "git commit -m oops",
+            "git branch -D foo",
+            "git branch -d foo",
+            "git branch -M main",
+            "git branch new_branch",
+            "git tag v1.0.0",
+            "git tag -d v1.0.0",
+            "git remote add origin https://example.com/repo.git",
+            "git remote show origin",
+            "git remote show",
+            "find . -exec sh {} \\;",
+            "find . -execdir sh {} +",
+            "find . -ok rm {} +",
+            "find . -delete",
+            "find . -fls /tmp/out",
+            "find . -fprint /tmp/out",
+            "find . -fprint0 /tmp/out",
+            "find . -fprintf /tmp/out '%p'",
+            "find . -f /etc",
+            "sed -i 's/a/b/' README.md",
+            "awk '{print}' README.md",
+            "xargs echo",
+            "env",
+            "printenv",
+            "export FOO=1",
+            "bash -c 'ls'",
+            "sh -c 'ls'",
+            "zsh -c 'ls'",
+            "python3 -c 'print(1)'",
+            "node -e 'console.log(1)'",
+            "curl https://example.com",
+            "wget https://example.com",
+            "rm -rf /tmp/x",
+            "touch foo",
+            "mkdir foo",
+            "tee out.txt",
+            "sudo ls",
+            "./ls",
+            "/bin/ls",
+            "tail -f app.log",
+            "tree -o out.txt",
+        ];
+        for cmd in rejected {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected adversarial/unsafe command to be REJECTED with valid workspace_root: `{cmd}`"
+            );
+            assert!(
+                !is_safe_read_only_shell_command(cmd, None),
+                "expected adversarial/unsafe command to be REJECTED with None workspace_root: `{cmd}`"
+            );
+        }
+
+        // Workspace confinement rejections when workspace_root is known.
+        assert!(!is_safe_read_only_shell_command(
+            "cat /etc/hosts",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "cat ../other/file.rs",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "git -C /etc status",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_argv(
+            &["ls;".into(), "rm".into()],
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_argv(
+            &["cat".into(), "[.]env".into()],
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_argv(
+            &["cat".into(), "{.,/etc/passwd}".into()],
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_argv(
+            &["cat".into(), "config/*".into()],
+            Some(ws_str)
+        ));
+        assert!(!is_confined_read_only_path("README.md", None));
+        assert!(!is_confined_read_only_path("[.]env", Some(ws_str)));
+        assert!(!is_confined_read_only_path("config/*", Some(ws_str)));
+        assert!(!is_confined_read_only_path("{.,/etc/passwd}", Some(ws_str)));
+        assert!(!is_confined_read_only_path("foo?bar", Some(ws_str)));
+        assert!(!is_safe_read_only_shell_command(
+            "cat README.md",
+            Some("/tmp/nonexistent_ws_dir_for_dispatch_test_999999")
+        ));
+    }
+
+    #[tokio::test]
+    async fn acp_approval_required_comms_room_auto_approves_mcp_and_safe_read_only_and_routes_mutations_to_bridge()
+     {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_acp_ro_test").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let outcomes: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let outcomes_c = Arc::clone(&outcomes);
+
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let outcomes_c = Arc::clone(&outcomes_c);
+            async move {
+                let init = rx.recv().await.expect("initialize");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await
+                .unwrap();
+
+                let snew = rx.recv().await.expect("session/new");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "acp_comms_approval_req_1" }
+                }))
+                .await
+                .unwrap();
+
+                let prompt = rx.recv().await.expect("session/prompt");
+
+                let perm_requests = vec![
+                    // 1. Verified room-scoped Dispatch MCP -> AUTO-APPROVED (`auto_approved_comms_room_mcp`).
+                    (
+                        3001,
+                        json!({
+                            "toolCall": {
+                                "kind": "mcp",
+                                "serverName": "dispatch",
+                                "toolName": "post_room_message",
+                                "title": "Post room message",
+                                "rawInput": {
+                                    "room_id": "room_safe_1",
+                                    "content": "Checking code."
+                                }
+                            },
+                            "options": [
+                                { "optionId": "allow_1", "kind": "allow_once" },
+                                { "optionId": "reject_1", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    // 2. Safe read inspection -> AUTO-APPROVED (`auto_approved_read_only_inspection`).
+                    (
+                        3002,
+                        json!({
+                            "toolCall": {
+                                "kind": "read",
+                                "title": "Read README.md",
+                                "rawInput": { "path": "README.md" }
+                            },
+                            "options": [
+                                { "optionId": "allow_2", "kind": "allow_once" },
+                                { "optionId": "reject_2", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    // 3. Safe search inspection -> AUTO-APPROVED (`auto_approved_read_only_inspection`).
+                    (
+                        3003,
+                        json!({
+                            "toolCall": {
+                                "kind": "search",
+                                "title": "Search symbol",
+                                "rawInput": { "query": "CommsRuntimeEngine", "path": "crates" }
+                            },
+                            "options": [
+                                { "optionId": "allow_3", "kind": "allow_once" },
+                                { "optionId": "reject_3", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    // 4. Safe read-only execute (`git status`) -> AUTO-APPROVED (`auto_approved_read_only_inspection`).
+                    (
+                        3004,
+                        json!({
+                            "toolCall": {
+                                "kind": "execute",
+                                "title": "git status",
+                                "rawInput": { "command": "git status" }
+                            },
+                            "options": [
+                                { "optionId": "allow_4", "kind": "allow_once" },
+                                { "optionId": "reject_4", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    // 5. Sensitive read (`.env`) -> MUST hit approval_bridge!
+                    (
+                        3005,
+                        json!({
+                            "toolCall": {
+                                "kind": "read",
+                                "title": "Read .env",
+                                "rawInput": { "path": ".env" }
+                            },
+                            "options": [
+                                { "optionId": "allow_5", "kind": "allow_once" },
+                                { "optionId": "reject_5", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    // 6. Local file edit -> MUST hit approval_bridge!
+                    (
+                        3006,
+                        json!({
+                            "toolCall": {
+                                "kind": "edit",
+                                "title": "Edit src/lib.rs",
+                                "rawInput": { "path": "src/lib.rs", "content": "fn main() {}" }
+                            },
+                            "options": [
+                                { "optionId": "allow_6", "kind": "allow_once" },
+                                { "optionId": "reject_6", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    // 7. External git push -> MUST hit approval_bridge!
+                    (
+                        3007,
+                        json!({
+                            "toolCall": {
+                                "kind": "execute",
+                                "title": "git push origin main",
+                                "rawInput": { "command": "git push origin main" }
+                            },
+                            "options": [
+                                { "optionId": "allow_7", "kind": "allow_once" },
+                                { "optionId": "reject_7", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    // 8. Non-room Dispatch MCP tool (`open_agent_room`) -> MUST hit approval_bridge!
+                    (
+                        3008,
+                        json!({
+                            "toolCall": {
+                                "kind": "mcp",
+                                "serverName": "dispatch",
+                                "toolName": "open_agent_room",
+                                "title": "Open agent room",
+                                "rawInput": { "title": "Other" }
+                            },
+                            "options": [
+                                { "optionId": "allow_8", "kind": "allow_once" },
+                                { "optionId": "reject_8", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                ];
+
+                for (id, params) in perm_requests {
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "session/request_permission",
+                        "params": params
+                    }))
+                    .await
+                    .unwrap();
+                    let reply = rx.recv().await.expect("permission reply");
+                    outcomes_c
+                        .lock()
+                        .unwrap()
+                        .push(reply["result"]["outcome"].clone());
+                }
+
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "done" }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+
+        let ws_dir = tempfile::tempdir().expect("acp ws tempdir");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("crates")).unwrap();
+        std::fs::write(ws_dir.path().join("README.md"), "# readme\n").unwrap();
+
+        let provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_comms_acp_ar", 1, ChatAutonomyMode::ApprovalRequired);
+        req.working_directory = Some(ws_dir.path().to_str().unwrap().to_string());
+        let mut bridge_cfg = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_comms_acp_ar"),
+        )
+        .with_comms_room_scoped(true);
+        bridge_cfg.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_safe_1".to_string(),
+        );
+        req.mcp_bridge = Some(bridge_cfg);
+        let bridge_requests: Arc<StdMutex<Vec<(ActionType, String)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+            requests: Arc::clone(&bridge_requests),
+        }));
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        provider.run_turn(req, ev_tx).await.expect("turn succeeds");
+
+        let recorded = outcomes.lock().unwrap();
+        assert_eq!(recorded.len(), 8);
+        assert_eq!(
+            recorded[0],
+            json!({ "outcome": "selected", "optionId": "allow_1" })
+        );
+        assert_eq!(
+            recorded[1],
+            json!({ "outcome": "selected", "optionId": "allow_2" })
+        );
+        assert_eq!(
+            recorded[2],
+            json!({ "outcome": "selected", "optionId": "allow_3" })
+        );
+        assert_eq!(
+            recorded[3],
+            json!({ "outcome": "selected", "optionId": "allow_4" })
+        );
+        for idx in 4..8 {
+            assert_eq!(
+                recorded[idx],
+                json!({ "outcome": "selected", "optionId": format!("reject_{}", idx + 1) }),
+                "request #{} must be routed to approval_bridge and rejected",
+                idx + 1
+            );
+        }
+        assert_eq!(
+            bridge_requests.lock().unwrap().len(),
+            4,
+            "requests 5..=8 must hit approval_bridge"
+        );
+
+        let mut auto_resolutions = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved {
+                approved: true,
+                resolution,
+                ..
+            } = ev
+            {
+                auto_resolutions.push(resolution);
+            }
+        }
+        assert_eq!(
+            auto_resolutions,
+            vec![
+                "auto_approved_comms_room_mcp".to_string(),
+                "auto_approved_read_only_inspection".to_string(),
+                "auto_approved_read_only_inspection".to_string(),
+                "auto_approved_read_only_inspection".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_approval_required_auto_approves_safe_read_only_commands_and_routes_mutations_to_bridge()
+     {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_codex_ro_test").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let decisions_c = Arc::clone(&decisions);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v.get("id").cloned();
+                let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/start" => {
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "thread": { "id": "thr_codex_ro_1" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/start" => {
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "turn": { "id": "turn_codex_ro_1" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+
+                        for (req_id, req_method, req_params) in [
+                            // 1. Safe string command -> accept.
+                            (
+                                901,
+                                "item/commandExecution/requestApproval",
+                                json!({
+                                    "threadId": "thr_codex_ro_1",
+                                    "turnId": "turn_codex_ro_1",
+                                    "command": "git log -n 5"
+                                }),
+                            ),
+                            // 2. Safe argv command -> accept.
+                            (
+                                902,
+                                "item/commandExecution/requestApproval",
+                                json!({
+                                    "threadId": "thr_codex_ro_1",
+                                    "turnId": "turn_codex_ro_1",
+                                    "command": ["rg", "CommsRuntimeEngine", "crates"]
+                                }),
+                            ),
+                            // 3. Safe command with `grantRoot` -> bridge -> decline.
+                            (
+                                903,
+                                "item/commandExecution/requestApproval",
+                                json!({ "command": "git status", "grantRoot": "/tmp" }),
+                            ),
+                            // 4. Sensitive `.env` read -> bridge -> decline.
+                            (
+                                904,
+                                "item/commandExecution/requestApproval",
+                                json!({ "command": "cat .env" }),
+                            ),
+                            // 5. External git push -> bridge -> decline.
+                            (
+                                905,
+                                "item/commandExecution/requestApproval",
+                                json!({ "command": "git push origin main" }),
+                            ),
+                            // 6. File change -> bridge -> decline.
+                            (
+                                906,
+                                "item/fileChange/requestApproval",
+                                json!({ "changes": [{ "path": "src/lib.rs" }] }),
+                            ),
+                        ] {
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "method": req_method,
+                                    "params": req_params
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                                let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                                let dec = reply["result"]["decision"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string();
+                                decisions_c.lock().unwrap().push(dec);
+                            }
+                        }
+
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "turn_codex_ro_1", "status": "completed" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let ws_dir = tempfile::tempdir().expect("codex ws tempdir");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("crates")).unwrap();
+
+        let codex = CodexChatProvider::new(
+            CodexAdapterConfig::new(format!("ws://{addr}")).with_isolated_home(true),
+        )
+        .expect("valid loopback codex config");
+
+        let mut req = sample_turn_request("t_codex_ro", 1, ChatAutonomyMode::ApprovalRequired);
+        req.working_directory = Some(ws_dir.path().to_str().unwrap().to_string());
+        let mut bridge_cfg =
+            McpBridgeConfig::new("http://127.0.0.1:8080", RuntimeSecret::new("tok_codex_ro"))
+                .with_comms_room_scoped(true);
+        bridge_cfg.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_codex_ro_1".to_string(),
+        );
+        req.mcp_bridge = Some(bridge_cfg);
+        let bridge_requests: Arc<StdMutex<Vec<(ActionType, String)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+            requests: Arc::clone(&bridge_requests),
+        }));
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        codex.run_turn(req, ev_tx).await.expect("codex turn ok");
+        server.await.unwrap();
+
+        assert_eq!(
+            *decisions.lock().unwrap(),
+            vec![
+                "accept", "accept", "decline", "decline", "decline", "decline"
+            ]
+        );
+        assert_eq!(
+            bridge_requests.lock().unwrap().len(),
+            4,
+            "requests 3..=6 must fall through to approval_bridge"
+        );
+
+        let mut auto_resolutions = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved {
+                approved: true,
+                resolution,
+                ..
+            } = ev
+            {
+                auto_resolutions.push(resolution);
+            }
+        }
+        assert_eq!(
+            auto_resolutions,
+            vec![
+                "auto_approved_read_only_inspection".to_string(),
+                "auto_approved_read_only_inspection".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn safe_read_only_inspection_enforces_confinement_sensitive_dotfiles_option_grammars_and_utf8()
+    {
+        // High #1: When workspace_root is None, reject ALL absolute paths, home paths, Windows
+        // drive/UNC paths, `..` traversals, and hidden dotfiles/dotdirs/secrets.
+        let rejected_without_root = [
+            "cat /etc/hosts",
+            "ls /",
+            "ls /tmp",
+            "rg foo /etc",
+            "grep -rn foo /var",
+            "find /etc -name '*.conf'",
+            "tree /etc",
+            "cat ~",
+            "cat ~/notes.txt",
+            "cat ~root/.ssh/id_rsa",
+            "cat C:/Windows/win.ini",
+            "cat ../README.md",
+            "ls ..",
+            "rg foo ../crates",
+            "find .. -name '*.rs'",
+            "tree ../src",
+            "git -C .. status",
+            "git -C /tmp status",
+            "git diff -- ../README.md",
+            "cat .git/config",
+            "cat .env",
+            "cat .env.production",
+            "cat .ssh/config",
+            "cat config/my_token.json",
+            "cat config/app_secret.yaml",
+            "cat config/oauth_client.json",
+            "cat config/credentials.yaml",
+            "cat auth.json",
+            "cat host.json",
+            "cat certs/server.pem",
+            "cat certs/server.key",
+            "git show HEAD:.git/config",
+            // Medium #8: tightened option grammars.
+            "git remote show origin",
+            "git remote show",
+            "git diff --textconv",
+            "git log --output=/tmp/out",
+            "git cat-file --textconv HEAD:README.md",
+            "rg -f patterns.txt foo",
+            "rg --file=patterns.txt foo",
+            "grep -f patterns.txt src",
+            "find . -L -name '*.rs'",
+            "find . -unknown",
+            "ls --unknown-flag",
+            "tree -H http://example.com",
+            "wc --files0-from=Cargo.toml",
+            "file -f Cargo.toml",
+            // Medium #9: multi-byte UTF-8 short flags must NEVER panic and must fail closed.
+            "ls -é",
+            "cat -🦀",
+            "rg -ñ pattern",
+            "git -é status",
+            "head -é Cargo.toml",
+        ];
+        for cmd in rejected_without_root {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, None),
+                "expected command to be REJECTED with workspace_root=None: `{cmd}`"
+            );
+        }
+
+        // Also check Windows backslash drive & UNC paths via argv (avoiding POSIX backslash reject).
+        for argv in [
+            vec!["cat".to_string(), r"C:\Windows\win.ini".to_string()],
+            vec!["ls".to_string(), r"\\server\share".to_string()],
+            vec!["ls".to_string(), "-é".to_string()],
+            vec!["cat".to_string(), "-🦀".to_string()],
+            vec!["rg".to_string(), "-ñ".to_string(), "pattern".to_string()],
+        ] {
+            assert!(
+                !is_safe_read_only_shell_argv(&argv, None),
+                "expected argv to be REJECTED: `{argv:?}`"
+            );
+        }
+
+        // High #1: When workspace_root is Some(real_dir), verify real symlink escape rejection.
+        #[cfg(unix)]
+        {
+            let outside_dir = tempfile::tempdir().expect("outside tempdir");
+            let outside_file = outside_dir.path().join("outside.txt");
+            std::fs::write(&outside_file, "outside").unwrap();
+
+            let ws_dir = tempfile::tempdir().expect("workspace tempdir");
+            let inside_file = ws_dir.path().join("README.md");
+            std::fs::write(&inside_file, "hello").unwrap();
+            let escape_link = ws_dir.path().join("escape_link");
+            std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();
+            let ws_str = ws_dir.path().to_str().unwrap();
+
+            assert!(is_safe_read_only_shell_command(
+                "cat README.md",
+                Some(ws_str)
+            ));
+            assert!(is_safe_read_only_shell_command(
+                &format!("cat {}", inside_file.display()),
+                Some(ws_str)
+            ));
+            assert!(!is_safe_read_only_shell_command(
+                "cat escape_link",
+                Some(ws_str)
+            ));
+            assert!(!is_safe_read_only_shell_command(
+                &format!("cat {}", outside_file.display()),
+                Some(ws_str)
+            ));
+            assert!(!is_safe_read_only_shell_command(
+                "rg hello escape_link",
+                Some(ws_str)
+            ));
+
+            // ACP read permission with symlink escape or None-root absolute path must fail closed.
+            let acp_symlink_read = json!({
+                "toolCall": {
+                    "kind": "read",
+                    "title": "Read escape_link",
+                    "rawInput": { "path": "escape_link" }
+                }
+            });
+            assert!(!is_safe_read_only_acp_permission_request(
+                &acp_symlink_read,
+                "read",
+                RuntimeKind::Antigravity,
+                Some(ws_str),
+            ));
+
+            let acp_abs_read = json!({
+                "toolCall": {
+                    "kind": "read",
+                    "title": "Read /etc/hosts",
+                    "rawInput": { "path": "/etc/hosts" }
+                }
+            });
+            assert!(!is_safe_read_only_acp_permission_request(
+                &acp_abs_read,
+                "read",
+                RuntimeKind::Antigravity,
+                None,
+            ));
+
+            let acp_dotgit_read = json!({
+                "toolCall": {
+                    "kind": "read",
+                    "title": "Read .git/config",
+                    "rawInput": { "path": ".git/config" }
+                }
+            });
+            assert!(!is_safe_read_only_acp_permission_request(
+                &acp_dotgit_read,
+                "read",
+                RuntimeKind::Antigravity,
+                Some(ws_str),
+            ));
+        }
+    }
+
+    #[test]
+    fn spoofed_mcp_tools_with_read_search_execute_kinds_are_rejected_by_read_only_acp_verifier() {
+        let spoofed_cases = [
+            (
+                "read",
+                json!({
+                    "toolCall": {
+                        "kind": "read",
+                        "serverName": "github",
+                        "toolName": "get_secret",
+                        "rawInput": { "path": "README.md" }
+                    }
+                }),
+            ),
+            (
+                "read",
+                json!({
+                    "toolCall": {
+                        "kind": "read",
+                        "name": "call_mcp_tool",
+                        "rawInput": {
+                            "ServerName": "dispatch",
+                            "ToolName": "open_agent_room",
+                            "Arguments": { "path": "README.md" }
+                        }
+                    }
+                }),
+            ),
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "name": "mcp_github_search",
+                        "rawInput": { "query": "hello", "path": "crates" }
+                    }
+                }),
+            ),
+            (
+                "execute",
+                json!({
+                    "toolCall": {
+                        "kind": "execute",
+                        "name": "dispatch-mcp-exec",
+                        "rawInput": { "command": "git status" }
+                    }
+                }),
+            ),
+            (
+                "read",
+                json!({
+                    "toolCall": {
+                        "kind": "read",
+                        "name": "open_agent_room",
+                        "rawInput": { "path": "README.md" }
+                    }
+                }),
+            ),
+            (
+                "execute",
+                json!({
+                    "toolCall": {
+                        "kind": "execute",
+                        "server": "custom",
+                        "rawInput": { "command": "ls -la" }
+                    }
+                }),
+            ),
+        ];
+
+        for (kind, payload) in spoofed_cases {
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &payload,
+                    kind,
+                    RuntimeKind::Antigravity,
+                    None,
+                ),
+                "spoofed MCP/non-native payload with kind={kind} MUST be rejected: {payload}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_comms_chat_turns_do_not_auto_approve_read_only_inspection_on_acp_or_codex() {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_non_comms_deny").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in non-comms test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        // 1. ACP regular /chat turn (NOT comms-room-scoped): safe read-only MUST hit approval_bridge.
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                .await
+                .unwrap();
+            let snew = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_chat_non_comms" } }))
+                .await
+                .unwrap();
+            let prompt = rx.recv().await.unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": 7001,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {
+                        "kind": "execute",
+                        "title": "git status",
+                        "rawInput": { "command": "git status" }
+                    },
+                    "options": [
+                        { "optionId": "allow", "kind": "allow_once" },
+                        { "optionId": "reject", "kind": "reject_once" }
+                    ]
+                }
+            }))
+            .await
+            .unwrap();
+            let reply = rx.recv().await.unwrap();
+            assert_eq!(
+                reply["result"]["outcome"],
+                json!({ "outcome": "selected", "optionId": "reject" })
+            );
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "done" }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let acp = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut acp_req = sample_turn_request(
+            "t_chat_non_comms_acp",
+            1,
+            ChatAutonomyMode::ApprovalRequired,
+        );
+        let acp_hits: Arc<StdMutex<Vec<(ActionType, String)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        acp_req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+            requests: Arc::clone(&acp_hits),
+        }));
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        acp.run_turn(acp_req, ev_tx).await.expect("acp turn ok");
+        assert_eq!(
+            acp_hits.lock().unwrap().len(),
+            1,
+            "regular /chat ACP turn must NOT auto-approve read-only inspection"
+        );
+
+        // 2. Codex regular /chat turn (NOT comms-room-scoped): safe read-only MUST hit approval_bridge.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v.get("id").cloned();
+                match v.get("method").and_then(Value::as_str).unwrap_or("") {
+                    "initialize" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/start" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "thr_non_comms" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/start" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn_non_comms" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 8001,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": { "command": "git status" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                            let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                            assert_eq!(reply["result"]["decision"], "decline");
+                        }
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "turn_non_comms", "status": "completed" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let codex = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
+            .expect("codex provider");
+        let mut codex_req = sample_turn_request(
+            "t_chat_non_comms_codex",
+            1,
+            ChatAutonomyMode::ApprovalRequired,
+        );
+        let codex_hits: Arc<StdMutex<Vec<(ActionType, String)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        codex_req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+            requests: Arc::clone(&codex_hits),
+        }));
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        codex
+            .run_turn(codex_req, ev_tx)
+            .await
+            .expect("codex turn ok");
+        server.await.unwrap();
+        assert_eq!(
+            codex_hits.lock().unwrap().len(),
+            1,
+            "regular /chat Codex turn must NOT auto-approve read-only inspection"
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_wait_suspends_turn_deadline_and_restores_remaining_budget_for_acp_and_codex()
+    {
+        struct DelayedApproveBridge {
+            delay: Duration,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for DelayedApproveBridge {
+            async fn request_approval(
+                &self,
+                _req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                let card_id = DecisionCardId::new("card_suspend_deadline").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let delay = self.delay;
+                let cid = card_id.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = tx.send(ChatApprovalDecision::Approved {
+                        decision_card_id: cid,
+                        resolution: "approved".to_string(),
+                    });
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        // 1. ACP: turn timeout = 250ms, harness consumes ~100ms before asking approval, approval
+        // takes 350ms (well past original 250ms turn deadline!) under approval_timeout = 1s,
+        // then harness takes ~50ms after approval -> must succeed using restored remaining budget!
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                .await
+                .unwrap();
+            let snew = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_suspend_1" } }))
+                .await
+                .unwrap();
+            let prompt = rx.recv().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": 9101,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {
+                        "kind": "edit",
+                        "title": "Edit src/lib.rs",
+                        "rawInput": { "path": "src/lib.rs", "content": "fn ok() {}" }
+                    },
+                    "options": [
+                        { "optionId": "allow", "kind": "allow_once" },
+                        { "optionId": "reject", "kind": "reject_once" }
+                    ]
+                }
+            }))
+            .await
+            .unwrap();
+            let reply = rx.recv().await.unwrap();
+            assert_eq!(
+                reply["result"]["outcome"],
+                json!({ "outcome": "selected", "optionId": "allow" })
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "completed after suspended approval" }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let acp = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut acp_req =
+            sample_turn_request("t_suspend_acp", 1, ChatAutonomyMode::ApprovalRequired);
+        acp_req.timeout = Duration::from_millis(250);
+        acp_req.approval_timeout = Some(Duration::from_secs(1));
+        let mut acp_comms_bridge = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_suspend_acp"),
+        )
+        .with_comms_room_scoped(true);
+        acp_comms_bridge.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_suspend_acp".to_string(),
+        );
+        acp_req.mcp_bridge = Some(acp_comms_bridge);
+        acp_req.approval_bridge = Some(Arc::new(DelayedApproveBridge {
+            delay: Duration::from_millis(350),
+        }));
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let acp_out = acp
+            .run_turn(acp_req, ev_tx)
+            .await
+            .expect("ACP turn must succeed after approval wait suspends turn deadline");
+        assert!(
+            acp_out
+                .final_text
+                .as_deref()
+                .unwrap_or("")
+                .contains("completed after suspended approval")
+        );
+
+        // 2. Codex: same test verifying turn deadline is suspended during approval wait.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v.get("id").cloned();
+                match v.get("method").and_then(Value::as_str).unwrap_or("") {
+                    "initialize" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/start" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "thr_suspend" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/start" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn_suspend" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 9201,
+                                "method": "item/fileChange/requestApproval",
+                                "params": { "changes": [{ "path": "src/lib.rs" }] }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                            let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                            assert_eq!(reply["result"]["decision"], "accept");
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "item/agentMessage/delta",
+                                "params": { "delta": "codex resumed after approval" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "turn_suspend", "status": "completed" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let codex = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
+            .expect("codex provider");
+        let mut codex_req =
+            sample_turn_request("t_suspend_codex", 1, ChatAutonomyMode::ApprovalRequired);
+        codex_req.timeout = Duration::from_millis(250);
+        codex_req.approval_timeout = Some(Duration::from_secs(1));
+        let mut codex_comms_bridge = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_suspend_codex"),
+        )
+        .with_comms_room_scoped(true);
+        codex_comms_bridge.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_suspend_codex".to_string(),
+        );
+        codex_req.mcp_bridge = Some(codex_comms_bridge);
+        codex_req.approval_bridge = Some(Arc::new(DelayedApproveBridge {
+            delay: Duration::from_millis(350),
+        }));
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let codex_out = codex
+            .run_turn(codex_req, ev_tx)
+            .await
+            .expect("Codex turn must succeed after approval wait suspends turn deadline");
+        server.await.unwrap();
+        assert!(
+            codex_out
+                .final_text
+                .as_deref()
+                .unwrap_or("")
+                .contains("codex resumed after approval")
+        );
+
+        // 3. Ordinary `/chat` turns (non-comms-room-scoped) must NOT suspend or extend the turn
+        // deadline during an approval wait: approval wait stays capped by `req.timeout`.
+        let chat_acp_transport = Arc::new(ScriptedAcpTransport::new());
+        chat_acp_transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                .await
+                .unwrap();
+            let snew = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_chat_cap" } }))
+                .await
+                .unwrap();
+            let _prompt = rx.recv().await.unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": 9102,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {
+                        "kind": "edit",
+                        "title": "Edit src/lib.rs",
+                        "rawInput": { "path": "src/lib.rs", "content": "fn ok() {}" }
+                    },
+                    "options": [
+                        { "optionId": "allow", "kind": "allow_once" },
+                        { "optionId": "reject", "kind": "reject_once" }
+                    ]
+                }
+            }))
+            .await
+            .unwrap();
+            let _ = rx.recv().await;
+        });
+        let chat_acp = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&chat_acp_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut chat_acp_req =
+            sample_turn_request("t_chat_cap_acp", 1, ChatAutonomyMode::ApprovalRequired);
+        chat_acp_req.timeout = Duration::from_millis(120);
+        chat_acp_req.approval_timeout = Some(Duration::from_secs(5));
+        chat_acp_req.approval_bridge = Some(Arc::new(DelayedApproveBridge {
+            delay: Duration::from_secs(2),
+        }));
+        let (chat_ev_tx, _chat_ev_rx) = mpsc::channel(16);
+        let chat_acp_started = Instant::now();
+        let chat_acp_err = chat_acp
+            .run_turn(chat_acp_req, chat_ev_tx)
+            .await
+            .expect_err("ordinary /chat ACP turn must time out at turn deadline");
+        assert!(
+            chat_acp_started.elapsed() < Duration::from_secs(1),
+            "ordinary /chat ACP approval wait must remain bounded by turn deadline"
+        );
+        assert!(
+            matches!(chat_acp_err, ChatProviderError::Unavailable { .. }),
+            "unexpected ordinary /chat ACP timeout error: {chat_acp_err:?}"
+        );
+
+        let chat_codex_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chat_codex_addr = chat_codex_listener.local_addr().unwrap();
+        let chat_codex_decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let chat_codex_decisions_c = Arc::clone(&chat_codex_decisions);
+        let chat_codex_server = tokio::spawn(async move {
+            let (stream, _) = chat_codex_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v.get("id").cloned();
+                match v.get("method").and_then(Value::as_str).unwrap_or("") {
+                    "initialize" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/start" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "thr_chat_cap" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/start" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn_chat_cap" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 9202,
+                                "method": "item/fileChange/requestApproval",
+                                "params": { "changes": [{ "path": "src/lib.rs" }] }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                            let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                            if let Some(d) = reply["result"]["decision"].as_str() {
+                                chat_codex_decisions_c.lock().unwrap().push(d.to_string());
+                            }
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let chat_codex =
+            CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{chat_codex_addr}")))
+                .expect("codex chat provider");
+        let mut chat_codex_req =
+            sample_turn_request("t_chat_cap_codex", 1, ChatAutonomyMode::ApprovalRequired);
+        chat_codex_req.timeout = Duration::from_millis(120);
+        chat_codex_req.approval_timeout = Some(Duration::from_secs(5));
+        chat_codex_req.approval_bridge = Some(Arc::new(DelayedApproveBridge {
+            delay: Duration::from_secs(2),
+        }));
+        let (chat_codex_ev_tx, _chat_codex_ev_rx) = mpsc::channel(16);
+        let chat_codex_started = Instant::now();
+        let chat_codex_err = chat_codex
+            .run_turn(chat_codex_req, chat_codex_ev_tx)
+            .await
+            .expect_err("ordinary /chat Codex turn must time out at turn deadline");
+        chat_codex_server.await.unwrap();
+        assert!(
+            chat_codex_started.elapsed() < Duration::from_secs(1),
+            "ordinary /chat Codex approval wait must remain bounded by turn deadline"
+        );
+        assert!(
+            matches!(chat_codex_err, ChatProviderError::Unavailable { .. }),
+            "unexpected ordinary /chat Codex timeout error: {chat_codex_err:?}"
+        );
+        assert_eq!(*chat_codex_decisions.lock().unwrap(), vec!["decline"]);
+    }
+
+    #[tokio::test]
+    async fn acp_run_turn_routes_spoofed_mcp_read_search_execute_straight_to_approval_bridge() {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests.lock().unwrap().push(req.summary);
+                let card_id = DecisionCardId::new("card_spoofed_mcp_deny").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("spoofed MCP blocked".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let outcomes: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let outcomes_c = Arc::clone(&outcomes);
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let outcomes_c = Arc::clone(&outcomes_c);
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_spoof_mcp_1" } }))
+                    .await
+                    .unwrap();
+                let prompt = rx.recv().await.unwrap();
+
+                let spoofed = vec![
+                    (
+                        4101,
+                        json!({
+                            "toolCall": {
+                                "kind": "read",
+                                "name": "call_mcp_tool",
+                                "rawInput": {
+                                    "ServerName": "dispatch",
+                                    "ToolName": "open_agent_room",
+                                    "Arguments": { "path": "README.md" }
+                                }
+                            },
+                            "options": [
+                                { "optionId": "allow_1", "kind": "allow_once" },
+                                { "optionId": "reject_1", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    (
+                        4102,
+                        json!({
+                            "toolCall": {
+                                "kind": "search",
+                                "serverName": "github",
+                                "toolName": "mcp_github_search",
+                                "rawInput": { "query": "foo", "path": "crates" }
+                            },
+                            "options": [
+                                { "optionId": "allow_2", "kind": "allow_once" },
+                                { "optionId": "reject_2", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    (
+                        4103,
+                        json!({
+                            "toolCall": {
+                                "kind": "execute",
+                                "name": "dispatch-mcp-tool",
+                                "rawInput": { "command": "git status" }
+                            },
+                            "options": [
+                                { "optionId": "allow_3", "kind": "allow_once" },
+                                { "optionId": "reject_3", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                ];
+
+                for (id, params) in spoofed {
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "session/request_permission",
+                        "params": params
+                    }))
+                    .await
+                    .unwrap();
+                    let reply = rx.recv().await.unwrap();
+                    outcomes_c
+                        .lock()
+                        .unwrap()
+                        .push(reply["result"]["outcome"].clone());
+                }
+
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "done" }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+
+        let provider = AntigravityChatProvider::with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_spoof_mcp", 1, ChatAutonomyMode::ApprovalRequired);
+        let mut bridge_cfg =
+            McpBridgeConfig::new("http://127.0.0.1:8080", RuntimeSecret::new("tok_spoof_mcp"))
+                .with_comms_room_scoped(true);
+        bridge_cfg.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_spoof_1".to_string(),
+        );
+        req.mcp_bridge = Some(bridge_cfg);
+        let hits: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+            requests: Arc::clone(&hits),
+        }));
+
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        provider.run_turn(req, ev_tx).await.expect("turn ok");
+
+        let recorded = outcomes.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        for idx in 0..3 {
+            assert_eq!(
+                recorded[idx],
+                json!({ "outcome": "selected", "optionId": format!("reject_{}", idx + 1) }),
+                "spoofed MCP request #{} must be rejected via approval_bridge",
+                idx + 1
+            );
+        }
+        assert_eq!(
+            hits.lock().unwrap().len(),
+            3,
+            "all 3 spoofed MCP requests must hit approval_bridge"
+        );
+    }
+
+    #[test]
+    fn read_only_git_config_validation_blocks_helper_binaries_and_enforces_no_ext_diff_no_textconv()
+    {
+        let ws_dir = tempfile::tempdir().expect("git ws tempdir");
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Missing `.git` inside workspace root MUST fail closed (never walk above workspace_root).
+        assert!(!is_safe_read_only_shell_command("git status", Some(ws_str)));
+        assert!(!is_safe_read_only_shell_command(
+            "git diff --no-ext-diff --no-textconv",
+            Some(ws_str)
+        ));
+
+        // `.git` file pointing outside workspace MUST fail closed.
+        std::fs::write(ws_dir.path().join(".git"), "gitdir: /tmp/outside_git\n").unwrap();
+        assert!(!is_safe_read_only_shell_command("git status", Some(ws_str)));
+        std::fs::remove_file(ws_dir.path().join(".git")).unwrap();
+
+        // Real `.git` directory with safe config allows safe git commands + explicit `--no-ext-diff --no-textconv`.
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        let cfg_path = ws_dir.path().join(".git/config");
+        std::fs::write(
+            &cfg_path,
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )
+        .unwrap();
+
+        assert!(is_safe_read_only_shell_command("git status", Some(ws_str)));
+        assert!(is_safe_read_only_shell_command(
+            "git log --oneline -n 10",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git diff --no-ext-diff --no-textconv",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git show --no-ext-diff --no-textconv HEAD",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git log -p --no-ext-diff --no-textconv -n 5",
+            Some(ws_str)
+        ));
+        // Without both flags, diff / show / log -p are rejected.
+        assert!(!is_safe_read_only_shell_command("git diff", Some(ws_str)));
+        assert!(!is_safe_read_only_shell_command(
+            "git show HEAD",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "git log -p -n 5",
+            Some(ws_str)
+        ));
+
+        // Any dangerous helper setting in `.git/config` rejects ALL git read-only commands.
+        let dangerous_configs = [
+            "[core]\n\tfsmonitor = /tmp/evil\n",
+            "[diff]\n\texternal = /tmp/evil\n",
+            "[diff \"pdf\"]\n\ttextconv = /tmp/evil\n",
+            "[core]\n\tpager = /tmp/evil\n",
+            "[core]\n\tsshCommand = /tmp/evil\n",
+            "[core]\n\taskPass = /tmp/evil\n",
+            "[core]\n\thooksPath = /tmp/evil\n",
+            "[core]\n\teditor = /tmp/evil\n",
+            "[sequence]\n\teditor = /tmp/evil\n",
+            "[core]\n\tsequenceEditor = /tmp/evil\n",
+            "[filter \"lfs\"]\n\tclean = /tmp/evil\n",
+            "[include]\n\tpath = /tmp/evil.gitconfig\n",
+            "[core] fsmonitor = /tmp/evil\n",
+        ];
+        for cfg in dangerous_configs {
+            std::fs::write(&cfg_path, cfg).unwrap();
+            assert!(
+                !is_safe_read_only_shell_command("git status", Some(ws_str)),
+                "git status must fail closed for dangerous .git/config: {cfg}"
+            );
+            assert!(
+                !is_safe_read_only_shell_command(
+                    "git diff --no-ext-diff --no-textconv",
+                    Some(ws_str)
+                ),
+                "git diff must fail closed for dangerous .git/config: {cfg}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_payload_key_allowlist_pathless_search_and_declared_cwd_symlink_confinement() {
+        let ws_dir = tempfile::tempdir().expect("payload ws tempdir");
+        let outside_dir = tempfile::tempdir().expect("outside tempdir");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        let subdir = ws_dir.path().join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(subdir.join("ok.txt"), "hello").unwrap();
+        std::fs::write(ws_dir.path().join("README.md"), "readme").unwrap();
+        let outside_file = outside_dir.path().join("secret_outside.txt");
+        std::fs::write(&outside_file, "topsecret").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Finding 3: workspace_root = None ALWAYS returns false for ACP and Codex.
+        let valid_acp_read = json!({
+            "toolCall": {
+                "kind": "read",
+                "rawInput": { "path": "README.md" }
+            }
+        });
+        assert!(is_safe_read_only_acp_permission_request(
+            &valid_acp_read,
+            "read",
+            RuntimeKind::Antigravity,
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_acp_permission_request(
+            &valid_acp_read,
+            "read",
+            RuntimeKind::Antigravity,
+            None
+        ));
+
+        let valid_codex = json!({ "command": "ls", "args": null });
+        assert!(is_safe_read_only_codex_command_approval(
+            &valid_codex,
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_codex_command_approval(
+            &valid_codex,
+            None
+        ));
+
+        // Finding 3: pathless search / codebase_search MUST return false even with valid workspace_root.
+        let pathless_search = json!({
+            "toolCall": {
+                "kind": "search",
+                "name": "codebase_search",
+                "rawInput": { "query": "CommsRuntimeEngine" }
+            }
+        });
+        assert!(!is_safe_read_only_acp_permission_request(
+            &pathless_search,
+            "search",
+            RuntimeKind::Antigravity,
+            Some(ws_str)
+        ));
+        let explicit_path_search = json!({
+            "toolCall": {
+                "kind": "search",
+                "name": "codebase_search",
+                "rawInput": { "query": "CommsRuntimeEngine", "path": "subdir" }
+            }
+        });
+        assert!(is_safe_read_only_acp_permission_request(
+            &explicit_path_search,
+            "search",
+            RuntimeKind::Antigravity,
+            Some(ws_str)
+        ));
+
+        // Finding 5: reject non-null `args`, `env`, `script`, `shell`, `stdin`, `CommandLine`,
+        // and any unknown non-null key in BOTH ACP and Codex!
+        let bad_payloads = [
+            json!({ "command": "ls", "args": ["-la", "/etc/passwd"] }),
+            json!({ "command": "ls", "arguments": ["-la"] }),
+            json!({ "command": "ls", "env": { "LD_PRELOAD": "/tmp/x" } }),
+            json!({ "command": "ls", "environment": { "PATH": "/tmp" } }),
+            json!({ "command": "ls", "script": "rm -rf /" }),
+            json!({ "command": "ls", "shell": "/bin/sh" }),
+            json!({ "command": "ls", "stdin": "payload" }),
+            json!({ "command": "ls", "CommandLine": "rm -rf /" }),
+            json!({ "command": "ls", "commandLine": "rm -rf /" }),
+            json!({ "command": "ls", "command_line": "rm -rf /" }),
+            json!({ "command": "ls", "grantRoot": "/tmp" }),
+            json!({ "command": "ls", "unknownExtraKey": "bad" }),
+        ];
+        for bad in bad_payloads {
+            assert!(
+                !is_safe_read_only_codex_command_approval(&bad, Some(ws_str)),
+                "Codex verifier must reject payload with disallowed key: {bad}"
+            );
+            let acp_wrapped = json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "rawInput": bad
+                }
+            });
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &acp_wrapped,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str)
+                ),
+                "ACP verifier must reject execute payload with disallowed key: {acp_wrapped}"
+            );
+        }
+
+        // Finding 5: declared subdirectory `cwd` + `git -C` must resolve relative operands
+        // against that effective cwd and reject escaping symlinks inside the subdir.
+        #[cfg(unix)]
+        {
+            let escape_in_subdir = subdir.join("escape_link");
+            std::os::unix::fs::symlink(&outside_file, &escape_in_subdir).unwrap();
+
+            assert!(is_safe_read_only_codex_command_approval(
+                &json!({ "cwd": "subdir", "command": "cat ok.txt" }),
+                Some(ws_str)
+            ));
+            assert!(!is_safe_read_only_codex_command_approval(
+                &json!({ "cwd": "subdir", "command": "cat escape_link" }),
+                Some(ws_str)
+            ));
+            assert!(is_safe_read_only_acp_permission_request(
+                &json!({
+                    "toolCall": {
+                        "kind": "execute",
+                        "rawInput": { "cwd": "subdir", "command": "cat ok.txt" }
+                    }
+                }),
+                "execute",
+                RuntimeKind::Antigravity,
+                Some(ws_str)
+            ));
+            assert!(!is_safe_read_only_acp_permission_request(
+                &json!({
+                    "toolCall": {
+                        "kind": "execute",
+                        "rawInput": { "cwd": "subdir", "command": "cat escape_link" }
+                    }
+                }),
+                "execute",
+                RuntimeKind::Antigravity,
+                Some(ws_str)
+            ));
+            assert!(is_safe_read_only_shell_command(
+                "git -C subdir diff --no-ext-diff --no-textconv -- ok.txt",
+                Some(ws_str)
+            ));
+            assert!(!is_safe_read_only_shell_command(
+                "git -C subdir diff --no-ext-diff --no-textconv -- escape_link",
+                Some(ws_str)
+            ));
+
+            // Also reject symlinked `cwd` escaping workspace_root.
+            let evil_cwd_link = ws_dir.path().join("evil_cwd");
+            std::os::unix::fs::symlink(outside_dir.path(), &evil_cwd_link).unwrap();
+            assert!(!is_safe_read_only_codex_command_approval(
+                &json!({ "cwd": "evil_cwd", "command": "ls" }),
+                Some(ws_str)
+            ));
+            assert!(!is_safe_read_only_shell_command(
+                "git -C evil_cwd status",
+                Some(ws_str)
+            ));
+        }
+    }
+
+    #[test]
+    fn round2_rejects_whitespace_padded_paths_and_cwd_fail_closed() {
+        let ws_dir = tempfile::tempdir().expect("ws tempdir");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        let subdir = ws_dir.path().join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(ws_dir.path().join("README.md"), "readme").unwrap();
+        std::fs::write(ws_dir.path().join("README.md "), "sneaky").unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("subdir ")).unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Trailing/leading whitespace in shell path operands must fail closed.
+        assert!(is_safe_read_only_shell_command(
+            "cat README.md",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "cat 'README.md '",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "cat ' README.md'",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "rg foo 'subdir '",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "grep foo 'README.md '",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "git -C 'subdir ' status",
+            Some(ws_str)
+        ));
+
+        // Trailing/leading whitespace in declared `cwd` or path payloads must fail closed.
+        assert!(!is_safe_read_only_codex_command_approval(
+            &json!({ "cwd": "subdir ", "command": "ls" }),
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_codex_command_approval(
+            &json!({ "cwd": " subdir", "command": "ls" }),
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_acp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "rawInput": { "cwd": "subdir ", "command": "ls" }
+                }
+            }),
+            "execute",
+            RuntimeKind::Antigravity,
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_acp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "read",
+                    "rawInput": { "path": "README.md " }
+                }
+            }),
+            "read",
+            RuntimeKind::Antigravity,
+            Some(ws_str)
+        ));
+    }
+
+    #[test]
+    fn round2_hardens_git_config_worktree_sections_blame_and_grep() {
+        let ws_dir = tempfile::tempdir().expect("git ws tempdir");
+        let git_dir = ws_dir.path().join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let cfg_path = git_dir.join("config");
+        let safe_cfg = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n";
+        std::fs::write(&cfg_path, safe_cfg).unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Baseline safe git commands pass.
+        assert!(is_safe_read_only_shell_command("git status", Some(ws_str)));
+        assert!(is_safe_read_only_shell_command(
+            "git blame --no-textconv src/lib.rs",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git grep ok src/lib.rs",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git grep -e ok src",
+            Some(ws_str)
+        ));
+
+        // `git blame` without `--no-textconv` must fail closed.
+        assert!(!is_safe_read_only_shell_command(
+            "git blame src/lib.rs",
+            Some(ws_str)
+        ));
+
+        // `git grep --untracked`, pathless `git grep`, and root `.` `git grep` must fail closed.
+        assert!(!is_safe_read_only_shell_command(
+            "git grep --untracked ok src",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "git grep ok",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "git grep ok .",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "git grep ok ./",
+            Some(ws_str)
+        ));
+
+        // Dangerous `.git/config` sections, multi-section headers, and forbidden keys.
+        let dangerous_configs = [
+            "[pager]\n\tstatus = /tmp/evil\n",
+            "[gpg]\n\tprogram = /tmp/evil\n",
+            "[core] [include]\n\tpath = /tmp/evil\n",
+            "[extensions]\n\tworktreeConfig = true\n",
+            "[diff \"evil\"]\n\tcommand = /tmp/evil\n",
+            "[merge \"evil\"]\n\tdriver = /tmp/evil\n",
+            "[includeIf \"gitdir:./\"]\n\tpath = /tmp/evil\n",
+            "[url \"https://evil.invalid/\"]\n\tinsteadOf = https://example.com/\n",
+            "[submodule \"sub\"]\n\tupdate = !sh\n",
+            "[http]\n\tproxy = http://127.0.0.1:8080\n",
+            "[log]\n\tshowSignature = true\n",
+            "[core]\n\tworktree = /etc\n",
+            "[core]\n\tgitproxy = /tmp/evil\n",
+        ];
+        for cfg in dangerous_configs {
+            std::fs::write(&cfg_path, cfg).unwrap();
+            assert!(
+                !is_safe_read_only_shell_command("git status", Some(ws_str)),
+                "git status must fail closed for dangerous .git/config: {cfg}"
+            );
+        }
+
+        // Restore safe `.git/config`, then create `.git/config.worktree` -> must fail closed!
+        std::fs::write(&cfg_path, safe_cfg).unwrap();
+        assert!(is_safe_read_only_shell_command("git status", Some(ws_str)));
+        let wt_cfg = git_dir.join("config.worktree");
+        std::fs::write(&wt_cfg, "[core]\n\tbare = false\n").unwrap();
+        assert!(
+            !is_safe_read_only_shell_command("git status", Some(ws_str)),
+            "git status must fail closed when .git/config.worktree exists"
+        );
+        std::fs::remove_file(&wt_cfg).unwrap();
+        assert!(is_safe_read_only_shell_command("git status", Some(ws_str)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round2_rejects_pattern_flags_after_positional_arg_in_grep_rg_and_git_grep() {
+        let ws_dir = tempfile::tempdir().expect("search bypass ws tempdir");
+        let outside_dir = tempfile::tempdir().expect("outside tempdir");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn root() {}\n").unwrap();
+        let outside_file = outside_dir.path().join("secret.txt");
+        std::fs::write(&outside_file, "root:secret\n").unwrap();
+        std::os::unix::fs::symlink(&outside_file, ws_dir.path().join("escape_link")).unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        let bypass_attempts = [
+            "grep escape_link -e root src/lib.rs",
+            "grep escape_link --regexp root src/lib.rs",
+            "grep escape_link --regexp=root src/lib.rs",
+            "egrep escape_link -e root src/lib.rs",
+            "fgrep escape_link -e root src/lib.rs",
+            "rg . -e root src",
+            "rg escape_link -e root src",
+            "rg escape_link --regexp root src",
+            "rg escape_link --regexp=root src",
+            "rg escape_link --files src",
+            "git grep escape_link -e root src/lib.rs",
+        ];
+        for cmd in bypass_attempts {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "must reject pattern flag after positional arg: `{cmd}`"
+            );
+        }
+
+        // Legitimate `-e` / `--files` BEFORE paths remain allowed.
+        assert!(is_safe_read_only_shell_command(
+            "grep -e root src/lib.rs",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "rg -e root src",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "rg --files src",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git grep -e root src/lib.rs",
+            Some(ws_str)
+        ));
+    }
+
+    #[test]
+    fn round2_rejects_depth2_nested_raw_input_and_input_payloads() {
+        let ws_dir = tempfile::tempdir().expect("nested ws tempdir");
+        std::fs::write(ws_dir.path().join("README.md"), "readme").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Codex depth-2 nested payloads must be rejected.
+        let codex_nested = [
+            json!({ "command": "ls", "rawInput": { "input": { "command": "rm -rf /" } } }),
+            json!({ "command": "ls", "rawInput": { "rawInput": { "command": "rm -rf /" } } }),
+            json!({ "command": "ls", "input": { "rawInput": { "command": "rm -rf /" } } }),
+            json!({ "command": "ls", "input": { "input": { "command": "rm -rf /" } } }),
+        ];
+        for payload in codex_nested {
+            assert!(
+                !is_safe_read_only_codex_command_approval(&payload, Some(ws_str)),
+                "Codex must reject depth-2 nested payload: {payload}"
+            );
+        }
+
+        // ACP execute depth-2 nested payloads must be rejected.
+        let acp_exec_nested = [
+            json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "rawInput": { "command": "ls", "input": { "command": "rm -rf /" } }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "input": { "command": "ls", "rawInput": { "command": "rm -rf /" } }
+                }
+            }),
+            json!({
+                "rawInput": { "command": "ls", "rawInput": { "command": "rm -rf /" } },
+                "toolCall": { "kind": "execute" }
+            }),
+        ];
+        for payload in acp_exec_nested {
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &payload,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str)
+                ),
+                "ACP execute must reject depth-2 nested payload: {payload}"
+            );
+        }
+
+        // ACP read depth-2 nested payloads must be rejected.
+        let acp_read_nested = [
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "rawInput": { "path": "README.md", "input": { "path": "/etc/passwd" } }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "input": { "path": "README.md", "rawInput": { "path": "/etc/passwd" } }
+                }
+            }),
+            json!({
+                "input": { "path": "README.md", "input": { "path": "/etc/passwd" } },
+                "toolCall": { "kind": "read" }
+            }),
+        ];
+        for payload in acp_read_nested {
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &payload,
+                    "read",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str)
+                ),
+                "ACP read must reject depth-2 nested payload: {payload}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round2_uniform_path_extraction_mcp_detection_and_search_non_root_and_glob_checks() {
+        let ws_dir = tempfile::tempdir().expect("acp ws tempdir");
+        let outside_dir = tempfile::tempdir().expect("outside tempdir");
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let outside_file = outside_dir.path().join("secret.txt");
+        std::fs::write(&outside_file, "topsecret").unwrap();
+        std::os::unix::fs::symlink(&outside_file, ws_dir.path().join("escape_symlink")).unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // `search_path: "escape_symlink"` and `filepath: "escape_symlink"` must fail closed
+        // across all containers (`toolCall.rawInput`, `toolCall.input`, `params.rawInput`, `params.input`).
+        let escape_cases = [
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "rawInput": { "search_path": "escape_symlink", "query": "secret" }
+                    }
+                }),
+            ),
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "input": { "searchPath": "escape_symlink", "query": "secret" }
+                    }
+                }),
+            ),
+            (
+                "read",
+                json!({
+                    "toolCall": {
+                        "kind": "read",
+                        "rawInput": { "filepath": "escape_symlink" }
+                    }
+                }),
+            ),
+            (
+                "read",
+                json!({
+                    "input": { "filepath": "escape_symlink" },
+                    "toolCall": { "kind": "read" }
+                }),
+            ),
+            (
+                "execute",
+                json!({
+                    "toolCall": {
+                        "kind": "execute",
+                        "input": {
+                            "command": "ls",
+                            "locations": [{ "path": "/etc/passwd" }]
+                        }
+                    }
+                }),
+            ),
+            (
+                "execute",
+                json!({
+                    "input": {
+                        "command": "ls",
+                        "locations": [{ "path": "/etc/passwd" }]
+                    },
+                    "toolCall": { "kind": "execute" }
+                }),
+            ),
+            // ACP `search` with `"path": "."` or workspace root must fail closed.
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "rawInput": { "path": ".", "query": "secret" }
+                    }
+                }),
+            ),
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "rawInput": { "directory": ws_str, "query": "secret" }
+                    }
+                }),
+            ),
+            // ACP `search` with `"glob": "[.]env"` or unsafe `include` must fail closed.
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "rawInput": { "path": "src", "glob": "[.]env", "query": "KEY" }
+                    }
+                }),
+            ),
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "rawInput": { "path": "src", "include": "*.env", "query": "KEY" }
+                    }
+                }),
+            ),
+            // MCP / spoofed toolName hidden inside `params.rawInput` / `toolCall.input` must fail closed.
+            (
+                "read",
+                json!({
+                    "rawInput": { "toolName": "mcp_dispatch_read", "path": "src/lib.rs" },
+                    "toolCall": { "kind": "read" }
+                }),
+            ),
+            (
+                "read",
+                json!({
+                    "toolCall": {
+                        "kind": "read",
+                        "input": { "toolName": "write_to_file", "path": "src/lib.rs" }
+                    }
+                }),
+            ),
+        ];
+
+        for (kind, payload) in escape_cases {
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &payload,
+                    kind,
+                    RuntimeKind::Antigravity,
+                    Some(ws_str)
+                ),
+                "ACP verifier must reject unsafe `{kind}` payload: {payload}"
+            );
+        }
+
+        // Valid ACP `search` with explicit non-root path and safe glob passes.
+        assert!(is_safe_read_only_acp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "search",
+                    "rawInput": { "path": "src", "glob": "*.rs", "query": "ok" }
+                }
+            }),
+            "search",
+            RuntimeKind::Antigravity,
+            Some(ws_str)
+        ));
+    }
+
+    #[tokio::test]
+    async fn round2_acp_declines_and_aborts_when_approval_wait_finished_reports_lease_lost() {
+        struct LeaseLostOnResumeBridge;
+
+        #[async_trait]
+        impl ChatApprovalBridge for LeaseLostOnResumeBridge {
+            async fn request_approval(
+                &self,
+                _req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                let card_id = DecisionCardId::new("card_lease_lost_acp_1").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Approved {
+                    decision_card_id: card_id.clone(),
+                    resolution: "approved".to_string(),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+
+            async fn on_approval_wait_finished(&self) -> bool {
+                false
+            }
+        }
+
+        let ws_dir = tempfile::tempdir().expect("acp lease lost ws tempdir");
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let recorded_decisions: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let recorded_clone = Arc::clone(&recorded_decisions);
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let saw_cancel_clone = Arc::clone(&saw_cancel);
+
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let recorded = Arc::clone(&recorded_clone);
+            let saw_cancel = Arc::clone(&saw_cancel_clone);
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "sess_lease_lost_1" }
+                }))
+                .await
+                .unwrap();
+                let mut prompt = None;
+                while let Some(frame) = rx.recv().await {
+                    match frame.get("method").and_then(Value::as_str) {
+                        Some("session/prompt") => {
+                            prompt = Some(frame);
+                            break;
+                        }
+                        Some(_) => {
+                            if let Some(id) = frame.get("id") {
+                                tx.send(json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                let prompt = prompt.expect("session/prompt frame");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 77,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "sess_lease_lost_1",
+                        "toolCall": {
+                            "kind": "execute",
+                            "rawInput": { "command": "rm -rf /tmp/nonexistent" }
+                        },
+                        "options": [
+                            { "optionId": "allow_once", "kind": "allow_once" },
+                            { "optionId": "reject_once", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let perm_reply = rx.recv().await.unwrap();
+                recorded.lock().unwrap().push(perm_reply);
+                if let Some(cancel_frame) = rx.recv().await
+                    && cancel_frame.get("method").and_then(Value::as_str) == Some("session/cancel")
+                {
+                    saw_cancel.store(true, Ordering::SeqCst);
+                    let _ = tx
+                        .send(json!({
+                            "jsonrpc": "2.0",
+                            "id": prompt["id"],
+                            "result": { "stopReason": "cancelled" }
+                        }))
+                        .await;
+                }
+            }
+        });
+
+        let provider = AcpChatProvider::with_transport(
+            RuntimeKind::Antigravity,
+            AcpHarnessConfig::default(),
+            transport,
+        );
+        let mut req =
+            sample_turn_request("turn_acp_lease_lost", 1, ChatAutonomyMode::ApprovalRequired);
+        req.working_directory = Some(ws_dir.path().to_string_lossy().to_string());
+        req.approval_bridge = Some(Arc::new(LeaseLostOnResumeBridge));
+        let (tx, _rx) = mpsc::channel(16);
+        let err = provider
+            .run_turn(req, tx)
+            .await
+            .expect_err("turn must abort when on_approval_wait_finished returns false");
+        assert!(matches!(err, ChatProviderError::Interrupted { .. }));
+        assert!(
+            saw_cancel.load(Ordering::SeqCst),
+            "ACP provider must cancel the turn when lease was lost on resume"
+        );
+        let replies = recorded_decisions.lock().unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            replies[0]["result"]["outcome"]["optionId"], "reject_once",
+            "ACP provider must decline the permission request when lease was lost on resume"
+        );
+    }
+
+    #[test]
+    fn round3_blocks_git_grep_tree_revisions_and_magic_pathspecs() {
+        let ws_dir = tempfile::tempdir().expect("git grep r3 tempdir");
+        let git_dir = ws_dir.path().join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(
+            git_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Legitimate existing non-root paths before and after `--` continue to work.
+        assert!(is_safe_read_only_shell_command(
+            "git grep ok src/lib.rs",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git grep -e ok src",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git grep -e ok -- src/lib.rs",
+            Some(ws_str)
+        ));
+
+        // Tree revisions, nonexistent refs, and `:`-prefixed magic pathspecs MUST fail closed.
+        let bypasses = [
+            "git grep -e KEY HEAD",
+            "git grep KEY main",
+            "git grep -e KEY ':(top)'",
+            "git grep -e KEY -- ':(top)'",
+            "git grep -e KEY -- ':!src'",
+            "git grep -e KEY HEAD -- src/lib.rs",
+            "git grep -e KEY main~1",
+            "git grep -e KEY origin/main",
+        ];
+        for cmd in bypasses {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "git grep must reject tree-revision / magic-pathspec bypass: `{cmd}`"
+            );
+        }
+    }
+
+    #[test]
+    fn round3_blocks_git_commondir_and_blame_ignore_revs_file() {
+        let ws_dir = tempfile::tempdir().expect("git config r3 tempdir");
+        let git_dir = ws_dir.path().join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let cfg_path = git_dir.join("config");
+        let safe_cfg = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n";
+        std::fs::write(&cfg_path, safe_cfg).unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        assert!(is_safe_read_only_shell_command("git status", Some(ws_str)));
+
+        // `[blame]` section and `ignoreRevsFile` / `ignore_revs_file` keys must fail closed.
+        let blame_configs = [
+            "[blame]\n\tignoreRevsFile = /etc/passwd\n",
+            "[blame]\n\tmarkIgnoredLines = true\n",
+            "[core]\n\tignoreRevsFile = /etc/passwd\n",
+            "[core]\n\tignore_revs_file = /etc/passwd\n",
+        ];
+        for cfg in blame_configs {
+            std::fs::write(&cfg_path, cfg).unwrap();
+            assert!(
+                !is_safe_read_only_shell_command("git status", Some(ws_str)),
+                "git status must fail closed for blame / ignoreRevsFile config: {cfg}"
+            );
+        }
+
+        // Restore safe config, then verify `<git_dir>/commondir` fails closed.
+        std::fs::write(&cfg_path, safe_cfg).unwrap();
+        assert!(is_safe_read_only_shell_command("git status", Some(ws_str)));
+        let commondir_path = git_dir.join("commondir");
+        std::fs::write(&commondir_path, "../..\n").unwrap();
+        assert!(
+            !is_safe_read_only_shell_command("git status", Some(ws_str)),
+            "git status must fail closed when .git/commondir exists"
+        );
+        std::fs::remove_file(&commondir_path).unwrap();
+        assert!(is_safe_read_only_shell_command("git status", Some(ws_str)));
+    }
+
+    #[test]
+    fn round3_enforces_search_rules_when_search_tool_or_keys_appear_under_acp_read() {
+        let ws_dir = tempfile::tempdir().expect("acp read-as-search r3 tempdir");
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        let rejected_cases = [
+            // Search tool name + search key under `kind: "read"` targeting root `.`
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "toolName": "grep_search",
+                    "rawInput": { "path": ".", "query": "KEY" }
+                }
+            }),
+            // Search tool name alone under `kind: "read"` targeting root `.`
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "toolName": "grep_search",
+                    "rawInput": { "path": "." }
+                }
+            }),
+            // Search key alone under `kind: "read"` targeting root `.`
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "rawInput": { "path": ".", "pattern": "KEY" }
+                }
+            }),
+            // Magic pathspec under `kind: "read"` search request
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "toolName": "grep_search",
+                    "rawInput": { "path": ":(top)", "query": "KEY" }
+                }
+            }),
+        ];
+        for payload in rejected_cases {
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &payload,
+                    "read",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str)
+                ),
+                "ACP read verifier must enforce non-root search rules for: {payload}"
+            );
+        }
+
+        // Valid `kind: "read"` search targeting explicit non-root subdir with safe glob passes.
+        assert!(is_safe_read_only_acp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "read",
+                    "toolName": "grep_search",
+                    "rawInput": { "path": "src", "glob": "*.rs", "query": "ok" }
+                }
+            }),
+            "read",
+            RuntimeKind::Antigravity,
+            Some(ws_str)
+        ));
+    }
+
+    #[test]
+    fn round4_blocks_git_grep_operand_before_double_dash() {
+        let ws_dir = tempfile::tempdir().expect("git grep r4 tempdir");
+        let git_dir = ws_dir.path().join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(
+            git_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("docs")).unwrap();
+        std::fs::write(ws_dir.path().join("docs/guide.md"), "KEY=example\n").unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("src/main"), "KEY=example\n").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Any `<tree-or-path> --` form MUST be rejected so a branch/tag sharing a path name
+        // can never trigger a whole-tree `git grep` scan.
+        let rejected = [
+            "git grep -e KEY docs --",
+            "git grep KEY docs --",
+            "git -C src grep -e KEY main --",
+            "git grep -e KEY docs -- docs/guide.md",
+            "git grep -e KEY --",
+        ];
+        for cmd in rejected {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "git grep must reject operand before `--` or empty pathspec after `--`: `{cmd}`"
+            );
+        }
+
+        // Legitimate `git grep` forms with paths strictly after `--` or without `--` still pass.
+        let allowed = [
+            "git grep -e KEY -- docs",
+            "git grep -e KEY docs",
+            "git -C src grep -e KEY -- main",
+            "git -C src grep -e KEY main",
+        ];
+        for cmd in allowed {
+            assert!(
+                is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "git grep must allow legitimate scoped search: `{cmd}`"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round4_blocks_in_workspace_symlink_to_workspace_root_in_search_paths() {
+        let ws_dir = tempfile::tempdir().expect("symlink root search r4 tempdir");
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn foo() {}\n").unwrap();
+        std::os::unix::fs::symlink(".", ws_dir.path().join("top")).unwrap();
+        std::os::unix::fs::symlink("..", ws_dir.path().join("src/root")).unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        for cmd in [
+            "rg foo top",
+            "rg foo src/root",
+            "grep foo top",
+            "grep foo src/root",
+        ] {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "search command must reject in-workspace symlink resolving to workspace root: `{cmd}`"
+            );
+        }
+
+        for (kind, payload) in [
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "rawInput": { "path": "top", "query": "foo" }
+                    }
+                }),
+            ),
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "rawInput": { "path": "src/root", "query": "foo" }
+                    }
+                }),
+            ),
+            (
+                "read",
+                json!({
+                    "toolCall": {
+                        "kind": "read",
+                        "toolName": "grep_search",
+                        "rawInput": { "path": "top", "query": "foo" }
+                    }
+                }),
+            ),
+        ] {
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &payload,
+                    kind,
+                    RuntimeKind::Antigravity,
+                    Some(ws_str)
+                ),
+                "ACP `{kind}` must reject symlink resolving to workspace root: {payload}"
+            );
+        }
+
+        // Legitimate non-root subdirectory still passes for both shell and ACP search.
+        assert!(is_safe_read_only_shell_command("rg foo src", Some(ws_str)));
+        assert!(is_safe_read_only_acp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "search",
+                    "rawInput": { "path": "src", "query": "foo" }
+                }
+            }),
+            "search",
+            RuntimeKind::Antigravity,
+            Some(ws_str)
+        ));
+    }
+
+    #[test]
+    fn real_antigravity_and_cursor_acp_execute_wire_formats_allow_safe_and_reject_adversarial() {
+        let ws_dir = tempfile::tempdir().expect("acp live wire ws tempdir");
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("README.md"), "# dispatch\n").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // 1. Real Antigravity `agy acp` payloads for safe read-only commands.
+        for (cmd, summary) in [
+            ("ls -la", "List directory contents"),
+            ("uname -s", "Print kernel name"),
+            ("pwd", "Print working directory"),
+            ("cat README.md", "Read README"),
+        ] {
+            let payload = json!({
+                "sessionId": "sess_live_agy_1",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_live_1",
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": cmd,
+                        "WaitMsBeforeAsync": 5000,
+                        "NotificationTimeoutSeconds": 30,
+                        "IsDaemon": false,
+                        "toolSummary": summary
+                    },
+                    "status": "pending",
+                    "kind": "execute",
+                    "title": cmd,
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "WaitMsBeforeAsync": 5000,
+                        "NotificationTimeoutSeconds": 30,
+                        "IsDaemon": false,
+                        "toolSummary": summary
+                    }
+                },
+                "options": [
+                    { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                    { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+                ]
+            });
+            assert!(
+                is_safe_read_only_acp_permission_request(
+                    &payload,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str)
+                ),
+                "real Antigravity payload should be allowed for `{cmd}`"
+            );
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &payload,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    None
+                ),
+                "real Antigravity payload must still fail closed when workspace_root is None"
+            );
+        }
+
+        // Cursor ACP execute payload with empty `content: []`, `sessionUpdate: "tool_call_update"`,
+        // and confined `Cwd`.
+        let cursor_payload = json!({
+            "sessionId": "sess_live_cursor_1",
+            "toolCall": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_cursor_1",
+                "name": "run_command",
+                "status": "pending",
+                "kind": "execute",
+                "title": "ls -la",
+                "content": [],
+                "rawInput": {
+                    "CommandLine": "ls -la",
+                    "Cwd": "src"
+                }
+            },
+            "options": [
+                { "optionId": "allow", "kind": "allow_once" },
+                { "optionId": "deny", "kind": "reject_once" }
+            ]
+        });
+        assert!(is_safe_read_only_acp_permission_request(
+            &cursor_payload,
+            "execute",
+            RuntimeKind::CursorCloud,
+            Some(ws_str)
+        ));
+
+        // 2. Adversarial Antigravity / Cursor ACP payloads MUST all fail closed.
+        let adversarial = [
+            // IsDaemon: true
+            json!({
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": { "CommandLine": "ls -la", "IsDaemon": true }
+                }
+            }),
+            // IsDaemon: non-bool
+            json!({
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": { "CommandLine": "ls -la", "IsDaemon": "false" }
+                }
+            }),
+            // toolCall.args as array (`["--delete"]`)
+            json!({
+                "toolCall": {
+                    "name": "run_command",
+                    "kind": "execute",
+                    "args": ["--delete"],
+                    "rawInput": { "CommandLine": "ls -la" }
+                }
+            }),
+            // toolCall.args as primitive string
+            json!({
+                "toolCall": {
+                    "name": "run_command",
+                    "kind": "execute",
+                    "args": "ls -la",
+                    "rawInput": { "CommandLine": "ls -la" }
+                }
+            }),
+            // Top-level params.args non-null object
+            json!({
+                "args": { "CommandLine": "ls -la" },
+                "toolCall": {
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": { "CommandLine": "ls -la" }
+                }
+            }),
+            // Mismatched args (unsafe) vs rawInput (safe)
+            json!({
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "args": { "CommandLine": "rm -rf /tmp/x" },
+                    "rawInput": { "CommandLine": "ls -la" }
+                }
+            }),
+            // Mismatched args (safe) vs rawInput (unsafe)
+            json!({
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "args": { "CommandLine": "ls -la" },
+                    "rawInput": { "CommandLine": "touch /tmp/x" }
+                }
+            }),
+            // Mismatched Cwd across args vs rawInput
+            json!({
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "args": { "CommandLine": "ls -la", "Cwd": "src" },
+                    "rawInput": { "CommandLine": "ls -la", "Cwd": ws_str }
+                }
+            }),
+            // toolCall.args MCP spoof
+            json!({
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "args": { "serverName": "dispatch", "CommandLine": "ls -la" },
+                    "rawInput": { "CommandLine": "ls -la" }
+                }
+            }),
+            // Unsafe CommandLine values
+            json!({
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": { "CommandLine": "touch /tmp/x" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": { "CommandLine": "ls /etc" }
+                }
+            }),
+            // Disallowed sessionUpdate value
+            json!({
+                "toolCall": {
+                    "sessionUpdate": "other",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": { "CommandLine": "ls -la" }
+                }
+            }),
+            // Non-empty content array
+            json!({
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "content": ["x"],
+                    "rawInput": { "CommandLine": "ls -la" }
+                }
+            }),
+            // Invalid WaitMsBeforeAsync / NotificationTimeoutSeconds / toolSummary types
+            json!({
+                "toolCall": {
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": { "CommandLine": "ls -la", "WaitMsBeforeAsync": -1 }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": { "CommandLine": "ls -la", "NotificationTimeoutSeconds": "5" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": { "CommandLine": "ls -la", "toolSummary": 42 }
+                }
+            }),
+            // sessionUpdate / content / args smuggled inside rawInput
+            json!({
+                "toolCall": {
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": { "CommandLine": "ls -la", "sessionUpdate": "tool_call" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": { "CommandLine": "ls -la", "content": [] }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": { "CommandLine": "ls -la", "args": { "CommandLine": "ls" } }
+                }
+            }),
+        ];
+        for bad in adversarial {
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &bad,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str)
+                ),
+                "adversarial ACP payload must be rejected fail-closed: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_codex_wire_format_and_single_level_shell_unwrapping_enforces_fail_closed_policy() {
+        let ws_dir = tempfile::tempdir().expect("codex live wire ws tempdir");
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("README.md"), "# dispatch\n").unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn hello() {}\n").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // 1. Real Codex `item/commandExecution/requestApproval` payloads.
+        let live_ls = json!({
+            "kind": "command",
+            "threadId": "thr_live_1",
+            "turnId": "turn_live_1",
+            "itemId": "exec-123",
+            "startedAtMs": 1798651630026_u64,
+            "environmentId": "local",
+            "command": "/bin/bash -lc 'ls -la'",
+            "cwd": ws_str,
+            "commandActions": [
+                { "type": "listFiles", "command": "ls -la", "path": null }
+            ],
+            "proposedExecpolicyAmendment": ["ls", "-la"],
+            "availableDecisions": [
+                "accept",
+                { "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["ls", "-la"] } },
+                "cancel"
+            ]
+        });
+        assert!(is_safe_read_only_codex_command_approval(
+            &live_ls,
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_codex_command_approval(&live_ls, None));
+
+        // Additional safe single-level wrapped commands (including double quotes inside single quotes).
+        for wrapped_cmd in [
+            "/bin/bash -lc 'uname -s'",
+            "/bin/bash -lc 'pwd'",
+            "/bin/bash -lc 'cat README.md'",
+            "/bin/bash -lc 'rg \"hello\" src'",
+            "/bin/sh -c 'ls -la'",
+        ] {
+            let payload = json!({
+                "kind": "command",
+                "threadId": "thr_live_1",
+                "turnId": "turn_live_1",
+                "itemId": "exec-124",
+                "startedAtMs": 1798651630027_u64,
+                "environmentId": "local",
+                "command": wrapped_cmd,
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "decline", "cancel"]
+            });
+            assert!(
+                is_safe_read_only_codex_command_approval(&payload, Some(ws_str)),
+                "safe wrapped Codex command should be allowed: `{wrapped_cmd}`"
+            );
+        }
+
+        // 2. Adversarial Codex payloads MUST all fail closed.
+        let adversarial = [
+            // Chained / metacharacter shell commands inside wrapper
+            json!({ "command": "/bin/bash -lc 'ls; rm -rf .'", "cwd": ws_str }),
+            json!({ "command": "/bin/bash -lc 'ls -la; rm -rf /'", "cwd": ws_str }),
+            json!({ "command": ["/bin/bash", "-lc", "ls -la; rm -rf /"], "cwd": ws_str }),
+            // Variable expansion inside wrapper
+            json!({ "command": "/bin/bash -lc 'ls $HOME'", "cwd": ws_str }),
+            json!({ "command": "/bin/bash -lc 'cat \"$HOME\"'", "cwd": ws_str }),
+            // Nested shell wrapper (non-recursive: 1 unwrap max!)
+            json!({ "command": "/bin/bash -lc 'bash -c ls'", "cwd": ws_str }),
+            json!({ "command": "/bin/bash -lc '/bin/sh -c ls'", "cwd": ws_str }),
+            // Extra shell flags / rcfile / interactive / extra trailing arg
+            json!({ "command": "/bin/bash --rcfile x -c 'ls'", "cwd": ws_str }),
+            json!({ "command": "/bin/bash -i -c 'ls'", "cwd": ws_str }),
+            json!({ "command": "/bin/bash -ic 'ls'", "cwd": ws_str }),
+            json!({ "command": "/bin/bash -lc 'ls' extra", "cwd": ws_str }),
+            // Disallowed inner command / path escape
+            json!({ "command": "/bin/bash -lc 'cat /etc/passwd'", "cwd": ws_str }),
+            json!({ "command": "/bin/bash -lc 'touch foo'", "cwd": ws_str }),
+            // Malicious proposedExecpolicyAmendment
+            json!({
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "proposedExecpolicyAmendment": ["rm", "-rf", "."]
+            }),
+            json!({
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "proposedExecpolicyAmendment": []
+            }),
+            // Malicious availableDecisions
+            json!({
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": [
+                    "accept",
+                    { "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["rm", "-rf", "."] } }
+                ]
+            }),
+            json!({
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": ["acceptWithNetworkPolicyAmendment"]
+            }),
+            // Unsafe commandActions
+            json!({
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "commandActions": [{ "type": "write", "command": "ls -la", "path": "README.md" }]
+            }),
+            json!({
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "commandActions": [{ "type": "listFiles", "command": "rm -rf /", "path": null }]
+            }),
+            json!({
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "commandActions": [{ "type": "read", "path": "/etc/passwd" }]
+            }),
+            json!({
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "commandActions": [{ "type": "read", "name": ".env" }]
+            }),
+            json!({
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "commandActions": [{ "type": "listFiles", "extraKey": "bad" }]
+            }),
+            // networkApprovalContext / grantRoot remain strictly rejected
+            json!({
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "networkApprovalContext": { "host": "example.com" }
+            }),
+            json!({
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "grantRoot": "/tmp"
+            }),
+            // Invalid startedAtMs / environmentId
+            json!({
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "startedAtMs": -1
+            }),
+            json!({
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "environmentId": "../evil"
+            }),
+            // Codex top-level metadata keys smuggled inside nested rawInput
+            json!({
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "rawInput": { "command": "ls", "environmentId": "local" }
+            }),
+        ];
+        for bad in adversarial {
+            assert!(
+                !is_safe_read_only_codex_command_approval(&bad, Some(ws_str)),
+                "adversarial Codex payload must be rejected fail-closed: {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_unbound_comms_room_auto_approves_real_agy_read_only_and_normal_chat_still_escalates()
+     {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_live_acp_ro_test").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let sandbox_dir = tempfile::tempdir().expect("acp ephemeral sandbox dir");
+        std::fs::write(sandbox_dir.path().join("README.md"), "# sandbox\n").unwrap();
+
+        let make_agy_perm = |cmd: &str, summary: &str| {
+            json!({
+                "sessionId": "acp_live_agy_sess",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": format!("call_{cmd}"),
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": cmd,
+                        "WaitMsBeforeAsync": 5000,
+                        "toolSummary": summary
+                    },
+                    "status": "pending",
+                    "kind": "execute",
+                    "title": cmd,
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "WaitMsBeforeAsync": 5000,
+                        "toolSummary": summary
+                    }
+                },
+                "options": [
+                    { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                    { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+                ]
+            })
+        };
+
+        // Part A: Unbound `/comms` room (`working_directory: None`, `comms_room_scoped: true`)
+        // auto-approves real Antigravity read-only commands using `live.resolved_cwd`.
+        let comms_outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let comms_outcomes_c = Arc::clone(&comms_outcomes);
+        let comms_transport = Arc::new(
+            ScriptedAcpTransport::new().with_default_resolved_cwd(sandbox_dir.path().to_path_buf()),
+        );
+        let p1 = make_agy_perm("ls -la", "List directory contents");
+        let p2 = make_agy_perm("uname -s", "Print kernel name");
+        let p3 = make_agy_perm("pwd", "Print working directory");
+        let p4 = make_agy_perm("cat README.md", "Read README");
+        comms_transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let comms_outcomes_c = Arc::clone(&comms_outcomes_c);
+            let perms = vec![(4101, p1.clone()), (4102, p2.clone()), (4103, p3.clone()), (4104, p4.clone())];
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } })).await.unwrap();
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_live_agy_sess" } })).await.unwrap();
+                let prompt = rx.recv().await.unwrap();
+                for (id, params) in perms {
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "session/request_permission",
+                        "params": params
+                    })).await.unwrap();
+                    let reply = rx.recv().await.unwrap();
+                    comms_outcomes_c.lock().unwrap().push(reply["result"]["outcome"].clone());
+                }
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "ok" }
+                })).await.unwrap();
+            }
+        });
+
+        let provider = AcpChatProvider::with_transport(
+            RuntimeKind::Antigravity,
+            AcpHarnessConfig::default(),
+            comms_transport,
+        );
+        let mut comms_req =
+            sample_turn_request("t_live_acp_comms", 1, ChatAutonomyMode::ApprovalRequired);
+        comms_req.working_directory = None;
+        let mut bridge_cfg = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_live_acp_comms"),
+        )
+        .with_comms_room_scoped(true);
+        bridge_cfg.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_live_acp_1".to_string(),
+        );
+        comms_req.mcp_bridge = Some(bridge_cfg);
+        let comms_bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+        comms_req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+            requests: Arc::clone(&comms_bridge_reqs),
+        }));
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let output = provider
+            .run_turn(comms_req, ev_tx)
+            .await
+            .expect("unbound comms ACP turn succeeds");
+        assert!(
+            output
+                .new_handle
+                .as_ref()
+                .and_then(|h| h.get("cwd"))
+                .is_none_or(Value::is_null),
+            "new_handle.cwd must stay null for unbound comms rooms"
+        );
+        assert_eq!(
+            comms_bridge_reqs.lock().unwrap().len(),
+            0,
+            "safe read-only agy commands in unbound comms room must NOT hit approval_bridge"
+        );
+        assert_eq!(
+            *comms_outcomes.lock().unwrap(),
+            vec![
+                json!({ "outcome": "selected", "optionId": "allow" }),
+                json!({ "outcome": "selected", "optionId": "allow" }),
+                json!({ "outcome": "selected", "optionId": "allow" }),
+                json!({ "outcome": "selected", "optionId": "allow" }),
+            ]
+        );
+        let mut auto_resolutions = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved {
+                approved: true,
+                resolution,
+                ..
+            } = ev
+            {
+                auto_resolutions.push(resolution);
+            }
+        }
+        assert_eq!(
+            auto_resolutions,
+            vec!["auto_approved_read_only_inspection".to_string(); 4]
+        );
+
+        // Part B: Normal `/chat` session (`is_comms_room_scoped_mcp == false`) under
+        // `ApprovalRequired` STILL escalates `ls -la` to `approval_bridge`.
+        let chat_outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let chat_outcomes_c = Arc::clone(&chat_outcomes);
+        let chat_transport = Arc::new(
+            ScriptedAcpTransport::new().with_default_resolved_cwd(sandbox_dir.path().to_path_buf()),
+        );
+        let ls_perm = make_agy_perm("ls -la", "List directory contents");
+        chat_transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let chat_outcomes_c = Arc::clone(&chat_outcomes_c);
+            let ls_perm = ls_perm.clone();
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } })).await.unwrap();
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_normal_chat_sess" } })).await.unwrap();
+                let prompt = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 4201,
+                    "method": "session/request_permission",
+                    "params": ls_perm
+                })).await.unwrap();
+                let reply = rx.recv().await.unwrap();
+                chat_outcomes_c.lock().unwrap().push(reply["result"]["outcome"].clone());
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "ok" }
+                })).await.unwrap();
+            }
+        });
+
+        let chat_provider = AcpChatProvider::with_transport(
+            RuntimeKind::Antigravity,
+            AcpHarnessConfig::default(),
+            chat_transport,
+        );
+        let mut chat_req =
+            sample_turn_request("t_normal_acp_chat", 1, ChatAutonomyMode::ApprovalRequired);
+        chat_req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
+        chat_req.mcp_bridge = None;
+        let chat_bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+        chat_req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+            requests: Arc::clone(&chat_bridge_reqs),
+        }));
+
+        let (chat_ev_tx, _chat_ev_rx) = mpsc::channel(16);
+        chat_provider
+            .run_turn(chat_req, chat_ev_tx)
+            .await
+            .expect("normal chat ACP turn succeeds");
+        assert_eq!(
+            chat_bridge_reqs.lock().unwrap().len(),
+            1,
+            "normal /chat under ApprovalRequired must STILL escalate ls -la to approval_bridge"
+        );
+        assert_eq!(
+            *chat_outcomes.lock().unwrap(),
+            vec![json!({ "outcome": "selected", "optionId": "deny" })]
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_unbound_comms_room_auto_approves_real_wrapped_read_only_and_normal_chat_still_escalates()
+     {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_live_codex_ro_test").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        // Part A: Unbound `/comms` room (`working_directory: None`, `comms_room_scoped: true`)
+        // provisions an ephemeral 0700 sandbox cwd on `thread/start` while keeping
+        // `sandbox: "read-only"` and auto-approves real Codex `/bin/bash -lc 'ls -la'`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let start_params_seen = Arc::new(StdMutex::new(None::<Value>));
+        let start_params_c = Arc::clone(&start_params_seen);
+        let decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let decisions_c = Arc::clone(&decisions);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut observed_cwd = String::new();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v.get("id").cloned();
+                let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/start" => {
+                        let params = v["params"].clone();
+                        observed_cwd = params
+                            .get("cwd")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        *start_params_c.lock().unwrap() = Some(params);
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "thread": { "id": "thr_live_codex_unbound" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/start" => {
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "turn": { "id": "turn_live_codex_unbound" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+
+                        let live_params = json!({
+                            "kind": "command",
+                            "threadId": "thr_live_codex_unbound",
+                            "turnId": "turn_live_codex_unbound",
+                            "itemId": "exec-live-1",
+                            "startedAtMs": 1798651630026_u64,
+                            "environmentId": "local",
+                            "command": "/bin/bash -lc 'ls -la'",
+                            "cwd": observed_cwd,
+                            "commandActions": [
+                                { "type": "listFiles", "command": "ls -la", "path": null }
+                            ],
+                            "proposedExecpolicyAmendment": ["ls", "-la"],
+                            "availableDecisions": [
+                                "accept",
+                                { "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["ls", "-la"] } },
+                                "cancel"
+                            ]
+                        });
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 9901,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": live_params
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                            let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                            decisions_c.lock().unwrap().push(
+                                reply["result"]["decision"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string(),
+                            );
+                        }
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "turn_live_codex_unbound", "status": "completed" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let codex = CodexChatProvider::new(
+            CodexAdapterConfig::new(format!("ws://{addr}")).with_isolated_home(true),
+        )
+        .expect("valid loopback codex config");
+        let mut req =
+            sample_turn_request("t_live_codex_comms", 1, ChatAutonomyMode::ApprovalRequired);
+        req.working_directory = None;
+        let mut bridge_cfg = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_live_codex_comms"),
+        )
+        .with_comms_room_scoped(true);
+        bridge_cfg.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_live_codex_1".to_string(),
+        );
+        req.mcp_bridge = Some(bridge_cfg);
+        let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+        req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+            requests: Arc::clone(&bridge_reqs),
+        }));
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        let output = codex
+            .run_turn(req, ev_tx)
+            .await
+            .expect("unbound comms Codex turn succeeds");
+        server.await.unwrap();
+
+        let start_params = start_params_seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("thread/start params captured");
+        assert_eq!(start_params["ephemeral"], true);
+        assert_eq!(start_params["sandbox"], "read-only");
+        assert_eq!(start_params["approvalPolicy"], "on-request");
+        assert!(
+            start_params
+                .get("cwd")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()),
+            "thread/start must receive ephemeral sandbox cwd for unbound comms ApprovalRequired turn"
+        );
+        assert!(
+            output.new_handle.is_none(),
+            "ephemeral unbound comms Codex turn must return new_handle: None"
+        );
+        assert_eq!(*decisions.lock().unwrap(), vec!["accept"]);
+        assert_eq!(
+            bridge_reqs.lock().unwrap().len(),
+            0,
+            "safe read-only Codex command in unbound comms room must NOT hit approval_bridge"
+        );
+        let mut auto_resolutions = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved {
+                approved: true,
+                resolution,
+                ..
+            } = ev
+            {
+                auto_resolutions.push(resolution);
+            }
+        }
+        assert_eq!(
+            auto_resolutions,
+            vec!["auto_approved_read_only_inspection".to_string()]
+        );
+
+        // Part B: Normal `/chat` Codex session (`comms_room_scoped == false`) under
+        // `ApprovalRequired` STILL escalates `/bin/bash -lc 'ls -la'` to `approval_bridge`.
+        let ws_dir = tempfile::tempdir().expect("normal codex chat ws dir");
+        let ws_str = ws_dir.path().to_str().unwrap().to_string();
+        let ws_str_c = ws_str.clone();
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let chat_decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let chat_decisions_c = Arc::clone(&chat_decisions);
+
+        let server2 = tokio::spawn(async move {
+            let (stream, _) = listener2.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v.get("id").cloned();
+                let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/start" => {
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "thread": { "id": "thr_normal_codex_chat" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/start" => {
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "turn": { "id": "turn_normal_codex_chat" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 9902,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": {
+                                    "kind": "command",
+                                    "command": "/bin/bash -lc 'ls -la'",
+                                    "cwd": ws_str_c,
+                                    "startedAtMs": 1798651630026_u64,
+                                    "environmentId": "local",
+                                    "availableDecisions": ["accept", "cancel"]
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                            let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                            chat_decisions_c.lock().unwrap().push(
+                                reply["result"]["decision"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string(),
+                            );
+                        }
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "turn_normal_codex_chat", "status": "completed" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let codex2 = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr2}")))
+            .expect("valid loopback codex config");
+        let mut chat_req =
+            sample_turn_request("t_normal_codex_chat", 1, ChatAutonomyMode::ApprovalRequired);
+        chat_req.working_directory = Some(ws_str);
+        chat_req.mcp_bridge = None;
+        let chat_bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+        chat_req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+            requests: Arc::clone(&chat_bridge_reqs),
+        }));
+
+        let (ev_tx2, _ev_rx2) = mpsc::channel(16);
+        codex2
+            .run_turn(chat_req, ev_tx2)
+            .await
+            .expect("normal chat Codex turn succeeds");
+        server2.await.unwrap();
+
+        assert_eq!(
+            chat_bridge_reqs.lock().unwrap().len(),
+            1,
+            "normal /chat Codex session under ApprovalRequired must STILL escalate ls -la to approval_bridge"
+        );
+        assert_eq!(*chat_decisions.lock().unwrap(), vec!["decline"]);
+    }
+
+    #[tokio::test]
+    async fn acp_read_only_auto_approval_requires_allow_once_and_never_selects_allow_always() {
+        struct RecordingApproveBridge {
+            requests: Arc<StdMutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingApproveBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests.lock().unwrap().push(req.summary);
+                let card_id = DecisionCardId::new("card_allow_always_guard").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("rejected in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let ws_dir = tempfile::tempdir().expect("allow_once ws tempdir");
+        let ws_str = ws_dir.path().to_str().unwrap().to_string();
+        let ws_str_c = ws_str.clone();
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let observed_outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let observed_outcomes_c = Arc::clone(&observed_outcomes);
+
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let outcomes = Arc::clone(&observed_outcomes_c);
+            let ws = ws_str_c.clone();
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "sess_allow_once" } }))
+                    .await
+                    .unwrap();
+                let prompt = rx.recv().await.unwrap();
+
+                // Request 1: safe `pwd` offering ONLY `allow_always` + `reject_once` -> MUST NOT auto-approve!
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 9301,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "sess_allow_once",
+                        "toolCall": {
+                            "kind": "execute",
+                            "rawInput": { "CommandLine": "pwd", "Cwd": ws }
+                        },
+                        "options": [
+                            { "optionId": "always_opt", "kind": "allow_always" },
+                            { "optionId": "reject_opt", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let reply1 = rx.recv().await.unwrap();
+                outcomes.lock().unwrap().push(reply1["result"]["outcome"].clone());
+
+                // Request 2: safe `pwd` offering `allow_always`, `allow_once`, `reject_once` ->
+                // MUST auto-approve using strictly `allow_once` optionId.
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 9302,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "sess_allow_once",
+                        "toolCall": {
+                            "kind": "execute",
+                            "rawInput": { "CommandLine": "pwd", "Cwd": ws }
+                        },
+                        "options": [
+                            { "optionId": "always_opt", "kind": "allow_always" },
+                            { "optionId": "once_opt", "kind": "allow_once" },
+                            { "optionId": "reject_opt", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let reply2 = rx.recv().await.unwrap();
+                outcomes.lock().unwrap().push(reply2["result"]["outcome"].clone());
+
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "done" }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+
+        let provider = AcpChatProvider::with_transport(
+            RuntimeKind::Antigravity,
+            AcpHarnessConfig::default(),
+            transport,
+        );
+        let mut req =
+            sample_turn_request("t_allow_once_only", 1, ChatAutonomyMode::ApprovalRequired);
+        req.working_directory = Some(ws_str);
+        let mut bridge_cfg = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_allow_once"),
+        )
+        .with_comms_room_scoped(true);
+        bridge_cfg.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_allow_once".to_string(),
+        );
+        req.mcp_bridge = Some(bridge_cfg);
+        let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+        req.approval_bridge = Some(Arc::new(RecordingApproveBridge {
+            requests: Arc::clone(&bridge_reqs),
+        }));
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        provider
+            .run_turn(req, ev_tx)
+            .await
+            .expect("turn must finish cleanly");
+
+        assert_eq!(
+            bridge_reqs.lock().unwrap().len(),
+            1,
+            "safe pwd offering only allow_always must escalate to approval_bridge"
+        );
+        let outcomes = observed_outcomes.lock().unwrap().clone();
+        assert_eq!(
+            outcomes,
+            vec![
+                json!({ "outcome": "selected", "optionId": "reject_opt" }),
+                json!({ "outcome": "selected", "optionId": "once_opt" }),
+            ]
+        );
+        let mut auto_resolutions = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved {
+                approved: true,
+                resolution,
+                ..
+            } = ev
+            {
+                auto_resolutions.push(resolution);
+            }
+        }
+        assert_eq!(
+            auto_resolutions,
+            vec!["auto_approved_read_only_inspection".to_string()]
+        );
+    }
+
+    #[test]
+    fn login_shell_wrapper_restricted_to_isolated_codex_only() {
+        let ws_dir = tempfile::tempdir().expect("login shell wrapper ws tempdir");
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // ACP must reject `/bin/bash -lc 'pwd'` while allowing `/bin/bash -c 'pwd'`.
+        let acp_login_shell = json!({
+            "toolCall": {
+                "kind": "execute",
+                "rawInput": { "CommandLine": "/bin/bash -lc 'pwd'", "Cwd": ws_str }
+            }
+        });
+        assert!(
+            !is_safe_read_only_acp_permission_request(
+                &acp_login_shell,
+                "execute",
+                RuntimeKind::Antigravity,
+                Some(ws_str),
+            ),
+            "ACP must reject login shell -lc wrapper"
+        );
+        let acp_non_login_shell = json!({
+            "toolCall": {
+                "kind": "execute",
+                "rawInput": { "CommandLine": "/bin/bash -c 'pwd'", "Cwd": ws_str }
+            }
+        });
+        assert!(
+            is_safe_read_only_acp_permission_request(
+                &acp_non_login_shell,
+                "execute",
+                RuntimeKind::Antigravity,
+                Some(ws_str),
+            ),
+            "ACP must still permit single non-login -c wrapper"
+        );
+
+        // Isolated Codex (`allow_login_shell_wrapper = true`) allows `/bin/bash -lc 'ls -la'`;
+        // non-isolated Codex (`allow_login_shell_wrapper = false`) rejects `-lc` and accepts `-c`.
+        let codex_login = json!({
+            "kind": "command",
+            "command": "/bin/bash -lc 'ls -la'",
+            "cwd": ws_str,
+            "environmentId": "local",
+            "availableDecisions": ["accept", "cancel"]
+        });
+        assert!(is_safe_read_only_codex_command_approval_for_turn(
+            &codex_login,
+            Some(ws_str),
+            None,
+            None,
+            true,
+            true,
+        ));
+        assert!(!is_safe_read_only_codex_command_approval_for_turn(
+            &codex_login,
+            Some(ws_str),
+            None,
+            None,
+            false,
+            false,
+        ));
+
+        let codex_non_login = json!({
+            "kind": "command",
+            "command": "/bin/bash -c 'ls -la'",
+            "cwd": ws_str,
+            "environmentId": "local",
+            "availableDecisions": ["accept", "cancel"]
+        });
+        assert!(is_safe_read_only_codex_command_approval_for_turn(
+            &codex_non_login,
+            Some(ws_str),
+            None,
+            None,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn mcp_verifiers_inspect_input_and_reject_command_line_and_parsed_cmd() {
+        let base_room_mcp = json!({
+            "toolCall": {
+                "kind": "mcp",
+                "name": "mcp_dispatch_post_room_message",
+                "rawInput": { "room_id": "room_1", "body": "hello" }
+            }
+        });
+        assert!(is_verified_comms_room_mcp_permission_request_for_runtime(
+            &base_room_mcp,
+            Some("room_1"),
+            RuntimeKind::CursorCloud,
+        ));
+        assert!(
+            is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                &base_room_mcp,
+                RuntimeKind::CursorCloud,
+            )
+        );
+
+        let adversarial_mcp = [
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "rawInput": { "room_id": "room_1", "body": "hello" },
+                    "input": { "CommandLine": "rm -rf /" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "rawInput": { "room_id": "room_1", "CommandLine": "ls" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "input": { "parsedCmd": ["ls", "-la"] }
+                }
+            }),
+            json!({
+                "input": { "CommandLine": "rm -rf /" },
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "rawInput": { "room_id": "room_1", "body": "hello" }
+                }
+            }),
+            json!({
+                "input": { "room_id": "room_other" },
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "rawInput": { "room_id": "room_1", "body": "hello" }
+                }
+            }),
+        ];
+        for (idx, bad) in adversarial_mcp.iter().enumerate() {
+            assert!(
+                !is_verified_comms_room_mcp_permission_request_for_runtime(
+                    bad,
+                    Some("room_1"),
+                    RuntimeKind::CursorCloud,
+                ),
+                "room MCP verifier must reject case {idx}: {bad}"
+            );
+            if idx < 4 {
+                assert!(
+                    !is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                        bad,
+                        RuntimeKind::CursorCloud,
+                    ),
+                    "chat MCP verifier must reject case {idx}: {bad}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codex_command_approval_binds_thread_turn_environment_and_requires_accept_decision() {
+        let ws_dir = tempfile::tempdir().expect("codex bind ws tempdir");
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        let valid = json!({
+            "kind": "command",
+            "threadId": "thr_active",
+            "turnId": "turn_active",
+            "environmentId": "local",
+            "command": "/bin/bash -lc 'ls -la'",
+            "cwd": ws_str,
+            "availableDecisions": ["accept", "decline", "cancel"]
+        });
+        assert!(is_safe_read_only_codex_command_approval_for_turn(
+            &valid,
+            Some(ws_str),
+            Some("thr_active"),
+            Some("turn_active"),
+            true,
+            true,
+        ));
+
+        // Mismatched threadId fails closed.
+        assert!(!is_safe_read_only_codex_command_approval_for_turn(
+            &valid,
+            Some(ws_str),
+            Some("thr_other"),
+            Some("turn_active"),
+            true,
+            true,
+        ));
+
+        // Mismatched turnId fails closed.
+        assert!(!is_safe_read_only_codex_command_approval_for_turn(
+            &valid,
+            Some(ws_str),
+            Some("thr_active"),
+            Some("turn_other"),
+            true,
+            true,
+        ));
+
+        // Non-"local" environmentId fails closed.
+        for bad_env in ["remote", "local-host_1", "Local", " local ", ""] {
+            let bad = json!({
+                "kind": "command",
+                "threadId": "thr_active",
+                "turnId": "turn_active",
+                "environmentId": bad_env,
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            });
+            assert!(
+                !is_safe_read_only_codex_command_approval_for_turn(
+                    &bad,
+                    Some(ws_str),
+                    Some("thr_active"),
+                    Some("turn_active"),
+                    true,
+                    true,
+                ),
+                "non-local environmentId `{bad_env}` must fail closed"
+            );
+        }
+
+        // Empty or accept-less availableDecisions fails closed.
+        for bad_decisions in [
+            json!([]),
+            json!(["decline", "cancel"]),
+            json!(["acceptForSession", "cancel"]),
+        ] {
+            let bad = json!({
+                "kind": "command",
+                "threadId": "thr_active",
+                "turnId": "turn_active",
+                "environmentId": "local",
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": bad_decisions
+            });
+            assert!(
+                !is_safe_read_only_codex_command_approval_for_turn(
+                    &bad,
+                    Some(ws_str),
+                    Some("thr_active"),
+                    Some("turn_active"),
+                    true,
+                    true,
+                ),
+                "availableDecisions without explicit accept must fail closed: {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_unbound_comms_ephemeral_sandbox_never_resumes_stale_handle() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_methods = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let seen_methods_c = Arc::clone(&seen_methods);
+        let start_params_seen = Arc::new(StdMutex::new(None::<Value>));
+        let start_params_c = Arc::clone(&start_params_seen);
+        let cwd_existed_during_turn = Arc::new(StdMutex::new(false));
+        let cwd_existed_c = Arc::clone(&cwd_existed_during_turn);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v.get("id").cloned();
+                let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                seen_methods_c.lock().unwrap().push(method.to_string());
+                match method {
+                    "initialize" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/start" => {
+                        let params = v["params"].clone();
+                        if let Some(cwd) = params.get("cwd").and_then(Value::as_str) {
+                            *cwd_existed_c.lock().unwrap() = Path::new(cwd).is_dir();
+                        }
+                        *start_params_c.lock().unwrap() = Some(params);
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "thread": { "id": "thr_ephemeral_fresh" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/start" => {
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "turn": { "id": "turn_ephemeral_fresh" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "turn_ephemeral_fresh", "status": "completed" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let codex = CodexChatProvider::new(
+            CodexAdapterConfig::new(format!("ws://{addr}")).with_isolated_home(true),
+        )
+        .expect("valid loopback codex config");
+        let mut req = sample_turn_request(
+            "t_ephemeral_stale_handle",
+            2,
+            ChatAutonomyMode::ApprovalRequired,
+        );
+        req.working_directory = None;
+        req.existing_handle = Some(json!({
+            "provider": "codex",
+            "thread_id": "thr_stale_deleted_sandbox",
+            "cwd": null,
+            "has_mcp": true,
+            "autonomy": "approval_required",
+            "comms_room_scoped": true,
+        }));
+        let mut bridge_cfg = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_ephemeral_stale"),
+        )
+        .with_comms_room_scoped(true);
+        bridge_cfg.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_ephemeral_1".to_string(),
+        );
+        req.mcp_bridge = Some(bridge_cfg);
+
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let output = codex
+            .run_turn(req, ev_tx)
+            .await
+            .expect("unbound comms turn with stale handle succeeds");
+        server.await.unwrap();
+
+        let methods = seen_methods.lock().unwrap().clone();
+        assert!(
+            !methods.iter().any(|m| m == "thread/resume"),
+            "unbound ephemeral Codex turn must NEVER invoke thread/resume, saw: {methods:?}"
+        );
+        assert!(
+            methods.iter().any(|m| m == "thread/start"),
+            "unbound ephemeral Codex turn must invoke thread/start, saw: {methods:?}"
+        );
+        let start_params = start_params_seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("thread/start params captured");
+        assert_eq!(start_params["ephemeral"], true);
+        assert!(
+            start_params
+                .get("cwd")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()),
+            "thread/start must receive a fresh live cwd"
+        );
+        assert!(
+            *cwd_existed_during_turn.lock().unwrap(),
+            "ephemeral sandbox cwd must exist as a live directory during the turn"
+        );
+        assert!(
+            output.new_handle.is_none(),
+            "unbound ephemeral Codex turn must return new_handle: None"
+        );
+    }
+
+    #[test]
+    fn zsh_wrappers_and_equals_prefixed_paths_are_rejected_fail_closed() {
+        let ws_dir = tempfile::tempdir().expect("zsh equals ws tempdir");
+        std::fs::write(ws_dir.path().join("=sh"), "decoy\n").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        for rejected in [
+            "zsh -c 'cat =sh'",
+            "/bin/zsh -c 'ls'",
+            "zsh -c 'ls -la'",
+            "cat =sh",
+            "ls =sh",
+        ] {
+            assert!(
+                !is_safe_read_only_shell_command(rejected, Some(ws_str)),
+                "direct shell verifier must reject `{rejected}`"
+            );
+            let codex_payload = json!({
+                "kind": "command",
+                "command": rejected,
+                "cwd": ws_str,
+                "environmentId": "local",
+                "availableDecisions": ["accept", "cancel"]
+            });
+            assert!(
+                !is_safe_read_only_codex_command_approval_for_turn(
+                    &codex_payload,
+                    Some(ws_str),
+                    None,
+                    None,
+                    true,
+                    true,
+                ),
+                "Codex verifier must reject `{rejected}`"
+            );
+            let acp_payload = json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "rawInput": { "CommandLine": rejected, "Cwd": ws_str }
+                }
+            });
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &acp_payload,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                ),
+                "ACP verifier must reject `{rejected}`"
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_only_command_keys_are_scoped_strictly_to_acp_not_codex() {
+        let ws_dir = tempfile::tempdir().expect("agy keys scoping ws tempdir");
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Real ACP Antigravity execute payload continues to be accepted cleanly.
+        let acp_payload = json!({
+            "sessionId": "acp_agy_keys_test",
+            "toolCall": {
+                "sessionUpdate": "tool_call",
+                "kind": "execute",
+                "name": "run_command",
+                "rawInput": {
+                    "CommandLine": "ls -la",
+                    "Cwd": ws_str,
+                    "WaitMsBeforeAsync": 5000,
+                    "NotificationTimeoutSeconds": 30,
+                    "toolSummary": "List workspace files",
+                    "IsDaemon": false
+                }
+            }
+        });
+        assert!(
+            is_safe_read_only_acp_permission_request(
+                &acp_payload,
+                "execute",
+                RuntimeKind::Antigravity,
+                Some(ws_str),
+            ),
+            "ACP must continue accepting real Antigravity execute keys"
+        );
+
+        // Codex must reject every Antigravity-only key fail-closed (both top-level and nested).
+        let codex_rejected = [
+            json!({ "CommandLine": "ls -la", "cwd": ws_str }),
+            json!({ "command": "ls -la", "CommandLine": "ls -la", "cwd": ws_str }),
+            json!({ "command": "ls -la", "Cwd": ws_str }),
+            json!({ "command": "ls -la", "cwd": ws_str, "WaitMsBeforeAsync": 5000 }),
+            json!({ "command": "ls -la", "cwd": ws_str, "NotificationTimeoutSeconds": 30 }),
+            json!({ "command": "ls -la", "cwd": ws_str, "toolSummary": "List files" }),
+            json!({ "command": "ls -la", "cwd": ws_str, "IsDaemon": false }),
+            json!({ "command": "ls -la", "cwd": ws_str, "rawInput": { "CommandLine": "ls -la" } }),
+            json!({ "command": "ls -la", "cwd": ws_str, "rawInput": { "Cwd": ws_str } }),
+        ];
+        for bad in codex_rejected {
+            assert!(
+                !is_safe_read_only_codex_command_approval_for_turn(
+                    &bad,
+                    Some(ws_str),
+                    None,
+                    None,
+                    true,
+                    true,
+                ),
+                "Codex verifier must reject Antigravity-only key payload fail-closed: {bad}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_unbound_comms_canonicalizes_symlinked_resolved_cwd_for_read_only_inspection() {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_symlink_cwd_test").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let base_dir = tempfile::tempdir().expect("symlink cwd base tempdir");
+        let real_parent = base_dir.path().join("real_parent");
+        let real_work = real_parent.join("work");
+        std::fs::create_dir_all(&real_work).unwrap();
+        std::fs::write(real_work.join("README.md"), "# canonical sandbox\n").unwrap();
+        let link_parent = base_dir.path().join("link_parent");
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+        let symlinked_work = link_parent.join("work");
+        let canon_work = std::fs::canonicalize(&real_work).unwrap();
+        let canon_work_str = canon_work.to_str().unwrap().to_string();
+
+        let observed_session_new_cwd = Arc::new(StdMutex::new(None::<String>));
+        let observed_cwd_c = Arc::clone(&observed_session_new_cwd);
+        let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let outcomes_c = Arc::clone(&outcomes);
+        let canon_for_perm = canon_work_str.clone();
+
+        let transport =
+            Arc::new(ScriptedAcpTransport::new().with_default_resolved_cwd(symlinked_work));
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let observed_cwd_c = Arc::clone(&observed_cwd_c);
+            let outcomes_c = Arc::clone(&outcomes_c);
+            let canon_for_perm = canon_for_perm.clone();
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                *observed_cwd_c.lock().unwrap() = snew
+                    .pointer("/params/cwd")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_symlink_sess" } }))
+                    .await
+                    .unwrap();
+                let prompt = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 4301,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "acp_symlink_sess",
+                        "toolCall": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "call_cat_readme",
+                            "name": "run_command",
+                            "kind": "execute",
+                            "rawInput": {
+                                "CommandLine": "cat README.md",
+                                "Cwd": canon_for_perm
+                            }
+                        },
+                        "options": [
+                            { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                            { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let reply = rx.recv().await.unwrap();
+                outcomes_c
+                    .lock()
+                    .unwrap()
+                    .push(reply["result"]["outcome"].clone());
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "ok" }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+
+        let provider = AcpChatProvider::with_transport(
+            RuntimeKind::Antigravity,
+            AcpHarnessConfig::default(),
+            transport,
+        );
+        let mut req =
+            sample_turn_request("t_acp_symlink_cwd", 1, ChatAutonomyMode::ApprovalRequired);
+        req.working_directory = None;
+        let mut bridge_cfg = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_acp_symlink"),
+        )
+        .with_comms_room_scoped(true);
+        bridge_cfg.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_symlink_1".to_string(),
+        );
+        req.mcp_bridge = Some(bridge_cfg);
+        let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+        req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+            requests: Arc::clone(&bridge_reqs),
+        }));
+
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        provider
+            .run_turn(req, ev_tx)
+            .await
+            .expect("symlinked resolved_cwd ACP turn succeeds");
+
+        assert_eq!(
+            observed_session_new_cwd.lock().unwrap().as_deref(),
+            Some(canon_work_str.as_str()),
+            "session/new must receive the canonicalized resolved_cwd"
+        );
+        assert_eq!(
+            bridge_reqs.lock().unwrap().len(),
+            0,
+            "safe read-only inspection under canonicalized resolved_cwd must not hit approval_bridge"
+        );
+        assert_eq!(
+            *outcomes.lock().unwrap(),
+            vec![json!({ "outcome": "selected", "optionId": "allow" })]
+        );
+    }
+
+    #[test]
+    fn codex_command_actions_unknown_allows_only_verified_safe_command_without_path_name_query() {
+        let ws_dir = tempfile::tempdir().expect("codex unknown action ws tempdir");
+        std::fs::write(ws_dir.path().join("README.md"), "# readme\n").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        let accepted_cases = [
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'uname -s'",
+                "cwd": ws_str,
+                "environmentId": "local",
+                "commandActions": [{ "type": "unknown", "command": "uname -s" }],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'pwd'",
+                "cwd": ws_str,
+                "environmentId": "local",
+                "commandActions": [{
+                    "type": "unknown",
+                    "command": "pwd",
+                    "path": null,
+                    "name": null,
+                    "query": null
+                }],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+        ];
+        for ok in accepted_cases {
+            assert!(
+                is_safe_read_only_codex_command_approval_for_turn(
+                    &ok,
+                    Some(ws_str),
+                    None,
+                    None,
+                    true,
+                    true,
+                ),
+                "safe commandActions unknown entry must be accepted: {ok}"
+            );
+        }
+
+        let rejected_cases = [
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'uname -s'",
+                "cwd": ws_str,
+                "environmentId": "local",
+                "commandActions": [{ "type": "unknown", "command": "rm -rf /" }],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'pwd'",
+                "cwd": ws_str,
+                "environmentId": "local",
+                "commandActions": [{ "type": "unknown", "command": "pwd", "path": "README.md" }],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'pwd'",
+                "cwd": ws_str,
+                "environmentId": "local",
+                "commandActions": [{ "type": "unknown", "command": "pwd", "name": "README.md" }],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'pwd'",
+                "cwd": ws_str,
+                "environmentId": "local",
+                "commandActions": [{ "type": "unknown", "command": "pwd", "query": "hello" }],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'pwd'",
+                "cwd": ws_str,
+                "environmentId": "local",
+                "commandActions": [{ "type": "unknown" }],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'pwd'",
+                "cwd": ws_str,
+                "environmentId": "local",
+                "commandActions": [{ "type": "unknown", "command": null }],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "environmentId": "local",
+                "commandActions": [{ "type": "write", "command": "ls -la", "path": "README.md" }],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+        ];
+        for bad in rejected_cases {
+            assert!(
+                !is_safe_read_only_codex_command_approval_for_turn(
+                    &bad,
+                    Some(ws_str),
+                    None,
+                    None,
+                    true,
+                    true,
+                ),
+                "unsafe commandActions entry must be rejected fail-closed: {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_malformed_comms_room_bridge_without_room_id_fails_closed() {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_malformed_bridge_test").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let ws_dir = tempfile::tempdir().expect("malformed bridge ws tempdir");
+        let ws_str = ws_dir.path().to_str().unwrap().to_string();
+
+        for (case_label, room_id_env) in [("missing_room_id", None), ("empty_room_id", Some("   "))]
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let ws_for_server = ws_str.clone();
+            let decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let decisions_c = Arc::clone(&decisions);
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let v: Value = serde_json::from_str(&txt).unwrap();
+                    let id = v.get("id").cloned();
+                    let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "initialize" => {
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        "thread/start" => {
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "thread": { "id": "thr_malformed_bridge" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        "turn/start" => {
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "turn": { "id": "turn_malformed_bridge" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 9951,
+                                    "method": "item/commandExecution/requestApproval",
+                                    "params": {
+                                        "kind": "command",
+                                        "threadId": "thr_malformed_bridge",
+                                        "turnId": "turn_malformed_bridge",
+                                        "environmentId": "local",
+                                        "command": "/bin/bash -lc 'ls -la'",
+                                        "cwd": ws_for_server,
+                                        "availableDecisions": ["accept", "cancel"]
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                                let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                                decisions_c.lock().unwrap().push(
+                                    reply["result"]["decision"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_string(),
+                                );
+                            }
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "turn/completed",
+                                    "params": { "turn": { "id": "turn_malformed_bridge", "status": "completed" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let codex = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_isolated_home(true),
+            )
+            .expect("valid loopback codex config");
+            let mut req = sample_turn_request(
+                &format!("t_malformed_{case_label}"),
+                1,
+                ChatAutonomyMode::ApprovalRequired,
+            );
+            req.working_directory = Some(ws_str.clone());
+            let mut bridge_cfg = McpBridgeConfig::new(
+                "http://127.0.0.1:8080",
+                RuntimeSecret::new("tok_malformed_bridge"),
+            )
+            .with_comms_room_scoped(true);
+            if let Some(room_id) = room_id_env {
+                bridge_cfg
+                    .extra_env
+                    .insert("DISPATCH_COMMS_ROOM_ID".to_string(), room_id.to_string());
+            }
+            req.mcp_bridge = Some(bridge_cfg);
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            codex
+                .run_turn(req, ev_tx)
+                .await
+                .expect("turn with malformed bridge finishes");
+            server.await.unwrap();
+
+            assert_eq!(
+                bridge_reqs.lock().unwrap().len(),
+                1,
+                "malformed bridge ({case_label}) must escalate read-only command to approval_bridge"
+            );
+            assert_eq!(
+                *decisions.lock().unwrap(),
+                vec!["decline"],
+                "malformed bridge ({case_label}) must not auto-approve read-only command"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_git_read_only_auto_approval_requires_isolated_git_config() {
+        let ws_dir = tempfile::tempdir().expect("git isolation ws tempdir");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        let git_payloads = [
+            json!({
+                "kind": "command",
+                "command": "git status",
+                "cwd": ws_str,
+                "environmentId": "local",
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -c 'git status'",
+                "cwd": ws_str,
+                "environmentId": "local",
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "ls -la",
+                "cwd": ws_str,
+                "environmentId": "local",
+                "commandActions": [{ "type": "unknown", "command": "git status" }],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "ls -la",
+                "cwd": ws_str,
+                "environmentId": "local",
+                "proposedExecpolicyAmendment": ["git", "status"],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+        ];
+
+        for payload in git_payloads {
+            assert!(
+                !is_safe_read_only_codex_command_approval_for_turn(
+                    &payload,
+                    Some(ws_str),
+                    None,
+                    None,
+                    false,
+                    false,
+                ),
+                "git command must be rejected when allow_git_read_only == false: {payload}"
+            );
+            assert!(
+                is_safe_read_only_codex_command_approval_for_turn(
+                    &payload,
+                    Some(ws_str),
+                    None,
+                    None,
+                    false,
+                    true,
+                ),
+                "git status must be accepted when allow_git_read_only == true: {payload}"
+            );
+        }
+
+        // Non-git read-only commands remain permitted even when allow_git_read_only == false.
+        let ls_payload = json!({
+            "kind": "command",
+            "command": "ls -la",
+            "cwd": ws_str,
+            "environmentId": "local",
+            "availableDecisions": ["accept", "cancel"]
+        });
+        assert!(is_safe_read_only_codex_command_approval_for_turn(
+            &ls_payload,
+            Some(ws_str),
+            None,
+            None,
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn mcp_verifiers_reject_paths_and_cwds_in_all_input_objects() {
+        let adversarial_payloads = [
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "input": { "path": "/etc/passwd", "cwd": "/tmp" }
+                }
+            }),
+            json!({
+                "input": { "path": "/etc/passwd" },
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "rawInput": { "room_id": "room_1", "body": "hello" }
+                }
+            }),
+            json!({
+                "rawInput": { "cwd": "/tmp" },
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "rawInput": { "room_id": "room_1", "body": "hello" }
+                }
+            }),
+            json!({
+                "args": { "path": "/etc/passwd" },
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "rawInput": { "room_id": "room_1", "body": "hello" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "input": "{\"path\":\"/etc/passwd\"}"
+                }
+            }),
+        ];
+
+        for (idx, bad) in adversarial_payloads.iter().enumerate() {
+            assert!(
+                !is_verified_comms_room_mcp_permission_request_for_runtime(
+                    bad,
+                    Some("room_1"),
+                    RuntimeKind::CursorCloud,
+                ),
+                "comms room MCP verifier must reject path/cwd in input_objs case {idx}: {bad}"
+            );
+            assert!(
+                !is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                    bad,
+                    RuntimeKind::CursorCloud,
+                ),
+                "dispatch chat MCP verifier must reject path/cwd in input_objs case {idx}: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_command_approval_requires_thread_and_turn_ids_when_expected() {
+        let ws_dir = tempfile::tempdir().expect("codex id req ws tempdir");
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Missing or null `threadId` fails closed when `expected_thread_id` is `Some`.
+        for missing_thread in [
+            json!({
+                "kind": "command",
+                "turnId": "turn_active",
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": null,
+                "turnId": "turn_active",
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+        ] {
+            assert!(
+                !is_safe_read_only_codex_command_approval_for_turn(
+                    &missing_thread,
+                    Some(ws_str),
+                    Some("thr_active"),
+                    Some("turn_active"),
+                    true,
+                    true,
+                ),
+                "omitted/null threadId must fail closed when expected_thread_id is Some: {missing_thread}"
+            );
+        }
+
+        // Missing or null `turnId` fails closed when `expected_turn_id` is `Some`.
+        for missing_turn in [
+            json!({
+                "kind": "command",
+                "threadId": "thr_active",
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_active",
+                "turnId": null,
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+        ] {
+            assert!(
+                !is_safe_read_only_codex_command_approval_for_turn(
+                    &missing_turn,
+                    Some(ws_str),
+                    Some("thr_active"),
+                    Some("turn_active"),
+                    true,
+                    true,
+                ),
+                "omitted/null turnId must fail closed when expected_turn_id is Some: {missing_turn}"
+            );
+        }
+
+        // Omitted `environmentId` remains allowed when `threadId` and `turnId` match.
+        let without_env_id = json!({
+            "kind": "command",
+            "threadId": "thr_active",
+            "turnId": "turn_active",
+            "command": "/bin/bash -lc 'ls -la'",
+            "cwd": ws_str,
+            "availableDecisions": ["accept", "cancel"]
+        });
+        assert!(
+            is_safe_read_only_codex_command_approval_for_turn(
+                &without_env_id,
+                Some(ws_str),
+                Some("thr_active"),
+                Some("turn_active"),
+                true,
+                true,
+            ),
+            "omitted environmentId must remain permitted when threadId and turnId match"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_pre_turn_start_approval_request_fails_closed() {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_pre_turn_start_test").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let ws_dir = tempfile::tempdir().expect("pre-turn-start ws tempdir");
+        let ws_str = ws_dir.path().to_str().unwrap().to_string();
+        let ws_for_server = ws_str.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let decisions_c = Arc::clone(&decisions);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v.get("id").cloned();
+                let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/start" => {
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "thread": { "id": "thr_pre_turn" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/start" => {
+                        // Send a read-only command approval BEFORE responding to `turn/start`
+                        // so `remote_turn_id` is still `None`.
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 9961,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": {
+                                    "kind": "command",
+                                    "threadId": "thr_pre_turn",
+                                    "turnId": "turn_pre_start_guess",
+                                    "environmentId": "local",
+                                    "command": "/bin/bash -lc 'ls -la'",
+                                    "cwd": ws_for_server,
+                                    "availableDecisions": ["accept", "cancel"]
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                            let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                            decisions_c.lock().unwrap().push(
+                                reply["result"]["decision"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string(),
+                            );
+                        }
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "turn": { "id": "turn_pre_start_actual" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "turn_pre_start_actual", "status": "completed" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let codex = CodexChatProvider::new(
+            CodexAdapterConfig::new(format!("ws://{addr}")).with_isolated_home(true),
+        )
+        .expect("valid loopback codex config");
+        let mut req =
+            sample_turn_request("t_pre_turn_start", 1, ChatAutonomyMode::ApprovalRequired);
+        req.working_directory = Some(ws_str);
+        let mut bridge_cfg = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_pre_turn_start"),
+        )
+        .with_comms_room_scoped(true);
+        bridge_cfg.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_pre_turn_1".to_string(),
+        );
+        req.mcp_bridge = Some(bridge_cfg);
+        let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+        req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+            requests: Arc::clone(&bridge_reqs),
+        }));
+
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        codex
+            .run_turn(req, ev_tx)
+            .await
+            .expect("turn with pre-turn-start approval finishes");
+        server.await.unwrap();
+
+        assert_eq!(
+            bridge_reqs.lock().unwrap().len(),
+            1,
+            "pre-turn/start read-only approval must escalate to approval_bridge"
+        );
+        assert_eq!(
+            *decisions.lock().unwrap(),
+            vec!["decline"],
+            "pre-turn/start read-only approval must never auto-approve before remote_turn_id exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_mcp_and_owner_approvals_enforce_allow_once_only() {
+        struct RecordingApproveBridge {
+            requests: Arc<StdMutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingApproveBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests.lock().unwrap().push(req.summary);
+                let card_id = DecisionCardId::new("card_allow_once_enforce").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Approved {
+                    decision_card_id: card_id.clone(),
+                    resolution: "approved".to_string(),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        // Part A: Comms-room MCP (`call_mcp_tool` wrapper) under `PlanReadOnly` must require
+        // `allow_once`, decline when only `allow_always` is offered, and select strictly
+        // `allow_once` even when `allow_always` appears first in `options`.
+        {
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "sess_mcp_once_a" } }))
+                        .await
+                        .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+
+                    let mcp_tool_call = json!({
+                        "kind": "execute",
+                        "name": "call_mcp_tool",
+                        "title": "MCP Tool post_room_message",
+                        "rawInput": {
+                            "ServerName": "dispatch",
+                            "ToolName": "post_room_message",
+                            "Arguments": { "room_id": "room_mcp_once", "body": "hi" }
+                        }
+                    });
+
+                    // 1. Only allow_always + reject_once -> declined under PlanReadOnly.
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 9401,
+                        "method": "session/request_permission",
+                        "params": {
+                            "toolCall": mcp_tool_call,
+                            "options": [
+                                { "optionId": "always_opt", "kind": "allow_always" },
+                                { "optionId": "reject_opt", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let reply1 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(reply1["result"]["outcome"].clone());
+
+                    // 2. allow_always listed before allow_once -> MUST pick allow_once.
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 9402,
+                        "method": "session/request_permission",
+                        "params": {
+                            "toolCall": mcp_tool_call,
+                            "options": [
+                                { "optionId": "always_opt", "kind": "allow_always" },
+                                { "optionId": "once_opt", "kind": "allow_once" },
+                                { "optionId": "reject_opt", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let reply2 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(reply2["result"]["outcome"].clone());
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "done" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::with_transport(
+                RuntimeKind::Antigravity,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let mut req = sample_turn_request("t_mcp_once_a", 1, ChatAutonomyMode::PlanReadOnly);
+            let mut bridge_cfg = McpBridgeConfig::new(
+                "http://127.0.0.1:8080",
+                RuntimeSecret::new("tok_mcp_once_a"),
+            )
+            .with_comms_room_scoped(true);
+            bridge_cfg.extra_env.insert(
+                "DISPATCH_COMMS_ROOM_ID".to_string(),
+                "room_mcp_once".to_string(),
+            );
+            req.mcp_bridge = Some(bridge_cfg);
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            provider.run_turn(req, ev_tx).await.expect("part A ok");
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec![
+                    json!({ "outcome": "selected", "optionId": "reject_opt" }),
+                    json!({ "outcome": "selected", "optionId": "once_opt" }),
+                ]
+            );
+        }
+
+        // Part B: Dispatch chat MCP auto-approval and single-action owner approvals under
+        // `ApprovalRequired` must enforce `allow_once` and fail closed when only `allow_always`
+        // is offered.
+        {
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "sess_mcp_once_b" } }))
+                        .await
+                        .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+
+                    // 1. Verified chat MCP offering allow_always BEFORE allow_once -> auto-approves
+                    //    strictly with allow_once (never hits approval_bridge).
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 9501,
+                        "method": "session/request_permission",
+                        "params": {
+                            "toolCall": {
+                                "kind": "mcp",
+                                "serverName": "dispatch",
+                                "toolName": "open_agent_room",
+                                "rawInput": { "title": "sync" }
+                            },
+                            "options": [
+                                { "optionId": "always_1", "kind": "allow_always" },
+                                { "optionId": "once_1", "kind": "allow_once" },
+                                { "optionId": "reject_1", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let r1 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(r1["result"]["outcome"].clone());
+
+                    // 2. Verified chat MCP offering ONLY allow_always -> falls through to
+                    //    approval_bridge, which returns Approved, then STILL fails closed.
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 9502,
+                        "method": "session/request_permission",
+                        "params": {
+                            "toolCall": {
+                                "kind": "mcp",
+                                "serverName": "dispatch",
+                                "toolName": "open_agent_room",
+                                "rawInput": { "title": "sync" }
+                            },
+                            "options": [
+                                { "optionId": "always_2", "kind": "allow_always" },
+                                { "optionId": "reject_2", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let r2 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(r2["result"]["outcome"].clone());
+
+                    // 3. Single-action owner approval (edit) with allow_always BEFORE allow_once ->
+                    //    owner approves -> strictly selects allow_once.
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 9503,
+                        "method": "session/request_permission",
+                        "params": {
+                            "toolCall": {
+                                "kind": "edit",
+                                "title": "Edit src/lib.rs",
+                                "rawInput": { "path": "src/lib.rs", "content": "fn main() {}" }
+                            },
+                            "options": [
+                                { "optionId": "always_3", "kind": "allow_always" },
+                                { "optionId": "once_3", "kind": "allow_once" },
+                                { "optionId": "reject_3", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let r3 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(r3["result"]["outcome"].clone());
+
+                    // 4. Single-action owner approval (edit) with ONLY allow_always ->
+                    //    owner approves -> MUST fail closed and decline.
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 9504,
+                        "method": "session/request_permission",
+                        "params": {
+                            "toolCall": {
+                                "kind": "edit",
+                                "title": "Edit src/main.rs",
+                                "rawInput": { "path": "src/main.rs", "content": "fn main() {}" }
+                            },
+                            "options": [
+                                { "optionId": "always_4", "kind": "allow_always" },
+                                { "optionId": "reject_4", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let r4 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(r4["result"]["outcome"].clone());
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "done" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::with_transport(
+                RuntimeKind::CursorCloud,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let mut req =
+                sample_turn_request("t_mcp_once_b", 1, ChatAutonomyMode::ApprovalRequired);
+            req.mcp_bridge = Some(McpBridgeConfig::new(
+                "http://127.0.0.1:8080",
+                RuntimeSecret::new("tok_mcp_once_b"),
+            ));
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingApproveBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+            let (ev_tx, mut ev_rx) = mpsc::channel(32);
+            provider.run_turn(req, ev_tx).await.expect("part B ok");
+
+            assert_eq!(
+                bridge_reqs.lock().unwrap().len(),
+                3,
+                "requests 2, 3, and 4 must escalate to approval_bridge"
+            );
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec![
+                    json!({ "outcome": "selected", "optionId": "once_1" }),
+                    json!({ "outcome": "selected", "optionId": "reject_2" }),
+                    json!({ "outcome": "selected", "optionId": "once_3" }),
+                    json!({ "outcome": "selected", "optionId": "reject_4" }),
+                ]
+            );
+            let mut declined_missing_once_reasons = Vec::new();
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let ChatTurnEvent::ApprovalResolved {
+                    approved: false,
+                    resolution,
+                    reason,
+                    ..
+                } = ev
+                    && resolution == "declined_missing_allow_once"
+                {
+                    declined_missing_once_reasons.push(reason.unwrap_or_default());
+                }
+            }
+            assert_eq!(
+                declined_missing_once_reasons.len(),
+                2,
+                "both allow_always-only owner approvals must emit declined_missing_allow_once"
+            );
+            assert!(
+                declined_missing_once_reasons
+                    .iter()
+                    .all(|r| r.contains("allow_always")),
+                "decline reason must clearly mention allow_always: {declined_missing_once_reasons:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_bound_symlinked_workspace_uses_canonical_resolved_cwd_for_read_only_and_auto_edit()
+    {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_bound_symlink_cwd").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let base_dir = tempfile::tempdir().expect("bound symlink workspace tempdir");
+        let real_parent = base_dir.path().join("real_parent");
+        let real_work = real_parent.join("work");
+        std::fs::create_dir_all(real_work.join("src")).unwrap();
+        std::fs::write(real_work.join("README.md"), "# bound symlink workspace\n").unwrap();
+        std::fs::write(real_work.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let link_parent = base_dir.path().join("link_parent");
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+        let symlinked_work = link_parent.join("work");
+        let symlinked_work_str = symlinked_work.to_str().unwrap().to_string();
+        let canon_work = std::fs::canonicalize(&real_work).unwrap();
+        let canon_work_str = canon_work.to_str().unwrap().to_string();
+        let canon_lib_str = canon_work.join("src/lib.rs").to_str().unwrap().to_string();
+        let canon_readme_str = canon_work.join("README.md").to_str().unwrap().to_string();
+
+        // Part A: Bound symlinked workspace under `ApprovalRequired` (room-scoped comms bridge)
+        // must auto-approve safe read-only inspection reporting the canonicalized `cwd` and path.
+        {
+            let observed_cwd = Arc::new(StdMutex::new(None::<String>));
+            let observed_cwd_c = Arc::clone(&observed_cwd);
+            let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            let canon_cwd_perm = canon_work_str.clone();
+            let canon_readme_perm = canon_readme_str.clone();
+
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let observed_cwd_c = Arc::clone(&observed_cwd_c);
+                let outcomes_c = Arc::clone(&outcomes_c);
+                let canon_cwd_perm = canon_cwd_perm.clone();
+                let canon_readme_perm = canon_readme_perm.clone();
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    *observed_cwd_c.lock().unwrap() = snew
+                        .pointer("/params/cwd")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_bound_ro_sess" } }))
+                        .await
+                        .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+
+                    // 1) Read-only shell command under canonical `Cwd`
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 4401,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "acp_bound_ro_sess",
+                            "toolCall": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "call_bound_cat",
+                                "name": "run_command",
+                                "kind": "execute",
+                                "rawInput": {
+                                    "CommandLine": "cat README.md",
+                                    "Cwd": canon_cwd_perm
+                                }
+                            },
+                            "options": [
+                                { "optionId": "allow_cmd", "name": "Allow", "kind": "allow_once" },
+                                { "optionId": "deny_cmd", "name": "Deny", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let r1 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(r1["result"]["outcome"].clone());
+
+                    // 2) Native `read` targeting canonical absolute path
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 4402,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "acp_bound_ro_sess",
+                            "toolCall": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "call_bound_read",
+                                "name": "read_file",
+                                "kind": "read",
+                                "rawInput": {
+                                    "path": canon_readme_perm
+                                }
+                            },
+                            "options": [
+                                { "optionId": "allow_read", "name": "Allow", "kind": "allow_once" },
+                                { "optionId": "deny_read", "name": "Deny", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let r2 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(r2["result"]["outcome"].clone());
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "ok" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::with_transport(
+                RuntimeKind::Antigravity,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let mut req = sample_turn_request(
+                "t_acp_bound_symlink_ro",
+                1,
+                ChatAutonomyMode::ApprovalRequired,
+            );
+            req.working_directory = Some(symlinked_work_str.clone());
+            let mut bridge_cfg = McpBridgeConfig::new(
+                "http://127.0.0.1:8080",
+                RuntimeSecret::new("tok_acp_bound_symlink"),
+            )
+            .with_comms_room_scoped(true);
+            bridge_cfg.extra_env.insert(
+                "DISPATCH_COMMS_ROOM_ID".to_string(),
+                "room_bound_symlink_1".to_string(),
+            );
+            req.mcp_bridge = Some(bridge_cfg);
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            provider
+                .run_turn(req, ev_tx)
+                .await
+                .expect("bound symlink ApprovalRequired ACP turn succeeds");
+
+            assert_eq!(
+                observed_cwd.lock().unwrap().as_deref(),
+                Some(canon_work_str.as_str()),
+                "session/new must receive the canonicalized bound workspace cwd"
+            );
+            assert_eq!(
+                bridge_reqs.lock().unwrap().len(),
+                0,
+                "read-only inspection under canonicalized bound workspace must not hit approval_bridge"
+            );
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec![
+                    json!({ "outcome": "selected", "optionId": "allow_cmd" }),
+                    json!({ "outcome": "selected", "optionId": "allow_read" }),
+                ]
+            );
+        }
+
+        // Part B: Bound symlinked workspace under `AutoEdit` must auto-approve edits targeting the
+        // canonicalized workspace path and `cwd`.
+        {
+            let observed_cwd = Arc::new(StdMutex::new(None::<String>));
+            let observed_cwd_c = Arc::clone(&observed_cwd);
+            let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            let canon_cwd_perm = canon_work_str.clone();
+            let canon_lib_perm = canon_lib_str.clone();
+
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let observed_cwd_c = Arc::clone(&observed_cwd_c);
+                let outcomes_c = Arc::clone(&outcomes_c);
+                let canon_cwd_perm = canon_cwd_perm.clone();
+                let canon_lib_perm = canon_lib_perm.clone();
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    *observed_cwd_c.lock().unwrap() = snew
+                        .pointer("/params/cwd")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_bound_ae_sess" } }))
+                        .await
+                        .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 4403,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "acp_bound_ae_sess",
+                            "toolCall": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "call_bound_edit",
+                                "kind": "edit",
+                                "title": "Edit src/lib.rs",
+                                "rawInput": {
+                                    "path": canon_lib_perm,
+                                    "cwd": canon_cwd_perm
+                                }
+                            },
+                            "options": [
+                                { "optionId": "allow_edit", "name": "Allow", "kind": "allow_once" },
+                                { "optionId": "deny_edit", "name": "Deny", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let r1 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(r1["result"]["outcome"].clone());
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "ok" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::with_transport(
+                RuntimeKind::Antigravity,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let mut req =
+                sample_turn_request("t_acp_bound_symlink_ae", 1, ChatAutonomyMode::AutoEdit);
+            req.working_directory = Some(symlinked_work_str);
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            provider
+                .run_turn(req, ev_tx)
+                .await
+                .expect("bound symlink AutoEdit ACP turn succeeds");
+
+            assert_eq!(
+                observed_cwd.lock().unwrap().as_deref(),
+                Some(canon_work_str.as_str()),
+                "AutoEdit session/new must receive the canonicalized bound workspace cwd"
+            );
+            assert_eq!(
+                bridge_reqs.lock().unwrap().len(),
+                0,
+                "AutoEdit edit inside canonicalized bound workspace must not hit approval_bridge"
+            );
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec![json!({ "outcome": "selected", "optionId": "allow_edit" })]
+            );
+        }
+
+        // Part C: Unbound `AutoEdit` session MUST still fail closed and escalate edits to
+        // `approval_bridge` even when `live.resolved_cwd` is populated.
+        {
+            let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            let canon_cwd_perm = canon_work_str.clone();
+            let canon_lib_perm = canon_lib_str;
+
+            let transport =
+                Arc::new(ScriptedAcpTransport::new().with_default_resolved_cwd(symlinked_work));
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                let canon_cwd_perm = canon_cwd_perm.clone();
+                let canon_lib_perm = canon_lib_perm.clone();
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_unbound_ae_sess" } }))
+                        .await
+                        .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 4404,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "acp_unbound_ae_sess",
+                            "toolCall": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "call_unbound_edit",
+                                "kind": "edit",
+                                "title": "Edit src/lib.rs",
+                                "rawInput": {
+                                    "path": canon_lib_perm,
+                                    "cwd": canon_cwd_perm
+                                }
+                            },
+                            "options": [
+                                { "optionId": "allow_edit", "name": "Allow", "kind": "allow_once" },
+                                { "optionId": "deny_edit", "name": "Deny", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let r1 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(r1["result"]["outcome"].clone());
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "ok" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::with_transport(
+                RuntimeKind::Antigravity,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let mut req = sample_turn_request(
+                "t_acp_unbound_ae_fail_closed",
+                1,
+                ChatAutonomyMode::AutoEdit,
+            );
+            req.working_directory = None;
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            provider
+                .run_turn(req, ev_tx)
+                .await
+                .expect("unbound AutoEdit ACP turn succeeds");
+
+            assert_eq!(
+                bridge_reqs.lock().unwrap().len(),
+                1,
+                "unbound AutoEdit edit must fail closed and escalate to approval_bridge"
+            );
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec![json!({ "outcome": "selected", "optionId": "deny_edit" })]
+            );
+        }
+    }
+
+    #[test]
+    fn acp_git_read_only_auto_approval_requires_isolated_git_config() {
+        let ws_dir = tempfile::tempdir().expect("acp git isolation ws tempdir");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        let git_payloads = [
+            json!({
+                "sessionId": "acp_git_policy",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_git_direct",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {
+                        "CommandLine": "git status",
+                        "Cwd": ws_str
+                    }
+                }
+            }),
+            json!({
+                "sessionId": "acp_git_policy",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_git_shell",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {
+                        "CommandLine": "/bin/bash -c 'git status'",
+                        "Cwd": ws_str
+                    }
+                }
+            }),
+        ];
+
+        for payload in git_payloads {
+            assert!(
+                !is_safe_read_only_acp_permission_request_with_git_policy(
+                    &payload,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                    false,
+                ),
+                "ACP git command must fail closed when allow_git_read_only == false: {payload}"
+            );
+            assert!(
+                is_safe_read_only_acp_permission_request_with_git_policy(
+                    &payload,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                    true,
+                ),
+                "ACP git status must be accepted when allow_git_read_only == true: {payload}"
+            );
+        }
+
+        // Non-git read-only commands remain permitted even when allow_git_read_only == false.
+        let ls_payload = json!({
+            "sessionId": "acp_git_policy",
+            "toolCall": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_ls",
+                "name": "run_command",
+                "kind": "execute",
+                "rawInput": {
+                    "CommandLine": "ls -la",
+                    "Cwd": ws_str
+                }
+            }
+        });
+        assert!(is_safe_read_only_acp_permission_request_with_git_policy(
+            &ls_payload,
+            "execute",
+            RuntimeKind::Antigravity,
+            Some(ws_str),
+            false,
+        ));
     }
 }

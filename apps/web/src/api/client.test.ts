@@ -1307,6 +1307,12 @@ describe("createApiClient", () => {
     await client.pauseCommsRoom("room_1", "org_1");
     await client.continueCommsRoom("room_1", "org_1");
     await client.closeCommsRoom("room_1", "org_1");
+    await client.resolveCommsRoomApproval(
+      "room_1",
+      "card_1",
+      { approve: false, note: "Not yet" },
+      "org_1",
+    );
     await client.inviteCommsRoomParticipant(
       "room_1",
       { agent_id: "agent_qa" },
@@ -1399,11 +1405,28 @@ describe("createApiClient", () => {
         csrf: "csrf_comms_1",
       }),
     );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/comms/rooms/room_1/approvals/card_1/resolve?org_id=org_1",
+        method: "POST",
+        csrf: "csrf_comms_1",
+      }),
+    );
+    const resolveCall = fetchMock.mock.calls.find(([url]) =>
+      String(url).includes("/approvals/card_1/resolve"),
+    );
+    expect(JSON.parse(String(resolveCall?.[1]?.body))).toEqual({
+      approve: false,
+      note: "Not yet",
+    });
 
     await expect(client.updateTeam("../bad", {})).rejects.toThrow(TypeError);
     await expect(client.getCommsRoomDetail("../bad")).rejects.toThrow(
       TypeError,
     );
     await expect(client.pauseCommsRoom("../bad")).rejects.toThrow(TypeError);
+    await expect(
+      client.resolveCommsRoomApproval("room_1", "../bad", { approve: true }),
+    ).rejects.toThrow(TypeError);
   });
 });

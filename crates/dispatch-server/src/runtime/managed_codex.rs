@@ -454,6 +454,17 @@ impl ManagedCodexTransport for StdManagedCodexTransport {
                     for (k, v) in &extra_env {
                         cmd.env(k, v);
                     }
+                    if isolated_home.is_some() {
+                        // Prevent host `/etc/gitconfig` and `~/.gitconfig` from injecting external
+                        // helpers (`fsmonitor`, `pager`, `diff.external`, `textconv`, `gpg.program`)
+                        // into read-only git commands executed by isolated managed harnesses, and
+                        // neutralize `BASH_ENV` so non-interactive `bash -c` cannot source
+                        // arbitrary scripts.
+                        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+                        cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
+                        cmd.env("GIT_PAGER", "cat");
+                        cmd.env("BASH_ENV", "/dev/null");
+                    }
 
                     #[cfg(unix)]
                     {
@@ -777,7 +788,9 @@ impl ManagedCodexSupervisor {
         let ws_url = process.ws_url().to_string();
         let auth_token = process.auth_token().cloned();
         let port = Url::parse(&ws_url).ok().and_then(|u| u.port());
-        let mut cfg = CodexAdapterConfig::new(ws_url.clone()).with_mcp_bin(&self.config.mcp_bin);
+        let mut cfg = CodexAdapterConfig::new(ws_url.clone())
+            .with_mcp_bin(&self.config.mcp_bin)
+            .with_isolated_home(self.config.isolated_home_dir.is_some());
         if let Some(ref token) = auth_token {
             cfg = cfg.with_auth_token(token.clone());
         }

@@ -9,7 +9,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { ApiError } from "../api/client";
 import { useWorkspaceApi } from "../api/workspace";
 import { ActionIcon } from "../components/ActionIcon";
@@ -21,7 +21,11 @@ import {
 import { ModalLayer } from "../components/ModalLayer";
 import { SafeMarkdown } from "../components/SafeMarkdown";
 import { assignSpeakerSlots } from "../lib/commsSpeakers";
-import { formatAgentInitials, formatRelativeTime } from "../lib/format";
+import {
+  formatActionName,
+  formatAgentInitials,
+  formatRelativeTime,
+} from "../lib/format";
 import { formatAgentRoleLabel } from "../lib/formatRole";
 import {
   MAX_MENTIONS,
@@ -54,6 +58,8 @@ const TRANSCRIPT_PIN_THRESHOLD_PX = 64;
 /** How long a notice jump may take to start scrolling, and to go quiet once it has. */
 const NOTICE_JUMP_START_MS = 1000;
 const NOTICE_JUMP_IDLE_MS = 200;
+
+type NoticeJumpKind = "failed" | "cancelled" | "approval";
 
 export type CommsRoomBucket = "all" | "needs_input" | "active" | "closed";
 
@@ -250,7 +256,8 @@ function parsePersistedTools(
 
 type TranscriptEntry =
   | { kind: "message"; message: CommsMessageItem }
-  | { kind: "notice"; turn: CommsTurnItem };
+  | { kind: "notice"; turn: CommsTurnItem }
+  | { kind: "approval"; card: CommsApprovalCardState };
 
 function parseTimestamp(value: string | null | undefined): number | null {
   const t = value ? Date.parse(value) : Number.NaN;
@@ -258,19 +265,22 @@ function parseTimestamp(value: string | null | undefined): number | null {
 }
 
 /**
- * Messages in `seq` order, with each failed/cancelled turn notice placed by time
- * but never ahead of the message that triggered it.
+ * Messages in `seq` order, with each failed/cancelled turn notice and approval card
+ * placed by time but never ahead of the message that triggered its turn.
  */
 function buildTranscriptTimeline(
   messages: CommsMessageItem[],
   noticeTurns: CommsTurnItem[],
+  approvalCards: CommsApprovalCardState[],
+  turnsById: ReadonlyMap<string, CommsTurnItem>,
 ): TranscriptEntry[] {
   const positioned: {
     entry: TranscriptEntry;
     at: number;
-    /** Breaks ties on `at`; a notice takes its triggering message's `seq`. */
+    /** Breaks ties on `at`; other entries take their triggering message's `seq`. */
     seq: number;
     createdAt: number;
+    id: string;
   }[] = [];
   const messageById = new Map<string, { at: number; seq: number }>();
   // Clamped to never run backwards, so clock skew cannot reorder messages.
@@ -286,6 +296,7 @@ function buildTranscriptTimeline(
       at: runningAt,
       seq: message.seq,
       createdAt: runningAt,
+      id: message.id,
     });
   }
   for (const turn of noticeTurns) {
@@ -298,6 +309,21 @@ function buildTranscriptTimeline(
       // Without a loaded trigger, follow every message of the same instant.
       seq: trigger?.seq ?? Number.MAX_SAFE_INTEGER,
       createdAt: createdAt ?? 0,
+      id: turn.id,
+    });
+  }
+  for (const card of approvalCards) {
+    const triggerId = card.turnId
+      ? turnsById.get(card.turnId)?.triggered_by_message_id
+      : undefined;
+    const trigger = triggerId ? messageById.get(triggerId) : undefined;
+    const createdAt = parseTimestamp(card.createdAt) ?? 0;
+    positioned.push({
+      entry: { kind: "approval", card },
+      at: Math.max(createdAt, trigger?.at ?? 0),
+      seq: trigger?.seq ?? Number.MAX_SAFE_INTEGER,
+      createdAt,
+      id: card.key,
     });
   }
   return positioned
@@ -306,10 +332,7 @@ function buildTranscriptTimeline(
       if (a.seq !== b.seq) return a.seq - b.seq;
       if (a.entry.kind === "message") return b.entry.kind === "message" ? 0 : -1;
       if (b.entry.kind === "message") return 1;
-      return (
-        a.createdAt - b.createdAt ||
-        a.entry.turn.id.localeCompare(b.entry.turn.id)
-      );
+      return a.createdAt - b.createdAt || a.id.localeCompare(b.id);
     })
     .map(({ entry }) => entry);
 }
@@ -333,6 +356,424 @@ type TurnEventLike = {
 
 function resolveEventTurnId(event: TurnEventLike): string | undefined {
   return event.turn_id ?? asString(asRecord(event.payload_json).turn_id);
+}
+
+type CommsApprovalStatus =
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "cancelled"
+  | "timed_out"
+  | "blocked";
+
+interface CommsApprovalCardState {
+  key: string;
+  /** Absent on a blocked notice, which nobody can act on. */
+  decisionCardId?: string;
+  turnId?: string;
+  targetAgentId?: string;
+  status: CommsApprovalStatus;
+  action?: string;
+  summary: string;
+  repository?: string;
+  backedByInbox: boolean;
+  reason?: string;
+  createdAt: string;
+}
+
+interface CommsApprovalOutcome {
+  approved: boolean;
+  resolution: string;
+  reason?: string;
+}
+
+interface CommsApprovalError {
+  message: string;
+  /** The server no longer accepts a decision (409/404), so only a refresh is offered. */
+  isConflict: boolean;
+}
+
+const BLOCKED_APPROVAL_RESOLUTION = "blocked_requires_owner_approval";
+
+const APPROVAL_STATUS_LABELS: Record<CommsApprovalStatus, string> = {
+  pending: "Approval Required",
+  approved: "Approved",
+  rejected: "Rejected",
+  cancelled: "Cancelled",
+  timed_out: "Timed Out",
+  blocked: "Blocked",
+};
+
+const APPROVAL_STATUS_PILL_CLASSES: Record<CommsApprovalStatus, string> = {
+  pending: "pill pill-blocked",
+  approved: "pill pill-done",
+  rejected: "pill pill-stopped",
+  cancelled: "pill",
+  timed_out: "pill",
+  blocked: "pill pill-stopped",
+};
+
+function approvalOutcomeStatus({
+  approved,
+  resolution,
+}: CommsApprovalOutcome): CommsApprovalStatus {
+  if (approved) return "approved";
+  switch (resolution) {
+    case "cancelled":
+    case "superseded":
+      return "cancelled";
+    case "timed_out":
+    case "expired":
+      return "timed_out";
+    case BLOCKED_APPROVAL_RESOLUTION:
+      return "blocked";
+    default:
+      return "rejected";
+  }
+}
+
+function isBlockedApprovalNotice(event: TurnEventLike): boolean {
+  const payload = asRecord(event.payload_json);
+  return (
+    event.event_type === "approval_resolved" &&
+    !asString(payload.decision_card_id) &&
+    payload.approved === false &&
+    payload.resolution === BLOCKED_APPROVAL_RESOLUTION
+  );
+}
+
+/** Whether an event can affect a card. Silent auto-approvals carry no card id. */
+function isApprovalCardEvent(event: TurnEventLike): boolean {
+  if (
+    event.event_type !== "approval_requested" &&
+    event.event_type !== "approval_resolved"
+  ) {
+    return false;
+  }
+  return (
+    Boolean(asString(asRecord(event.payload_json).decision_card_id)) ||
+    isBlockedApprovalNotice(event)
+  );
+}
+
+/**
+ * One card per requested approval plus one per blocked action, in request order.
+ * Resolutions without a request (such as auto-approvals) are left out.
+ */
+function deriveApprovalCards(
+  persistedEvents: readonly CommsEventItem[],
+  liveEvents: readonly CommsStreamEvent[],
+  endedTurnIds: ReadonlySet<string>,
+  localOutcomes: Readonly<Record<string, CommsApprovalOutcome>>,
+): CommsApprovalCardState[] {
+  const seenSeqs = new Set<number>();
+  const events: TurnEventLike[] = [];
+  for (const event of [...persistedEvents, ...liveEvents]) {
+    if (!isApprovalCardEvent(event)) continue;
+    if (typeof event.seq === "number") {
+      if (seenSeqs.has(event.seq)) continue;
+      seenSeqs.add(event.seq);
+    }
+    events.push(event);
+  }
+  events.sort(
+    (a, b) =>
+      (a.seq ?? Number.MAX_SAFE_INTEGER) - (b.seq ?? Number.MAX_SAFE_INTEGER),
+  );
+
+  const outcomes = new Map<string, CommsApprovalOutcome>();
+  for (const event of events) {
+    if (event.event_type !== "approval_resolved") continue;
+    const payload = asRecord(event.payload_json);
+    const cardId = asString(payload.decision_card_id);
+    if (!cardId) continue;
+    outcomes.set(cardId, {
+      approved: payload.approved === true,
+      resolution: asString(payload.resolution) ?? "",
+      reason: asString(payload.reason),
+    });
+  }
+
+  const cards = new Map<string, CommsApprovalCardState>();
+  events.forEach((event, index) => {
+    const payload = asRecord(event.payload_json);
+    const base = {
+      turnId: resolveEventTurnId(event),
+      targetAgentId: asString(payload.target_agent_id),
+      createdAt: event.created_at,
+    };
+    if (isBlockedApprovalNotice(event)) {
+      const key = `blocked-${event.seq ?? `live-${index}`}`;
+      cards.set(key, {
+        ...base,
+        key,
+        status: "blocked",
+        summary:
+          asString(payload.reason) ??
+          "This action needs your approval, so it was not performed.",
+        backedByInbox: false,
+      });
+      return;
+    }
+    const cardId = asString(payload.decision_card_id);
+    if (event.event_type !== "approval_requested" || !cardId) return;
+    if (cards.has(cardId)) return;
+
+    let outcome = outcomes.get(cardId) ?? localOutcomes[cardId];
+    // A turn can end (e.g. on a server restart) without ever resolving its request.
+    if (!outcome && base.turnId && endedTurnIds.has(base.turnId)) {
+      outcome = {
+        approved: false,
+        resolution: "cancelled",
+        reason: "The turn ended before a decision was made.",
+      };
+    }
+    cards.set(cardId, {
+      ...base,
+      key: cardId,
+      decisionCardId: cardId,
+      status: outcome ? approvalOutcomeStatus(outcome) : "pending",
+      action: asString(payload.action),
+      summary: asString(payload.summary) ?? "No details were provided.",
+      repository: asString(payload.repository),
+      backedByInbox: payload.backed_by_inbox === true,
+      reason: outcome?.reason,
+    });
+  });
+  return [...cards.values()];
+}
+
+/** Ids of decision cards that already have a persisted resolution. */
+function persistedResolvedCardIds(
+  persistedEvents: readonly CommsEventItem[],
+): Set<string> {
+  return new Set(
+    persistedEvents.flatMap((event) => {
+      if (event.event_type !== "approval_resolved") return [];
+      return asString(asRecord(event.payload_json).decision_card_id) ?? [];
+    }),
+  );
+}
+
+/** The live approval events that the persisted room does not reflect yet. */
+function unpersistedApprovalEvents(
+  liveEvents: readonly CommsStreamEvent[],
+  persistedEvents: readonly CommsEventItem[],
+): CommsStreamEvent[] {
+  const persistedSeqs = new Set(persistedEvents.map((event) => event.seq));
+  const maxPersistedResolvedSeqByCard = new Map<string, number>();
+  for (const event of persistedEvents) {
+    if (event.event_type !== "approval_resolved") continue;
+    const cardId = asString(asRecord(event.payload_json).decision_card_id);
+    if (!cardId) continue;
+    maxPersistedResolvedSeqByCard.set(
+      cardId,
+      Math.max(maxPersistedResolvedSeqByCard.get(cardId) ?? -1, event.seq),
+    );
+  }
+  const requestedCardIds = new Set(
+    persistedEvents.flatMap((event) => {
+      if (event.event_type !== "approval_requested") return [];
+      return asString(asRecord(event.payload_json).decision_card_id) ?? [];
+    }),
+  );
+  return liveEvents.filter((event) => {
+    if (typeof event.seq === "number" && persistedSeqs.has(event.seq)) {
+      return false;
+    }
+    const cardId = asString(asRecord(event.payload_json).decision_card_id);
+    if (!cardId) return true;
+    const maxResolvedSeq = maxPersistedResolvedSeqByCard.get(cardId);
+    if (event.event_type === "approval_requested") {
+      // A persisted resolution settles the request too; keeping it could revive the card.
+      return maxResolvedSeq === undefined && !requestedCardIds.has(cardId);
+    }
+    // A newer resolution overrides the persisted one until a refetch catches up.
+    return !(
+      maxResolvedSeq !== undefined &&
+      typeof event.seq === "number" &&
+      event.seq <= maxResolvedSeq
+    );
+  });
+}
+
+const MAX_BUFFERED_INACTIVE_ROOMS = 20;
+const MAX_INACTIVE_ROOM_APPROVAL_EVENTS = 50;
+const MAX_TERMINAL_TURNS_PER_ROOM = 50;
+
+/** Replaces one room's buffer, making it the most recent; an empty one is removed. */
+function withRoomBuffer<T>(
+  buffers: Record<string, T[]>,
+  roomId: string,
+  buffer: T[],
+): Record<string, T[]> {
+  const { [roomId]: _previous, ...rest } = buffers;
+  return buffer.length > 0 ? { ...rest, [roomId]: buffer } : rest;
+}
+
+/**
+ * Trims every room but the open one to its newest `maxPerRoom` entries, and drops the
+ * least recently updated rooms. Those rooms refetch their persisted state when opened.
+ */
+function boundInactiveRoomBuffers<T>(
+  buffers: Record<string, T[]>,
+  activeRoomId: string | null,
+  maxPerRoom: number,
+): Record<string, T[]> {
+  const inactiveIds = Object.keys(buffers).filter((id) => id !== activeRoomId);
+  const evictedIds = new Set(inactiveIds.slice(0, -MAX_BUFFERED_INACTIVE_ROOMS));
+  if (
+    evictedIds.size === 0 &&
+    inactiveIds.every((id) => buffers[id]!.length <= maxPerRoom)
+  ) {
+    return buffers;
+  }
+  return Object.fromEntries(
+    Object.entries(buffers)
+      .filter(([id]) => !evictedIds.has(id))
+      .map(([id, buffer]) => [
+        id,
+        id === activeRoomId ? buffer : buffer.slice(-maxPerRoom),
+      ]),
+  );
+}
+
+/** Drops the given keys, returning the same object when none are present. */
+function omitKeys<T>(
+  record: Record<string, T>,
+  keys: ReadonlySet<string>,
+): Record<string, T> {
+  const entries = Object.entries(record);
+  const kept = entries.filter(([key]) => !keys.has(key));
+  return kept.length === entries.length ? record : Object.fromEntries(kept);
+}
+
+function approvalElementId(card: CommsApprovalCardState): string {
+  return `approval-${card.key}`;
+}
+
+/** Shares its look and controls with the approval card in personal /chat. */
+function CommsApprovalCard({
+  card,
+  agentName,
+  speakerClassName,
+  resolving,
+  error,
+  onApprove,
+  onReject,
+  onRefresh,
+}: {
+  card: CommsApprovalCardState;
+  agentName: string;
+  speakerClassName: string;
+  resolving: boolean;
+  error?: CommsApprovalError;
+  onApprove: (cardId: string) => void;
+  onReject: (cardId: string, note: string) => void;
+  onRefresh: (cardId: string) => void;
+}) {
+  const [rejectNote, setRejectNote] = useState("");
+  const { decisionCardId } = card;
+  const isPending = card.status === "pending";
+  const isConflict = error?.isConflict ?? false;
+  const isLocked = resolving || isConflict;
+  const actionLabel = card.action ? formatActionName(card.action) : "action";
+
+  return (
+    <div
+      id={approvalElementId(card)}
+      className={`chat-approval-card comms-approval-card is-${card.status}${speakerClassName}`}
+      role="region"
+      aria-label={
+        card.status === "blocked" && !decisionCardId
+          ? `Blocked action for ${agentName}`
+          : `Approval request from ${agentName}: ${actionLabel}`
+      }
+    >
+      <div className="chat-approval-head">
+        <span className="comms-msg-avatar" aria-hidden="true">
+          {formatAgentInitials(agentName)}
+        </span>
+        <strong className="comms-msg-name">{agentName}</strong>
+        {card.action ? (
+          <span className="comms-role-badge chat-approval-action">
+            {actionLabel}
+          </span>
+        ) : null}
+        <span className={APPROVAL_STATUS_PILL_CLASSES[card.status]}>
+          {APPROVAL_STATUS_LABELS[card.status]}
+        </span>
+        {card.repository ? (
+          <code className="mono-ref">{card.repository}</code>
+        ) : null}
+      </div>
+
+      <p className="chat-approval-summary">{card.summary}</p>
+
+      {!isPending &&
+      card.reason &&
+      card.reason.trim() !== card.summary.trim() ? (
+        <p className="chat-approval-reason">Reason: {card.reason}</p>
+      ) : null}
+
+      {isPending && error ? (
+        <div className="form-error" role="alert">
+          {error.message}
+        </div>
+      ) : null}
+
+      {isPending && decisionCardId ? (
+        <div className="chat-approval-controls">
+          <input
+            type="text"
+            className="field-input inbox-field-control chat-approval-note"
+            aria-label={`Approval note for ${actionLabel}`}
+            placeholder="Optional note (used if rejecting)"
+            value={rejectNote}
+            disabled={isLocked}
+            onChange={(e) => setRejectNote(e.target.value)}
+          />
+          <div className="chat-approval-buttons">
+            <button
+              type="button"
+              className="inbox-btn inbox-btn-primary roster-btn-sm"
+              disabled={isLocked}
+              onClick={() => onApprove(decisionCardId)}
+            >
+              {resolving && !isConflict ? "Resolving..." : "Approve"}
+            </button>
+            <button
+              type="button"
+              className="inbox-btn inbox-btn-warning roster-btn-sm"
+              disabled={isLocked}
+              onClick={() => onReject(decisionCardId, rejectNote.trim())}
+            >
+              Reject
+            </button>
+            {isConflict ? (
+              <button
+                type="button"
+                className="inbox-btn roster-btn-sm"
+                disabled={resolving}
+                onClick={() => onRefresh(decisionCardId)}
+              >
+                {resolving ? "Refreshing..." : "Refresh"}
+              </button>
+            ) : null}
+            {card.backedByInbox ? (
+              <Link
+                className="roster-inline-link"
+                to="/inbox"
+                search={{ card: decisionCardId }}
+              >
+                View in Inbox
+              </Link>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 function foldTurnOverlay(
@@ -508,6 +949,26 @@ export function AgentCommsView({
     Record<string, Record<string, CommsStreamEvent[]>>
   >({});
 
+  // Kept apart from turn events, which are dropped as soon as their turn ends.
+  const [liveApprovalEventsByRoom, setLiveApprovalEventsByRoom] = useState<
+    Record<string, CommsStreamEvent[]>
+  >({});
+  // Turns the stream reported as ended, until the persisted room shows it too.
+  const [terminalTurnIdsByRoom, setTerminalTurnIdsByRoom] = useState<
+    Record<string, string[]>
+  >({});
+  // Keyed by decision card id
+  const [localApprovalOutcomes, setLocalApprovalOutcomes] = useState<
+    Record<string, CommsApprovalOutcome>
+  >({});
+  const [approvalErrors, setApprovalErrors] = useState<
+    Record<string, CommsApprovalError>
+  >({});
+  const resolvingApprovalIdsRef = useRef(new Set<string>());
+  const [resolvingApprovalIds, setResolvingApprovalIds] = useState<
+    ReadonlySet<string>
+  >(new Set());
+
   // Per-room composer drafts and action errors (strictly keyed by roomId)
   const [draftsByRoom, setDraftsByRoom] = useState<Record<string, string>>({});
   const [actionErrorByRoom, setActionErrorByRoom] = useState<
@@ -539,12 +1000,12 @@ export function AgentCommsView({
   /** `performance.now()` until which scroll events belong to a notice jump, not the reader. */
   const noticeJumpUntilRef = useRef(0);
   /**
-   * Turn each header notice pill last jumped to, so repeat clicks step back from
-   * it, and the newest turn at that time, so a newer one restarts the cycle.
+   * Element each header pill last jumped to, so repeat clicks step back from it,
+   * and the newest one at that time, so a newer one restarts the cycle.
    */
   const lastJumpedNoticeRef = useRef<
     Partial<
-      Record<"failed" | "cancelled", { turnId: string; newestId: string }>
+      Record<NoticeJumpKind, { elementId: string; newestId: string }>
     >
   >({});
   const prevInitialRoomRef = useRef<string | undefined>(initialSearch.room);
@@ -852,6 +1313,12 @@ export function AgentCommsView({
       loaded.turns.filter((t) => isTerminalTurnStatus(t.status)).map((t) => t.id),
     );
     if (terminalTurnIds.size === 0) return;
+    setTerminalTurnIdsByRoom((prev) => {
+      const buffered = prev[roomId];
+      const remaining = buffered?.filter((id) => !terminalTurnIds.has(id));
+      if (!remaining || remaining.length === buffered?.length) return prev;
+      return withRoomBuffer(prev, roomId, remaining);
+    });
     setLiveTurnEventsByRoom((prev) => {
       const roomTurns = prev[roomId];
       if (!roomTurns) return prev;
@@ -868,6 +1335,48 @@ export function AgentCommsView({
       return { ...prev, [roomId]: nextRoomTurns };
     });
   }, [detailQuery.data]);
+
+  // Drop approval state the persisted room now reflects. `dataUpdatedAt` covers refetches
+  // that return unchanged data after a live event was buffered.
+  useEffect(() => {
+    const loaded = detailQuery.data;
+    if (!loaded) return;
+    const roomId = loaded.room.id;
+    setLiveApprovalEventsByRoom((prev) => {
+      const buffered = prev[roomId];
+      if (!buffered) return prev;
+      const remaining = unpersistedApprovalEvents(buffered, loaded.events);
+      if (remaining.length === buffered.length) return prev;
+      return withRoomBuffer(prev, roomId, remaining);
+    });
+
+    const resolvedCardIds = persistedResolvedCardIds(loaded.events);
+    setLocalApprovalOutcomes((prev) => omitKeys(prev, resolvedCardIds));
+
+    const endedTurnIds = new Set(
+      loaded.turns.filter((t) => isTerminalTurnStatus(t.status)).map((t) => t.id),
+    );
+    const settledCardIds = new Set(resolvedCardIds);
+    for (const event of loaded.events) {
+      const turnId = resolveEventTurnId(event);
+      const cardId = asString(asRecord(event.payload_json).decision_card_id);
+      if (cardId && turnId && endedTurnIds.has(turnId)) {
+        settledCardIds.add(cardId);
+      }
+    }
+    setApprovalErrors((prev) => omitKeys(prev, settledCardIds));
+  }, [detailQuery.data, detailQuery.dataUpdatedAt]);
+
+  // The room just left loses the open room's exemption from the buffer limits.
+  useEffect(() => {
+    setLiveApprovalEventsByRoom((prev) =>
+      boundInactiveRoomBuffers(
+        prev,
+        effectiveRoomId,
+        MAX_INACTIVE_ROOM_APPROVAL_EVENTS,
+      ),
+    );
+  }, [effectiveRoomId]);
 
   useEffect(() => {
     if (
@@ -925,6 +1434,44 @@ export function AgentCommsView({
             [turnId]: [...existingEvents, event],
           },
         };
+      });
+    };
+
+    const appendLiveApprovalEvent = (
+      roomId: string,
+      event: CommsStreamEvent,
+    ) => {
+      const activeRoomId = selectedRoomIdRef.current;
+      setLiveApprovalEventsByRoom((prev) => {
+        const existing = prev[roomId] ?? [];
+        if (
+          typeof event.seq === "number" &&
+          existing.some((e) => e.seq === event.seq)
+        ) {
+          return prev;
+        }
+        return boundInactiveRoomBuffers(
+          withRoomBuffer(prev, roomId, [...existing, event]),
+          activeRoomId,
+          MAX_INACTIVE_ROOM_APPROVAL_EVENTS,
+        );
+      });
+    };
+
+    const markTurnTerminal = (roomId: string, turnId: string) => {
+      const activeRoomId = selectedRoomIdRef.current;
+      setTerminalTurnIdsByRoom((prev) => {
+        const existing = prev[roomId] ?? [];
+        if (existing.includes(turnId)) return prev;
+        return boundInactiveRoomBuffers(
+          withRoomBuffer(
+            prev,
+            roomId,
+            [...existing, turnId].slice(-MAX_TERMINAL_TURNS_PER_ROOM),
+          ),
+          activeRoomId,
+          MAX_TERMINAL_TURNS_PER_ROOM,
+        );
       });
     };
 
@@ -1012,6 +1559,24 @@ export function AgentCommsView({
             appendLiveTurnEvent(roomId, turnId, event);
             break;
           }
+          case "approval_requested":
+          case "approval_resolved": {
+            if (!isApprovalCardEvent(event)) break;
+            appendLiveApprovalEvent(roomId, event);
+            void queryClient.invalidateQueries({
+              queryKey: ["comms-room-detail", roomId],
+            });
+            // A resolution does not say whether an Inbox card backed it.
+            const mayAffectInbox =
+              event.event_type === "approval_requested"
+                ? payload.backed_by_inbox === true
+                : Boolean(asString(payload.decision_card_id));
+            if (mayAffectInbox) {
+              void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+              void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+            }
+            break;
+          }
           case "message_posted": {
             const msg = payload.message;
             if (isCommsMessageObject(msg)) {
@@ -1043,6 +1608,7 @@ export function AgentCommsView({
           case "turn_interrupted":
           case "turn_cancelled": {
             if (turnId) {
+              markTurnTerminal(roomId, turnId);
               clearLiveTurn(roomId, turnId);
             }
             scheduleRoomsRefresh();
@@ -1310,6 +1876,81 @@ export function AgentCommsView({
     },
   });
 
+  function beginApprovalRequest(cardId: string): boolean {
+    if (resolvingApprovalIdsRef.current.has(cardId)) return false;
+    resolvingApprovalIdsRef.current.add(cardId);
+    setResolvingApprovalIds(new Set(resolvingApprovalIdsRef.current));
+    return true;
+  }
+
+  function endApprovalRequest(cardId: string) {
+    resolvingApprovalIdsRef.current.delete(cardId);
+    setResolvingApprovalIds(new Set(resolvingApprovalIdsRef.current));
+  }
+
+  /** Settles once the room has refetched, whether or not that succeeded. */
+  function refreshApprovalState(roomId: string): Promise<void> {
+    void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+    void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+    return queryClient.invalidateQueries({
+      queryKey: ["comms-room-detail", roomId],
+    });
+  }
+
+  async function handleResolveApproval(
+    roomId: string,
+    cardId: string,
+    approve: boolean,
+    note?: string,
+  ) {
+    if (!beginApprovalRequest(cardId)) return;
+    setApprovalErrors(({ [cardId]: _cleared, ...rest }) => rest);
+
+    try {
+      const res = await api.resolveCommsRoomApproval(
+        roomId,
+        cardId,
+        note ? { approve, note } : { approve },
+        orgId,
+      );
+      setLocalApprovalOutcomes((prev) => ({
+        ...prev,
+        [cardId]: {
+          approved: res.approved,
+          resolution: res.resolution,
+          reason: note,
+        },
+      }));
+      void refreshApprovalState(roomId);
+    } catch (err) {
+      const isConflict =
+        err instanceof ApiError && (err.status === 409 || err.status === 404);
+      setApprovalErrors((prev) => ({
+        ...prev,
+        [cardId]: {
+          message:
+            err instanceof ApiError
+              ? err.message
+              : "Unable to resolve this approval. Try again.",
+          isConflict,
+        },
+      }));
+      // Set before refreshing, so the card stays locked unless the room shows the outcome.
+      if (isConflict) await refreshApprovalState(roomId);
+    } finally {
+      endApprovalRequest(cardId);
+    }
+  }
+
+  async function handleRefreshApproval(roomId: string, cardId: string) {
+    if (!beginApprovalRequest(cardId)) return;
+    try {
+      await refreshApprovalState(roomId);
+    } finally {
+      endApprovalRequest(cardId);
+    }
+  }
+
   function handleSelectRoom(roomId: string) {
     setSelectedRoomId(roomId);
     syncUrlSearch({ room: roomId });
@@ -1382,6 +2023,18 @@ export function AgentCommsView({
     return activeOrgAgents.filter((a) => !existingIds.has(a.id));
   }, [activeOrgAgents, participants]);
 
+  const endedTurnIds = useMemo(() => {
+    const ids = new Set(
+      effectiveRoomId ? terminalTurnIdsByRoom[effectiveRoomId] : [],
+    );
+    if (detail?.room.id === effectiveRoomId) {
+      for (const turn of detail?.turns ?? []) {
+        if (isTerminalTurnStatus(turn.status)) ids.add(turn.id);
+      }
+    }
+    return ids;
+  }, [detail, effectiveRoomId, terminalTurnIdsByRoom]);
+
   const activeLiveTurns = useMemo(() => {
     if (!effectiveRoomId) return [];
     const detailTurns =
@@ -1393,16 +2046,12 @@ export function AgentCommsView({
 
     const turnIds = new Set<string>();
     for (const turn of detailTurns) {
-      if (turn.status === "running") {
+      if (turn.status === "running" && !endedTurnIds.has(turn.id)) {
         turnIds.add(turn.id);
       }
     }
     for (const turnId of Object.keys(liveMap)) {
-      const persisted = turnsById.get(turnId);
-      if (persisted && isTerminalTurnStatus(persisted.status)) {
-        continue;
-      }
-      turnIds.add(turnId);
+      if (!endedTurnIds.has(turnId)) turnIds.add(turnId);
     }
 
     const eventsByTurnId = new Map<string, CommsEventItem[]>();
@@ -1427,7 +2076,40 @@ export function AgentCommsView({
       );
     }
     return overlays;
-  }, [detail, effectiveRoomId, liveTurnEventsByRoom]);
+  }, [detail, effectiveRoomId, endedTurnIds, liveTurnEventsByRoom]);
+
+  const roomTurnsById = useMemo(
+    () =>
+      new Map(
+        (detail?.room.id === effectiveRoomId ? detail.turns : []).map((t) => [
+          t.id,
+          t,
+        ]),
+      ),
+    [detail, effectiveRoomId],
+  );
+
+  const approvalCards = useMemo(
+    () =>
+      effectiveRoomId
+        ? deriveApprovalCards(
+            detail?.room.id === effectiveRoomId ? detail.events : [],
+            liveApprovalEventsByRoom[effectiveRoomId] ?? [],
+            endedTurnIds,
+            localApprovalOutcomes,
+          )
+        : [],
+    [
+      detail,
+      effectiveRoomId,
+      endedTurnIds,
+      liveApprovalEventsByRoom,
+      localApprovalOutcomes,
+    ],
+  );
+  const pendingApprovalCards = approvalCards.filter(
+    (card) => card.status === "pending",
+  );
 
   const terminalNoticeTurns = useMemo(
     () =>
@@ -1437,10 +2119,24 @@ export function AgentCommsView({
     [detail, effectiveRoomId],
   );
 
-  const transcriptTimeline = useMemo(
-    () => buildTranscriptTimeline(detail?.messages ?? [], terminalNoticeTurns),
-    [detail, terminalNoticeTurns],
-  );
+  // Cards of a turn still on screen as a live overlay are shown inside it instead.
+  const transcriptTimeline = useMemo(() => {
+    const liveTurnIds = new Set(activeLiveTurns.map((t) => t.turnId));
+    return buildTranscriptTimeline(
+      detail?.messages ?? [],
+      terminalNoticeTurns,
+      approvalCards.filter(
+        (card) => !card.turnId || !liveTurnIds.has(card.turnId),
+      ),
+      roomTurnsById,
+    );
+  }, [
+    activeLiveTurns,
+    approvalCards,
+    detail,
+    roomTurnsById,
+    terminalNoticeTurns,
+  ]);
 
   // Taken from the timeline so the header pills step through notices in transcript order.
   const { failedNoticeTurns, cancelledNoticeTurns } = useMemo(() => {
@@ -1507,26 +2203,21 @@ export function AgentCommsView({
     noticeJumpUntilRef.current = 0;
   }
 
-  /** Jumps to the most recent notice of a kind, then one older per click, wrapping around. */
+  /** Jumps to the most recent card of a kind, then one older per click, wrapping around. */
   function jumpToNotice(
-    kind: "failed" | "cancelled",
-    noticeTurns: CommsTurnItem[],
+    kind: NoticeJumpKind,
+    elementIds: string[],
   ) {
     const container = transcriptRef.current;
-    const newest = noticeTurns[noticeTurns.length - 1];
-    if (!container || !newest) return;
+    const newestId = elementIds[elementIds.length - 1];
+    if (!container || !newestId) return;
     const last = lastJumpedNoticeRef.current[kind];
     const lastIndex =
-      last?.newestId === newest.id
-        ? noticeTurns.findIndex((t) => t.id === last.turnId)
-        : -1;
-    const turn = lastIndex > 0 ? noticeTurns[lastIndex - 1]! : newest;
-    const el = document.getElementById(`turn-${turn.id}`);
+      last?.newestId === newestId ? elementIds.indexOf(last.elementId) : -1;
+    const elementId = lastIndex > 0 ? elementIds[lastIndex - 1]! : newestId;
+    const el = document.getElementById(elementId);
     if (!el) return;
-    lastJumpedNoticeRef.current[kind] = {
-      turnId: turn.id,
-      newestId: newest.id,
-    };
+    lastJumpedNoticeRef.current[kind] = { elementId, newestId };
 
     // Scroll only the transcript: scrollIntoView would move its ancestors too.
     const elRect = el.getBoundingClientRect();
@@ -1559,7 +2250,7 @@ export function AgentCommsView({
     if (loadedRoomId && (roomChanged || isPinnedToBottomRef.current)) {
       scrollTranscriptToBottom();
     }
-  }, [loadedRoomId, detail, activeLiveTurns]);
+  }, [loadedRoomId, detail, activeLiveTurns, approvalCards]);
 
   // Stay pinned when the transcript is resized (composer growth, banners) or content grows late.
   useEffect(() => {
@@ -1591,6 +2282,37 @@ export function AgentCommsView({
   function speakerClass(agentId: string | null | undefined): string {
     const slot = agentId ? speakerSlots.get(agentId) : undefined;
     return slot ? ` comms-speaker-${slot}` : "";
+  }
+
+  function renderApprovalCard(card: CommsApprovalCardState) {
+    const agentName =
+      (card.targetAgentId
+        ? (participantsById.get(card.targetAgentId)?.agent_name ??
+          agentsById.get(card.targetAgentId)?.name)
+        : undefined) ??
+      (card.turnId
+        ? roomTurnsById.get(card.turnId)?.target_agent_name
+        : undefined) ??
+      "Agent";
+    return (
+      <CommsApprovalCard
+        key={`approval-${card.key}`}
+        card={card}
+        agentName={agentName}
+        speakerClassName={speakerClass(card.targetAgentId)}
+        resolving={resolvingApprovalIds.has(card.key)}
+        error={approvalErrors[card.key]}
+        onApprove={(cardId) =>
+          void handleResolveApproval(effectiveRoomId!, cardId, true)
+        }
+        onReject={(cardId, note) =>
+          void handleResolveApproval(effectiveRoomId!, cardId, false, note)
+        }
+        onRefresh={(cardId) =>
+          void handleRefreshApproval(effectiveRoomId!, cardId)
+        }
+      />
+    );
   }
 
   const activeDraft = activeRoom ? (draftsByRoom[activeRoom.id] ?? "") : "";
@@ -2502,13 +3224,36 @@ export function AgentCommsView({
                         Limit Hit
                       </span>
                     ) : null}
+                    {pendingApprovalCards.length > 0 ? (
+                      <button
+                        type="button"
+                        className="pill pill-blocked comms-turn-notice-pill"
+                        title={`Jump to pending approval (${pendingApprovalCards.length} pending)`}
+                        aria-label={`Jump to pending approval (${pendingApprovalCards.length} pending)`}
+                        onClick={() =>
+                          jumpToNotice(
+                            "approval",
+                            pendingApprovalCards.map(approvalElementId),
+                          )
+                        }
+                      >
+                        {pendingApprovalCards.length === 1
+                          ? "1 Approval Pending"
+                          : `${pendingApprovalCards.length} Approvals Pending`}
+                      </button>
+                    ) : null}
                     {failedNoticeTurns.length > 0 ? (
                       <button
                         type="button"
                         className="pill pill-stopped comms-turn-notice-pill"
                         title={`Jump to failed turn (${failedNoticeTurns.length} failed)`}
                         aria-label={`Jump to failed turn (${failedNoticeTurns.length} failed)`}
-                        onClick={() => jumpToNotice("failed", failedNoticeTurns)}
+                        onClick={() =>
+                          jumpToNotice(
+                            "failed",
+                            failedNoticeTurns.map((t) => `turn-${t.id}`),
+                          )
+                        }
                       >
                         {failedNoticeTurns.length === 1
                           ? "1 Error"
@@ -2522,7 +3267,10 @@ export function AgentCommsView({
                         title={`Jump to cancelled turn (${cancelledNoticeTurns.length} cancelled)`}
                         aria-label={`Jump to cancelled turn (${cancelledNoticeTurns.length} cancelled)`}
                         onClick={() =>
-                          jumpToNotice("cancelled", cancelledNoticeTurns)
+                          jumpToNotice(
+                            "cancelled",
+                            cancelledNoticeTurns.map((t) => `turn-${t.id}`),
+                          )
                         }
                       >
                         {cancelledNoticeTurns.length} Cancelled
@@ -2668,6 +3416,10 @@ export function AgentCommsView({
                     </div>
                   ) : (
                     transcriptTimeline.map((entry) => {
+                      if (entry.kind === "approval") {
+                        return renderApprovalCard(entry.card);
+                      }
+
                       // Persisted failed / cancelled turn
                       if (entry.kind === "notice") {
                         const { turn } = entry;
@@ -2870,6 +3622,12 @@ export function AgentCommsView({
                     const participant = participantsById.get(turn.targetAgentId);
                     const displayName =
                       participant?.agent_name ?? turn.targetAgentName;
+                    const turnApprovals = approvalCards.filter(
+                      (card) => card.turnId === turn.turnId,
+                    );
+                    const isAwaitingApproval = turnApprovals.some(
+                      (card) => card.status === "pending",
+                    );
                     return (
                       <article
                         key={`live-${turn.turnId}`}
@@ -2878,32 +3636,34 @@ export function AgentCommsView({
                       >
                         <div className="comms-msg-head">
                           <div className="comms-msg-sender">
-                            <span
-                              className="chat-hub-row-spinner"
-                              aria-hidden="true"
-                            >
-                              <svg
-                                width="13"
-                                height="13"
-                                viewBox="0 0 16 16"
-                                fill="none"
+                            {isAwaitingApproval ? null : (
+                              <span
+                                className="chat-hub-row-spinner"
+                                aria-hidden="true"
                               >
-                                <circle
-                                  cx="8"
-                                  cy="8"
-                                  r="5.5"
-                                  stroke="currentColor"
-                                  strokeOpacity="0.25"
-                                  strokeWidth="2"
-                                />
-                                <path
-                                  d="M13.5 8a5.5 5.5 0 0 0-5.5-5.5"
-                                  stroke="currentColor"
-                                  strokeWidth="2"
-                                  strokeLinecap="round"
-                                />
-                              </svg>
-                            </span>
+                                <svg
+                                  width="13"
+                                  height="13"
+                                  viewBox="0 0 16 16"
+                                  fill="none"
+                                >
+                                  <circle
+                                    cx="8"
+                                    cy="8"
+                                    r="5.5"
+                                    stroke="currentColor"
+                                    strokeOpacity="0.25"
+                                    strokeWidth="2"
+                                  />
+                                  <path
+                                    d="M13.5 8a5.5 5.5 0 0 0-5.5-5.5"
+                                    stroke="currentColor"
+                                    strokeWidth="2"
+                                    strokeLinecap="round"
+                                  />
+                                </svg>
+                              </span>
+                            )}
                             <strong className="comms-msg-name">
                               {displayName}
                             </strong>
@@ -2917,7 +3677,15 @@ export function AgentCommsView({
                                 </span>
                               </>
                             ) : null}
-                            <span className="pill pill-running">Responding…</span>
+                            {isAwaitingApproval ? (
+                              <span className="pill pill-blocked">
+                                Awaiting Approval
+                              </span>
+                            ) : (
+                              <span className="pill pill-running">
+                                Responding…
+                              </span>
+                            )}
                           </div>
                         </div>
 
@@ -2959,10 +3727,14 @@ export function AgentCommsView({
                             />
                           ) : (
                             <p className="comms-streaming-placeholder">
-                              Thinking…
+                              {isAwaitingApproval
+                                ? "Paused until you decide."
+                                : "Thinking…"}
                             </p>
                           )}
                         </div>
+
+                        {turnApprovals.map(renderApprovalCard)}
                       </article>
                     );
                   })}

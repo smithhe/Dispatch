@@ -573,6 +573,11 @@ define_api_routes!(
         "/api/v1/comms/rooms/{room_id}/participants",
         owner::comms_handlers::invite_owner_comms_participant
     ),
+    (
+        post,
+        "/api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve",
+        owner::comms_handlers::resolve_comms_approval
+    ),
     (get, "/api/v1/projects", owner::handlers::list_projects),
     (post, "/api/v1/projects", owner::handlers::create_project),
     (

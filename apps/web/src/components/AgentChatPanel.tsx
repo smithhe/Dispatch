@@ -37,6 +37,7 @@ import {
   type SnoozePreset,
 } from "../lib/chatRuntime";
 import {
+  formatActionName,
   formatAgentInitials,
   formatRelativeTime,
   formatRuntimeLabel,
@@ -254,10 +255,6 @@ function truncatePreview(text: string | undefined, maxLen = 120): string {
   const compact = text.replace(/\s+/g, " ").trim();
   if (compact.length <= maxLen) return compact;
   return `${compact.slice(0, maxLen - 1)}…`;
-}
-
-function formatActionName(action: string): string {
-  return action.replace(/_/g, " ");
 }
 
 function ToolCallCard({ card }: { card: ChatToolCallCardState }) {

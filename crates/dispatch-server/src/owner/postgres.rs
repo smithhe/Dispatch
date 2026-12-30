@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dispatch_core::{
     Agent, AgentId, AgentStatus, COMMS_ROOM_CONTINUE_TURN_INCREMENT, ChatAutonomyMode,
     ChatMessageId, ChatMessageRole, ChatMessageStatus, ChatScopeKind, ChatSessionId,
@@ -1492,6 +1492,39 @@ impl OwnerBackend for PostgresOwnerBackend {
             "#,
         )
         .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        rows.iter()
+            .map(map_decision_card_record_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn list_pending_comms_approval_cards_for_turn(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+    ) -> Result<Vec<DecisionCardRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, product_id, project_id, ticket_id, requested_by,
+                title, payload, resolution, inbox_metadata, created_at, resolved_at
+            FROM decision_cards
+            WHERE org_id = $1
+              AND resolution IS NULL
+              AND (inbox_metadata->>'comms_approval') = 'true'
+              AND (inbox_metadata->>'comms_room_id') = $2
+              AND (inbox_metadata->>'comms_turn_id') = $3
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(turn_id.as_str())
         .fetch_all(self.repos.pool())
         .await
         .map_err(|e| map_db_err(e.into()))?;
@@ -6287,6 +6320,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                 enqueued_turns: Vec::new(),
                 resumed_from_owner_input: false,
                 already_existed: true,
+                persisted_events: Vec::new(),
             });
         }
 
@@ -6413,12 +6447,12 @@ impl OwnerBackend for PostgresOwnerBackend {
                 r#"
                 INSERT INTO agent_comms_turns (
                     id, org_id, room_id, target_agent_id, triggered_by_message_id,
-                    status, error_message, created_at, started_at, completed_at
+                    status, error_message, created_at, started_at, completed_at, leased_until
                 )
-                VALUES ($1, $2, $3, $4, $5, 'queued', NULL, $6, NULL, NULL)
+                VALUES ($1, $2, $3, $4, $5, 'queued', NULL, $6, NULL, NULL, NULL)
                 RETURNING
                     id, org_id, room_id, target_agent_id, triggered_by_message_id,
-                    status, error_message, created_at, started_at, completed_at
+                    status, error_message, created_at, started_at, completed_at, leased_until
                 "#,
             )
             .bind(t.id.as_str())
@@ -6460,15 +6494,57 @@ impl OwnerBackend for PostgresOwnerBackend {
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
 
-        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
         let updated_room = map_comms_room_row(&updated_room_row).map_err(map_db_err)?;
         let msg = map_comms_message_row(&msg_row).map_err(map_db_err)?;
+
+        let materialized = super::backend::materialize_comms_delivery_events(
+            &input.delivery_events,
+            &updated_room,
+            &msg,
+            resumed_from_owner_input,
+        );
+        let mut persisted_events = Vec::with_capacity(materialized.len());
+        if !materialized.is_empty() {
+            let start_seq: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM agent_comms_events WHERE org_id = $1 AND room_id = $2",
+            )
+            .bind(input.org_id.as_str())
+            .bind(input.room_id.as_str())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+            for (next_event_seq, (ev_turn_id, event_type, payload_json)) in
+                (start_seq..).zip(materialized)
+            {
+                let ev_row = sqlx::query(
+                    r#"
+                    INSERT INTO agent_comms_events (org_id, room_id, seq, turn_id, event_type, payload_json)
+                    VALUES ($1, $2, $3, $4, $5, $6)
+                    RETURNING org_id, room_id, seq, turn_id, event_type, payload_json, created_at
+                    "#,
+                )
+                .bind(input.org_id.as_str())
+                .bind(input.room_id.as_str())
+                .bind(next_event_seq)
+                .bind(ev_turn_id.as_ref().map(RoomTurnId::as_str))
+                .bind(&event_type)
+                .bind(sqlx::types::Json(&payload_json))
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_db_err(map_write_error(e)))?;
+                persisted_events.push(map_comms_event_row(&ev_row).map_err(map_db_err)?);
+            }
+        }
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
         Ok(AppendCommsMessageResult {
             room: updated_room,
             message: msg,
             enqueued_turns: enqueued,
             resumed_from_owner_input,
             already_existed: false,
+            persisted_events,
         })
     }
 
@@ -6505,12 +6581,12 @@ impl OwnerBackend for PostgresOwnerBackend {
                 r#"
                 INSERT INTO agent_comms_turns (
                     id, org_id, room_id, target_agent_id, triggered_by_message_id,
-                    status, error_message, created_at, started_at, completed_at
+                    status, error_message, created_at, started_at, completed_at, leased_until
                 )
-                VALUES ($1, $2, $3, $4, $5, 'queued', NULL, $6, NULL, NULL)
+                VALUES ($1, $2, $3, $4, $5, 'queued', NULL, $6, NULL, NULL, NULL)
                 RETURNING
                     id, org_id, room_id, target_agent_id, triggered_by_message_id,
-                    status, error_message, created_at, started_at, completed_at
+                    status, error_message, created_at, started_at, completed_at, leased_until
                 "#,
             )
             .bind(t.id.as_str())
@@ -6537,7 +6613,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             r#"
             SELECT
                 id, org_id, room_id, target_agent_id, triggered_by_message_id,
-                status, error_message, created_at, started_at, completed_at
+                status, error_message, created_at, started_at, completed_at, leased_until
             FROM agent_comms_turns
             WHERE org_id = $1 AND room_id = $2
             ORDER BY created_at ASC, id ASC
@@ -6559,7 +6635,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             r#"
             SELECT
                 id, org_id, room_id, target_agent_id, triggered_by_message_id,
-                status, error_message, created_at, started_at, completed_at
+                status, error_message, created_at, started_at, completed_at, leased_until
             FROM agent_comms_turns
             WHERE status IN ('queued', 'running')
             ORDER BY created_at ASC, id ASC
@@ -6749,11 +6825,11 @@ impl OwnerBackend for PostgresOwnerBackend {
         let claimed_turn_row = sqlx::query(
             r#"
             UPDATE agent_comms_turns
-            SET status = 'running', started_at = $4
+            SET status = 'running', started_at = $4, leased_until = NULL
             WHERE org_id = $1 AND room_id = $2 AND id = $3
             RETURNING
                 id, org_id, room_id, target_agent_id, triggered_by_message_id,
-                status, error_message, created_at, started_at, completed_at
+                status, error_message, created_at, started_at, completed_at, leased_until
             "#,
         )
         .bind(org_id.as_str())
@@ -6801,6 +6877,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             RETURNING
                 t.id, t.org_id, t.room_id, t.target_agent_id, t.triggered_by_message_id,
                 t.status, t.error_message, t.created_at, t.started_at, t.completed_at,
+                t.leased_until,
                 (existing.prev_status IN ('queued', 'running')) AS transitioned
             "#,
         )
@@ -6838,6 +6915,98 @@ impl OwnerBackend for PostgresOwnerBackend {
 
         tx.commit().await.map_err(|e| map_db_err(e.into()))?;
         Ok(Some(map_comms_turn_row(&row).map_err(map_db_err)?))
+    }
+
+    async fn renew_comms_turn_lease(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+        leased_until: DateTime<Utc>,
+    ) -> Result<bool, OwnerError> {
+        let res = sqlx::query(
+            r#"
+            UPDATE agent_comms_turns
+            SET leased_until = GREATEST(COALESCE(leased_until, $4), $4)
+            WHERE org_id = $1 AND room_id = $2 AND id = $3 AND status = 'running'
+              AND EXISTS (
+                  SELECT 1 FROM agent_comms_rooms r
+                  WHERE r.org_id = agent_comms_turns.org_id
+                    AND r.id = agent_comms_turns.room_id
+                    AND r.status = 'active'
+              )
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(turn_id.as_str())
+        .bind(leased_until)
+        .execute(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn fail_stale_running_comms_turn_if_expired(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+        now: DateTime<Utc>,
+        default_timeout_grace: ChronoDuration,
+        error_message: &str,
+    ) -> Result<bool, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let started_cutoff = now - default_timeout_grace;
+        let res = sqlx::query(
+            r#"
+            UPDATE agent_comms_turns
+            SET status = 'failed',
+                error_message = $6,
+                completed_at = $5
+            WHERE org_id = $1
+              AND room_id = $2
+              AND id = $3
+              AND status = 'running'
+              AND COALESCE(started_at, created_at) <= $4
+              AND (leased_until IS NULL OR leased_until <= $5)
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(turn_id.as_str())
+        .bind(started_cutoff)
+        .bind(now)
+        .bind(error_message)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        let transitioned = res.rows_affected() > 0;
+        if transitioned {
+            sqlx::query(
+                r#"
+                UPDATE agent_comms_rooms
+                SET updated_at = GREATEST(updated_at + interval '1 microsecond', $3)
+                WHERE org_id = $1 AND id = $2
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(room_id.as_str())
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+        }
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(transitioned)
     }
 
     async fn pause_comms_room(
@@ -7353,6 +7522,64 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(map_db_err)
     }
 
+    async fn list_comms_turn_events_by_type(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+        event_type: &str,
+    ) -> Result<Vec<CommsEventRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT org_id, room_id, seq, turn_id, event_type, payload_json, created_at
+            FROM agent_comms_events
+            WHERE org_id = $1 AND room_id = $2 AND turn_id = $3 AND event_type = $4
+            ORDER BY seq ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(turn_id.as_str())
+        .bind(event_type)
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        rows.iter()
+            .map(map_comms_event_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn get_latest_comms_approval_resolved_event(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        card_id: &DecisionCardId,
+    ) -> Result<Option<CommsEventRecord>, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            SELECT org_id, room_id, seq, turn_id, event_type, payload_json, created_at
+            FROM agent_comms_events
+            WHERE org_id = $1
+              AND room_id = $2
+              AND event_type = 'approval_resolved'
+              AND payload_json->>'decision_card_id' = $3
+            ORDER BY seq DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(card_id.as_str())
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        row.as_ref()
+            .map(map_comms_event_row)
+            .transpose()
+            .map_err(map_db_err)
+    }
+
     async fn has_comms_turn_room_action_event(
         &self,
         org_id: &OrgId,
@@ -7700,6 +7927,7 @@ fn map_comms_turn_row(row: &sqlx::postgres::PgRow) -> Result<CommsTurnRecord, Db
     let created_at: DateTime<Utc> = row.try_get("created_at")?;
     let started_at: Option<DateTime<Utc>> = row.try_get("started_at")?;
     let completed_at: Option<DateTime<Utc>> = row.try_get("completed_at")?;
+    let leased_until: Option<DateTime<Utc>> = row.try_get("leased_until")?;
     Ok(CommsTurnRecord {
         id,
         org_id,
@@ -7711,6 +7939,7 @@ fn map_comms_turn_row(row: &sqlx::postgres::PgRow) -> Result<CommsTurnRecord, Db
         created_at,
         started_at,
         completed_at,
+        leased_until,
     })
 }
 

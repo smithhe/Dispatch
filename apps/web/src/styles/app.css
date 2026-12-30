@@ -9104,6 +9104,11 @@ a {
   gap: 6px;
 }
 
+/* The stock warning color is below 4.5:1 on light approval cards */
+.chat-approval-buttons .inbox-btn-warning {
+  color: var(--status-blocked-text);
+}
+
 .chat-checkpoint-bar {
   align-self: flex-start;
   display: flex;
@@ -10862,6 +10867,36 @@ a {
 
 .comms-tool-summary {
   color: var(--text-muted);
+}
+
+.comms-approval-card {
+  overflow-wrap: anywhere;
+}
+
+/* Settled cards are history: tighter and quieter than one awaiting a decision. */
+.comms-approval-card:not(.is-pending) {
+  padding: 8px 12px;
+  gap: 4px;
+}
+
+.comms-approval-card:not(.is-pending)
+  :is(.chat-approval-summary, .chat-approval-reason) {
+  font-size: 12.5px;
+  color: var(--text-prose);
+}
+
+.comms-approval-card:is(.is-cancelled, .is-timed_out) {
+  border: 1px dashed var(--border-strong);
+  background: rgba(148, 163, 184, 0.06);
+}
+
+.comms-approval-card.is-blocked {
+  border-color: var(--status-stopped);
+  background: var(--status-stopped-surface);
+}
+
+.comms-approval-card .chat-approval-action {
+  font-size: 11.5px;
 }
 
 .comms-queued-strip {

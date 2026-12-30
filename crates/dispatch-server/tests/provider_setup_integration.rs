@@ -147,6 +147,7 @@ impl AcpChatTransport for MockAcpTransport {
     async fn connect(
         &self,
         working_directory: Option<&Path>,
+        _isolate_git_config: bool,
     ) -> Result<(Box<dyn AcpChatConnection>, PathBuf), ChatProviderError> {
         self.observed_cwds
             .lock()

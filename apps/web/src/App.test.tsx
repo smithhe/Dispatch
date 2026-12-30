@@ -2254,6 +2254,14 @@ function createMockClient() {
         cancelled_queued_turns: 0,
       }),
     ),
+    resolveCommsRoomApproval: vi.fn<
+      DispatchApiClient["resolveCommsRoomApproval"]
+    >(async (roomId, cardId, body) => ({
+      room_id: roomId,
+      decision_card_id: cardId,
+      approved: body.approve,
+      resolution: body.approve ? "approved" : "rejected",
+    })),
     inviteCommsRoomParticipant: vi.fn<
       DispatchApiClient["inviteCommsRoomParticipant"]
     >(async (roomId, body) => ({

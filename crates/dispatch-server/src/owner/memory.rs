@@ -1388,6 +1388,43 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(cards)
     }
 
+    async fn list_pending_comms_approval_cards_for_turn(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+    ) -> Result<Vec<DecisionCardRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut cards: Vec<DecisionCardRecord> = guard
+            .decision_cards
+            .values()
+            .filter(|rec| {
+                rec.card.org_id() == org_id
+                    && rec.card.is_pending()
+                    && rec
+                        .inbox_metadata
+                        .get("comms_approval")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    && rec
+                        .inbox_metadata
+                        .get("comms_room_id")
+                        .and_then(Value::as_str)
+                        == Some(room_id.as_str())
+                    && rec
+                        .inbox_metadata
+                        .get("comms_turn_id")
+                        .and_then(Value::as_str)
+                        == Some(turn_id.as_str())
+            })
+            .cloned()
+            .collect();
+        cards.sort_by(|a, b| {
+            (a.created_at, a.card.id().as_str()).cmp(&(b.created_at, b.card.id().as_str()))
+        });
+        Ok(cards)
+    }
+
     async fn get_decision_card_record(
         &self,
         org_id: &OrgId,
@@ -4011,6 +4048,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 enqueued_turns: Vec::new(),
                 resumed_from_owner_input: false,
                 already_existed: true,
+                persisted_events: Vec::new(),
             });
         }
 
@@ -4117,9 +4155,37 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 created_at: now,
                 started_at: None,
                 completed_at: None,
+                leased_until: None,
             };
             room_turns.push(rec.clone());
             created_turns.push(rec);
+        }
+
+        let materialized = super::backend::materialize_comms_delivery_events(
+            &input.delivery_events,
+            &room_snapshot,
+            &msg,
+            resumed_from_owner_input,
+        );
+        let mut persisted_events = Vec::with_capacity(materialized.len());
+        if !materialized.is_empty() {
+            let room_events = guard.comms_events.entry(key).or_default();
+            let start_seq = room_events.last().map(|e| e.seq + 1).unwrap_or(1);
+            for (next_event_seq, (turn_id, event_type, payload_json)) in
+                (start_seq..).zip(materialized)
+            {
+                let ev = CommsEventRecord {
+                    org_id: input.org_id.clone(),
+                    room_id: input.room_id.clone(),
+                    seq: next_event_seq,
+                    turn_id,
+                    event_type,
+                    payload_json,
+                    created_at: now,
+                };
+                room_events.push(ev.clone());
+                persisted_events.push(ev);
+            }
         }
 
         Ok(AppendCommsMessageResult {
@@ -4128,6 +4194,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             enqueued_turns: created_turns,
             resumed_from_owner_input,
             already_existed: false,
+            persisted_events,
         })
     }
 
@@ -4163,6 +4230,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
                 created_at: now,
                 started_at: None,
                 completed_at: None,
+                leased_until: None,
             };
             guard.comms_turns.entry(key).or_default().push(rec.clone());
             created.push(rec);
@@ -4316,6 +4384,78 @@ impl OwnerBackend for InMemoryOwnerBackend {
             room.updated_at = advance_timestamp(room.updated_at, now);
         }
         Ok(Some(updated_turn))
+    }
+
+    async fn renew_comms_turn_lease(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+        leased_until: DateTime<Utc>,
+    ) -> Result<bool, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), room_id.clone());
+        let Some(room) = guard.comms_rooms.get(&key) else {
+            return Ok(false);
+        };
+        if room.status != CommsRoomStatus::Active {
+            return Ok(false);
+        }
+        let Some(list) = guard.comms_turns.get_mut(&key) else {
+            return Ok(false);
+        };
+        let Some(turn) = list.iter_mut().find(|t| t.id == *turn_id) else {
+            return Ok(false);
+        };
+        if turn.status != CommsTurnStatus::Running {
+            return Ok(false);
+        }
+        turn.leased_until = Some(match turn.leased_until {
+            Some(existing) if existing > leased_until => existing,
+            _ => leased_until,
+        });
+        Ok(true)
+    }
+
+    async fn fail_stale_running_comms_turn_if_expired(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+        now: DateTime<Utc>,
+        default_timeout_grace: ChronoDuration,
+        error_message: &str,
+    ) -> Result<bool, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), room_id.clone());
+        let transitioned = {
+            let Some(list) = guard.comms_turns.get_mut(&key) else {
+                return Ok(false);
+            };
+            let Some(turn) = list.iter_mut().find(|t| t.id == *turn_id) else {
+                return Ok(false);
+            };
+            if turn.status != CommsTurnStatus::Running {
+                return Ok(false);
+            }
+            let started = turn.started_at.unwrap_or(turn.created_at);
+            let base_deadline = started + default_timeout_grace;
+            let effective_deadline = match turn.leased_until {
+                Some(lu) if lu > base_deadline => lu,
+                _ => base_deadline,
+            };
+            if effective_deadline > now {
+                return Ok(false);
+            }
+            turn.status = CommsTurnStatus::Failed;
+            turn.error_message = Some(error_message.to_string());
+            turn.completed_at = Some(now);
+            true
+        };
+        if transitioned && let Some(room) = guard.comms_rooms.get_mut(&key) {
+            room.updated_at = advance_timestamp(room.updated_at, now);
+        }
+        Ok(transitioned)
     }
 
     async fn pause_comms_room(
@@ -4591,6 +4731,55 @@ impl OwnerBackend for InMemoryOwnerBackend {
         non_delta_events.extend(active_delta_events);
         non_delta_events.sort_by_key(|e| e.seq);
         Ok(non_delta_events)
+    }
+
+    async fn list_comms_turn_events_by_type(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+        event_type: &str,
+    ) -> Result<Vec<CommsEventRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut events: Vec<CommsEventRecord> = guard
+            .comms_events
+            .get(&(org_id.clone(), room_id.clone()))
+            .map(|list| {
+                list.iter()
+                    .filter(|ev| {
+                        ev.turn_id.as_ref() == Some(turn_id) && ev.event_type == event_type
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        events.sort_by_key(|e| e.seq);
+        Ok(events)
+    }
+
+    async fn get_latest_comms_approval_resolved_event(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        card_id: &DecisionCardId,
+    ) -> Result<Option<CommsEventRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .comms_events
+            .get(&(org_id.clone(), room_id.clone()))
+            .and_then(|list| {
+                list.iter()
+                    .rev()
+                    .find(|ev| {
+                        ev.event_type == "approval_resolved"
+                            && ev
+                                .payload_json
+                                .get("decision_card_id")
+                                .and_then(Value::as_str)
+                                == Some(card_id.as_str())
+                    })
+                    .cloned()
+            }))
     }
 
     async fn has_comms_turn_room_action_event(

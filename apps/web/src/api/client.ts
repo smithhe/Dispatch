@@ -977,6 +977,20 @@ export interface DispatchApiClient {
     roomId: components["schemas"]["RoomId"],
     orgIdOrOptions?: string | (MutationRequestOptions & { orgId?: string }),
   ): Promise<JsonResponse<"/api/v1/comms/rooms/{room_id}/close", "post">>;
+  resolveCommsRoomApproval(
+    roomId: components["schemas"]["RoomId"],
+    cardId: components["schemas"]["DecisionCardId"],
+    body: JsonRequestBody<
+      "/api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve",
+      "post"
+    >,
+    orgIdOrOptions?: string | (MutationRequestOptions & { orgId?: string }),
+  ): Promise<
+    JsonResponse<
+      "/api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve",
+      "post"
+    >
+  >;
   inviteCommsRoomParticipant(
     roomId: components["schemas"]["RoomId"],
     body: JsonRequestBody<
@@ -2609,6 +2623,25 @@ export function createApiClient(
         {
           method: "POST",
           auth: "owner",
+          csrfToken: opts.csrfToken,
+          signal: opts.signal,
+        },
+      );
+    },
+    async resolveCommsRoomApproval(roomId, cardId, body, orgIdOrOptions) {
+      assertValidDomainId(roomId, "roomId");
+      assertValidDomainId(cardId, "cardId");
+      const opts =
+        typeof orgIdOrOptions === "object" && orgIdOrOptions !== null
+          ? orgIdOrOptions
+          : { orgId: orgIdOrOptions };
+      const qs = buildQueryString({ org_id: opts.orgId });
+      return requestJson(
+        `/api/v1/comms/rooms/${encodeURIComponent(roomId)}/approvals/${encodeURIComponent(cardId)}/resolve${qs}`,
+        {
+          method: "POST",
+          auth: "owner",
+          body,
           csrfToken: opts.csrfToken,
           signal: opts.signal,
         },

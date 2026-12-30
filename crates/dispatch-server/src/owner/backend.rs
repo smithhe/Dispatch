@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dispatch_core::{
     ActionType, Agent, AgentId, AgentStatus, BlockerState, ChatAutonomyMode, ChatMessageId,
     ChatMessageRole, ChatMessageStatus, ChatScopeKind, ChatSessionId, ChatSessionStatus,
@@ -510,6 +510,16 @@ pub trait OwnerBackend: Send + Sync {
         org_id: &OrgId,
     ) -> Result<Vec<DecisionCardRecord>, OwnerError>;
 
+    /// Lists still-`Pending` Decision Inbox cards in `org_id` linked to a specific mid-turn
+    /// comms approval (`inbox_metadata.comms_approval == true`, `comms_room_id == room_id`,
+    /// `comms_turn_id == turn_id`).
+    async fn list_pending_comms_approval_cards_for_turn(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+    ) -> Result<Vec<DecisionCardRecord>, OwnerError>;
+
     async fn get_decision_card_record(
         &self,
         org_id: &OrgId,
@@ -985,6 +995,31 @@ pub trait OwnerBackend: Send + Sync {
         input: &CompleteCommsTurnInput,
     ) -> Result<Option<CommsTurnRecord>, OwnerError>;
 
+    /// Extends `leased_until` on a currently `running` room turn so multi-replica lease expiry
+    /// does not reclaim a turn while it is actively paused waiting on owner approval.
+    async fn renew_comms_turn_lease(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+        leased_until: DateTime<Utc>,
+    ) -> Result<bool, OwnerError>;
+
+    /// Atomically transitions a `running` comms turn to `failed` ONLY IF it is still `running`
+    /// and its effective lease deadline (`max(COALESCE(started_at, created_at) + default_timeout_grace,
+    /// COALESCE(leased_until, COALESCE(started_at, created_at) + default_timeout_grace))`) is
+    /// `<= now`. Returns `Ok(true)` when this call transitioned the turn, or `Ok(false)` if the
+    /// turn is no longer `running` or its lease was renewed past `now`.
+    async fn fail_stale_running_comms_turn_if_expired(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+        now: DateTime<Utc>,
+        default_timeout_grace: ChronoDuration,
+        error_message: &str,
+    ) -> Result<bool, OwnerError>;
+
     async fn pause_comms_room(
         &self,
         org_id: &OrgId,
@@ -1043,6 +1078,24 @@ pub trait OwnerBackend: Send + Sync {
         exclude_historical_deltas: bool,
         limit: usize,
     ) -> Result<Vec<CommsEventRecord>, OwnerError>;
+
+    /// Lists persisted events for a single comms turn matching `event_type`, ordered by `seq ASC`.
+    async fn list_comms_turn_events_by_type(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+        event_type: &str,
+    ) -> Result<Vec<CommsEventRecord>, OwnerError>;
+
+    /// Returns the latest persisted `approval_resolved` event (highest `seq`) for a specific
+    /// `decision_card_id` within a comms room, without truncating to a recent-event window.
+    async fn get_latest_comms_approval_resolved_event(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        card_id: &DecisionCardId,
+    ) -> Result<Option<CommsEventRecord>, OwnerError>;
 
     /// Checks whether a specific turn persisted a room-level action event
     /// (`participant_invited`, `room_escalated`, or `room_closed`) without loading or cloning
@@ -1137,6 +1190,7 @@ pub struct CommsTurnRecord {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
+    pub leased_until: Option<DateTime<Utc>>,
 }
 
 /// Persisted room stream event (`agent_comms_events`).
@@ -1198,6 +1252,70 @@ pub(crate) fn extend_turn_limit_if_exhausted(
     Ok(turn_limit)
 }
 
+/// Lifecycle event seed persisted atomically inside `append_comms_message_and_enqueue_turns`
+/// under the same room lock / database transaction as the message and turn inserts.
+#[derive(Debug, Clone)]
+pub enum CommsRoomEventSeed {
+    /// Persisted ONLY when `resumed_from_owner_input == true` during the append.
+    RoomResumed {
+        resumed_by: String,
+        decision_card_id: DecisionCardId,
+    },
+    /// Persisted with the committed message item (`seq`, `created_at`, etc.).
+    MessagePosted { sender_name: Option<String> },
+}
+
+pub(crate) fn materialize_comms_delivery_events(
+    seeds: &[CommsRoomEventSeed],
+    room: &CommsRoomRecord,
+    message: &CommsMessageRecord,
+    resumed_from_owner_input: bool,
+) -> Vec<(Option<RoomTurnId>, String, Value)> {
+    let mut out = Vec::with_capacity(seeds.len());
+    for seed in seeds {
+        match seed {
+            CommsRoomEventSeed::RoomResumed {
+                resumed_by,
+                decision_card_id,
+            } => {
+                if resumed_from_owner_input {
+                    out.push((
+                        None,
+                        "room_resumed".to_string(),
+                        serde_json::json!({
+                            "room_id": room.id,
+                            "status": room.status,
+                            "resumed_by": resumed_by,
+                            "decision_card_id": decision_card_id,
+                        }),
+                    ));
+                }
+            }
+            CommsRoomEventSeed::MessagePosted { sender_name } => {
+                let item = super::comms_types::CommsMessageItem {
+                    id: message.id.clone(),
+                    room_id: message.room_id.clone(),
+                    seq: message.seq,
+                    sender_kind: message.sender_kind,
+                    sender_agent_id: message.sender_agent_id.clone(),
+                    sender_name: sender_name.clone(),
+                    content: message.content.clone(),
+                    mentioned_agent_ids: message.mentioned_agent_ids.clone(),
+                    model: message.model.clone(),
+                    tool_summary_json: message.tool_summary_json.clone(),
+                    created_at: message.created_at,
+                };
+                out.push((
+                    message.turn_id.clone(),
+                    "message_posted".to_string(),
+                    serde_json::json!({ "message": item }),
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// Input for appending a message to a room (optionally resuming `needs_owner_input` or a
 /// matching-card `paused` room on owner chime-in / decision card resolution).
 #[derive(Debug, Clone)]
@@ -1219,6 +1337,9 @@ pub struct AppendCommsMessageInput {
     /// room can be resumed (extending `turn_limit` if needed) atomically under the same lock.
     pub expected_escalation_card_id: Option<DecisionCardId>,
     pub allow_non_active_for_close: bool,
+    /// Optional room lifecycle events persisted atomically inside the same lock / transaction as
+    /// the message append (and returned in `AppendCommsMessageResult.persisted_events`).
+    pub delivery_events: Vec<CommsRoomEventSeed>,
 }
 
 /// Result of atomically appending a room message and enqueueing any mentioned turns.
@@ -1231,6 +1352,8 @@ pub struct AppendCommsMessageResult {
     /// `true` when a message with the exact `(org_id, room_id, id)` was already persisted and
     /// returned idempotently without inserting a duplicate message or turns.
     pub already_existed: bool,
+    /// Events persisted atomically from `input.delivery_events` during this append.
+    pub persisted_events: Vec<CommsEventRecord>,
 }
 
 /// Input for atomically escalating an active comms room to `needs_owner_input`.
