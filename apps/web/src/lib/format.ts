@@ -28,6 +28,11 @@ export const STAGE_LABELS: Record<TicketStage, string> = {
   done: "Done",
 };
 
+/** An action identifier such as `run_tests` as plain words. */
+export function formatActionName(action: string): string {
+  return action.replace(/_/g, " ");
+}
+
 export function formatStageLabel(stage: TicketStage): string {
   return STAGE_LABELS[stage];
 }

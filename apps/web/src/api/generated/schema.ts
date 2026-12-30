@@ -824,6 +824,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve` — resolves a live mid-turn
+         *     approval request (either room-scoped or backed by a Decision Inbox card) and wakes the paused
+         *     room turn.
+         */
+        post: operations["resolve_comms_approval"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/comms/rooms/{room_id}/close": {
         parameters: {
             query?: never;
@@ -3522,6 +3543,18 @@ export interface components {
             decision_card_id: components["schemas"]["DecisionCardId"];
             resolution: string;
             session_id: components["schemas"]["ChatSessionId"];
+        };
+        /** @description Request payload for `POST /api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve`. */
+        ResolveCommsApprovalRequest: {
+            approve: boolean;
+            note?: string | null;
+        };
+        /** @description Response returned by `POST /api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve`. */
+        ResolveCommsApprovalResponse: {
+            approved: boolean;
+            decision_card_id: components["schemas"]["DecisionCardId"];
+            resolution: string;
+            room_id: components["schemas"]["RoomId"];
         };
         /** @description Request body for `POST /api/v1/inbox/{card_id}/resolve`. */
         ResolveInboxCardRequest: {
@@ -7304,6 +7337,82 @@ export interface operations {
             };
             /** @description Room or organization not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    resolve_comms_approval: {
+        parameters: {
+            query?: {
+                org_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Communication room identifier */
+                room_id: components["schemas"]["RoomId"];
+                /** @description Pending approval or decision card identifier */
+                card_id: components["schemas"]["DecisionCardId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResolveCommsApprovalRequest"];
+            };
+        };
+        responses: {
+            /** @description Room approval resolved */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResolveCommsApprovalResponse"];
+                };
+            };
+            /** @description Invalid path, query, or request body */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Owner authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description CSRF verification failed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Room, approval request, or organization not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Approval request has already been resolved */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

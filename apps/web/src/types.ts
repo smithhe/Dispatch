@@ -276,6 +276,10 @@ export type PostCommsMessageResponse =
   components["schemas"]["PostCommsMessageResponse"];
 export type PauseCommsRoomRequest =
   components["schemas"]["PauseCommsRoomRequest"];
+export type ResolveCommsApprovalRequest =
+  components["schemas"]["ResolveCommsApprovalRequest"];
+export type ResolveCommsApprovalResponse =
+  components["schemas"]["ResolveCommsApprovalResponse"];
 export type InviteCommsParticipantRequest =
   components["schemas"]["InviteCommsParticipantRequest"];
 export type CommsRoomActionResponse =

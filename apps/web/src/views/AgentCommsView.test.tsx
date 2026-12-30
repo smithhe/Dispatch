@@ -1,3 +1,4 @@
+import { QueryClient } from "@tanstack/react-query";
 import { createMemoryHistory } from "@tanstack/react-router";
 import {
   act,
@@ -859,6 +860,14 @@ function createCommsMockHarness(): CommsTestHarness {
         cancelled_queued_turns: 0,
       };
     }),
+    resolveCommsRoomApproval: vi.fn(
+      async (roomId: string, cardId: string, body: { approve: boolean }) => ({
+        room_id: roomId,
+        decision_card_id: cardId,
+        approved: body.approve,
+        resolution: body.approve ? "approved" : "rejected",
+      }),
+    ),
     inviteCommsRoomParticipant: vi.fn(async (roomId: string, body) => {
       const existing = roomsById.get(roomId)!;
       const agent = agentsState.agents.find((a) => a.id === body.agent_id)!;
@@ -1320,7 +1329,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       const rect = vi
         .spyOn(Element.prototype, "getBoundingClientRect")
         .mockImplementation(function (this: Element) {
-          return this.id.startsWith("turn-")
+          return /^(turn|approval)-/.test(this.id)
             ? new DOMRect(0, 50 + offsetOf(this.id) - log.scrollTop, 300, 40)
             : new DOMRect(0, 50, 300, CLIENT_HEIGHT);
         });
@@ -1435,6 +1444,53 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       await user.click(screen.getByRole("button", { name: "Send" }));
       await within(log).findByText("On it");
       expect(log.scrollTop).toBe(800);
+    });
+
+    it("shows a header pill for pending approvals that jumps to each card", async () => {
+      const { log, emit } = await openRoom();
+      const pill = () =>
+        screen.queryByRole("button", { name: /^Jump to pending approval/ });
+      emit("turn_started", {});
+      expect(pill()).not.toBeInTheDocument();
+
+      emit("approval_requested", {
+        decision_card_id: "card_a",
+        action: "run_tests",
+        summary: "Run the smoke suite",
+        backed_by_inbox: false,
+      });
+      expect(pill()).toHaveTextContent(/^1 Approval Pending$/);
+      expect(pill()!.closest(".comms-room-title-row")).not.toBeNull();
+
+      const offsets: Record<string, number> = {
+        "approval-card_a": 300,
+        "approval-card_b": 500,
+      };
+      const jumps = stubJumpLayout(log, (id) => offsets[id]!);
+      const targets = () => jumps.scrollTo.mock.calls.map(([o]) => o.top);
+      fireEvent.click(pill()!);
+      expect(targets()).toEqual([120]);
+
+      emit("approval_requested", {
+        decision_card_id: "card_b",
+        action: "edit_code",
+        summary: "Patch the migration",
+        backed_by_inbox: false,
+      });
+      expect(pill()).toHaveTextContent(/^2 Approvals Pending$/);
+      fireEvent.click(pill()!);
+      fireEvent.click(pill()!);
+      expect(targets()).toEqual([120, 320, 120]);
+      expect(jumps.scrollIntoView).not.toHaveBeenCalled();
+
+      for (const id of ["card_a", "card_b"]) {
+        emit("approval_resolved", {
+          decision_card_id: id,
+          approved: true,
+          resolution: "approved",
+        });
+      }
+      expect(pill()).not.toBeInTheDocument();
     });
 
     it("shows header pills for failed and cancelled turns that jump to and cycle through them", async () => {
@@ -1629,6 +1685,332 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       } finally {
         height.mockRestore();
       }
+    });
+  });
+
+  describe("inline approval cards", () => {
+    type EventInput = {
+      seq: number;
+      event_type: CommsStreamEvent["event_type"];
+      payload: Record<string, unknown>;
+      created_at?: string;
+    };
+    const event = ({ seq, event_type, payload, created_at }: EventInput) => ({
+      org_id: "org_demo",
+      room_id: "room_active_1",
+      turn_id: "rturn_ap",
+      seq,
+      event_type,
+      payload_json: {
+        turn_id: "rturn_ap",
+        target_agent_id: "agent_ceo",
+        ...payload,
+      },
+      created_at: created_at ?? "2026-12-27T17:45:00Z",
+    });
+    const requested = (overrides: Record<string, unknown> = {}) =>
+      event({
+        seq: 11,
+        event_type: "approval_requested",
+        payload: {
+          decision_card_id: "card_ap",
+          action: "run_tests",
+          summary: "Run the full regression suite",
+          repository: "example/service",
+          backed_by_inbox: true,
+          ...overrides,
+        },
+      });
+    const resolved = (seq: number, payload: Record<string, unknown>) =>
+      event({ seq, event_type: "approval_resolved", payload });
+
+    async function openWith(
+      events: ReturnType<typeof event>[],
+      status: "running" | "completed" | "failed" = "running",
+    ) {
+      const harness = createCommsMockHarness();
+      const invalidate = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+      onTestFinished(() => invalidate.mockRestore());
+      const setRoom = (
+        nextEvents: ReturnType<typeof event>[],
+        nextStatus: typeof status,
+      ) =>
+        harness.setRoomDetail("room_active_1", {
+          ...harness.getRoomDetail("room_active_1")!,
+          turns: [
+            {
+              id: "rturn_ap",
+              room_id: "room_active_1",
+              triggered_by_message_id: "rmsg_1",
+              target_agent_id: "agent_ceo",
+              target_agent_name: "Chief Executive",
+              status: nextStatus,
+              created_at: "2026-12-27T17:40:00Z",
+              started_at: "2026-12-27T17:40:00Z",
+              ...(nextStatus === "running"
+                ? {}
+                : { completed_at: "2026-12-27T17:50:00Z" }),
+            },
+          ],
+          events: nextEvents,
+        });
+      setRoom(events, status);
+      render(
+        <App
+          apiClient={harness.client}
+          history={createMemoryHistory({
+            initialEntries: ["/comms?room=room_active_1"],
+          })}
+        />,
+      );
+      await screen.findByText(/^Schema migration passed locally\. Can QA/);
+      return {
+        harness,
+        setRoom,
+        /** How often Inbox queries were invalidated; none are mounted on /comms. */
+        inboxRefreshes: () =>
+          invalidate.mock.calls.filter(
+            ([filters]) => filters?.queryKey?.[0] === "inbox",
+          ).length,
+        emit: (ev: ReturnType<typeof event>) =>
+          act(() => harness.emitCommsEvent(ev)),
+      };
+    }
+    const queryCard = () =>
+      screen.queryByRole("region", { name: /^Approval request from/ });
+    const inCard = () => within(queryCard()!);
+
+    it("renders a persisted pending request inside the live turn, with an Inbox link", async () => {
+      await openWith([requested()]);
+      const live = screen.getByLabelText("Live response from Chief Executive");
+      const card = within(live).getByRole("region", {
+        name: "Approval request from Chief Executive: run tests",
+      });
+      expect(within(live).getByText("Awaiting Approval")).toBeInTheDocument();
+      expect(within(live).queryByText("Responding…")).not.toBeInTheDocument();
+      expect(within(card).getByText("Chief Executive")).toBeInTheDocument();
+      expect(within(card).getByText("run tests")).toBeInTheDocument();
+      expect(within(card).getByText("Approval Required")).toBeInTheDocument();
+      expect(
+        within(card).getByText("Run the full regression suite"),
+      ).toBeInTheDocument();
+      expect(within(card).getByText("example/service")).toBeInTheDocument();
+      expect(
+        within(card).getByRole("link", { name: "View in Inbox" }),
+      ).toHaveAttribute("href", "/inbox?card=card_ap");
+    });
+
+    it("renders a live request without an Inbox link when no Inbox card backs it", async () => {
+      const { emit, inboxRefreshes } = await openWith([]);
+      emit(requested({ backed_by_inbox: false, repository: null }));
+      expect(inCard().getByRole("button", { name: "Approve" })).toBeEnabled();
+      expect(screen.queryByText("View in Inbox")).not.toBeInTheDocument();
+      // A replay of the same event does not add a second card.
+      emit(requested({ backed_by_inbox: false, repository: null }));
+      expect(
+        screen.getAllByRole("region", { name: /^Approval request from/ }),
+      ).toHaveLength(1);
+      expect(inboxRefreshes()).toBe(0);
+      emit({ ...requested({ decision_card_id: "card_ap2" }), seq: 12 });
+      expect(inboxRefreshes()).toBe(1);
+    });
+
+    it("approves, holding the buttons while in flight", async () => {
+      const { harness } = await openWith([requested()]);
+      let finish!: () => void;
+      const resolve = vi.mocked(harness.client.resolveCommsRoomApproval);
+      resolve.mockImplementationOnce(async (roomId, cardId) => {
+        await new Promise<void>((done) => (finish = done));
+        return {
+          room_id: roomId,
+          decision_card_id: cardId,
+          approved: true,
+          resolution: "approved",
+        };
+      });
+      const user = userEvent.setup();
+      await user.click(inCard().getByRole("button", { name: "Approve" }));
+      expect(resolve).toHaveBeenCalledExactlyOnceWith(
+        "room_active_1",
+        "card_ap",
+        { approve: true },
+        "org_demo",
+      );
+      expect(
+        inCard().getByRole("button", { name: "Resolving..." }),
+      ).toBeDisabled();
+      expect(inCard().getByRole("button", { name: "Reject" })).toBeDisabled();
+
+      await act(async () => finish());
+      expect(await inCard().findByText("Approved")).toBeInTheDocument();
+      expect(inCard().queryByRole("button")).not.toBeInTheDocument();
+      expect(screen.queryByText("1 Approval Pending")).not.toBeInTheDocument();
+      expect(screen.getByText("Responding…")).toBeInTheDocument();
+    });
+
+    it("rejects with a note, and without one when left empty", async () => {
+      const { harness, emit } = await openWith([requested()]);
+      const resolve = vi.mocked(harness.client.resolveCommsRoomApproval);
+      const user = userEvent.setup();
+      await user.type(
+        inCard().getByLabelText("Approval note for run tests"),
+        "  Wait for the freeze to lift ",
+      );
+      await user.click(inCard().getByRole("button", { name: "Reject" }));
+      expect(resolve).toHaveBeenLastCalledWith(
+        "room_active_1",
+        "card_ap",
+        { approve: false, note: "Wait for the freeze to lift" },
+        "org_demo",
+      );
+      expect(await inCard().findByText("Rejected")).toBeInTheDocument();
+      expect(
+        inCard().getByText("Reason: Wait for the freeze to lift"),
+      ).toBeInTheDocument();
+
+      emit({
+        ...requested({ decision_card_id: "card_ap2", action: "edit_code" }),
+        seq: 20,
+      });
+      await user.click(screen.getByRole("button", { name: "Reject" }));
+      expect(resolve).toHaveBeenLastCalledWith(
+        "room_active_1",
+        "card_ap2",
+        { approve: false },
+        "org_demo",
+      );
+    });
+
+    it("refreshes to the real outcome on 409 and shows other failures inline", async () => {
+      const { harness, setRoom, inboxRefreshes } = await openWith([
+        requested(),
+      ]);
+      const resolve = vi.mocked(harness.client.resolveCommsRoomApproval);
+      const user = userEvent.setup();
+      resolve.mockRejectedValueOnce(
+        new ApiError(500, "internal", "Something broke on the server"),
+      );
+      await user.click(inCard().getByRole("button", { name: "Approve" }));
+      expect(await inCard().findByRole("alert")).toHaveTextContent(
+        "Something broke on the server",
+      );
+      expect(inCard().getByRole("button", { name: "Approve" })).toBeEnabled();
+
+      expect(inboxRefreshes()).toBe(0);
+      setRoom(
+        [
+          requested(),
+          resolved(12, {
+            decision_card_id: "card_ap",
+            approved: false,
+            resolution: "timed_out",
+            reason: "No decision in time",
+          }),
+        ],
+        "running",
+      );
+      resolve.mockRejectedValueOnce(
+        new ApiError(409, "conflict", "already been resolved"),
+      );
+      await user.click(inCard().getByRole("button", { name: "Approve" }));
+      expect(await inCard().findByText("Timed Out")).toBeInTheDocument();
+      expect(inCard().queryByRole("alert")).not.toBeInTheDocument();
+      expect(inboxRefreshes()).toBe(1);
+    });
+
+    it.each([
+      { approved: true, resolution: "answered", label: "Approved" },
+      { approved: false, resolution: "rejected", label: "Rejected" },
+      { approved: false, resolution: "cancelled", label: "Cancelled" },
+    ])(
+      "settles the card on a live $resolution resolution and refreshes the Inbox",
+      async ({ approved, resolution, label }) => {
+        const { emit, inboxRefreshes } = await openWith([requested()]);
+        emit(
+          resolved(12, {
+            decision_card_id: "card_ap",
+            approved,
+            resolution,
+            reason: approved ? null : "Decided elsewhere",
+          }),
+        );
+        expect(inCard().getByText(label)).toBeInTheDocument();
+        expect(inCard().queryByRole("button")).not.toBeInTheDocument();
+        expect(inCard().queryByRole("link")).not.toBeInTheDocument();
+        expect(inboxRefreshes()).toBe(1);
+      },
+    );
+
+    it("keeps a live outcome when the turn ends, moving the card before the reply", async () => {
+      const { emit, setRoom } = await openWith([requested()]);
+      emit(
+        resolved(12, {
+          decision_card_id: "card_ap",
+          approved: true,
+          resolution: "approved",
+        }),
+      );
+      // The refetched room does not carry the resolution, only the ended turn.
+      setRoom([requested()], "completed");
+      emit(event({ seq: 13, event_type: "turn_completed", payload: {} }));
+      await waitFor(() =>
+        expect(
+          screen.queryByLabelText("Live response from Chief Executive"),
+        ).not.toBeInTheDocument(),
+      );
+      expect(inCard().getByText("Approved")).toBeInTheDocument();
+      const card = queryCard()!;
+      const follows = Node.DOCUMENT_POSITION_FOLLOWING;
+      expect(
+        screen
+          .getByText(/^Schema migration passed locally\. Can QA/)
+          .compareDocumentPosition(card) & follows,
+      ).toBeTruthy();
+      expect(
+        card.compareDocumentPosition(
+          screen.getByText(/^Smoke suite is green\./),
+        ) & follows,
+      ).toBeTruthy();
+    });
+
+    it("treats an unresolved request of an ended turn as cancelled", async () => {
+      await openWith([requested()], "failed");
+      expect(inCard().getByText("Cancelled")).toBeInTheDocument();
+      expect(inCard().queryByRole("button")).not.toBeInTheDocument();
+      expect(screen.queryByText("1 Approval Pending")).not.toBeInTheDocument();
+    });
+
+    it("leaves out silent auto-approvals but shows blocked actions", async () => {
+      const auto = (seq: number, resolution: string) =>
+        resolved(seq, { decision_card_id: null, approved: true, resolution });
+      const { emit } = await openWith([
+        auto(11, "auto_approved_comms_room_mcp"),
+        auto(12, "auto_approved_read_only_inspection"),
+      ]);
+      emit(auto(13, "auto_approved_comms_room_mcp"));
+      emit(auto(14, "auto_approved_read_only_inspection"));
+      expect(document.querySelector(".comms-approval-card")).toBeNull();
+
+      const blocked = resolved(15, {
+        decision_card_id: null,
+        approved: false,
+        resolution: "blocked_requires_owner_approval",
+        reason: "Owner approval is required before this action",
+      });
+      emit(blocked);
+      emit(blocked);
+      const notice = screen.getByRole("region", {
+        name: "Blocked action for Chief Executive",
+      });
+      expect(within(notice).getByText("Blocked")).toBeInTheDocument();
+      expect(
+        within(notice).getByText(
+          "Owner approval is required before this action",
+        ),
+      ).toBeInTheDocument();
+      expect(within(notice).queryByRole("button")).not.toBeInTheDocument();
+      expect(document.querySelectorAll(".comms-approval-card")).toHaveLength(1);
+      expect(screen.queryByText("1 Approval Pending")).not.toBeInTheDocument();
     });
   });
 
