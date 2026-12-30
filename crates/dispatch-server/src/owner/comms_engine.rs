@@ -42,7 +42,8 @@ use crate::runtime::{
 use super::OwnerError;
 use super::ai::WorkspaceAiService;
 use super::backend::{
-    AppendChatEventInput, AppendCommsEventInput, AppendCommsMessageInput, ClaimNextCommsTurnResult,
+    AppendChatEventInput, AppendCommsEventInput, AppendCommsMessageInput,
+    COMMS_ERR_ESCALATION_CARD_MISMATCH, COMMS_ERR_ROOM_CLOSED, ClaimNextCommsTurnResult,
     CommsEventRecord, CommsMessageRecord, CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord,
     CompleteCommsTurnInput, DecisionCardRecord, EnqueueCommsTurnInput, EscalateCommsRoomInput,
     NewCommsRoomInput, OwnerBackend, format_chat_message_preview, terminal_outcome_str,
@@ -217,6 +218,32 @@ enum RecheckOutcome {
     ScheduleLeaseWake(Duration),
     ScheduleRetryWake,
     Exit,
+}
+
+#[derive(Debug)]
+enum DeliveryAttemptOutcome {
+    Delivered,
+    CleanSkip(&'static str),
+    DeliveryBlocked(&'static str),
+    RetryableError(OwnerError),
+}
+
+fn classify_delivery_error(err: OwnerError) -> DeliveryAttemptOutcome {
+    match err {
+        OwnerError::NotFound(reason) => DeliveryAttemptOutcome::CleanSkip(reason),
+        OwnerError::Conflict(msg)
+            if msg == COMMS_ERR_ROOM_CLOSED || msg == COMMS_ERR_ESCALATION_CARD_MISMATCH =>
+        {
+            DeliveryAttemptOutcome::CleanSkip(msg)
+        }
+        OwnerError::Conflict(msg) => DeliveryAttemptOutcome::DeliveryBlocked(msg),
+        OwnerError::Internal | OwnerError::ServiceUnavailable(_) => {
+            DeliveryAttemptOutcome::RetryableError(err)
+        }
+        OwnerError::BadRequest(msg)
+        | OwnerError::Forbidden(msg)
+        | OwnerError::Unauthorized(msg) => DeliveryAttemptOutcome::DeliveryBlocked(msg),
+    }
 }
 
 struct PendingLeaseWake {
@@ -1742,9 +1769,12 @@ impl CommsRuntimeEngine {
     /// Returns:
     /// - `None` when the card is not linked to a comms room or the resolution is
     ///   `Superseded`/`Expired`.
-    /// - `Some(true)` when the resolution was delivered or cleanly skipped because the room is
-    ///   already closed, deleted, or moved on to a newer escalation card.
-    /// - `Some(false)` when a transient backend error prevented delivery after bounded retries.
+    /// - `Some(true)` when the resolution was delivered (including idempotent retry hits) or
+    ///   cleanly skipped because the room is deleted, already closed, or moved on to a newer
+    ///   escalation card.
+    /// - `Some(false)` when a delivery-blocking conflict (e.g. room manually paused without a
+    ///   matching escalation card, or paused at `MAX_COMMS_ROOM_TURN_LIMIT`) or a transient
+    ///   backend error after bounded retries prevented delivery.
     #[allow(clippy::too_many_arguments)]
     pub async fn on_decision_card_resolved(
         &self,
@@ -1773,6 +1803,15 @@ impl CommsRuntimeEngine {
             return Some(false);
         };
 
+        // Generate a single deterministic `RoomMessageId` ONCE before the retry loop so a retry
+        // after a transient commit-ack drop is idempotent and cannot insert duplicate messages.
+        let Ok(msg_id_raw) = generate_hex_id("rmsg_") else {
+            return Some(false);
+        };
+        let Ok(message_id) = RoomMessageId::new(msg_id_raw) else {
+            return Some(false);
+        };
+
         let org_id = record.card.org_id().clone();
         const RETRY_BACKOFFS_MS: [Option<u64>; 3] = [Some(50), Some(150), None];
         for (attempt, backoff_ms) in RETRY_BACKOFFS_MS.into_iter().enumerate() {
@@ -1786,35 +1825,42 @@ impl CommsRuntimeEngine {
                     record,
                     &org_id,
                     &room_id,
+                    &message_id,
                     &safe_content,
                 )
                 .await
             {
-                Ok(()) => return Some(true),
-                Err(err) if matches!(err, OwnerError::Conflict(_) | OwnerError::NotFound(_)) => {
+                DeliveryAttemptOutcome::Delivered => return Some(true),
+                DeliveryAttemptOutcome::CleanSkip(reason) => {
                     tracing::debug!(
                         org_id = %org_id,
                         room_id = %room_id,
                         card_id = %record.card.id(),
-                        error = ?err,
+                        reason,
                         "skipping stale or closed comms room delivery on decision card resolution"
                     );
                     return Some(true);
                 }
-                Err(err) => {
-                    let is_transient = matches!(
-                        err,
-                        OwnerError::Internal | OwnerError::ServiceUnavailable(_)
+                DeliveryAttemptOutcome::DeliveryBlocked(reason) => {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        room_id = %room_id,
+                        card_id = %record.card.id(),
+                        reason,
+                        "delivery of decision card resolution to comms room blocked by room state"
                     );
+                    return Some(false);
+                }
+                DeliveryAttemptOutcome::RetryableError(err) => {
                     tracing::warn!(
                         org_id = %org_id,
                         room_id = %room_id,
                         card_id = %record.card.id(),
                         attempt = attempt + 1,
                         error = ?err,
-                        "failed to deliver decision card resolution to comms room"
+                        "transient failure delivering decision card resolution to comms room"
                     );
-                    let Some(delay_ms) = backoff_ms.filter(|_| is_transient) else {
+                    let Some(delay_ms) = backoff_ms else {
                         return Some(false);
                     };
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -1835,41 +1881,24 @@ impl CommsRuntimeEngine {
         record: &DecisionCardRecord,
         org_id: &OrgId,
         room_id: &RoomId,
+        message_id: &RoomMessageId,
         safe_content: &str,
-    ) -> Result<(), OwnerError> {
+    ) -> DeliveryAttemptOutcome {
         let backend = owner.backend();
-        let Some(room) = backend.get_comms_room(org_id, room_id).await? else {
-            return Ok(());
+        match backend.get_comms_room(org_id, room_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return DeliveryAttemptOutcome::CleanSkip("comms room not found"),
+            Err(err) => return classify_delivery_error(err),
+        }
+
+        let participants = match backend.list_comms_participants(org_id, room_id).await {
+            Ok(p) => p,
+            Err(err) => return classify_delivery_error(err),
         };
-
-        if room.status.is_closed() {
-            return Ok(());
-        }
-
-        // Guard BOTH `NeedsOwnerInput` and `Paused` against stale/mismatched escalation cards so
-        // resolving an older card can never overwrite a newer active escalation or override an
-        // unrelated manual/turn-limit pause.
-        if matches!(
-            room.status,
-            CommsRoomStatus::NeedsOwnerInput | CommsRoomStatus::Paused
-        ) && room.escalation_card_id.as_ref() != Some(record.card.id())
-        {
-            return Ok(());
-        }
-
-        let mut resumed_from_paused_card = false;
-        if room.status == CommsRoomStatus::Paused {
-            let Some(_) = backend
-                .continue_comms_room(org_id, room_id, COMMS_ROOM_CONTINUE_TURN_INCREMENT)
-                .await?
-            else {
-                return Ok(());
-            };
-            resumed_from_paused_card = true;
-        }
-
-        let participants = backend.list_comms_participants(org_id, room_id).await?;
-        let agents = backend.list_agents_for_org(org_id).await?;
+        let agents = match backend.list_agents_for_org(org_id).await {
+            Ok(a) => a,
+            Err(err) => return classify_delivery_error(err),
+        };
 
         let is_active_participant = |aid: &AgentId| {
             participants.iter().any(|p| &p.agent_id == aid)
@@ -1900,14 +1929,18 @@ impl CommsRuntimeEngine {
             });
 
         let target_vec: Vec<AgentId> = target_agent_id.into_iter().collect();
-        let msg_id_raw = generate_hex_id("rmsg_")?;
-        let msg_id = RoomMessageId::new(msg_id_raw).map_err(|_| OwnerError::Internal)?;
-        let turn_inputs = build_comms_turn_inputs(org_id, room_id, &msg_id, &target_vec)?;
+        let turn_inputs = match build_comms_turn_inputs(org_id, room_id, message_id, &target_vec) {
+            Ok(t) => t,
+            Err(err) => return classify_delivery_error(err),
+        };
 
-        let append_res = backend
+        // Atomically verify escalation_card_id, resume `NeedsOwnerInput` or matching-card `Paused`
+        // (extending `turn_limit` if needed under the same lock/tx), deduplicate retries by
+        // `message_id`, append the owner message, and enqueue follow-up turns.
+        let append_res = match backend
             .append_comms_message_and_enqueue_turns(
                 &AppendCommsMessageInput {
-                    id: msg_id,
+                    id: message_id.clone(),
                     org_id: org_id.clone(),
                     room_id: room_id.clone(),
                     sender_kind: CommsMessageSenderKind::Owner,
@@ -1923,9 +1956,28 @@ impl CommsRuntimeEngine {
                 },
                 &turn_inputs,
             )
-            .await?;
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => return classify_delivery_error(err),
+        };
 
-        let resumed = append_res.resumed_from_owner_input || resumed_from_paused_card;
+        if append_res.already_existed {
+            if append_res.room.status == CommsRoomStatus::Active {
+                self.ensure_room_worker(
+                    owner.clone(),
+                    auth.clone(),
+                    ai_service.clone(),
+                    chat_runtime.clone(),
+                    hosts.clone(),
+                    org_id.clone(),
+                    room_id.clone(),
+                );
+            }
+            return DeliveryAttemptOutcome::Delivered;
+        }
+
+        let resumed = append_res.resumed_from_owner_input;
         if resumed {
             let _ = self
                 .record_and_publish_event(
@@ -1971,7 +2023,7 @@ impl CommsRuntimeEngine {
                 room_id.clone(),
             );
         }
-        Ok(())
+        DeliveryAttemptOutcome::Delivered
     }
 
     pub async fn close_room_as_worker(
@@ -3261,7 +3313,7 @@ impl CommsRuntimeEngine {
             return;
         }
 
-        let _ = self
+        let turn_started_seq = match self
             .record_and_publish_event(
                 backend.as_ref(),
                 org_id,
@@ -3277,7 +3329,11 @@ impl CommsRuntimeEngine {
                     "turn_limit": room.turn_limit,
                 }),
             )
-            .await;
+            .await
+        {
+            Ok(ev) => ev.seq,
+            Err(_) => 0,
+        };
 
         let Some(provider) = live_provider else {
             self.finish_turn(
@@ -3922,7 +3978,38 @@ impl CommsRuntimeEngine {
                         }
                     };
 
-                    if !recorded_room_action && !room_no_longer_active {
+                    // Multi-replica fallback: if a worker MCP room action (such as inviting a
+                    // participant) landed on a different server replica, the in-process
+                    // `performed_room_action` AtomicBool will remain false; check persisted
+                    // events for this turn before failing closed.
+                    let persisted_room_action = if recorded_room_action || room_no_longer_active {
+                        false
+                    } else {
+                        match backend
+                            .list_comms_events(org_id, room_id, turn_started_seq)
+                            .await
+                        {
+                            Ok(events) => events.iter().any(|ev| {
+                                ev.turn_id.as_ref() == Some(&turn.id)
+                                    && matches!(
+                                        ev.event_type.as_str(),
+                                        "participant_invited" | "room_escalated" | "room_closed"
+                                    )
+                            }),
+                            Err(err) => {
+                                tracing::warn!(
+                                    org_id = %org_id,
+                                    room_id = %room_id,
+                                    turn_id = %turn.id,
+                                    error = ?err,
+                                    "failed to check persisted room events after turn ended without posting a message"
+                                );
+                                false
+                            }
+                        }
+                    };
+
+                    if !recorded_room_action && !room_no_longer_active && !persisted_room_action {
                         let tools_snapshot = tool_calls_acc
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -6633,5 +6720,43 @@ mod tests {
         assert!(
             format_decision_card_resolution_owner_message(&make_record(c9, json!({}))).is_none()
         );
+    }
+
+    #[test]
+    fn classify_delivery_error_distinguishes_clean_skips_from_blocking_conflicts() {
+        use super::super::backend::{COMMS_ERR_MAX_TURN_LIMIT_REACHED, COMMS_ERR_ROOM_NOT_ACTIVE};
+
+        assert!(matches!(
+            classify_delivery_error(OwnerError::NotFound("comms room not found")),
+            DeliveryAttemptOutcome::CleanSkip(_)
+        ));
+        assert!(matches!(
+            classify_delivery_error(OwnerError::Conflict(COMMS_ERR_ROOM_CLOSED)),
+            DeliveryAttemptOutcome::CleanSkip(_)
+        ));
+        assert!(matches!(
+            classify_delivery_error(OwnerError::Conflict(COMMS_ERR_ESCALATION_CARD_MISMATCH)),
+            DeliveryAttemptOutcome::CleanSkip(_)
+        ));
+        assert!(matches!(
+            classify_delivery_error(OwnerError::Conflict(COMMS_ERR_MAX_TURN_LIMIT_REACHED)),
+            DeliveryAttemptOutcome::DeliveryBlocked(_)
+        ));
+        assert!(matches!(
+            classify_delivery_error(OwnerError::Conflict(COMMS_ERR_ROOM_NOT_ACTIVE)),
+            DeliveryAttemptOutcome::DeliveryBlocked(_)
+        ));
+        assert!(matches!(
+            classify_delivery_error(OwnerError::Conflict("unexpected conflict")),
+            DeliveryAttemptOutcome::DeliveryBlocked(_)
+        ));
+        assert!(matches!(
+            classify_delivery_error(OwnerError::Internal),
+            DeliveryAttemptOutcome::RetryableError(OwnerError::Internal)
+        ));
+        assert!(matches!(
+            classify_delivery_error(OwnerError::ServiceUnavailable("busy")),
+            DeliveryAttemptOutcome::RetryableError(OwnerError::ServiceUnavailable(_))
+        ));
     }
 }

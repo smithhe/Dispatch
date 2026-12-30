@@ -952,7 +952,9 @@ pub trait OwnerBackend: Send + Sync {
 
     /// Atomically appends a room message and enqueues all mentioned turns under a single
     /// room lock / transaction, rejecting closed rooms and non-participant agent senders.
-    /// Reports atomically whether an owner message transitioned `needs_owner_input -> active`.
+    /// Reports atomically whether an owner message transitioned `needs_owner_input`/`paused`
+    /// (with matching escalation card) to `active`, and treats an existing `(org_id, room_id, id)`
+    /// idempotently.
     async fn append_comms_message_and_enqueue_turns(
         &self,
         input: &AppendCommsMessageInput,
@@ -1146,7 +1148,25 @@ pub struct NewCommsRoomInput {
     pub participants: Vec<CommsParticipantRecord>,
 }
 
-/// Input for appending a message to a room (optionally resuming `needs_owner_input` on owner chime-in).
+/// Conflict error returned when attempting to append to a closed communication room.
+pub const COMMS_ERR_ROOM_CLOSED: &str = "comms room is closed";
+
+/// Conflict error returned when a Decision Card resolution targets an escalation card that no
+/// longer matches the locked room's active escalation card.
+pub const COMMS_ERR_ESCALATION_CARD_MISMATCH: &str =
+    "comms room escalation card no longer matches the resolved decision card";
+
+/// Conflict error returned when resuming/continuing a paused room whose `turn_limit` is already
+/// at [`dispatch_core::MAX_COMMS_ROOM_TURN_LIMIT`].
+pub const COMMS_ERR_MAX_TURN_LIMIT_REACHED: &str =
+    "room has reached the maximum allowed turn limit";
+
+/// Conflict error returned when posting to a room that is not active (e.g. manually paused).
+pub const COMMS_ERR_ROOM_NOT_ACTIVE: &str =
+    "comms room is not active; resume or continue before posting";
+
+/// Input for appending a message to a room (optionally resuming `needs_owner_input` or a
+/// matching-card `paused` room on owner chime-in / decision card resolution).
 #[derive(Debug, Clone)]
 pub struct AppendCommsMessageInput {
     pub id: RoomMessageId,
@@ -1162,7 +1182,8 @@ pub struct AppendCommsMessageInput {
     pub resume_from_owner_input: bool,
     /// Optional expected `escalation_card_id` verified atomically under the room lock when
     /// `resume_from_owner_input` is `true` so a stale Decision Card resolution racing with a
-    /// newer escalation cannot clobber the newer `escalation_card_id`.
+    /// newer escalation cannot clobber the newer `escalation_card_id`, and a matching `paused`
+    /// room can be resumed (extending `turn_limit` if needed) atomically under the same lock.
     pub expected_escalation_card_id: Option<DecisionCardId>,
     pub allow_non_active_for_close: bool,
 }
@@ -1174,6 +1195,9 @@ pub struct AppendCommsMessageResult {
     pub message: CommsMessageRecord,
     pub enqueued_turns: Vec<CommsTurnRecord>,
     pub resumed_from_owner_input: bool,
+    /// `true` when a message with the exact `(org_id, room_id, id)` was already persisted and
+    /// returned idempotently without inserting a duplicate message or turns.
+    pub already_existed: bool,
 }
 
 /// Input for atomically escalating an active comms room to `needs_owner_input`.

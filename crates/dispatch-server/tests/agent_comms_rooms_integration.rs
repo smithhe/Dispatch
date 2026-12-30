@@ -5526,3 +5526,923 @@ async fn room_defaults_use_60_turn_limit_and_3_mentions() {
     assert_eq!(settled["room"]["turn_count"], 3);
     assert_eq!(settled["room"]["turn_limit"], 60);
 }
+
+#[tokio::test]
+async fn paused_escalation_at_max_turn_limit_and_manual_pause_return_delivery_blocked() {
+    use dispatch_core::{
+        COMMS_ROOM_CONTINUE_TURN_INCREMENT, CommsRoomKind, CommsRoomStatus,
+        MAX_COMMS_ROOM_TURN_LIMIT,
+    };
+    use dispatch_server::owner::backend::{
+        CommsParticipantRecord, CommsRoomRecord, NewCommsRoomInput,
+    };
+
+    let h = setup_comms_harness().await;
+
+    // -----------------------------------------------------------------------
+    // 1. Manually paused room (no escalation_card_id) MUST return
+    //    `comms_room_delivered: false` rather than a clean skip.
+    // -----------------------------------------------------------------------
+    let (st, created) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &h.owner_bearer,
+        Some(json!({
+            "title": "Manual Pause Delivery Blocked Room",
+            "participant_agent_ids": [h.lead_a_id, h.ic_a1_id],
+            "initial_message": "Begin discussion."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let manual_room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+
+    let (st, esc) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{manual_room_id}/escalate"),
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "reason": "Need owner direction",
+            "question": "Which option should we choose?"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let manual_card_id = esc["escalation_card_id"].as_str().unwrap().to_string();
+
+    // Owner continues (clearing escalation_card_id) then manually pauses the room.
+    let (st, _) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{manual_room_id}/continue"),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, paused_manual) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{manual_room_id}/pause"),
+        &h.owner_bearer,
+        Some(json!({ "reason": "Holding room manually" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(paused_manual["room"]["status"], "paused");
+    assert!(paused_manual["room"]["escalation_card_id"].is_null());
+
+    // Resolving the card must report `comms_room_delivered: false` so the UI warns the owner.
+    let (st, resolved_manual) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{manual_card_id}/resolve"),
+        &h.owner_bearer,
+        Some(json!({
+            "action": "accept",
+            "note": "Proceed with option A"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "resolve failed: {resolved_manual}");
+    assert_eq!(
+        resolved_manual["comms_room_delivered"],
+        json!(false),
+        "manually paused room without matching escalation card must report comms_room_delivered = false"
+    );
+
+    let (st, detail_manual) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{manual_room_id}"),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail_manual["room"]["status"], "paused");
+    assert!(
+        !detail_manual["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Proceed with option A"))),
+        "blocked delivery must not append message to manually paused room"
+    );
+
+    // -----------------------------------------------------------------------
+    // 2. Paused escalation room already at MAX_COMMS_ROOM_TURN_LIMIT MUST
+    //    return `comms_room_delivered: false` and remain paused.
+    // -----------------------------------------------------------------------
+    let now = Utc::now();
+    let max_room_id = RoomId::new("room_paused_at_max_limit").unwrap();
+    h.state
+        .owner
+        .backend()
+        .create_comms_room(&NewCommsRoomInput {
+            room: CommsRoomRecord {
+                id: max_room_id.clone(),
+                org_id: h.org_id.clone(),
+                title: "Max Limit Escalation Room".to_string(),
+                topic: "Testing max turn limit".to_string(),
+                kind: CommsRoomKind::IntraTeam,
+                status: CommsRoomStatus::Active,
+                pause_reason: None,
+                created_by_agent_id: None,
+                created_by_owner: true,
+                parent_chat_session_id: None,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                turn_count: MAX_COMMS_ROOM_TURN_LIMIT,
+                turn_limit: MAX_COMMS_ROOM_TURN_LIMIT,
+                escalation_card_id: None,
+                created_at: now,
+                updated_at: now,
+                closed_at: None,
+            },
+            participants: vec![
+                CommsParticipantRecord {
+                    room_id: max_room_id.clone(),
+                    agent_id: h.lead_a_id.clone(),
+                    org_id: h.org_id.clone(),
+                    invited_by_agent_id: None,
+                    invited_by_owner: true,
+                    joined_at: now,
+                },
+                CommsParticipantRecord {
+                    room_id: max_room_id.clone(),
+                    agent_id: h.ic_a1_id.clone(),
+                    org_id: h.org_id.clone(),
+                    invited_by_agent_id: None,
+                    invited_by_owner: true,
+                    joined_at: now,
+                },
+            ],
+        })
+        .await
+        .expect("seed max-limit room");
+
+    let (st, esc_max) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{max_room_id}/escalate"),
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "reason": "Escalated at max turn limit",
+            "question": "Can we wrap up?"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "escalate max room failed: {esc_max}");
+    let max_card_id = esc_max["escalation_card_id"].as_str().unwrap().to_string();
+
+    // Pause while preserving `escalation_card_id = Some(max_card_id)`.
+    let (st, paused_max) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{max_room_id}/pause"),
+        &h.owner_bearer,
+        Some(json!({ "reason": "Turn limit reached" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(paused_max["room"]["status"], "paused");
+    assert_eq!(
+        paused_max["room"]["escalation_card_id"].as_str(),
+        Some(max_card_id.as_str())
+    );
+
+    let (st, resolved_max) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{max_card_id}/resolve"),
+        &h.owner_bearer,
+        Some(json!({
+            "action": "accept",
+            "note": "Yes, wrap up"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        resolved_max["comms_room_delivered"],
+        json!(false),
+        "paused escalation room at MAX_COMMS_ROOM_TURN_LIMIT must report comms_room_delivered = false"
+    );
+
+    let max_room_after = h
+        .state
+        .owner
+        .backend()
+        .get_comms_room(&h.org_id, &max_room_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(max_room_after.status, CommsRoomStatus::Paused);
+    assert_eq!(max_room_after.turn_limit, MAX_COMMS_ROOM_TURN_LIMIT);
+    assert_eq!(
+        max_room_after
+            .escalation_card_id
+            .as_ref()
+            .map(|id| id.as_str()),
+        Some(max_card_id.as_str())
+    );
+
+    // -----------------------------------------------------------------------
+    // 3. Positive counterpart: Paused escalation room below MAX_COMMS_ROOM_TURN_LIMIT
+    //    atomically extends turn_limit, resumes, and delivers the answer.
+    // -----------------------------------------------------------------------
+    let extendable_room_id = RoomId::new("room_paused_extendable_card").unwrap();
+    h.state
+        .owner
+        .backend()
+        .create_comms_room(&NewCommsRoomInput {
+            room: CommsRoomRecord {
+                id: extendable_room_id.clone(),
+                org_id: h.org_id.clone(),
+                title: "Extendable Paused Escalation Room".to_string(),
+                topic: "Testing atomic paused resume".to_string(),
+                kind: CommsRoomKind::IntraTeam,
+                status: CommsRoomStatus::Active,
+                pause_reason: None,
+                created_by_agent_id: None,
+                created_by_owner: true,
+                parent_chat_session_id: None,
+                product_id: None,
+                project_id: None,
+                ticket_id: None,
+                turn_count: 10,
+                turn_limit: 10,
+                escalation_card_id: None,
+                created_at: now,
+                updated_at: now,
+                closed_at: None,
+            },
+            participants: vec![CommsParticipantRecord {
+                room_id: extendable_room_id.clone(),
+                agent_id: h.lead_a_id.clone(),
+                org_id: h.org_id.clone(),
+                invited_by_agent_id: None,
+                invited_by_owner: true,
+                joined_at: now,
+            }],
+        })
+        .await
+        .expect("seed extendable room");
+
+    let (st, esc_ext) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{extendable_room_id}/escalate"),
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "reason": "Need owner sign-off",
+            "question": "Approve extension?"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ext_card_id = esc_ext["escalation_card_id"].as_str().unwrap().to_string();
+
+    let (st, _) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{extendable_room_id}/pause"),
+        &h.owner_bearer,
+        Some(json!({ "reason": "Turn limit reached" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, resolved_ext) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{ext_card_id}/resolve"),
+        &h.owner_bearer,
+        Some(json!({
+            "action": "accept",
+            "note": "Approved, please continue"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(resolved_ext["comms_room_delivered"], json!(true));
+
+    let settled_ext = wait_until_turns_settled(&h, &extendable_room_id).await;
+    assert_eq!(settled_ext["room"]["status"], "active");
+    assert_eq!(
+        settled_ext["room"]["turn_limit"],
+        10 + COMMS_ROOM_CONTINUE_TURN_INCREMENT
+    );
+    assert!(settled_ext["room"]["escalation_card_id"].is_null());
+    assert!(settled_ext["messages"].as_array().unwrap().iter().any(|m| {
+        m["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("Approved, please continue"))
+    }));
+}
+
+#[tokio::test]
+async fn stale_card_a_on_paused_room_reescalated_to_card_b_does_not_clobber_card_b() {
+    use dispatch_core::{CommsMessageSenderKind, DecisionCardId, RoomMessageId};
+    use dispatch_server::owner::backend::{
+        AppendCommsMessageInput, COMMS_ERR_ESCALATION_CARD_MISMATCH,
+    };
+
+    let h = setup_comms_harness().await;
+
+    let (st, created) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &h.owner_bearer,
+        Some(json!({
+            "title": "Paused Stale Escalation Guard Room",
+            "participant_agent_ids": [h.lead_a_id, h.ic_a1_id],
+            "initial_message": "Start discussion."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+
+    // 1. Lead A escalates -> card A.
+    let (st, esc_a) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_id}/escalate"),
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "reason": "Escalation A",
+            "question": "Question A?"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let card_a_str = esc_a["escalation_card_id"].as_str().unwrap().to_string();
+    let card_a_id = DecisionCardId::new(card_a_str.clone()).unwrap();
+
+    // 2. Owner continues, IC A1 re-escalates -> card B, then room is paused (keeping card B).
+    let (st, _) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/continue"),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, esc_b) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_id}/escalate"),
+        &h.tokens[&h.ic_a1_id],
+        Some(json!({
+            "reason": "Escalation B",
+            "question": "Question B?"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let card_b_str = esc_b["escalation_card_id"].as_str().unwrap().to_string();
+    assert_ne!(card_a_str, card_b_str);
+
+    let (st, paused_b) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/pause"),
+        &h.owner_bearer,
+        Some(json!({ "reason": "Paused while card B pending" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(paused_b["room"]["status"], "paused");
+    assert_eq!(
+        paused_b["room"]["escalation_card_id"].as_str(),
+        Some(card_b_str.as_str())
+    );
+
+    // 3. Atomic backend check: `append_comms_message_and_enqueue_turns` with stale card A on a
+    //    Paused room holding card B MUST reject with COMMS_ERR_ESCALATION_CARD_MISMATCH under lock.
+    let atomic_err = h
+        .state
+        .owner
+        .backend()
+        .append_comms_message_and_enqueue_turns(
+            &AppendCommsMessageInput {
+                id: RoomMessageId::new("rmsg_paused_stale_a").unwrap(),
+                org_id: h.org_id.clone(),
+                room_id: room_id.clone(),
+                sender_kind: CommsMessageSenderKind::Owner,
+                sender_agent_id: None,
+                turn_id: None,
+                content: "Stale answer A on paused room".to_string(),
+                mentioned_agent_ids: Vec::new(),
+                model: None,
+                tool_summary_json: None,
+                resume_from_owner_input: true,
+                expected_escalation_card_id: Some(card_a_id),
+                allow_non_active_for_close: false,
+            },
+            &[],
+        )
+        .await
+        .expect_err("stale card A must be rejected atomically on paused room with card B");
+    assert!(
+        matches!(
+            atomic_err,
+            dispatch_server::owner::OwnerError::Conflict(msg)
+                if msg == COMMS_ERR_ESCALATION_CARD_MISMATCH
+        ),
+        "expected COMMS_ERR_ESCALATION_CARD_MISMATCH, got: {atomic_err:?}"
+    );
+
+    // 4. Resolving stale card A via HTTP cleanly skips (`comms_room_delivered: true`) and leaves
+    //    the room Paused with card B intact.
+    let (st, resolved_a) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card_a_str}/resolve"),
+        &h.owner_bearer,
+        Some(json!({
+            "action": "accept",
+            "note": "Stale answer A"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(resolved_a["comms_room_delivered"], json!(true));
+
+    let (st, detail_after_a) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{room_id}"),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(detail_after_a["room"]["status"], "paused");
+    assert_eq!(
+        detail_after_a["room"]["escalation_card_id"].as_str(),
+        Some(card_b_str.as_str())
+    );
+    assert_eq!(h.recorded_turns.lock().unwrap().len(), 0);
+
+    // 5. Resolving matching card B atomically resumes the Paused room and delivers answer B.
+    let (st, resolved_b) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card_b_str}/resolve"),
+        &h.owner_bearer,
+        Some(json!({
+            "action": "accept",
+            "note": "Fresh answer B"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(resolved_b["comms_room_delivered"], json!(true));
+
+    let settled = wait_until_turns_settled(&h, &room_id).await;
+    assert_eq!(settled["room"]["status"], "active");
+    assert!(settled["room"]["escalation_card_id"].is_null());
+    assert!(settled["messages"].as_array().unwrap().iter().any(|m| {
+        m["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("Fresh answer B"))
+    }));
+}
+
+#[tokio::test]
+async fn append_comms_message_retry_with_same_message_id_is_idempotent() {
+    use dispatch_core::{CommsMessageSenderKind, DecisionCardId, RoomMessageId, RoomTurnId};
+    use dispatch_server::owner::backend::{AppendCommsMessageInput, EnqueueCommsTurnInput};
+
+    let h = setup_comms_harness().await;
+
+    let (st, created) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &h.owner_bearer,
+        Some(json!({
+            "title": "Idempotent Retry Room",
+            "participant_agent_ids": [h.lead_a_id, h.ic_a1_id],
+            "initial_message": "Initial note."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+
+    let (st, esc) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_id}/escalate"),
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "reason": "Need decision",
+            "question": "Ship now?"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let card_id = DecisionCardId::new(esc["escalation_card_id"].as_str().unwrap()).unwrap();
+
+    let msg_id = RoomMessageId::new("rmsg_idempotent_retry_01").unwrap();
+    let input = AppendCommsMessageInput {
+        id: msg_id.clone(),
+        org_id: h.org_id.clone(),
+        room_id: room_id.clone(),
+        sender_kind: CommsMessageSenderKind::Owner,
+        sender_agent_id: None,
+        turn_id: None,
+        content: "Owner resolution answer".to_string(),
+        mentioned_agent_ids: vec![h.lead_a_id.clone()],
+        model: None,
+        tool_summary_json: None,
+        resume_from_owner_input: true,
+        expected_escalation_card_id: Some(card_id),
+        allow_non_active_for_close: false,
+    };
+
+    let turn_1 = EnqueueCommsTurnInput {
+        id: RoomTurnId::new("rturn_idempotent_1").unwrap(),
+        org_id: h.org_id.clone(),
+        room_id: room_id.clone(),
+        target_agent_id: h.lead_a_id.clone(),
+        triggered_by_message_id: msg_id.clone(),
+    };
+    let first = h
+        .state
+        .owner
+        .backend()
+        .append_comms_message_and_enqueue_turns(&input, &[turn_1])
+        .await
+        .expect("first delivery must succeed");
+    assert!(!first.already_existed);
+    assert!(first.resumed_from_owner_input);
+    assert_eq!(first.enqueued_turns.len(), 1);
+
+    // Retry with the exact same `message_id` (as happens after a transient commit-ack drop).
+    let turn_2 = EnqueueCommsTurnInput {
+        id: RoomTurnId::new("rturn_idempotent_2").unwrap(),
+        org_id: h.org_id.clone(),
+        room_id: room_id.clone(),
+        target_agent_id: h.ic_a1_id.clone(),
+        triggered_by_message_id: msg_id.clone(),
+    };
+    let retry = h
+        .state
+        .owner
+        .backend()
+        .append_comms_message_and_enqueue_turns(&input, std::slice::from_ref(&turn_2))
+        .await
+        .expect("retry with same message_id must succeed idempotently");
+    assert!(retry.already_existed);
+    assert!(!retry.resumed_from_owner_input);
+    assert!(retry.enqueued_turns.is_empty());
+    assert_eq!(retry.message.id, first.message.id);
+    assert_eq!(retry.message.seq, first.message.seq);
+
+    // Even if the room was subsequently paused before the retry landed, the idempotent lookup
+    // still recognizes the already-persisted message without error or duplicate insert.
+    let (st, _) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/pause"),
+        &h.owner_bearer,
+        Some(json!({ "reason": "Paused after commit" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let retry_after_pause = h
+        .state
+        .owner
+        .backend()
+        .append_comms_message_and_enqueue_turns(&input, &[turn_2])
+        .await
+        .expect("retry after subsequent pause must still return existing message idempotently");
+    assert!(retry_after_pause.already_existed);
+    assert_eq!(retry_after_pause.message.id, first.message.id);
+
+    let messages = h
+        .state
+        .owner
+        .backend()
+        .list_comms_messages(&h.org_id, &room_id)
+        .await
+        .unwrap();
+    let matching_count = messages.iter().filter(|m| m.id == msg_id).count();
+    assert_eq!(matching_count, 1, "retry must not insert a duplicate row");
+
+    let turns = h
+        .state
+        .owner
+        .backend()
+        .list_comms_turns(&h.org_id, &room_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        turns.len(),
+        1,
+        "idempotent retry must not enqueue additional turns"
+    );
+}
+
+#[tokio::test]
+async fn multi_replica_persisted_room_action_event_completes_empty_turn_cleanly() {
+    use dispatch_core::CommsTurnStatus;
+    use dispatch_server::owner::OwnerBackend;
+    use dispatch_server::owner::backend::AppendCommsEventInput;
+    use std::collections::VecDeque;
+
+    enum ReplicaTurnScript {
+        PersistMatchingInviteEvent,
+        PersistUnrelatedInviteEvent,
+    }
+
+    struct ReplicaFallbackHarness {
+        backend: Arc<InMemoryOwnerBackend>,
+        org_id: OrgId,
+        room_slot: Arc<Mutex<Option<RoomId>>>,
+        scripts: Arc<Mutex<VecDeque<ReplicaTurnScript>>>,
+    }
+
+    #[async_trait]
+    impl HarnessProvider for ReplicaFallbackHarness {
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Codex
+        }
+
+        fn descriptor(&self) -> HarnessProviderDescriptor {
+            HarnessProviderDescriptor {
+                runtime_kind: RuntimeKind::Codex,
+                provider_id: "codex-replica-fallback-mock".to_string(),
+                display_name: "Codex Replica Fallback Mock".to_string(),
+                configured: true,
+                models: vec!["gpt-5.3-codex".to_string()],
+                capabilities: HarnessCapabilities {
+                    supports_streaming: true,
+                    supports_session_resume: false,
+                    supports_mcp: true,
+                    supports_steer: false,
+                    supports_interrupt: true,
+                    supports_worktree_edits: false,
+                },
+            }
+        }
+
+        async fn run_turn(
+            &self,
+            _req: ChatProviderTurnRequest,
+            _events: mpsc::Sender<ChatTurnEvent>,
+        ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+            let room_id = self.room_slot.lock().unwrap().clone().expect("room_id set");
+            let script = self
+                .scripts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("script queued");
+
+            let running_turn_id = self
+                .backend
+                .list_comms_turns(&self.org_id, &room_id)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|t| t.status == CommsTurnStatus::Running)
+                .expect("running turn must exist during run_turn")
+                .id;
+
+            // Simulate a worker MCP invite handled on ANOTHER server replica: persist the
+            // `participant_invited` event directly into the shared backend WITHOUT touching the
+            // local replica's in-process `performed_room_action` AtomicBool.
+            let event_turn_id = match script {
+                ReplicaTurnScript::PersistMatchingInviteEvent => Some(running_turn_id),
+                ReplicaTurnScript::PersistUnrelatedInviteEvent => None,
+            };
+            self.backend
+                .append_comms_event(&AppendCommsEventInput {
+                    org_id: self.org_id.clone(),
+                    room_id,
+                    turn_id: event_turn_id,
+                    event_type: "participant_invited".to_string(),
+                    payload_json: json!({ "invited_by_replica": "remote-replica-2" }),
+                })
+                .await
+                .expect("append persisted participant_invited event");
+
+            Ok(ChatProviderTurnOutput {
+                new_handle: None,
+                final_text: None,
+                model: Some("gpt-5.3-codex".to_string()),
+                interrupted: false,
+            })
+        }
+
+        async fn interrupt_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _reason: &str,
+        ) -> Result<(), ChatProviderError> {
+            Ok(())
+        }
+
+        async fn steer_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _instruction: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::UnsupportedCapability("steer"))
+        }
+    }
+
+    let mut env = HashMap::new();
+    env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    env.insert("DISPATCH_WEB_ORIGIN".into(), WEB_ORIGIN.into());
+    let config = Arc::new(ServerConfig::from_map(&env).expect("valid config"));
+
+    let session_store = Arc::new(InMemorySessionStore::new());
+    let worker_store = Arc::new(InMemoryWorkerTokenStore::new());
+    let now = Utc::now();
+
+    let owner_bearer = format!("{NATIVE_OWNER_TOKEN_PREFIX}comms_replica_owner_001");
+    session_store
+        .create(OwnerSession::new(
+            "sess_comms_replica".into(),
+            hash_native_owner_token(&owner_bearer),
+            SessionKind::NativeBearer,
+            "owner-replica-1".into(),
+            Some("owner@example.com".into()),
+            Some("Workspace Owner".into()),
+            None,
+            now,
+            now + ChronoDuration::hours(8),
+        ))
+        .await
+        .unwrap();
+
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        session_store,
+        worker_store,
+        AuthPolicy::default(),
+        system_clock(),
+    );
+    let org_id = OrgId::new("org_replica_fallback").unwrap();
+
+    let backend = Arc::new(InMemoryOwnerBackend::new());
+    backend
+        .seed_organization(
+            Organization::new(org_id.clone(), "Replica Fallback Org", "replica-fallback").unwrap(),
+        )
+        .await
+        .unwrap();
+    let team_id = TeamId::new("team_replica").unwrap();
+    backend
+        .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "COR").unwrap())
+        .await
+        .unwrap();
+    let lead_id = AgentId::new("agent_replica_lead").unwrap();
+    backend
+        .seed_agent(
+            Agent::new(
+                lead_id.clone(),
+                org_id.clone(),
+                team_id.clone(),
+                "Replica Lead",
+                "lead",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let room_slot = Arc::new(Mutex::new(None));
+    let scripts = Arc::new(Mutex::new(VecDeque::from([
+        ReplicaTurnScript::PersistMatchingInviteEvent,
+        ReplicaTurnScript::PersistUnrelatedInviteEvent,
+    ])));
+    let provider = Arc::new(ReplicaFallbackHarness {
+        backend: Arc::clone(&backend),
+        org_id: org_id.clone(),
+        room_slot: Arc::clone(&room_slot),
+        scripts,
+    });
+
+    let state = AppState::with_auth(config, auth)
+        .with_owner_backend(backend.clone())
+        .with_chat_provider(provider);
+    let app = build_router(state).expect("build router");
+
+    // Create room without initial mentions so we can populate `room_slot` before the first turn.
+    let (st, created) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Replica Fallback Room",
+            "participant_agent_ids": [lead_id],
+            "initial_message": "Opening room."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+    *room_slot.lock().unwrap() = Some(room_id.clone());
+
+    // Turn 1: remote replica persists `participant_invited` with matching `turn_id` -> Completed!
+    let (st, post_1) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "@Replica Lead invite collaborator.",
+            "mentioned_agent_ids": [lead_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let turn_1_id = post_1["enqueued_turns"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for _ in 0..100 {
+        let turns = backend.list_comms_turns(&org_id, &room_id).await.unwrap();
+        if turns.iter().any(|t| {
+            t.id.as_str() == turn_1_id
+                && !matches!(t.status, CommsTurnStatus::Queued | CommsTurnStatus::Running)
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let turns_after_1 = backend.list_comms_turns(&org_id, &room_id).await.unwrap();
+    let t1 = turns_after_1
+        .iter()
+        .find(|t| t.id.as_str() == turn_1_id)
+        .unwrap();
+    assert_eq!(
+        t1.status,
+        CommsTurnStatus::Completed,
+        "persisted participant_invited event matching turn_id must complete turn cleanly even without local AtomicBool: {t1:?}"
+    );
+
+    // Turn 2: persisted `participant_invited` has `turn_id: None` (unrelated) -> still fails closed!
+    let (st, post_2) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "@Replica Lead silent turn.",
+            "mentioned_agent_ids": [lead_id]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let turn_2_id = post_2["enqueued_turns"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for _ in 0..100 {
+        let turns = backend.list_comms_turns(&org_id, &room_id).await.unwrap();
+        if turns.iter().any(|t| {
+            t.id.as_str() == turn_2_id
+                && !matches!(t.status, CommsTurnStatus::Queued | CommsTurnStatus::Running)
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let turns_after_2 = backend.list_comms_turns(&org_id, &room_id).await.unwrap();
+    let t2 = turns_after_2
+        .iter()
+        .find(|t| t.id.as_str() == turn_2_id)
+        .unwrap();
+    assert_eq!(
+        t2.status,
+        CommsTurnStatus::Failed,
+        "unrelated participant_invited event with turn_id == None must NOT suppress fail-closed detection: {t2:?}"
+    );
+}

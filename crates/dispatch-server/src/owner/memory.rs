@@ -31,10 +31,11 @@ use super::backend::{
     AgentChatEventRecord, AgentChatMessageRecord, AgentChatRuntimeHandleRecord,
     AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentHarnessAuthRecord,
     AgentMetadata, AppendChatEventInput, AppendChatMessageInput, AppendCommsEventInput,
-    AppendCommsMessageInput, AppendCommsMessageResult, ChatSessionMutation,
-    ClaimNextChatTurnResult, ClaimNextCommsTurnResult, CommsEventRecord, CommsMessageRecord,
-    CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput,
-    CompleteCommsTurnInput, ConsumeHostPairingInput, DecisionCardRecord,
+    AppendCommsMessageInput, AppendCommsMessageResult, COMMS_ERR_ESCALATION_CARD_MISMATCH,
+    COMMS_ERR_MAX_TURN_LIMIT_REACHED, COMMS_ERR_ROOM_CLOSED, COMMS_ERR_ROOM_NOT_ACTIVE,
+    ChatSessionMutation, ClaimNextChatTurnResult, ClaimNextCommsTurnResult, CommsEventRecord,
+    CommsMessageRecord, CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord,
+    CompleteChatTurnInput, CompleteCommsTurnInput, ConsumeHostPairingInput, DecisionCardRecord,
     DecisionCardResolutionPlan, EnqueueChatTurnInput, EnqueueCommsTurnInput,
     EscalateCommsRoomInput, EscalateCommsRoomResult, HostPairingTokenRecord, LinkedHostRecord,
     NewChatSessionInput, NewCommsRoomInput, OrgRuntimeModelPolicyRecord, OwnerBackend,
@@ -3997,6 +3998,22 @@ impl OwnerBackend for InMemoryOwnerBackend {
             }
         }
 
+        if let Some(existing_msg) = guard
+            .comms_messages
+            .get(&key)
+            .and_then(|msgs| msgs.iter().find(|m| m.id == input.id))
+            .cloned()
+        {
+            let room_snapshot = guard.comms_rooms.get(&key).unwrap().clone();
+            return Ok(AppendCommsMessageResult {
+                room: room_snapshot,
+                message: existing_msg,
+                enqueued_turns: Vec::new(),
+                resumed_from_owner_input: false,
+                already_existed: true,
+            });
+        }
+
         let next_seq = guard
             .comms_messages
             .get(&key)
@@ -4007,26 +4024,48 @@ impl OwnerBackend for InMemoryOwnerBackend {
         let room_snapshot = {
             let room = guard.comms_rooms.get_mut(&key).unwrap();
             if room.status.is_closed() {
-                return Err(OwnerError::Conflict("comms room is closed"));
+                return Err(OwnerError::Conflict(COMMS_ERR_ROOM_CLOSED));
             }
             if room.status == CommsRoomStatus::NeedsOwnerInput && input.resume_from_owner_input {
                 if let Some(ref expected_card_id) = input.expected_escalation_card_id
                     && room.escalation_card_id.as_ref() != Some(expected_card_id)
                 {
-                    return Err(OwnerError::Conflict(
-                        "comms room escalation card no longer matches the resolved decision card",
-                    ));
+                    return Err(OwnerError::Conflict(COMMS_ERR_ESCALATION_CARD_MISMATCH));
                 }
                 room.status = CommsRoomStatus::Active;
                 room.pause_reason = None;
                 room.escalation_card_id = None;
                 resumed_from_owner_input = true;
+            } else if room.status == CommsRoomStatus::Paused
+                && input.resume_from_owner_input
+                && let Some(ref expected_card_id) = input.expected_escalation_card_id
+            {
+                match room.escalation_card_id.as_ref() {
+                    Some(current_card_id) if current_card_id == expected_card_id => {
+                        if room.turn_count >= room.turn_limit {
+                            if room.turn_limit >= MAX_COMMS_ROOM_TURN_LIMIT {
+                                return Err(OwnerError::Conflict(COMMS_ERR_MAX_TURN_LIMIT_REACHED));
+                            }
+                            room.turn_limit = (room.turn_limit
+                                + COMMS_ROOM_CONTINUE_TURN_INCREMENT)
+                                .min(MAX_COMMS_ROOM_TURN_LIMIT);
+                        }
+                        room.status = CommsRoomStatus::Active;
+                        room.pause_reason = None;
+                        room.escalation_card_id = None;
+                        resumed_from_owner_input = true;
+                    }
+                    Some(_) => {
+                        return Err(OwnerError::Conflict(COMMS_ERR_ESCALATION_CARD_MISMATCH));
+                    }
+                    None => {
+                        return Err(OwnerError::Conflict(COMMS_ERR_ROOM_NOT_ACTIVE));
+                    }
+                }
             } else if input.allow_non_active_for_close {
                 // Closing summary allowed on active, paused, or needs_owner_input rooms.
             } else if room.status != CommsRoomStatus::Active {
-                return Err(OwnerError::Conflict(
-                    "comms room is not active; resume or continue before posting",
-                ));
+                return Err(OwnerError::Conflict(COMMS_ERR_ROOM_NOT_ACTIVE));
             }
             room.updated_at = advance_timestamp(room.updated_at, now);
             room.clone()
@@ -4086,6 +4125,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             message: msg,
             enqueued_turns: created_turns,
             resumed_from_owner_input,
+            already_existed: false,
         })
     }
 
@@ -4404,9 +4444,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
         }
         if room.turn_count >= room.turn_limit {
             if room.turn_limit >= MAX_COMMS_ROOM_TURN_LIMIT {
-                return Err(OwnerError::Conflict(
-                    "room has reached the maximum allowed turn limit",
-                ));
+                return Err(OwnerError::Conflict(COMMS_ERR_MAX_TURN_LIMIT_REACHED));
             }
             room.turn_limit = (room.turn_limit + extend_by).min(MAX_COMMS_ROOM_TURN_LIMIT);
         }

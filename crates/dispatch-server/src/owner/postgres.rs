@@ -33,17 +33,19 @@ use super::backend::{
     AgentChatEventRecord, AgentChatMessageRecord, AgentChatRuntimeHandleRecord,
     AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentHarnessAuthRecord,
     AgentMetadata, AppendChatEventInput, AppendChatMessageInput, AppendCommsEventInput,
-    AppendCommsMessageInput, AppendCommsMessageResult, ChatSessionMutation,
-    ClaimNextChatTurnResult, ClaimNextCommsTurnResult, CommsEventRecord, CommsMessageRecord,
-    CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput,
-    CompleteCommsTurnInput, ConsumeHostPairingInput, DECISION_CARD_ALREADY_RESOLVED_ERR,
-    DecisionCardRecord, DecisionCardResolutionPlan, EnqueueChatTurnInput, EnqueueCommsTurnInput,
-    EscalateCommsRoomInput, EscalateCommsRoomResult, HostPairingTokenRecord, LinkedHostRecord,
-    NewChatSessionInput, NewCommsRoomInput, OrgRuntimeModelPolicyRecord, OwnerBackend,
-    ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome,
-    RoutineMutation, RuntimeProviderConfigRecord, TeamMutation, TicketMutation,
-    UpdateLinkedHostInput, UpdateLinkedHostPresenceInput, format_chat_message_preview,
-    merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
+    AppendCommsMessageInput, AppendCommsMessageResult, COMMS_ERR_ESCALATION_CARD_MISMATCH,
+    COMMS_ERR_MAX_TURN_LIMIT_REACHED, COMMS_ERR_ROOM_CLOSED, COMMS_ERR_ROOM_NOT_ACTIVE,
+    ChatSessionMutation, ClaimNextChatTurnResult, ClaimNextCommsTurnResult, CommsEventRecord,
+    CommsMessageRecord, CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord,
+    CompleteChatTurnInput, CompleteCommsTurnInput, ConsumeHostPairingInput,
+    DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord, DecisionCardResolutionPlan,
+    EnqueueChatTurnInput, EnqueueCommsTurnInput, EscalateCommsRoomInput, EscalateCommsRoomResult,
+    HostPairingTokenRecord, LinkedHostRecord, NewChatSessionInput, NewCommsRoomInput,
+    OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation, ProductPolicyMutation,
+    ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
+    RuntimeProviderConfigRecord, TeamMutation, TicketMutation, UpdateLinkedHostInput,
+    UpdateLinkedHostPresenceInput, format_chat_message_preview, merge_locked_product_policy,
+    resolve_locked_decision_card, resolve_locked_workflow,
 };
 use super::memory::map_roster_err_to_owner;
 
@@ -6236,9 +6238,6 @@ impl OwnerBackend for PostgresOwnerBackend {
             return Err(OwnerError::NotFound("comms room not found"));
         };
         let mut room = map_comms_room_row(&room_row).map_err(map_db_err)?;
-        if room.status.is_closed() {
-            return Err(OwnerError::Conflict("comms room is closed"));
-        }
         if input.sender_kind == CommsMessageSenderKind::Agent
             && let Some(ref sender_id) = input.sender_agent_id
         {
@@ -6262,26 +6261,80 @@ impl OwnerBackend for PostgresOwnerBackend {
             }
         }
 
+        // Idempotent retry guard: if this exact `(org_id, room_id, message_id)` was already
+        // committed (e.g. a retry after a transient commit-ack drop), return the existing row
+        // without mutating room state or inserting duplicate messages/turns.
+        let existing_msg_row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, room_id, seq, sender_kind, sender_agent_id, turn_id,
+                content, mentioned_agent_ids, model, tool_summary_json, created_at
+            FROM agent_comms_messages
+            WHERE org_id = $1 AND room_id = $2 AND id = $3
+            "#,
+        )
+        .bind(input.org_id.as_str())
+        .bind(input.room_id.as_str())
+        .bind(input.id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+        if let Some(existing_row) = existing_msg_row {
+            let existing_msg = map_comms_message_row(&existing_row).map_err(map_db_err)?;
+            return Ok(AppendCommsMessageResult {
+                room,
+                message: existing_msg,
+                enqueued_turns: Vec::new(),
+                resumed_from_owner_input: false,
+                already_existed: true,
+            });
+        }
+
+        if room.status.is_closed() {
+            return Err(OwnerError::Conflict(COMMS_ERR_ROOM_CLOSED));
+        }
+
         let now = Utc::now();
         let mut resumed_from_owner_input = false;
         if room.status == CommsRoomStatus::NeedsOwnerInput && input.resume_from_owner_input {
             if let Some(ref expected_card_id) = input.expected_escalation_card_id
                 && room.escalation_card_id.as_ref() != Some(expected_card_id)
             {
-                return Err(OwnerError::Conflict(
-                    "comms room escalation card no longer matches the resolved decision card",
-                ));
+                return Err(OwnerError::Conflict(COMMS_ERR_ESCALATION_CARD_MISMATCH));
             }
             room.status = CommsRoomStatus::Active;
             room.pause_reason = None;
             room.escalation_card_id = None;
             resumed_from_owner_input = true;
+        } else if room.status == CommsRoomStatus::Paused
+            && input.resume_from_owner_input
+            && let Some(ref expected_card_id) = input.expected_escalation_card_id
+        {
+            match room.escalation_card_id.as_ref() {
+                Some(current_card_id) if current_card_id == expected_card_id => {
+                    if room.turn_count >= room.turn_limit {
+                        if room.turn_limit >= MAX_COMMS_ROOM_TURN_LIMIT {
+                            return Err(OwnerError::Conflict(COMMS_ERR_MAX_TURN_LIMIT_REACHED));
+                        }
+                        room.turn_limit = (room.turn_limit + COMMS_ROOM_CONTINUE_TURN_INCREMENT)
+                            .min(MAX_COMMS_ROOM_TURN_LIMIT);
+                    }
+                    room.status = CommsRoomStatus::Active;
+                    room.pause_reason = None;
+                    room.escalation_card_id = None;
+                    resumed_from_owner_input = true;
+                }
+                Some(_) => {
+                    return Err(OwnerError::Conflict(COMMS_ERR_ESCALATION_CARD_MISMATCH));
+                }
+                None => {
+                    return Err(OwnerError::Conflict(COMMS_ERR_ROOM_NOT_ACTIVE));
+                }
+            }
         } else if input.allow_non_active_for_close {
             // Closing summary allowed on active, paused, or needs_owner_input rooms.
         } else if room.status != CommsRoomStatus::Active {
-            return Err(OwnerError::Conflict(
-                "comms room is not active; resume or continue before posting",
-            ));
+            return Err(OwnerError::Conflict(COMMS_ERR_ROOM_NOT_ACTIVE));
         }
 
         let next_seq: i64 = sqlx::query_scalar(
@@ -6383,7 +6436,8 @@ impl OwnerBackend for PostgresOwnerBackend {
             SET status = $3,
                 pause_reason = $4,
                 escalation_card_id = $5,
-                updated_at = GREATEST(updated_at + interval '1 microsecond', $6)
+                turn_limit = $6,
+                updated_at = GREATEST(updated_at + interval '1 microsecond', $7)
             WHERE org_id = $1 AND id = $2
             RETURNING
                 id, org_id, title, topic, kind, status, pause_reason,
@@ -6397,6 +6451,7 @@ impl OwnerBackend for PostgresOwnerBackend {
         .bind(room.status.as_str())
         .bind(room.pause_reason.as_deref())
         .bind(room.escalation_card_id.as_ref().map(DecisionCardId::as_str))
+        .bind(room.turn_limit)
         .bind(now)
         .fetch_one(&mut *tx)
         .await
@@ -6410,6 +6465,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             message: msg,
             enqueued_turns: enqueued,
             resumed_from_owner_input,
+            already_existed: false,
         })
     }
 
@@ -7049,9 +7105,7 @@ impl OwnerBackend for PostgresOwnerBackend {
 
         if turn_count >= turn_limit {
             if turn_limit >= MAX_COMMS_ROOM_TURN_LIMIT {
-                return Err(OwnerError::Conflict(
-                    "room has reached the maximum allowed turn limit",
-                ));
+                return Err(OwnerError::Conflict(COMMS_ERR_MAX_TURN_LIMIT_REACHED));
             }
             turn_limit = (turn_limit + extend_by).min(MAX_COMMS_ROOM_TURN_LIMIT);
         }
