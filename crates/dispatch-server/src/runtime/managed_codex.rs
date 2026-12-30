@@ -454,6 +454,12 @@ impl ManagedCodexTransport for StdManagedCodexTransport {
                     for (k, v) in &extra_env {
                         cmd.env(k, v);
                     }
+                    // Prevent host `/etc/gitconfig` and `~/.gitconfig` from injecting external
+                    // helpers (`fsmonitor`, `pager`, `diff.external`, `textconv`, `gpg.program`)
+                    // into read-only git commands executed by the supervised harness.
+                    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+                    cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
+                    cmd.env("GIT_PAGER", "cat");
 
                     #[cfg(unix)]
                     {

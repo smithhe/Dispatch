@@ -315,7 +315,11 @@ pub trait ChatApprovalBridge: Send + Sync {
 
     /// Invoked immediately after an approval wait finishes and before the turn resumes its
     /// restored execution budget (e.g. to refresh a durable DB lease for the resumed run).
-    async fn on_approval_wait_finished(&self) {}
+    /// Returns `false` if the turn's durable lease was lost and the turn must decline/abort
+    /// rather than resuming execution.
+    async fn on_approval_wait_finished(&self) -> bool {
+        true
+    }
 }
 
 /// Input context supplied to [`HarnessProvider::run_turn`].
@@ -2306,7 +2310,7 @@ const ACP_CHAT_OPT_IN_USER_HOME_ENV: &[&str] = &[
     "XDG_RUNTIME_DIR",
 ];
 const ACP_CHAT_FORBIDDEN_EXTRA_ENV_EXACT: &[&str] = &["HOME", "TMPDIR", "USER"];
-const ACP_CHAT_FORBIDDEN_EXTRA_ENV_PREFIXES: &[&str] = &["XDG_", "LD_", "DYLD_"];
+const ACP_CHAT_FORBIDDEN_EXTRA_ENV_PREFIXES: &[&str] = &["XDG_", "LD_", "DYLD_", "GIT_"];
 const ACP_CHAT_FORBIDDEN_ENV_SUBSTRINGS: &[&str] = &[
     "TOKEN",
     "SECRET",
@@ -2764,6 +2768,12 @@ impl AcpChatTransport for StdAcpChatTransport {
                         cmd.env(trimmed, val);
                     }
                 }
+                // Prevent host `/etc/gitconfig` and `~/.gitconfig` from injecting external helpers
+                // (`fsmonitor`, `pager`, `diff.external`, `textconv`, `gpg.program`) into
+                // read-only git commands executed by the ACP harness.
+                cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+                cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
+                cmd.env("GIT_PAGER", "cat");
 
                 #[cfg(unix)]
                 {
@@ -5572,8 +5582,10 @@ fn is_confined_read_only_path_in_cwd(
     ws_path: &Path,
     effective_cwd: &Path,
 ) -> bool {
-    let trimmed = candidate.trim();
-    if trimmed.is_empty() || contains_path_glob_or_brace_chars(trimmed) {
+    if candidate.is_empty()
+        || candidate != candidate.trim()
+        || contains_path_glob_or_brace_chars(candidate)
+    {
         return false;
     }
     let Some(ws_str) = ws_path.to_str() else {
@@ -5582,7 +5594,7 @@ fn is_confined_read_only_path_in_cwd(
     let Some(canon_root) = canonical_existing_workspace_root(Some(ws_str)) else {
         return false;
     };
-    if is_sensitive_path_or_arg(trimmed, Some(ws_str)) {
+    if is_sensitive_path_or_arg(candidate, Some(ws_str)) {
         return false;
     }
     let Some(norm_root) = normalize_absolute_lexical_path(ws_path) else {
@@ -5595,7 +5607,7 @@ fn is_confined_read_only_path_in_cwd(
         return false;
     }
 
-    let p = Path::new(trimmed);
+    let p = Path::new(candidate);
     let joined = if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -5665,6 +5677,9 @@ fn resolve_confined_existing_dir(
     ws_path: &Path,
     base_cwd: &Path,
 ) -> Option<PathBuf> {
+    if raw_dir.is_empty() || raw_dir != raw_dir.trim() {
+        return None;
+    }
     if !is_confined_read_only_path_in_cwd(raw_dir, ws_path, base_cwd) {
         return None;
     }
@@ -5672,8 +5687,7 @@ fn resolve_confined_existing_dir(
     let canon_root = canonical_existing_workspace_root(Some(ws_str))?;
     let norm_root = normalize_absolute_lexical_path(ws_path)?;
     let norm_base = normalize_absolute_lexical_path(base_cwd)?;
-    let trimmed = raw_dir.trim();
-    let p = Path::new(trimmed);
+    let p = Path::new(raw_dir);
     let joined = if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -5719,17 +5733,16 @@ fn is_confined_read_only_path(candidate: &str, workspace_root: Option<&str>) -> 
 /// must be confined inside `workspace_root`, not `-`, not `.`/`./`, and not resolve to
 /// `workspace_root` itself (preventing root-wide scans over dotfiles/secrets).
 fn is_explicit_non_root_search_path(candidate: &str, ws_path: &Path, effective_cwd: &Path) -> bool {
-    let trimmed = candidate.trim();
-    if trimmed.is_empty() || trimmed == "-" {
+    if candidate.is_empty() || candidate != candidate.trim() || candidate == "-" {
         return false;
     }
-    let p = Path::new(trimmed);
+    let p = Path::new(candidate);
     if p.components()
         .all(|c| matches!(c, std::path::Component::CurDir))
     {
         return false;
     }
-    if !is_confined_read_only_path_in_cwd(trimmed, ws_path, effective_cwd) {
+    if !is_confined_read_only_path_in_cwd(candidate, ws_path, effective_cwd) {
         return false;
     }
     let Some(norm_root) = normalize_absolute_lexical_path(ws_path) else {
@@ -5833,7 +5846,26 @@ fn is_safe_rg_glob(raw: &str) -> bool {
 /// real directory strictly within `workspace_root` (never walking above `workspace_root` and
 /// rejecting `.git` symlinks or `.git` files pointing outside).
 fn is_workspace_git_config_safe_for_read_only(workspace_root: &Path, git_cwd: &Path) -> bool {
+    const FORBIDDEN_GIT_CONFIG_SECTIONS: &[&str] = &[
+        "extensions",
+        "pager",
+        "gpg",
+        "diff",
+        "merge",
+        "include",
+        "includeif",
+        "credential",
+        "filter",
+        "alias",
+        "url",
+        "insteadof",
+        "submodule",
+        "http",
+    ];
     const FORBIDDEN_GIT_CONFIG_KEYS: &[&str] = &[
+        "program",
+        "showsignature",
+        "worktree",
         "fsmonitor",
         "external",
         "textconv",
@@ -5845,6 +5877,8 @@ fn is_workspace_git_config_safe_for_read_only(workspace_root: &Path, git_cwd: &P
         "sequenceeditor",
         "filter",
         "command",
+        "proxy",
+        "include",
         "clean",
         "smudge",
         "process",
@@ -5905,6 +5939,13 @@ fn is_workspace_git_config_safe_for_read_only(workspace_root: &Path, git_cwd: &P
         }
     };
 
+    // Fail closed if `<git_dir>/config.worktree` exists, is a symlink, or cannot be inspected.
+    let worktree_config_path = git_dir.join("config.worktree");
+    match std::fs::symlink_metadata(&worktree_config_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+
     let config_path = git_dir.join("config");
     let Ok(cfg_meta) = std::fs::symlink_metadata(&config_path) else {
         return false;
@@ -5927,21 +5968,32 @@ fn is_workspace_git_config_safe_for_read_only(workspace_root: &Path, git_cwd: &P
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
+        // Fail closed on NUL bytes, key-line continuations, or ANY line containing more than one
+        // `[` character (blocking multi-section header lines like `[core] [include]`).
+        if trimmed.contains('\0')
+            || (!trimmed.contains('=') && trimmed.ends_with('\\'))
+            || trimmed.bytes().filter(|&b| b == b'[').count() > 1
+        {
+            return false;
+        }
         let lower = trimmed.to_ascii_lowercase();
         let remainder = if lower.starts_with('[') {
             let Some(end_bracket) = lower.find(']') else {
                 return false;
             };
-            let section = lower[..=end_bracket].trim();
-            if section.starts_with("[include")
-                || section.starts_with("[filter")
-                || section.starts_with("[alias")
-                || section.starts_with("[credential")
+            let section_inner = lower[1..end_bracket].trim();
+            if section_inner.is_empty()
+                || FORBIDDEN_GIT_CONFIG_SECTIONS
+                    .iter()
+                    .any(|bad| section_inner.starts_with(bad))
             {
                 return false;
             }
             lower[end_bracket + 1..].trim()
         } else {
+            if lower.contains('[') {
+                return false;
+            }
             lower.as_str()
         };
         if remainder.is_empty() || remainder.starts_with('#') || remainder.starts_with(';') {
@@ -6001,17 +6053,16 @@ fn is_ascii_uint(s: &str) -> bool {
 }
 
 fn is_safe_git_ref_or_confined_path_in_cwd(arg: &str, ws_path: &Path, git_cwd: &Path) -> bool {
-    let trimmed = arg.trim();
+    if arg.is_empty() || arg != arg.trim() {
+        return false;
+    }
     let Some(ws_str) = ws_path.to_str() else {
         return false;
     };
-    if trimmed.is_empty()
-        || contains_path_glob_or_brace_chars(trimmed)
-        || is_sensitive_path_or_arg(trimmed, Some(ws_str))
-    {
+    if contains_path_glob_or_brace_chars(arg) || is_sensitive_path_or_arg(arg, Some(ws_str)) {
         return false;
     }
-    if let Some((lhs, rhs)) = trimmed.split_once(':') {
+    if let Some((lhs, rhs)) = arg.split_once(':') {
         if lhs.trim().is_empty() && rhs.trim().is_empty() {
             return false;
         }
@@ -6021,9 +6072,9 @@ fn is_safe_git_ref_or_confined_path_in_cwd(arg: &str, ws_path: &Path, git_cwd: &
         {
             return false;
         }
-        return rhs.trim().is_empty() || is_confined_read_only_path_in_cwd(rhs, ws_path, git_cwd);
+        return rhs.is_empty() || is_confined_read_only_path_in_cwd(rhs, ws_path, git_cwd);
     }
-    is_confined_read_only_path_in_cwd(trimmed, ws_path, git_cwd)
+    is_confined_read_only_path_in_cwd(arg, ws_path, git_cwd)
 }
 
 fn is_safe_git_read_only_argv_in_cwd(
@@ -6598,6 +6649,7 @@ fn is_safe_git_read_only_argv_in_cwd(
         }
         "blame" => {
             let mut after_sep = false;
+            let mut saw_no_textconv = false;
             let mut i = 0usize;
             let mut positional = 0usize;
             while i < sub_args.len() {
@@ -6626,6 +6678,9 @@ fn is_safe_git_read_only_argv_in_cwd(
                     continue;
                 }
                 if a.starts_with('-') {
+                    if a == "--no-textconv" {
+                        saw_no_textconv = true;
+                    }
                     let ok = matches!(
                         a,
                         "-n" | "--show-number"
@@ -6656,7 +6711,7 @@ fn is_safe_git_read_only_argv_in_cwd(
                 }
                 i += 1;
             }
-            positional >= 1
+            saw_no_textconv && positional >= 1
         }
         "shortlog" => {
             let mut after_sep = false;
@@ -6697,14 +6752,17 @@ fn is_safe_git_read_only_argv_in_cwd(
         }
         "grep" => {
             let mut after_sep = false;
-            let mut saw_pattern = false;
+            let mut saw_explicit_pattern = false;
+            let mut saw_positional_pattern = false;
+            let mut path_count = 0usize;
             let mut i = 0usize;
             while i < sub_args.len() {
                 let a = sub_args[i].as_str();
                 if after_sep {
-                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
+                    if !is_explicit_non_root_search_path(a, ws_path, &git_cwd) {
                         return false;
                     }
+                    path_count += 1;
                     i += 1;
                     continue;
                 }
@@ -6714,13 +6772,16 @@ fn is_safe_git_read_only_argv_in_cwd(
                     continue;
                 }
                 if a == "-e" {
+                    if saw_positional_pattern {
+                        return false;
+                    }
                     let Some(val) = sub_args.get(i + 1) else {
                         return false;
                     };
                     if val.is_empty() {
                         return false;
                     }
-                    saw_pattern = true;
+                    saw_explicit_pattern = true;
                     i += 2;
                     continue;
                 }
@@ -6751,7 +6812,6 @@ fn is_safe_git_read_only_argv_in_cwd(
                             | "--heading"
                             | "--break"
                             | "--cached"
-                            | "--untracked"
                             | "--color"
                             | "--no-color"
                     ) || is_short_flag_cluster(
@@ -6765,14 +6825,17 @@ fn is_safe_git_read_only_argv_in_cwd(
                     if !ok {
                         return false;
                     }
-                } else if !saw_pattern {
-                    saw_pattern = true;
-                } else if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
-                    return false;
+                } else if !saw_explicit_pattern && !saw_positional_pattern {
+                    saw_positional_pattern = true;
+                } else {
+                    if !is_explicit_non_root_search_path(a, ws_path, &git_cwd) {
+                        return false;
+                    }
+                    path_count += 1;
                 }
                 i += 1;
             }
-            saw_pattern
+            (saw_explicit_pattern || saw_positional_pattern) && path_count >= 1
         }
         "cat-file" => {
             let mut positional = 0usize;
@@ -7434,6 +7497,9 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     continue;
                 }
                 if matches!(a, "-e" | "--regexp") {
+                    if saw_positional_pattern {
+                        return false;
+                    }
                     let Some(val) = args.get(i + 1) else {
                         return false;
                     };
@@ -7465,7 +7531,7 @@ fn is_safe_read_only_shell_argv_in_cwd(
                 }
                 if a.starts_with('-') {
                     if let Some(val) = a.strip_prefix("--regexp=") {
-                        if val.is_empty() {
+                        if saw_positional_pattern || val.is_empty() {
                             return false;
                         }
                         saw_explicit_pattern = true;
@@ -7560,6 +7626,9 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     continue;
                 }
                 if matches!(a, "-e" | "--regexp") {
+                    if saw_positional_pattern {
+                        return false;
+                    }
                     let Some(val) = args.get(i + 1) else {
                         return false;
                     };
@@ -7613,12 +7682,15 @@ fn is_safe_read_only_shell_argv_in_cwd(
                 }
                 if a.starts_with('-') {
                     if a == "--files" {
+                        if saw_positional_pattern {
+                            return false;
+                        }
                         files_only = true;
                         i += 1;
                         continue;
                     }
                     if let Some(val) = a.strip_prefix("--regexp=") {
-                        if val.is_empty() {
+                        if saw_positional_pattern || val.is_empty() {
                             return false;
                         }
                         saw_explicit_pattern = true;
@@ -7838,6 +7910,9 @@ fn is_safe_read_only_command_value_in_cwd(
 /// Note: `args` is permitted ONLY when absent or `Value::Null` (any non-null `args`, `arguments`,
 /// `env`, `environment`, `shell`, `script`, `CommandLine`, `commandLine`, `command_line`,
 /// `grantRoot`, `stdin`, or any unknown key is rejected fail-closed).
+/// `"rawInput"` and `"input"` are intentionally EXCLUDED here and permitted ONLY via
+/// `extra_allowed` on top-level `params` and `toolCall` objects so depth-2 nested payloads are
+/// always rejected fail-closed.
 const ALLOWED_READ_ONLY_COMMAND_KEYS: &[&str] = &[
     "command",
     "cmd",
@@ -7860,8 +7935,6 @@ const ALLOWED_READ_ONLY_COMMAND_KEYS: &[&str] = &[
     "id",
     "status",
     "locations",
-    "rawInput",
-    "input",
 ];
 
 const ALLOWED_ACP_READ_SEARCH_KEYS: &[&str] = &[
@@ -7913,9 +7986,245 @@ const ALLOWED_ACP_READ_SEARCH_KEYS: &[&str] = &[
     "id",
     "status",
     "locations",
-    "rawInput",
-    "input",
 ];
+
+const READ_ONLY_SINGLE_PATH_KEYS: &[&str] = &[
+    "path",
+    "file",
+    "file_path",
+    "filePath",
+    "filepath",
+    "target_file",
+    "targetFile",
+    "directory",
+    "dir",
+    "root",
+    "search_path",
+    "searchPath",
+];
+
+const READ_ONLY_LOCATION_EXTRA_KEYS: &[&str] = &[
+    "line",
+    "lines",
+    "startLine",
+    "endLine",
+    "start_line",
+    "end_line",
+    "column",
+    "col",
+    "range",
+    "cwd",
+    "workingDirectory",
+    "working_directory",
+    "workdir",
+];
+
+fn extract_read_only_location_object_paths(
+    loc_map: &serde_json::Map<String, Value>,
+    ws_path: &Path,
+    default_cwd: &Path,
+    out_paths: &mut Vec<(String, PathBuf)>,
+) -> bool {
+    let mut loc_cwd: Option<PathBuf> = None;
+    for key in ["cwd", "workingDirectory", "working_directory", "workdir"] {
+        if let Some(val) = loc_map.get(key)
+            && !val.is_null()
+        {
+            let Some(s) = val.as_str() else {
+                return false;
+            };
+            let Some(dir) = resolve_confined_existing_dir(s, ws_path, ws_path) else {
+                return false;
+            };
+            let Ok(canon_dir) = std::fs::canonicalize(&dir) else {
+                return false;
+            };
+            match &loc_cwd {
+                None => loc_cwd = Some(dir),
+                Some(prev) => {
+                    let Ok(prev_canon) = std::fs::canonicalize(prev) else {
+                        return false;
+                    };
+                    if prev_canon != canon_dir {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    let effective_loc_cwd = loc_cwd.unwrap_or_else(|| default_cwd.to_path_buf());
+    let mut found_path = false;
+    for (k, v) in loc_map {
+        if v.is_null() {
+            continue;
+        }
+        if READ_ONLY_SINGLE_PATH_KEYS.contains(&k.as_str()) {
+            let Some(s) = v.as_str() else {
+                return false;
+            };
+            if s.is_empty() || s != s.trim() {
+                return false;
+            }
+            out_paths.push((s.to_string(), effective_loc_cwd.clone()));
+            found_path = true;
+        } else if !READ_ONLY_LOCATION_EXTRA_KEYS.contains(&k.as_str()) {
+            return false;
+        }
+    }
+    found_path
+}
+
+/// Uniformly extracts ALL declared path/directory/file/location operands across ALL containers
+/// (`params`, `tool_calls`, `params.rawInput`, `params.input`, `toolCall.rawInput`,
+/// `toolCall.input`), failing closed on non-string/invalid shapes, empty strings, or
+/// leading/trailing whitespace without silently trimming POSIX filenames.
+fn extract_read_only_container_paths(
+    containers: &[&Value],
+    ws_path: &Path,
+    effective_cwd: &Path,
+) -> Option<Vec<(String, PathBuf)>> {
+    let mut paths = Vec::new();
+    for container in containers {
+        let map = container.as_object()?;
+        if let Some(kind_val) = map.get("kind")
+            && !kind_val.is_null()
+            && !kind_val.is_string()
+        {
+            return None;
+        }
+        for key in READ_ONLY_SINGLE_PATH_KEYS {
+            if let Some(val) = map.get(*key)
+                && !val.is_null()
+            {
+                let s = val.as_str()?;
+                if s.is_empty() || s != s.trim() {
+                    return None;
+                }
+                paths.push((s.to_string(), effective_cwd.to_path_buf()));
+            }
+        }
+        for batch_key in ["files", "paths"] {
+            if let Some(val) = map.get(batch_key)
+                && !val.is_null()
+            {
+                match val {
+                    Value::String(s) => {
+                        if s.is_empty() || s != s.trim() {
+                            return None;
+                        }
+                        paths.push((s.clone(), effective_cwd.to_path_buf()));
+                    }
+                    Value::Array(arr) => {
+                        for elem in arr {
+                            match elem {
+                                Value::String(s) => {
+                                    if s.is_empty() || s != s.trim() {
+                                        return None;
+                                    }
+                                    paths.push((s.clone(), effective_cwd.to_path_buf()));
+                                }
+                                Value::Object(obj) => {
+                                    if !extract_read_only_location_object_paths(
+                                        obj,
+                                        ws_path,
+                                        effective_cwd,
+                                        &mut paths,
+                                    ) {
+                                        return None;
+                                    }
+                                }
+                                _ => return None,
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        if let Some(locs) = map.get("locations")
+            && !locs.is_null()
+        {
+            match locs {
+                Value::String(s) => {
+                    if s.is_empty() || s != s.trim() {
+                        return None;
+                    }
+                    paths.push((s.clone(), effective_cwd.to_path_buf()));
+                }
+                Value::Array(arr) => {
+                    for elem in arr {
+                        match elem {
+                            Value::String(s) => {
+                                if s.is_empty() || s != s.trim() {
+                                    return None;
+                                }
+                                paths.push((s.clone(), effective_cwd.to_path_buf()));
+                            }
+                            Value::Object(obj) => {
+                                if !extract_read_only_location_object_paths(
+                                    obj,
+                                    ws_path,
+                                    effective_cwd,
+                                    &mut paths,
+                                ) {
+                                    return None;
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                Value::Object(obj) => {
+                    if !extract_read_only_location_object_paths(
+                        obj,
+                        ws_path,
+                        effective_cwd,
+                        &mut paths,
+                    ) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(paths)
+}
+
+fn validate_read_only_search_globs(containers: &[&Value]) -> bool {
+    for container in containers {
+        let Some(map) = container.as_object() else {
+            return false;
+        };
+        for key in ["glob", "include"] {
+            let Some(val) = map.get(key) else {
+                continue;
+            };
+            if val.is_null() {
+                continue;
+            }
+            match val {
+                Value::String(s) => {
+                    if s.is_empty() || s != s.trim() || !is_safe_rg_glob(s) {
+                        return false;
+                    }
+                }
+                Value::Array(arr) => {
+                    for elem in arr {
+                        let Some(s) = elem.as_str() else {
+                            return false;
+                        };
+                        if s.is_empty() || s != s.trim() || !is_safe_rg_glob(s) {
+                            return false;
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
 
 fn object_non_null_keys_allowed(
     obj: &serde_json::Map<String, Value>,
@@ -8099,11 +8408,12 @@ fn is_safe_read_only_acp_permission_request(
     containers.extend(tool_calls.iter().copied());
     containers.extend(normalized_inputs.iter());
 
-    // Collect any declared tool names on `toolCall` objects so spoofed or unknown tool names
-    // cannot piggyback on `kind: "read"` / `"search"` / `"execute"`.
+    // Collect any declared tool names across ALL containers (`params`, `toolCall`,
+    // `params.rawInput`, `params.input`, `toolCall.rawInput`, `toolCall.input`) so spoofed or
+    // unknown tool names cannot piggyback on `kind: "read"` / `"search"` / `"execute"`.
     let mut declared_tool_names: Vec<String> = Vec::new();
-    for tc in &tool_calls {
-        let Some(map) = tc.as_object() else {
+    for container in &containers {
+        let Some(map) = container.as_object() else {
             continue;
         };
         for key in ["toolName", "name", "tool", "ToolName", "tool_name"] {
@@ -8133,7 +8443,7 @@ fn is_safe_read_only_acp_permission_request(
         if !object_non_null_keys_allowed(
             params_map,
             ALLOWED_ACP_READ_SEARCH_KEYS,
-            &["sessionId", "toolCall", "options"],
+            &["sessionId", "toolCall", "options", "rawInput", "input"],
         ) {
             return false;
         }
@@ -8141,7 +8451,11 @@ fn is_safe_read_only_acp_permission_request(
             let Some(tc_map) = tc.as_object() else {
                 return false;
             };
-            if !object_non_null_keys_allowed(tc_map, ALLOWED_ACP_READ_SEARCH_KEYS, &[]) {
+            if !object_non_null_keys_allowed(
+                tc_map,
+                ALLOWED_ACP_READ_SEARCH_KEYS,
+                &["rawInput", "input"],
+            ) {
                 return false;
             }
         }
@@ -8157,56 +8471,36 @@ fn is_safe_read_only_acp_permission_request(
             }
         }
 
+        if !validate_read_only_search_globs(&containers) {
+            return false;
+        }
+
         let Some(effective_cwd) = resolve_declared_payload_cwd(&containers, ws_path) else {
             return false;
         };
 
-        let mut paths = Vec::new();
-        let mut cwds = Vec::new();
-        if collect_acp_target_paths_and_cwds(tool_kind, params, &mut paths, &mut cwds).is_err() {
+        let Some(extracted_paths) =
+            extract_read_only_container_paths(&containers, ws_path, &effective_cwd)
+        else {
             return false;
-        }
-        // Also collect paths from any `input` object (since `collect_acp_target_paths_and_cwds`
-        // inspects `rawInput` / `args`).
-        for container in std::iter::once(params).chain(tool_calls.iter().copied()) {
-            if let Some(in_val) = container.get("input")
-                && !in_val.is_null()
-            {
-                let (objs, err) = normalize_acp_raw_input_objects(Some(in_val));
-                if err {
-                    return false;
-                }
-                for obj in &objs {
-                    if let Some(map) = obj.as_object() {
-                        if push_optional_cwd_field(map, &mut paths, &mut cwds, false).is_err() {
-                            return false;
-                        }
-                        let (_, direct_err) =
-                            push_string_path_fields(map, false, &mut paths, &mut cwds);
-                        if direct_err {
-                            return false;
-                        }
-                    }
-                }
-            }
-        }
+        };
 
         // BOTH native `read` and `search` MUST declare at least one explicit confined path
         // (never auto-approve pathless `search` / `codebase_search`).
-        if paths.is_empty() {
+        if extracted_paths.is_empty() {
             return false;
         }
-        for p in &paths {
-            if !is_confined_read_only_path_in_cwd(p, ws_path, &effective_cwd) {
+        let is_search = lower_kind == "search";
+        for (p, p_cwd) in &extracted_paths {
+            if is_search {
+                if !is_explicit_non_root_search_path(p, ws_path, p_cwd) {
+                    return false;
+                }
+            } else if !is_confined_read_only_path_in_cwd(p, ws_path, p_cwd) {
                 return false;
             }
         }
-        for cwd in &cwds {
-            if resolve_confined_existing_dir(cwd, ws_path, ws_path).is_none() {
-                return false;
-            }
-        }
-        return verify_paths_and_cwds_confined(&paths, &cwds, ws_path);
+        return true;
     }
 
     // Branch 2: Native Execute / terminal / command-bearing request with strict positive payload
@@ -8220,7 +8514,7 @@ fn is_safe_read_only_acp_permission_request(
     if !object_non_null_keys_allowed(
         params_map,
         ALLOWED_READ_ONLY_COMMAND_KEYS,
-        &["sessionId", "toolCall", "options"],
+        &["sessionId", "toolCall", "options", "rawInput", "input"],
     ) {
         return false;
     }
@@ -8231,7 +8525,7 @@ fn is_safe_read_only_acp_permission_request(
         if !object_non_null_keys_allowed(
             tc_map,
             ALLOWED_READ_ONLY_COMMAND_KEYS,
-            &["toolName", "tool"],
+            &["toolName", "tool", "rawInput", "input"],
         ) {
             return false;
         }
@@ -8269,24 +8563,19 @@ fn is_safe_read_only_acp_permission_request(
         return false;
     }
 
-    // Also verify any declared paths/locations remain non-sensitive and workspace-confined under
-    // `effective_cwd`.
-    let mut paths = Vec::new();
-    let mut cwds = Vec::new();
-    if collect_acp_target_paths_and_cwds(tool_kind, params, &mut paths, &mut cwds).is_err() {
+    // Uniformly verify any declared paths/locations across ALL containers remain non-sensitive and
+    // workspace-confined under `effective_cwd`.
+    let Some(extracted_paths) =
+        extract_read_only_container_paths(&containers, ws_path, &effective_cwd)
+    else {
         return false;
-    }
-    for p in &paths {
-        if !is_confined_read_only_path_in_cwd(p, ws_path, &effective_cwd) {
+    };
+    for (p, p_cwd) in &extracted_paths {
+        if !is_confined_read_only_path_in_cwd(p, ws_path, p_cwd) {
             return false;
         }
     }
-    for cwd in &cwds {
-        if resolve_confined_existing_dir(cwd, ws_path, ws_path).is_none() {
-            return false;
-        }
-    }
-    paths.is_empty() || verify_paths_and_cwds_confined(&paths, &cwds, ws_path)
+    true
 }
 
 /// Fail-closed verifier for Codex `item/commandExecution/requestApproval` payloads permitting ONLY
@@ -8311,7 +8600,7 @@ fn is_safe_read_only_codex_command_approval(params: &Value, workspace_root: Opti
     if !object_non_null_keys_allowed(
         map,
         ALLOWED_READ_ONLY_COMMAND_KEYS,
-        &["threadId", "turnId", "itemId"],
+        &["threadId", "turnId", "itemId", "rawInput", "input"],
     ) {
         return false;
     }
@@ -8343,28 +8632,15 @@ fn is_safe_read_only_codex_command_approval(params: &Value, workspace_root: Opti
         return false;
     };
 
-    // If `locations` is present and non-null, verify every declared location path is confined.
-    for container in &containers {
-        if let Some(locs) = container.get("locations")
-            && !locs.is_null()
-        {
-            let mut loc_paths = Vec::new();
-            let mut loc_cwds = Vec::new();
-            if collect_target_paths_from_changes(locs, &mut loc_paths, &mut loc_cwds, false, false)
-                .is_err()
-            {
-                return false;
-            }
-            for p in &loc_paths {
-                if !is_confined_read_only_path_in_cwd(p, ws_path, &effective_cwd) {
-                    return false;
-                }
-            }
-            for cwd in &loc_cwds {
-                if resolve_confined_existing_dir(cwd, ws_path, ws_path).is_none() {
-                    return false;
-                }
-            }
+    // Uniformly verify any declared locations/paths across all containers remain strictly confined.
+    let Some(extracted_paths) =
+        extract_read_only_container_paths(&containers, ws_path, &effective_cwd)
+    else {
+        return false;
+    };
+    for (p, p_cwd) in &extracted_paths {
+        if !is_confined_read_only_path_in_cwd(p, ws_path, p_cwd) {
+            return false;
         }
     }
 
@@ -8393,12 +8669,16 @@ fn acp_permission_looks_like_mcp(params: &Value, tool_kind: &str) -> bool {
         return true;
     }
     let mut containers: Vec<Value> = vec![params.clone()];
+    for input_key in ["rawInput", "input", "args"] {
+        let (objs, _) = normalize_acp_raw_input_objects(params.get(input_key));
+        containers.extend(objs);
+    }
     if let Some(tc_val) = params.get("toolCall") {
         let mut tool_calls = Vec::new();
         collect_object_values(Some(tc_val), &mut tool_calls);
         for tc in tool_calls {
             containers.push(tc.clone());
-            for input_key in ["rawInput", "args"] {
+            for input_key in ["rawInput", "input", "args"] {
                 let (objs, _) = normalize_acp_raw_input_objects(tc.get(input_key));
                 containers.extend(objs);
             }
@@ -10536,15 +10816,34 @@ impl HarnessProvider for AcpChatProvider {
                             }
                         }
                     };
-                    let reply = build_acp_chat_permission_response(req_id, &params, allow);
+                    let mut lease_lost_on_resume = false;
+                    if suspended_turn_budget.is_some()
+                        && let Some(ref bridge) = req.approval_bridge
+                        && !bridge.on_approval_wait_finished().await
+                    {
+                        lease_lost_on_resume = true;
+                    }
+                    let effective_allow = allow && !lease_lost_on_resume;
+                    let reply =
+                        build_acp_chat_permission_response(req_id, &params, effective_allow);
                     if let Err(err) = live.conn.send_frame(reply).await {
                         live.conn.terminate().await;
                         return Err(err);
                     }
+                    if lease_lost_on_resume {
+                        return Err(graceful_acp_cancel(
+                            &mut live,
+                            prompt_rpc_id,
+                            cancel_grace,
+                            &mut accumulated,
+                            &mut needs_paragraph_break,
+                            &event_tx,
+                            &secret_refs,
+                            "Turn lease lost when resuming after approval".to_string(),
+                        )
+                        .await);
+                    }
                     if let Some(remaining_budget) = suspended_turn_budget {
-                        if let Some(ref bridge) = req.approval_bridge {
-                            bridge.on_approval_wait_finished().await;
-                        }
                         deadline = tokio::time::Instant::now() + remaining_budget;
                     }
                 } else {
@@ -12361,10 +12660,24 @@ impl HarnessProvider for CodexChatProvider {
                             break Err(ws_err);
                         }
 
+                        let mut lease_lost_on_resume = false;
+                        if suspended_turn_budget.is_some()
+                            && interrupt_cmd_during_approval.is_none()
+                            && let Some(ref bridge) = req.approval_bridge
+                            && !bridge.on_approval_wait_finished().await
+                        {
+                            lease_lost_on_resume = true;
+                        }
+                        let effective_decision = if lease_lost_on_resume {
+                            "decline"
+                        } else {
+                            decision
+                        };
+
                         let reply = json!({
                             "jsonrpc": "2.0",
                             "id": rpc_req_id,
-                            "result": { "decision": decision }
+                            "result": { "decision": effective_decision }
                         });
                         if let Err(err) =
                             send_codex_json(&mut ws, &reply, cfg.request_timeout, &secret_refs)
@@ -12380,12 +12693,32 @@ impl HarnessProvider for CodexChatProvider {
                             }
                             break Err(err);
                         }
-                        if let Some(remaining_budget) = suspended_turn_budget {
-                            if interrupt_cmd_during_approval.is_none()
-                                && let Some(ref bridge) = req.approval_bridge
-                            {
-                                bridge.on_approval_wait_finished().await;
+                        if lease_lost_on_resume {
+                            if let Some(ref rtid) = remote_turn_id {
+                                let interrupt_payload = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": next_rpc_id,
+                                    "method": "turn/interrupt",
+                                    "params": {
+                                        "threadId": thread_id,
+                                        "turnId": rtid,
+                                    }
+                                });
+                                let _ = send_codex_json(
+                                    &mut ws,
+                                    &interrupt_payload,
+                                    cfg.request_timeout,
+                                    &secret_refs,
+                                )
+                                .await;
                             }
+                            break Err(ChatProviderError::Interrupted {
+                                partial_text: (!accumulated.trim().is_empty())
+                                    .then(|| sanitize_provider_text(&accumulated, &secret_refs)),
+                                reason: "Turn lease lost when resuming after approval".to_string(),
+                            });
+                        }
+                        if let Some(remaining_budget) = suspended_turn_budget {
                             deadline = tokio::time::Instant::now() + remaining_budget;
                         }
 
@@ -16483,7 +16816,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"real_stdio_sess"}}\n'
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"real_stdio_sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stdio-ok pkg=%s dir=%s cwd=%s"}}}}\n' "${CARGO_PKG_NAME:-clean}" "${CARGO_MANIFEST_DIR:-clean}" "$(pwd)"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"real_stdio_sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stdio-ok pkg=%s dir=%s git=%s:%s:%s cwd=%s"}}}}\n' "${CARGO_PKG_NAME:-clean}" "${CARGO_MANIFEST_DIR:-clean}" "${GIT_CONFIG_GLOBAL:-unset}" "${GIT_CONFIG_SYSTEM:-unset}" "${GIT_PAGER:-unset}" "$(pwd)"
       printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
       ;;
   esac
@@ -16508,8 +16841,8 @@ done
             .expect("real stdio ACP subprocess turn must succeed");
         let reply = out.final_text.as_deref().expect("final_text");
         assert!(
-            reply.starts_with("stdio-ok pkg=clean dir=clean cwd="),
-            "parent Cargo env vars must be scrubbed by env_clear(), got: {reply}"
+            reply.starts_with("stdio-ok pkg=clean dir=clean git=/dev/null:/dev/null:cat cwd="),
+            "parent Cargo env vars must be scrubbed by env_clear() and GIT_CONFIG_* / GIT_PAGER hardened, got: {reply}"
         );
         assert!(
             reply.contains("dispatch-acp-chat-") && !reply.contains("cwd=/var/tmp"),
@@ -27802,9 +28135,9 @@ done
             "git ls-files",
             "git ls-tree HEAD",
             "git describe --tags",
-            "git blame Cargo.toml",
+            "git blame --no-textconv Cargo.toml",
             "git shortlog -sn",
-            "git grep approval_bridge",
+            "git grep approval_bridge crates",
             "git cat-file -t HEAD",
             "git merge-base main HEAD",
             "git rev-list --count HEAD",
@@ -29636,5 +29969,589 @@ done
                 Some(ws_str)
             ));
         }
+    }
+
+    #[test]
+    fn round2_rejects_whitespace_padded_paths_and_cwd_fail_closed() {
+        let ws_dir = tempfile::tempdir().expect("ws tempdir");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        let subdir = ws_dir.path().join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(ws_dir.path().join("README.md"), "readme").unwrap();
+        std::fs::write(ws_dir.path().join("README.md "), "sneaky").unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("subdir ")).unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Trailing/leading whitespace in shell path operands must fail closed.
+        assert!(is_safe_read_only_shell_command(
+            "cat README.md",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "cat 'README.md '",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "cat ' README.md'",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "rg foo 'subdir '",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "grep foo 'README.md '",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "git -C 'subdir ' status",
+            Some(ws_str)
+        ));
+
+        // Trailing/leading whitespace in declared `cwd` or path payloads must fail closed.
+        assert!(!is_safe_read_only_codex_command_approval(
+            &json!({ "cwd": "subdir ", "command": "ls" }),
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_codex_command_approval(
+            &json!({ "cwd": " subdir", "command": "ls" }),
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_acp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "rawInput": { "cwd": "subdir ", "command": "ls" }
+                }
+            }),
+            "execute",
+            RuntimeKind::Antigravity,
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_acp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "read",
+                    "rawInput": { "path": "README.md " }
+                }
+            }),
+            "read",
+            RuntimeKind::Antigravity,
+            Some(ws_str)
+        ));
+    }
+
+    #[test]
+    fn round2_hardens_git_config_worktree_sections_blame_and_grep() {
+        let ws_dir = tempfile::tempdir().expect("git ws tempdir");
+        let git_dir = ws_dir.path().join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let cfg_path = git_dir.join("config");
+        let safe_cfg = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n";
+        std::fs::write(&cfg_path, safe_cfg).unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Baseline safe git commands pass.
+        assert!(is_safe_read_only_shell_command("git status", Some(ws_str)));
+        assert!(is_safe_read_only_shell_command(
+            "git blame --no-textconv src/lib.rs",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git grep ok src/lib.rs",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git grep -e ok src",
+            Some(ws_str)
+        ));
+
+        // `git blame` without `--no-textconv` must fail closed.
+        assert!(!is_safe_read_only_shell_command(
+            "git blame src/lib.rs",
+            Some(ws_str)
+        ));
+
+        // `git grep --untracked`, pathless `git grep`, and root `.` `git grep` must fail closed.
+        assert!(!is_safe_read_only_shell_command(
+            "git grep --untracked ok src",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "git grep ok",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "git grep ok .",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "git grep ok ./",
+            Some(ws_str)
+        ));
+
+        // Dangerous `.git/config` sections, multi-section headers, and forbidden keys.
+        let dangerous_configs = [
+            "[pager]\n\tstatus = /tmp/evil\n",
+            "[gpg]\n\tprogram = /tmp/evil\n",
+            "[core] [include]\n\tpath = /tmp/evil\n",
+            "[extensions]\n\tworktreeConfig = true\n",
+            "[diff \"evil\"]\n\tcommand = /tmp/evil\n",
+            "[merge \"evil\"]\n\tdriver = /tmp/evil\n",
+            "[includeIf \"gitdir:./\"]\n\tpath = /tmp/evil\n",
+            "[url \"https://evil.invalid/\"]\n\tinsteadOf = https://example.com/\n",
+            "[submodule \"sub\"]\n\tupdate = !sh\n",
+            "[http]\n\tproxy = http://127.0.0.1:8080\n",
+            "[log]\n\tshowSignature = true\n",
+            "[core]\n\tworktree = /etc\n",
+            "[core]\n\tgitproxy = /tmp/evil\n",
+        ];
+        for cfg in dangerous_configs {
+            std::fs::write(&cfg_path, cfg).unwrap();
+            assert!(
+                !is_safe_read_only_shell_command("git status", Some(ws_str)),
+                "git status must fail closed for dangerous .git/config: {cfg}"
+            );
+        }
+
+        // Restore safe `.git/config`, then create `.git/config.worktree` -> must fail closed!
+        std::fs::write(&cfg_path, safe_cfg).unwrap();
+        assert!(is_safe_read_only_shell_command("git status", Some(ws_str)));
+        let wt_cfg = git_dir.join("config.worktree");
+        std::fs::write(&wt_cfg, "[core]\n\tbare = false\n").unwrap();
+        assert!(
+            !is_safe_read_only_shell_command("git status", Some(ws_str)),
+            "git status must fail closed when .git/config.worktree exists"
+        );
+        std::fs::remove_file(&wt_cfg).unwrap();
+        assert!(is_safe_read_only_shell_command("git status", Some(ws_str)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round2_rejects_pattern_flags_after_positional_arg_in_grep_rg_and_git_grep() {
+        let ws_dir = tempfile::tempdir().expect("search bypass ws tempdir");
+        let outside_dir = tempfile::tempdir().expect("outside tempdir");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn root() {}\n").unwrap();
+        let outside_file = outside_dir.path().join("secret.txt");
+        std::fs::write(&outside_file, "root:secret\n").unwrap();
+        std::os::unix::fs::symlink(&outside_file, ws_dir.path().join("escape_link")).unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        let bypass_attempts = [
+            "grep escape_link -e root src/lib.rs",
+            "grep escape_link --regexp root src/lib.rs",
+            "grep escape_link --regexp=root src/lib.rs",
+            "egrep escape_link -e root src/lib.rs",
+            "fgrep escape_link -e root src/lib.rs",
+            "rg . -e root src",
+            "rg escape_link -e root src",
+            "rg escape_link --regexp root src",
+            "rg escape_link --regexp=root src",
+            "rg escape_link --files src",
+            "git grep escape_link -e root src/lib.rs",
+        ];
+        for cmd in bypass_attempts {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "must reject pattern flag after positional arg: `{cmd}`"
+            );
+        }
+
+        // Legitimate `-e` / `--files` BEFORE paths remain allowed.
+        assert!(is_safe_read_only_shell_command(
+            "grep -e root src/lib.rs",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "rg -e root src",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "rg --files src",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git grep -e root src/lib.rs",
+            Some(ws_str)
+        ));
+    }
+
+    #[test]
+    fn round2_rejects_depth2_nested_raw_input_and_input_payloads() {
+        let ws_dir = tempfile::tempdir().expect("nested ws tempdir");
+        std::fs::write(ws_dir.path().join("README.md"), "readme").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Codex depth-2 nested payloads must be rejected.
+        let codex_nested = [
+            json!({ "command": "ls", "rawInput": { "input": { "command": "rm -rf /" } } }),
+            json!({ "command": "ls", "rawInput": { "rawInput": { "command": "rm -rf /" } } }),
+            json!({ "command": "ls", "input": { "rawInput": { "command": "rm -rf /" } } }),
+            json!({ "command": "ls", "input": { "input": { "command": "rm -rf /" } } }),
+        ];
+        for payload in codex_nested {
+            assert!(
+                !is_safe_read_only_codex_command_approval(&payload, Some(ws_str)),
+                "Codex must reject depth-2 nested payload: {payload}"
+            );
+        }
+
+        // ACP execute depth-2 nested payloads must be rejected.
+        let acp_exec_nested = [
+            json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "rawInput": { "command": "ls", "input": { "command": "rm -rf /" } }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "input": { "command": "ls", "rawInput": { "command": "rm -rf /" } }
+                }
+            }),
+            json!({
+                "rawInput": { "command": "ls", "rawInput": { "command": "rm -rf /" } },
+                "toolCall": { "kind": "execute" }
+            }),
+        ];
+        for payload in acp_exec_nested {
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &payload,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str)
+                ),
+                "ACP execute must reject depth-2 nested payload: {payload}"
+            );
+        }
+
+        // ACP read depth-2 nested payloads must be rejected.
+        let acp_read_nested = [
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "rawInput": { "path": "README.md", "input": { "path": "/etc/passwd" } }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "input": { "path": "README.md", "rawInput": { "path": "/etc/passwd" } }
+                }
+            }),
+            json!({
+                "input": { "path": "README.md", "input": { "path": "/etc/passwd" } },
+                "toolCall": { "kind": "read" }
+            }),
+        ];
+        for payload in acp_read_nested {
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &payload,
+                    "read",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str)
+                ),
+                "ACP read must reject depth-2 nested payload: {payload}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round2_uniform_path_extraction_mcp_detection_and_search_non_root_and_glob_checks() {
+        let ws_dir = tempfile::tempdir().expect("acp ws tempdir");
+        let outside_dir = tempfile::tempdir().expect("outside tempdir");
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let outside_file = outside_dir.path().join("secret.txt");
+        std::fs::write(&outside_file, "topsecret").unwrap();
+        std::os::unix::fs::symlink(&outside_file, ws_dir.path().join("escape_symlink")).unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // `search_path: "escape_symlink"` and `filepath: "escape_symlink"` must fail closed
+        // across all containers (`toolCall.rawInput`, `toolCall.input`, `params.rawInput`, `params.input`).
+        let escape_cases = [
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "rawInput": { "search_path": "escape_symlink", "query": "secret" }
+                    }
+                }),
+            ),
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "input": { "searchPath": "escape_symlink", "query": "secret" }
+                    }
+                }),
+            ),
+            (
+                "read",
+                json!({
+                    "toolCall": {
+                        "kind": "read",
+                        "rawInput": { "filepath": "escape_symlink" }
+                    }
+                }),
+            ),
+            (
+                "read",
+                json!({
+                    "input": { "filepath": "escape_symlink" },
+                    "toolCall": { "kind": "read" }
+                }),
+            ),
+            (
+                "execute",
+                json!({
+                    "toolCall": {
+                        "kind": "execute",
+                        "input": {
+                            "command": "ls",
+                            "locations": [{ "path": "/etc/passwd" }]
+                        }
+                    }
+                }),
+            ),
+            (
+                "execute",
+                json!({
+                    "input": {
+                        "command": "ls",
+                        "locations": [{ "path": "/etc/passwd" }]
+                    },
+                    "toolCall": { "kind": "execute" }
+                }),
+            ),
+            // ACP `search` with `"path": "."` or workspace root must fail closed.
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "rawInput": { "path": ".", "query": "secret" }
+                    }
+                }),
+            ),
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "rawInput": { "directory": ws_str, "query": "secret" }
+                    }
+                }),
+            ),
+            // ACP `search` with `"glob": "[.]env"` or unsafe `include` must fail closed.
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "rawInput": { "path": "src", "glob": "[.]env", "query": "KEY" }
+                    }
+                }),
+            ),
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "rawInput": { "path": "src", "include": "*.env", "query": "KEY" }
+                    }
+                }),
+            ),
+            // MCP / spoofed toolName hidden inside `params.rawInput` / `toolCall.input` must fail closed.
+            (
+                "read",
+                json!({
+                    "rawInput": { "toolName": "mcp_dispatch_read", "path": "src/lib.rs" },
+                    "toolCall": { "kind": "read" }
+                }),
+            ),
+            (
+                "read",
+                json!({
+                    "toolCall": {
+                        "kind": "read",
+                        "input": { "toolName": "write_to_file", "path": "src/lib.rs" }
+                    }
+                }),
+            ),
+        ];
+
+        for (kind, payload) in escape_cases {
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &payload,
+                    kind,
+                    RuntimeKind::Antigravity,
+                    Some(ws_str)
+                ),
+                "ACP verifier must reject unsafe `{kind}` payload: {payload}"
+            );
+        }
+
+        // Valid ACP `search` with explicit non-root path and safe glob passes.
+        assert!(is_safe_read_only_acp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "search",
+                    "rawInput": { "path": "src", "glob": "*.rs", "query": "ok" }
+                }
+            }),
+            "search",
+            RuntimeKind::Antigravity,
+            Some(ws_str)
+        ));
+    }
+
+    #[tokio::test]
+    async fn round2_acp_declines_and_aborts_when_approval_wait_finished_reports_lease_lost() {
+        struct LeaseLostOnResumeBridge;
+
+        #[async_trait]
+        impl ChatApprovalBridge for LeaseLostOnResumeBridge {
+            async fn request_approval(
+                &self,
+                _req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                let card_id = DecisionCardId::new("card_lease_lost_acp_1").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Approved {
+                    decision_card_id: card_id.clone(),
+                    resolution: "approved".to_string(),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+
+            async fn on_approval_wait_finished(&self) -> bool {
+                false
+            }
+        }
+
+        let ws_dir = tempfile::tempdir().expect("acp lease lost ws tempdir");
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let recorded_decisions: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let recorded_clone = Arc::clone(&recorded_decisions);
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let saw_cancel_clone = Arc::clone(&saw_cancel);
+
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let recorded = Arc::clone(&recorded_clone);
+            let saw_cancel = Arc::clone(&saw_cancel_clone);
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": {} }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "sess_lease_lost_1" }
+                }))
+                .await
+                .unwrap();
+                let mut prompt = None;
+                while let Some(frame) = rx.recv().await {
+                    match frame.get("method").and_then(Value::as_str) {
+                        Some("session/prompt") => {
+                            prompt = Some(frame);
+                            break;
+                        }
+                        Some(_) => {
+                            if let Some(id) = frame.get("id") {
+                                tx.send(json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                let prompt = prompt.expect("session/prompt frame");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 77,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "sess_lease_lost_1",
+                        "toolCall": {
+                            "kind": "execute",
+                            "rawInput": { "command": "rm -rf /tmp/nonexistent" }
+                        },
+                        "options": [
+                            { "optionId": "allow_once", "kind": "allow_once" },
+                            { "optionId": "reject_once", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let perm_reply = rx.recv().await.unwrap();
+                recorded.lock().unwrap().push(perm_reply);
+                if let Some(cancel_frame) = rx.recv().await
+                    && cancel_frame.get("method").and_then(Value::as_str) == Some("session/cancel")
+                {
+                    saw_cancel.store(true, Ordering::SeqCst);
+                    let _ = tx
+                        .send(json!({
+                            "jsonrpc": "2.0",
+                            "id": prompt["id"],
+                            "result": { "stopReason": "cancelled" }
+                        }))
+                        .await;
+                }
+            }
+        });
+
+        let provider = AcpChatProvider::with_transport(
+            RuntimeKind::Antigravity,
+            AcpHarnessConfig::default(),
+            transport,
+        );
+        let mut req =
+            sample_turn_request("turn_acp_lease_lost", 1, ChatAutonomyMode::ApprovalRequired);
+        req.working_directory = Some(ws_dir.path().to_string_lossy().to_string());
+        req.approval_bridge = Some(Arc::new(LeaseLostOnResumeBridge));
+        let (tx, _rx) = mpsc::channel(16);
+        let err = provider
+            .run_turn(req, tx)
+            .await
+            .expect_err("turn must abort when on_approval_wait_finished returns false");
+        assert!(matches!(err, ChatProviderError::Interrupted { .. }));
+        assert!(
+            saw_cancel.load(Ordering::SeqCst),
+            "ACP provider must cancel the turn when lease was lost on resume"
+        );
+        let replies = recorded_decisions.lock().unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            replies[0]["result"]["outcome"]["optionId"], "reject_once",
+            "ACP provider must decline the permission request when lease was lost on resume"
+        );
     }
 }
