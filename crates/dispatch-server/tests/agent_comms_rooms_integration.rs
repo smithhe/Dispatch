@@ -667,7 +667,7 @@ async fn topology_lead_brokered_invites_readonly_runner_and_parent_chat_link_chi
         "parent chat session must record comms_room_opened jump-link event"
     );
 
-    // Wait for Lead B's async `@mention` turn to finish and verify strict `PlanReadOnly`!
+    // Wait for Lead B's async `@mention` turn to finish and verify `ApprovalRequired` + bridge!
     let detail = wait_until_turns_settled(&h, &room_id).await;
     assert_eq!(detail["room"]["turn_count"], 1);
     assert_eq!(detail["messages"].as_array().unwrap().len(), 2);
@@ -680,15 +680,19 @@ async fn topology_lead_brokered_invites_readonly_runner_and_parent_chat_link_chi
         assert_eq!(recorded.len(), 1);
         assert_eq!(
             recorded[0].effective_autonomy,
-            ChatAutonomyMode::PlanReadOnly,
-            "room turns MUST ALWAYS execute in strict PlanReadOnly mode even for FullAccess agents"
+            ChatAutonomyMode::ApprovalRequired,
+            "room turns MUST ALWAYS execute in ApprovalRequired mode even for FullAccess agents"
+        );
+        assert!(
+            recorded[0].approval_bridge.is_some(),
+            "room turns must wire CommsRoomApprovalBridge"
         );
         assert!(recorded[0].working_directory.is_none());
         assert!(recorded[0].mcp_bridge.is_some());
         assert!(
             recorded[0]
                 .workspace_context
-                .contains("strictly READ-ONLY discussion")
+                .contains("Safe read-only inspection")
         );
     }
 
@@ -3213,6 +3217,7 @@ async fn comms_delta_pruning_per_org_bus_isolation_room_lock_eviction_and_multi_
                 resume_from_owner_input: false,
                 expected_escalation_card_id: None,
                 allow_non_active_for_close: false,
+                delivery_events: Vec::new(),
             },
             &[
                 EnqueueCommsTurnInput {
@@ -3270,6 +3275,7 @@ async fn comms_delta_pruning_per_org_bus_isolation_room_lock_eviction_and_multi_
                 resume_from_owner_input: false,
                 expected_escalation_card_id: None,
                 allow_non_active_for_close: false,
+                delivery_events: Vec::new(),
             },
             &[EnqueueCommsTurnInput {
                 id: done_turn_id.clone(),
@@ -3531,6 +3537,7 @@ async fn remote_running_turn_schedules_deduplicated_lease_expiry_wake_and_auto_d
                 resume_from_owner_input: false,
                 expected_escalation_card_id: None,
                 allow_non_active_for_close: false,
+                delivery_events: Vec::new(),
             },
             &[
                 EnqueueCommsTurnInput {
@@ -4036,17 +4043,26 @@ async fn silent_empty_turns_fail_with_diagnostics_while_worker_room_actions_comp
         "error_message must name failed tool: {err1}"
     );
     assert!(
-        err1.contains("read-only mode"),
-        "error_message must explain read-only mode: {err1}"
+        err1.contains("owner approval"),
+        "error_message must explain owner approval policy: {err1}"
     );
-    let events1 = backend
-        .list_comms_events(&org_id, &room1_id, 0)
-        .await
-        .unwrap();
-    assert!(
-        events1
+    let mut saw_turn1_failed_event = false;
+    for _ in 0..80 {
+        let events1 = backend
+            .list_comms_events(&org_id, &room1_id, 0)
+            .await
+            .unwrap();
+        if events1
             .iter()
-            .any(|e| e.event_type == "turn_failed" && e.turn_id.as_ref() == Some(&turn1_id)),
+            .any(|e| e.event_type == "turn_failed" && e.turn_id.as_ref() == Some(&turn1_id))
+        {
+            saw_turn1_failed_event = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_turn1_failed_event,
         "failed silent turn must emit persisted turn_failed event"
     );
 
@@ -4075,7 +4091,26 @@ async fn silent_empty_turns_fail_with_diagnostics_while_worker_room_actions_comp
     assert_eq!(turn2.status, CommsTurnStatus::Failed);
     let err2 = turn2.error_message.as_deref().unwrap();
     assert!(err2.contains("declined_read_only"), "got: {err2}");
-    assert!(err2.contains("read-only mode"), "got: {err2}");
+    assert!(err2.contains("owner approval"), "got: {err2}");
+    let mut saw_turn2_failed_event = false;
+    for _ in 0..80 {
+        let events2 = backend
+            .list_comms_events(&org_id, &room1_id, 0)
+            .await
+            .unwrap();
+        if events2
+            .iter()
+            .any(|e| e.event_type == "turn_failed" && e.turn_id.as_ref() == Some(&turn2_id))
+        {
+            saw_turn2_failed_event = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_turn2_failed_event,
+        "declined-permission silent turn must emit persisted turn_failed event"
+    );
 
     // --- Case 3: Silent empty turn with no tools and no room action -> Failed ---
     behaviors
@@ -4104,14 +4139,24 @@ async fn silent_empty_turns_fail_with_diagnostics_while_worker_room_actions_comp
         turn3.error_message.as_deref(),
         Some("Agent turn ended without posting a response.")
     );
-    let events3 = backend
-        .list_comms_events(&org_id, &room1_id, 0)
-        .await
-        .unwrap();
-    assert!(
-        events3
+    let mut saw_turn3_failed_event = false;
+    for _ in 0..80 {
+        let events3 = backend
+            .list_comms_events(&org_id, &room1_id, 0)
+            .await
+            .unwrap();
+        if events3
             .iter()
             .any(|e| e.event_type == "turn_failed" && e.turn_id.as_ref() == Some(&turn3_id))
+        {
+            saw_turn3_failed_event = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_turn3_failed_event,
+        "empty silent turn must emit persisted turn_failed event"
     );
 
     // --- Case 4a: Worker `invite_to_room` with empty final_text & >200 prior events -> Completed ---
@@ -4630,12 +4675,20 @@ async fn comms_fallback_text_reply_persists_mentions_enqueues_turn_and_enforces_
     assert_eq!(turns_b[1].target_agent_id, lead_id);
     assert_eq!(turns_b[1].status, CommsTurnStatus::Queued);
 
-    let events_b = backend
-        .list_comms_events(&org_id, &room_b_id, 0)
-        .await
-        .unwrap();
+    let mut saw_room_paused_event = false;
+    for _ in 0..80 {
+        let events_b = backend
+            .list_comms_events(&org_id, &room_b_id, 0)
+            .await
+            .unwrap();
+        if events_b.iter().any(|e| e.event_type == "room_paused") {
+            saw_room_paused_event = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(
-        events_b.iter().any(|e| e.event_type == "room_paused"),
+        saw_room_paused_event,
         "room_paused event must be published when fallback mention hits turn_limit"
     );
 }
@@ -4957,6 +5010,7 @@ async fn stale_decision_card_resolution_does_not_clobber_newer_active_escalation
                 resume_from_owner_input: true,
                 expected_escalation_card_id: Some(card_a_id),
                 allow_non_active_for_close: false,
+                delivery_events: Vec::new(),
             },
             &[],
         )
@@ -5950,6 +6004,7 @@ async fn stale_card_a_on_paused_room_reescalated_to_card_b_does_not_clobber_card
                 resume_from_owner_input: true,
                 expected_escalation_card_id: Some(card_a_id),
                 allow_non_active_for_close: false,
+                delivery_events: Vec::new(),
             },
             &[],
         )
@@ -6072,6 +6127,7 @@ async fn append_comms_message_retry_with_same_message_id_is_idempotent() {
         resume_from_owner_input: true,
         expected_escalation_card_id: Some(card_id),
         allow_non_active_for_close: false,
+        delivery_events: Vec::new(),
     };
 
     let turn_1 = EnqueueCommsTurnInput {
@@ -6669,5 +6725,975 @@ async fn needs_owner_input_at_turn_limit_extends_or_blocks_at_max_on_card_resolu
             .as_ref()
             .map(|id| id.as_str()),
         Some(max_card_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn comms_room_approval_bridge_supports_inline_inbox_and_fail_closed_resolution() {
+    use dispatch_core::{ActionType, CommsTurnStatus, DecisionCardId};
+    use dispatch_server::owner::backend::OwnerBackend;
+    use dispatch_server::runtime::{ChatApprovalDecision, ChatApprovalRequest};
+    use std::collections::VecDeque;
+
+    #[derive(Clone)]
+    enum ApprovalTurnScript {
+        RequestAction { action: ActionType, summary: String },
+    }
+
+    struct ApprovalScriptedHarness {
+        scripts: Arc<Mutex<VecDeque<ApprovalTurnScript>>>,
+    }
+
+    #[async_trait]
+    impl HarnessProvider for ApprovalScriptedHarness {
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Codex
+        }
+
+        fn descriptor(&self) -> HarnessProviderDescriptor {
+            HarnessProviderDescriptor {
+                runtime_kind: RuntimeKind::Codex,
+                provider_id: "codex-approval-scripted".to_string(),
+                display_name: "Codex Approval Scripted".to_string(),
+                configured: true,
+                models: vec!["gpt-5.3-codex".to_string()],
+                capabilities: HarnessCapabilities {
+                    supports_streaming: true,
+                    supports_session_resume: false,
+                    supports_mcp: true,
+                    supports_steer: false,
+                    supports_interrupt: true,
+                    supports_worktree_edits: false,
+                },
+            }
+        }
+
+        async fn run_turn(
+            &self,
+            req: ChatProviderTurnRequest,
+            events: mpsc::Sender<ChatTurnEvent>,
+        ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+            let script = self
+                .scripts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted approval turn queued");
+            match script {
+                ApprovalTurnScript::RequestAction { action, summary } => {
+                    assert_eq!(req.effective_autonomy, ChatAutonomyMode::ApprovalRequired);
+                    let bridge = req
+                        .approval_bridge
+                        .as_ref()
+                        .expect("comms turn must wire CommsRoomApprovalBridge");
+                    let reply = match bridge
+                        .request_approval(ChatApprovalRequest {
+                            action,
+                            summary,
+                            repository: req.repository.clone(),
+                        })
+                        .await
+                    {
+                        None => "Action blocked fail-closed; escalating to owner.".to_string(),
+                        Some(mut pending) => match pending.receiver_mut().await {
+                            Ok(ChatApprovalDecision::Approved { .. }) => {
+                                let _ = pending.take_waiter();
+                                "Approval granted; proceeding with work.".to_string()
+                            }
+                            Ok(ChatApprovalDecision::Rejected { reason, .. }) => {
+                                let _ = pending.take_waiter();
+                                format!(
+                                    "Approval rejected ({}); standing down.",
+                                    reason.unwrap_or_else(|| "no reason".to_string())
+                                )
+                            }
+                            Err(_) => {
+                                let _ = pending.take_waiter();
+                                "Approval channel closed.".to_string()
+                            }
+                        },
+                    };
+                    let _ = events
+                        .send(ChatTurnEvent::DeltaText {
+                            delta: reply.clone(),
+                        })
+                        .await;
+                    Ok(ChatProviderTurnOutput {
+                        new_handle: None,
+                        model: Some("gpt-5.3-codex".to_string()),
+                        final_text: Some(reply),
+                        interrupted: false,
+                    })
+                }
+            }
+        }
+
+        async fn interrupt_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _reason: &str,
+        ) -> Result<(), ChatProviderError> {
+            Ok(())
+        }
+
+        async fn steer_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _instruction: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::UnsupportedCapability("steer"))
+        }
+    }
+
+    async fn build_env(
+        with_product: bool,
+        scripts: Arc<Mutex<VecDeque<ApprovalTurnScript>>>,
+    ) -> (
+        Router,
+        Arc<InMemoryOwnerBackend>,
+        OrgId,
+        AgentId,
+        AgentId,
+        String,
+        Option<ProductId>,
+    ) {
+        let mut env = HashMap::new();
+        env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+        env.insert("DISPATCH_WEB_ORIGIN".into(), WEB_ORIGIN.into());
+        let config = Arc::new(ServerConfig::from_map(&env).expect("valid config"));
+
+        let session_store = Arc::new(InMemorySessionStore::new());
+        let worker_store = Arc::new(InMemoryWorkerTokenStore::new());
+        let now = Utc::now();
+        let owner_secret = format!("{NATIVE_OWNER_TOKEN_PREFIX}appr_owner_secret");
+        session_store
+            .create(OwnerSession::new(
+                "sess_appr_owner".into(),
+                hash_native_owner_token(&owner_secret),
+                SessionKind::NativeBearer,
+                "owner-appr".into(),
+                Some("owner@example.com".into()),
+                Some("Owner".into()),
+                None,
+                now,
+                now + ChronoDuration::hours(1),
+            ))
+            .await
+            .unwrap();
+        let auth = AuthService::new(
+            Arc::clone(&config),
+            session_store,
+            worker_store,
+            AuthPolicy::default(),
+            system_clock(),
+        );
+
+        let backend = Arc::new(InMemoryOwnerBackend::new());
+        let org_id = OrgId::new("org_appr_bridge").unwrap();
+        backend
+            .seed_organization(
+                Organization::new(org_id.clone(), "Approval Org", "approval-org").unwrap(),
+            )
+            .await
+            .unwrap();
+        let prod_id = if with_product {
+            let pid = ProductId::new("prod_appr_1").unwrap();
+            backend
+                .seed_product_policy(ProductPolicy::new(
+                    org_id.clone(),
+                    pid.clone(),
+                    PolicyScope::new(
+                        [RepoIdentifier::parse("acme/core").unwrap()],
+                        [TargetEnvironment::development()],
+                        [
+                            ActionType::ReadRepo,
+                            ActionType::RunTests,
+                            ActionType::PushCode,
+                        ],
+                    )
+                    .unwrap(),
+                ))
+                .await;
+            Some(pid)
+        } else {
+            None
+        };
+
+        let team_id = TeamId::new("team_appr").unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Platform", "PLT").unwrap())
+            .await
+            .unwrap();
+        let a1 = AgentId::new("agent_appr_1").unwrap();
+        let a2 = AgentId::new("agent_appr_2").unwrap();
+        for (aid, name) in [(&a1, "Lead"), (&a2, "Builder")] {
+            backend
+                .seed_agent(
+                    Agent::new(
+                        aid.clone(),
+                        org_id.clone(),
+                        team_id.clone(),
+                        name,
+                        "engineer",
+                        RuntimeKind::Codex,
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let state = AppState::with_auth(config, auth)
+            .with_owner_backend(backend.clone())
+            .with_chat_provider(Arc::new(ApprovalScriptedHarness { scripts }));
+        let app = build_router(state).expect("build router");
+        (app, backend, org_id, a1, a2, owner_secret, prod_id)
+    }
+
+    async fn wait_for_approval_requested(
+        backend: &InMemoryOwnerBackend,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        after_seq: i64,
+    ) -> (i64, DecisionCardId, bool) {
+        for _ in 0..100 {
+            let events = backend
+                .list_comms_events(org_id, room_id, after_seq)
+                .await
+                .unwrap();
+            if let Some(ev) = events.iter().find(|e| e.event_type == "approval_requested") {
+                let cid = DecisionCardId::new(
+                    ev.payload_json["decision_card_id"]
+                        .as_str()
+                        .expect("decision_card_id string"),
+                )
+                .unwrap();
+                let backed = ev.payload_json["backed_by_inbox"]
+                    .as_bool()
+                    .expect("backed_by_inbox bool");
+                return (ev.seq, cid, backed);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for approval_requested event");
+    }
+
+    async fn wait_for_turn_completed(
+        backend: &InMemoryOwnerBackend,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+    ) {
+        for _ in 0..100 {
+            let turns = backend.list_comms_turns(org_id, room_id).await.unwrap();
+            if turns
+                .iter()
+                .any(|t| t.id == *turn_id && t.status == CommsTurnStatus::Completed)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for turn {turn_id} to complete");
+    }
+
+    // --- Part 1: Inbox-backed room approvals (inline Approve, inline Reject, Inbox Accept, Fail-Closed) ---
+    let scripts = Arc::new(Mutex::new(VecDeque::new()));
+    let (app, backend, org_id, a1, a2, owner_bearer, prod_id) =
+        build_env(true, Arc::clone(&scripts)).await;
+
+    let (st, created) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Approval Gated Room",
+            "participant_agent_ids": [a1, a2],
+            "product_id": prod_id.unwrap().as_str(),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+
+    // 1a. Inline APPROVE via `POST /api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve`.
+    scripts
+        .lock()
+        .unwrap()
+        .push_back(ApprovalTurnScript::RequestAction {
+            action: ActionType::RunTests,
+            summary: "Run cargo test -p dispatch-core".to_string(),
+        });
+    let (st, posted) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "Please run the test suite.",
+            "mentioned_agent_ids": [a2]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let turn1_id = RoomTurnId::new(posted["enqueued_turns"][0]["id"].as_str().unwrap()).unwrap();
+    let (req_seq_1, card1_id, backed_1) =
+        wait_for_approval_requested(&backend, &org_id, &room_id, 0).await;
+    assert!(
+        backed_1,
+        "product-scoped room approval must be backed_by_inbox"
+    );
+
+    // Verify Decision Inbox surfaces the card with `comms_room_id` so InboxView shows Open Agent Room.
+    let (st, inbox_list) =
+        json_request(&app, Method::GET, "/api/v1/inbox", &owner_bearer, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let inbox_card = inbox_list["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == card1_id.as_str())
+        .expect("approval card must appear in /api/v1/inbox");
+    assert_eq!(inbox_card["comms_room_id"], room_id.as_str());
+
+    let (st, resolved_1) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/approvals/{card1_id}/resolve"),
+        &owner_bearer,
+        Some(json!({ "approve": true, "note": "Looks safe" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "inline approve failed: {resolved_1}");
+    assert_eq!(resolved_1["room_id"], room_id.as_str());
+    assert_eq!(resolved_1["decision_card_id"], card1_id.as_str());
+    assert_eq!(resolved_1["approved"], true);
+
+    wait_for_turn_completed(&backend, &org_id, &room_id, &turn1_id).await;
+    let msgs_1 = backend
+        .list_comms_messages(&org_id, &room_id)
+        .await
+        .unwrap();
+    assert!(
+        msgs_1
+            .iter()
+            .any(|m| m.content.contains("Approval granted")),
+        "turn must resume and post message after inline approval"
+    );
+    let evs_1 = backend
+        .list_comms_events(&org_id, &room_id, req_seq_1)
+        .await
+        .unwrap();
+    assert!(evs_1.iter().any(|e| {
+        e.event_type == "approval_resolved"
+            && e.payload_json["decision_card_id"] == card1_id.as_str()
+            && e.payload_json["approved"] == true
+    }));
+
+    // 1b. Inline REJECT via `POST /api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve`.
+    let latest_seq_1 = evs_1.last().map(|e| e.seq).unwrap_or(req_seq_1);
+    scripts
+        .lock()
+        .unwrap()
+        .push_back(ApprovalTurnScript::RequestAction {
+            action: ActionType::PushCode,
+            summary: "Edit src/lib.rs".to_string(),
+        });
+    let (st, posted2) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "Try editing lib.rs.",
+            "mentioned_agent_ids": [a2]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let turn2_id = RoomTurnId::new(posted2["enqueued_turns"][0]["id"].as_str().unwrap()).unwrap();
+    let (req_seq_2, card2_id, _) =
+        wait_for_approval_requested(&backend, &org_id, &room_id, latest_seq_1).await;
+
+    let (st, resolved_2) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/approvals/{card2_id}/resolve"),
+        &owner_bearer,
+        Some(json!({ "approve": false, "note": "Hold edits for now" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "inline reject failed: {resolved_2}");
+    assert_eq!(resolved_2["approved"], false);
+
+    wait_for_turn_completed(&backend, &org_id, &room_id, &turn2_id).await;
+    let msgs_2 = backend
+        .list_comms_messages(&org_id, &room_id)
+        .await
+        .unwrap();
+    assert!(
+        msgs_2
+            .iter()
+            .any(|m| m.content.contains("Approval rejected") && m.content.contains("Hold edits")),
+        "turn must observe rejection note and post message"
+    );
+    let evs_2 = backend
+        .list_comms_events(&org_id, &room_id, req_seq_2)
+        .await
+        .unwrap();
+    assert!(evs_2.iter().any(|e| {
+        e.event_type == "approval_resolved"
+            && e.payload_json["decision_card_id"] == card2_id.as_str()
+            && e.payload_json["approved"] == false
+    }));
+
+    // 1c. Resolve via Decision Inbox (`POST /api/v1/inbox/{card_id}/resolve`) -> wakes turn
+    //     WITHOUT posting an escalation resume owner message!
+    let latest_seq_2 = evs_2.last().map(|e| e.seq).unwrap_or(req_seq_2);
+    scripts
+        .lock()
+        .unwrap()
+        .push_back(ApprovalTurnScript::RequestAction {
+            action: ActionType::RunTests,
+            summary: "Run integration tests".to_string(),
+        });
+    let (st, posted3) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "Run integration check.",
+            "mentioned_agent_ids": [a2]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let turn3_id = RoomTurnId::new(posted3["enqueued_turns"][0]["id"].as_str().unwrap()).unwrap();
+    let (req_seq_3, card3_id, backed_3) =
+        wait_for_approval_requested(&backend, &org_id, &room_id, latest_seq_2).await;
+    assert!(backed_3);
+
+    let msg_count_before_inbox = backend
+        .list_comms_messages(&org_id, &room_id)
+        .await
+        .unwrap()
+        .len();
+    let (st, inbox_res) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card3_id}/resolve"),
+        &owner_bearer,
+        Some(json!({ "action": "accept", "note": "Approved from Inbox" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "inbox resolve failed: {inbox_res}");
+    assert_eq!(inbox_res["comms_room_delivered"], json!(true));
+
+    wait_for_turn_completed(&backend, &org_id, &room_id, &turn3_id).await;
+    let msgs_3 = backend
+        .list_comms_messages(&org_id, &room_id)
+        .await
+        .unwrap();
+    // Only the agent's resumed reply should be appended (+1), NEVER an Owner escalation resume message!
+    assert_eq!(msgs_3.len(), msg_count_before_inbox + 1);
+    assert!(msgs_3.last().unwrap().content.contains("Approval granted"));
+    let evs_3 = backend
+        .list_comms_events(&org_id, &room_id, req_seq_3)
+        .await
+        .unwrap();
+    assert!(evs_3.iter().any(|e| {
+        e.event_type == "approval_resolved"
+            && e.payload_json["decision_card_id"] == card3_id.as_str()
+            && e.payload_json["approved"] == true
+    }));
+
+    // 1d. Fail-closed privileged action (`ModifyInfrastructure`) emits `blocked_requires_owner_approval`.
+    let latest_seq_3 = evs_3.last().map(|e| e.seq).unwrap_or(req_seq_3);
+    scripts
+        .lock()
+        .unwrap()
+        .push_back(ApprovalTurnScript::RequestAction {
+            action: ActionType::ModifyInfrastructure,
+            summary: "terraform apply".to_string(),
+        });
+    let (st, posted4) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/messages"),
+        &owner_bearer,
+        Some(json!({
+            "content": "Apply infra.",
+            "mentioned_agent_ids": [a2]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let turn4_id = RoomTurnId::new(posted4["enqueued_turns"][0]["id"].as_str().unwrap()).unwrap();
+    wait_for_turn_completed(&backend, &org_id, &room_id, &turn4_id).await;
+    let evs_4 = backend
+        .list_comms_events(&org_id, &room_id, latest_seq_3)
+        .await
+        .unwrap();
+    assert!(evs_4.iter().any(|e| {
+        e.event_type == "approval_resolved"
+            && e.payload_json["approved"] == false
+            && e.payload_json["resolution"] == "blocked_requires_owner_approval"
+    }));
+
+    // --- Part 2: Room-scoped live approval (org with NO active product -> backed_by_inbox: false) ---
+    let scripts_np = Arc::new(Mutex::new(VecDeque::new()));
+    let (app_np, backend_np, org_np, np_a1, np_a2, owner_np, _) =
+        build_env(false, Arc::clone(&scripts_np)).await;
+    let (st, created_np) = json_request(
+        &app_np,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_np,
+        Some(json!({
+            "title": "No-Product Workspace Room",
+            "participant_agent_ids": [np_a1, np_a2],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_np = RoomId::new(created_np["room"]["id"].as_str().unwrap()).unwrap();
+
+    scripts_np
+        .lock()
+        .unwrap()
+        .push_back(ApprovalTurnScript::RequestAction {
+            action: ActionType::RunTests,
+            summary: "Run local check".to_string(),
+        });
+    let (st, posted_np) = json_request(
+        &app_np,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_np}/messages"),
+        &owner_np,
+        Some(json!({
+            "content": "Run local check.",
+            "mentioned_agent_ids": [np_a2]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let turn_np_id =
+        RoomTurnId::new(posted_np["enqueued_turns"][0]["id"].as_str().unwrap()).unwrap();
+    let (req_seq_np, card_np_id, backed_np) =
+        wait_for_approval_requested(&backend_np, &org_np, &room_np, 0).await;
+    assert!(
+        !backed_np,
+        "org without active products must issue room-scoped live approval (backed_by_inbox: false)"
+    );
+
+    let (st, resolved_np) = json_request(
+        &app_np,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_np}/approvals/{card_np_id}/resolve"),
+        &owner_np,
+        Some(json!({ "approve": true })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "room-scoped inline approve failed: {resolved_np}"
+    );
+    assert_eq!(resolved_np["approved"], true);
+
+    // Double-resolving the same room-scoped approval must return 409 Conflict.
+    let (st_dup, _) = json_request(
+        &app_np,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_np}/approvals/{card_np_id}/resolve"),
+        &owner_np,
+        Some(json!({ "approve": true })),
+    )
+    .await;
+    assert_eq!(st_dup, StatusCode::CONFLICT);
+
+    wait_for_turn_completed(&backend_np, &org_np, &room_np, &turn_np_id).await;
+    let evs_np = backend_np
+        .list_comms_events(&org_np, &room_np, req_seq_np)
+        .await
+        .unwrap();
+    assert!(evs_np.iter().any(|e| {
+        e.event_type == "approval_resolved"
+            && e.payload_json["decision_card_id"] == card_np_id.as_str()
+            && e.payload_json["approved"] == true
+    }));
+}
+
+#[tokio::test]
+async fn comms_room_pause_and_close_cancel_pending_approvals_and_interrupt_turn() {
+    use dispatch_core::{ActionType, CommsTurnStatus, DecisionCardId};
+    use dispatch_server::owner::backend::OwnerBackend;
+    use dispatch_server::runtime::ChatApprovalRequest;
+
+    struct BlockingApprovalHarness;
+
+    #[async_trait]
+    impl HarnessProvider for BlockingApprovalHarness {
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Codex
+        }
+
+        fn descriptor(&self) -> HarnessProviderDescriptor {
+            HarnessProviderDescriptor {
+                runtime_kind: RuntimeKind::Codex,
+                provider_id: "codex-blocking-approval".to_string(),
+                display_name: "Codex Blocking Approval".to_string(),
+                configured: true,
+                models: vec!["gpt-5.3-codex".to_string()],
+                capabilities: HarnessCapabilities {
+                    supports_streaming: true,
+                    supports_session_resume: false,
+                    supports_mcp: true,
+                    supports_steer: false,
+                    supports_interrupt: true,
+                    supports_worktree_edits: false,
+                },
+            }
+        }
+
+        async fn run_turn(
+            &self,
+            req: ChatProviderTurnRequest,
+            _events: mpsc::Sender<ChatTurnEvent>,
+        ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+            let bridge = req.approval_bridge.expect("approval bridge wired");
+            let mut pending = bridge
+                .request_approval(ChatApprovalRequest {
+                    action: ActionType::RunTests,
+                    summary: "Long-running approval check".to_string(),
+                    repository: None,
+                })
+                .await
+                .expect("pending approval created");
+            let _ = pending.receiver_mut().await;
+            Ok(ChatProviderTurnOutput {
+                new_handle: None,
+                model: Some("gpt-5.3-codex".to_string()),
+                final_text: Some("Finished".to_string()),
+                interrupted: false,
+            })
+        }
+
+        async fn interrupt_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _reason: &str,
+        ) -> Result<(), ChatProviderError> {
+            Ok(())
+        }
+
+        async fn steer_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _instruction: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::UnsupportedCapability("steer"))
+        }
+    }
+
+    let mut env = HashMap::new();
+    env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    env.insert("DISPATCH_WEB_ORIGIN".into(), WEB_ORIGIN.into());
+    let config = Arc::new(ServerConfig::from_map(&env).expect("valid config"));
+
+    let session_store = Arc::new(InMemorySessionStore::new());
+    let worker_store = Arc::new(InMemoryWorkerTokenStore::new());
+    let now = Utc::now();
+    let owner_bearer = format!("{NATIVE_OWNER_TOKEN_PREFIX}cancel_owner_secret");
+    session_store
+        .create(OwnerSession::new(
+            "sess_cancel_owner".into(),
+            hash_native_owner_token(&owner_bearer),
+            SessionKind::NativeBearer,
+            "owner-cancel".into(),
+            Some("owner@example.com".into()),
+            Some("Owner".into()),
+            None,
+            now,
+            now + ChronoDuration::hours(1),
+        ))
+        .await
+        .unwrap();
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        session_store,
+        worker_store,
+        AuthPolicy::default(),
+        system_clock(),
+    );
+
+    let backend = Arc::new(InMemoryOwnerBackend::new());
+    let org_id = OrgId::new("org_appr_cancel").unwrap();
+    backend
+        .seed_organization(Organization::new(org_id.clone(), "Cancel Org", "cancel-org").unwrap())
+        .await
+        .unwrap();
+    let prod_id = ProductId::new("prod_cancel_1").unwrap();
+    backend
+        .seed_product_policy(ProductPolicy::new(
+            org_id.clone(),
+            prod_id.clone(),
+            PolicyScope::new(
+                [RepoIdentifier::parse("acme/cancel").unwrap()],
+                [TargetEnvironment::development()],
+                [ActionType::ReadRepo, ActionType::RunTests],
+            )
+            .unwrap(),
+        ))
+        .await;
+    let team_id = TeamId::new("team_cancel").unwrap();
+    backend
+        .seed_team(Team::new(team_id.clone(), org_id.clone(), "Team", "TM").unwrap())
+        .await
+        .unwrap();
+    let a1 = AgentId::new("agent_cancel_1").unwrap();
+    backend
+        .seed_agent(
+            Agent::new(
+                a1.clone(),
+                org_id.clone(),
+                team_id,
+                "Worker",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let state = AppState::with_auth(config, auth)
+        .with_owner_backend(backend.clone())
+        .with_chat_provider(Arc::new(BlockingApprovalHarness));
+    let app = build_router(state).expect("build router");
+
+    for (label, action_endpoint, body) in [
+        ("pause", "pause", Some(json!({ "reason": "Owner paused" }))),
+        ("close", "close", None),
+    ] {
+        let (st, created) = json_request(
+            &app,
+            Method::POST,
+            "/api/v1/comms/rooms",
+            &owner_bearer,
+            Some(json!({
+                "title": format!("Cancel via {label}"),
+                "participant_agent_ids": [a1],
+                "product_id": prod_id.as_str(),
+                "initial_message": "Start approval-waiting turn",
+                "mentioned_agent_ids": [a1],
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+        let turn_id = RoomTurnId::new(created["turns"][0]["id"].as_str().unwrap()).unwrap();
+
+        // Wait until `approval_requested` is persisted AND verify `leased_until` was renewed.
+        let mut card_id: Option<DecisionCardId> = None;
+        for _ in 0..100 {
+            let events = backend
+                .list_comms_events(&org_id, &room_id, 0)
+                .await
+                .unwrap();
+            if let Some(ev) = events.iter().find(|e| e.event_type == "approval_requested") {
+                card_id = Some(
+                    DecisionCardId::new(ev.payload_json["decision_card_id"].as_str().unwrap())
+                        .unwrap(),
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let card_id = card_id.expect("approval_requested event must appear");
+
+        let running_turns = backend.list_comms_turns(&org_id, &room_id).await.unwrap();
+        let active_turn = running_turns.iter().find(|t| t.id == turn_id).unwrap();
+        assert!(
+            active_turn.leased_until.is_some(),
+            "waiting on approval must renew turn leased_until so another replica cannot steal it"
+        );
+
+        // Trigger pause or close while turn is waiting on approval.
+        let (st, act_res) = json_request(
+            &app,
+            Method::POST,
+            &format!("/api/v1/comms/rooms/{room_id}/{action_endpoint}"),
+            &owner_bearer,
+            body,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{label} failed: {act_res}");
+        assert_eq!(act_res["interrupted_active_turn"], true);
+
+        // Verify the Decision Inbox card was atomically cancelled in storage.
+        let card_rec = backend
+            .get_decision_card_record(&org_id, &card_id)
+            .await
+            .unwrap()
+            .expect("decision card exists");
+        assert!(
+            card_rec.card.resolution().is_some(),
+            "pending approval card must be cancelled in storage on room {label}"
+        );
+
+        // Verify `approval_resolved` (cancelled) and `turn_interrupted` are persisted.
+        let mut saw_cancelled = false;
+        let mut saw_interrupted = false;
+        for _ in 0..100 {
+            let events = backend
+                .list_comms_events(&org_id, &room_id, 0)
+                .await
+                .unwrap();
+            saw_cancelled = events.iter().any(|e| {
+                e.event_type == "approval_resolved"
+                    && e.payload_json["decision_card_id"] == card_id.as_str()
+                    && e.payload_json["approved"] == false
+                    && e.payload_json["resolution"] == "cancelled"
+            });
+            let turns = backend.list_comms_turns(&org_id, &room_id).await.unwrap();
+            saw_interrupted = turns
+                .iter()
+                .any(|t| t.id == turn_id && t.status == CommsTurnStatus::Interrupted);
+            if saw_cancelled && saw_interrupted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_cancelled,
+            "room {label} must emit approval_resolved with resolution=cancelled"
+        );
+        assert!(
+            saw_interrupted,
+            "room {label} must mark active approval-waiting turn as Interrupted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn comms_room_decision_card_delivery_atomically_persists_events_with_idempotent_retry() {
+    use dispatch_core::{CommsMessageSenderKind, CommsRoomStatus, DecisionCardId, RoomMessageId};
+    use dispatch_server::owner::backend::{AppendCommsMessageInput, CommsRoomEventSeed};
+
+    let h = setup_comms_harness().await;
+
+    let (st, created) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &h.owner_bearer,
+        Some(json!({
+            "title": "Atomic Delivery Events Room",
+            "participant_agent_ids": [h.lead_a_id, h.ic_a1_id],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+
+    let (st, esc) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_id}/escalate"),
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "reason": "Need owner sign-off",
+            "question": "Ship now?"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let card_id = DecisionCardId::new(esc["escalation_card_id"].as_str().unwrap()).unwrap();
+
+    let msg_id = RoomMessageId::new("rmsg_atomic_delivery_1").unwrap();
+    let input = AppendCommsMessageInput {
+        id: msg_id.clone(),
+        org_id: h.org_id.clone(),
+        room_id: room_id.clone(),
+        sender_kind: CommsMessageSenderKind::Owner,
+        sender_agent_id: None,
+        turn_id: None,
+        content: "Owner approved escalation.".to_string(),
+        mentioned_agent_ids: Vec::new(),
+        model: None,
+        tool_summary_json: None,
+        resume_from_owner_input: true,
+        expected_escalation_card_id: Some(card_id.clone()),
+        allow_non_active_for_close: false,
+        delivery_events: vec![
+            CommsRoomEventSeed::RoomResumed {
+                resumed_by: "decision_card_resolved".to_string(),
+                decision_card_id: card_id.clone(),
+            },
+            CommsRoomEventSeed::MessagePosted {
+                sender_name: Some("Owner".to_string()),
+            },
+        ],
+    };
+
+    let first = h
+        .state
+        .owner
+        .backend()
+        .append_comms_message_and_enqueue_turns(&input, &[])
+        .await
+        .expect("first atomic append succeeds");
+    assert!(!first.already_existed);
+    assert!(first.resumed_from_owner_input);
+    assert_eq!(first.room.status, CommsRoomStatus::Active);
+    assert_eq!(first.persisted_events.len(), 2);
+    assert_eq!(first.persisted_events[0].event_type, "room_resumed");
+    assert_eq!(first.persisted_events[1].event_type, "message_posted");
+    assert_eq!(
+        first.persisted_events[1].payload_json["message"]["id"],
+        msg_id.as_str()
+    );
+
+    // Idempotent retry returns `already_existed: true` and persists zero duplicate events.
+    let retry = h
+        .state
+        .owner
+        .backend()
+        .append_comms_message_and_enqueue_turns(&input, &[])
+        .await
+        .expect("idempotent retry succeeds");
+    assert!(retry.already_existed);
+    assert!(retry.persisted_events.is_empty());
+
+    let all_events = h
+        .state
+        .owner
+        .backend()
+        .list_comms_events(&h.org_id, &room_id, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        all_events
+            .iter()
+            .filter(|e| e.event_type == "room_resumed")
+            .count(),
+        1
+    );
+    assert_eq!(
+        all_events
+            .iter()
+            .filter(|e| {
+                e.event_type == "message_posted"
+                    && e.payload_json["message"]["id"] == msg_id.as_str()
+            })
+            .count(),
+        1
     );
 }

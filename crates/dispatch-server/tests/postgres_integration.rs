@@ -9132,6 +9132,7 @@ async fn migration_0015_agent_comms_rooms_and_team_leads_postgres_parity() {
             resume_from_owner_input: false,
             expected_escalation_card_id: None,
             allow_non_active_for_close: false,
+            delivery_events: Vec::new(),
         })
         .await
         .unwrap();
@@ -9347,6 +9348,7 @@ async fn migration_0015_agent_comms_rooms_and_team_leads_postgres_parity() {
                 resume_from_owner_input: true,
                 expected_escalation_card_id: None,
                 allow_non_active_for_close: false,
+                delivery_events: Vec::new(),
             },
             &[],
         )

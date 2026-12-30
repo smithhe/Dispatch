@@ -5195,6 +5195,49 @@
         ],
         "type": "object"
       },
+      "ResolveCommsApprovalRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve`.",
+        "properties": {
+          "approve": {
+            "type": "boolean"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "approve"
+        ],
+        "type": "object"
+      },
+      "ResolveCommsApprovalResponse": {
+        "description": "Response returned by `POST /api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve`.",
+        "properties": {
+          "approved": {
+            "type": "boolean"
+          },
+          "decision_card_id": {
+            "$ref": "#/components/schemas/DecisionCardId"
+          },
+          "resolution": {
+            "type": "string"
+          },
+          "room_id": {
+            "$ref": "#/components/schemas/RoomId"
+          }
+        },
+        "required": [
+          "room_id",
+          "decision_card_id",
+          "approved",
+          "resolution"
+        ],
+        "type": "object"
+      },
       "ResolveInboxCardRequest": {
         "description": "Request body for `POST /api/v1/inbox/{card_id}/resolve`.",
         "properties": {
@@ -12590,6 +12633,124 @@
           }
         ],
         "summary": "`GET /api/v1/comms/rooms/{room_id}` — returns full room detail including participants with\ninvite provenance, ordered messages, active/historical turns, and recent events.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve": {
+      "post": {
+        "operationId": "resolve_comms_approval",
+        "parameters": [
+          {
+            "description": "Communication room identifier",
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RoomId"
+            }
+          },
+          {
+            "description": "Pending approval or decision card identifier",
+            "in": "path",
+            "name": "card_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/DecisionCardId"
+            }
+          },
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveCommsApprovalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolveCommsApprovalResponse"
+                }
+              }
+            },
+            "description": "Room approval resolved"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid path, query, or request body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Room, approval request, or organization not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Approval request has already been resolved"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve` — resolves a live mid-turn\napproval request (either room-scoped or backed by a Decision Inbox card) and wakes the paused\nroom turn.",
         "tags": [
           "owner"
         ]

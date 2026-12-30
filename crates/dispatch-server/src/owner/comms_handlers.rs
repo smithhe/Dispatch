@@ -13,7 +13,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
-use dispatch_core::{CommsRoomStatus, RoomId, TeamId};
+use dispatch_core::{CommsRoomStatus, DecisionCardId, RoomId, TeamId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -26,9 +26,10 @@ use super::OwnerError;
 use super::comms_types::{
     CommsParticipantItem, CommsRoomActionResponse, CommsRoomDetailResponse, CommsRoomListResponse,
     CommsStreamEvent, CreateCommsRoomRequest, InviteCommsParticipantRequest, PauseCommsRoomRequest,
-    PostCommsMessageRequest, PostCommsMessageResponse, UpdateTeamRequest,
-    WorkerCloseCommsRoomRequest, WorkerEscalateCommsRoomRequest, WorkerEscalateCommsRoomResponse,
-    WorkerOpenCommsRoomRequest, WorkerOpenCommsRoomResponse, WorkerReachableAgentsResponse,
+    PostCommsMessageRequest, PostCommsMessageResponse, ResolveCommsApprovalRequest,
+    ResolveCommsApprovalResponse, UpdateTeamRequest, WorkerCloseCommsRoomRequest,
+    WorkerEscalateCommsRoomRequest, WorkerEscalateCommsRoomResponse, WorkerOpenCommsRoomRequest,
+    WorkerOpenCommsRoomResponse, WorkerReachableAgentsResponse,
 };
 use super::types::OwnerTeamItem;
 
@@ -74,6 +75,18 @@ fn parse_optional_json<T: Default + serde::de::DeserializeOwned>(
 fn parse_room_id(path: Result<Path<String>, PathRejection>) -> Result<RoomId, OwnerError> {
     let Path(raw) = path.map_err(|_| OwnerError::BadRequest("invalid room_id path parameter"))?;
     RoomId::new(raw).map_err(|_| OwnerError::BadRequest("invalid room_id format"))
+}
+
+fn parse_room_and_card_id(
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> Result<(RoomId, DecisionCardId), OwnerError> {
+    let Path((raw_room, raw_card)) =
+        path.map_err(|_| OwnerError::BadRequest("invalid room_id or card_id path parameter"))?;
+    let room_id =
+        RoomId::new(raw_room).map_err(|_| OwnerError::BadRequest("invalid room_id format"))?;
+    let card_id = DecisionCardId::new(raw_card)
+        .map_err(|_| OwnerError::BadRequest("invalid card_id format"))?;
+    Ok((room_id, card_id))
 }
 
 fn parse_team_id(path: Result<Path<String>, PathRejection>) -> Result<TeamId, OwnerError> {
@@ -560,6 +573,60 @@ pub async fn close_comms_room(
     let response = state
         .comms_runtime
         .close_room_as_owner(&state.owner, query.org_id.as_deref(), &room_id)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, response))
+}
+
+/// `POST /api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve` — resolves a live mid-turn
+/// approval request (either room-scoped or backed by a Decision Inbox card) and wakes the paused
+/// room turn.
+#[utoipa::path(
+    post,
+    path = "/api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve",
+    tag = "owner",
+    security(
+        ("owner_cookie" = [], "csrf_token" = []),
+        ("owner_bearer" = [])
+    ),
+    params(
+        ("room_id" = RoomId, Path, description = "Communication room identifier"),
+        ("card_id" = DecisionCardId, Path, description = "Pending approval or decision card identifier"),
+        CommsOrgQuery
+    ),
+    request_body = ResolveCommsApprovalRequest,
+    responses(
+        (status = 200, description = "Room approval resolved", body = ResolveCommsApprovalResponse),
+        (status = 400, description = "Invalid path, query, or request body", body = ErrorResponse),
+        (status = 401, description = "Owner authentication required", body = ErrorResponse),
+        (status = 403, description = "CSRF verification failed", body = ErrorResponse),
+        (status = 404, description = "Room, approval request, or organization not found", body = ErrorResponse),
+        (status = 409, description = "Approval request has already been resolved", body = ErrorResponse)
+    )
+)]
+pub async fn resolve_comms_approval(
+    State(state): State<AppState>,
+    owner: OwnerPrincipal,
+    path: Result<Path<(String, String)>, PathRejection>,
+    query: Result<Query<CommsOrgQuery>, QueryRejection>,
+    payload: Result<Json<ResolveCommsApprovalRequest>, JsonRejection>,
+) -> Result<Response, OwnerError> {
+    let (room_id, card_id) = parse_room_and_card_id(path)?;
+    let query = parse_query(query)?;
+    let body = parse_json(payload)?;
+    let response = state
+        .comms_runtime
+        .resolve_room_approval(
+            &state.owner,
+            &state.auth,
+            &state.ai_chat,
+            &state.chat_runtime,
+            &state.hosts,
+            &owner,
+            query.org_id.as_deref(),
+            &room_id,
+            &card_id,
+            body,
+        )
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }

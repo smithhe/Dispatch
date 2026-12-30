@@ -5249,6 +5249,829 @@ fn is_verified_dispatch_chat_mcp_permission_request(params: &Value) -> bool {
     is_verified_dispatch_chat_mcp_permission_request_for_runtime(params, RuntimeKind::CursorCloud)
 }
 
+/// Explicitly disallowed shell/interpreter/network/mutation commands (in addition to the strict
+/// read-only command allowlist below).
+const FORBIDDEN_READ_ONLY_SHELL_COMMANDS: &[&str] = &[
+    "eval", "exec", "sh", "bash", "zsh", "dash", "fish", "python", "python3", "node", "perl",
+    "ruby", "sed", "awk", "xargs", "env", "printenv", "set", "export", "curl", "wget", "ssh",
+    "scp", "rsync", "chmod", "chown", "rm", "mv", "cp", "touch", "mkdir", "tee", "dd", "sudo",
+    "su",
+];
+
+/// Curated simple read-only commands allowed without subcommand gating.
+const ALLOWED_SIMPLE_READ_ONLY_COMMANDS: &[&str] = &[
+    "ls", "pwd", "wc", "head", "tail", "cat", "stat", "file", "tree", "which", "uname", "whoami",
+    "id",
+];
+
+/// Curated strictly read-only `git` subcommands.
+const ALLOWED_GIT_READ_ONLY_SUBCOMMANDS: &[&str] = &[
+    "status",
+    "log",
+    "diff",
+    "show",
+    "rev-parse",
+    "ls-files",
+    "ls-tree",
+    "describe",
+    "blame",
+    "shortlog",
+    "grep",
+    "cat-file",
+    "merge-base",
+    "rev-list",
+];
+
+fn contains_forbidden_raw_shell_chars(raw: &str) -> bool {
+    if raw
+        .bytes()
+        .any(|b| b == 0 || b == b'\n' || b == b'\r' || (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return true;
+    }
+    if raw.contains("$(") || raw.contains("${") {
+        return true;
+    }
+    raw.bytes()
+        .any(|b| matches!(b, b';' | b'|' | b'&' | b'`' | b'<' | b'>' | b'\\'))
+}
+
+/// Simple fail-closed POSIX-like tokenizer for read-only shell command inspection.
+///
+/// Rejects empty input, control characters, shell metacharacters (`;`, `|`, `&`, `` ` ``,
+/// `$(`, `${`, `<`, `>`, `\`), unclosed quotes, unquoted `$`/`(`/`)`, and `$`/`` ` `` inside
+/// double quotes.
+fn parse_simple_posix_tokens(command: &str) -> Option<Vec<String>> {
+    if command.trim().is_empty() || contains_forbidden_raw_shell_chars(command) {
+        return None;
+    }
+
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+
+    for ch in command.chars() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '$' || ch == '`' || ch == '\\' {
+                    return None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                c if c.is_ascii_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                '$' | '(' | ')' => return None,
+                c => {
+                    current.push(c);
+                    in_token = true;
+                }
+            },
+            Some(_) => return None,
+        }
+    }
+
+    if quote.is_some() {
+        return None;
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens)
+    }
+}
+
+fn is_sensitive_path_segment(seg_lower: &str) -> bool {
+    if seg_lower.is_empty() {
+        return false;
+    }
+    if seg_lower == ".env"
+        || seg_lower.starts_with(".env.")
+        || seg_lower.ends_with(".env")
+        || seg_lower == ".ssh"
+        || seg_lower == "id_rsa"
+        || seg_lower.starts_with("id_rsa.")
+        || seg_lower == "id_ed25519"
+        || seg_lower.starts_with("id_ed25519.")
+        || seg_lower == "id_ecdsa"
+        || seg_lower.starts_with("id_ecdsa.")
+        || seg_lower == "auth.json"
+        || seg_lower == "host.json"
+        || seg_lower == ".netrc"
+        || seg_lower == ".pgpass"
+        || seg_lower == ".npmrc"
+        || seg_lower == "secrets"
+        || seg_lower == ".secrets"
+        || seg_lower.starts_with("secrets.")
+        || seg_lower.contains("credentials")
+        || seg_lower.contains("oauth-token")
+        || seg_lower.contains("oauth_token")
+        || seg_lower.contains("antigravity-oauth")
+        || seg_lower.contains("private_key")
+        || seg_lower.contains("private-key")
+        || seg_lower.ends_with(".pem")
+        || seg_lower.ends_with(".key")
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when `candidate` targets a sensitive secret/credential path or escapes
+/// `workspace_root` (when known) or contains `..` path traversal.
+fn is_sensitive_path_or_arg(candidate: &str, workspace_root: Option<&str>) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b == 0 || b == b'\n' || b == b'\r' || (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return true;
+    }
+
+    // Reject home-directory expansion (`~`, `~/...`, `~user/...`).
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        return true;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "/etc/shadow"
+        || lower == "/etc/passwd"
+        || lower.ends_with("/etc/shadow")
+        || lower.ends_with("/etc/passwd")
+        || lower == "etc/shadow"
+        || lower == "etc/passwd"
+    {
+        return true;
+    }
+
+    let mut has_parent_dir = false;
+    for seg in lower.split(['/', '\\']) {
+        if seg == ".." {
+            has_parent_dir = true;
+        }
+        if is_sensitive_path_segment(seg) {
+            return true;
+        }
+    }
+
+    // Also inspect git revision-qualified file specs such as `HEAD:.env` or `main:config/auth.json`.
+    if let Some((_, rhs)) = trimmed.split_once(':')
+        && !rhs.is_empty()
+        && !trimmed.starts_with('/')
+    {
+        let rhs_lower = rhs.to_ascii_lowercase();
+        for seg in rhs_lower.split(['/', '\\']) {
+            if seg == ".." || is_sensitive_path_segment(seg) {
+                return true;
+            }
+        }
+    }
+
+    if let Some(ws_str) = workspace_root {
+        let ws = Path::new(ws_str);
+        if (has_parent_dir || Path::new(trimmed).is_absolute())
+            && !is_path_strictly_within_workspace(trimmed, ws)
+        {
+            return true;
+        }
+    } else if has_parent_dir {
+        return true;
+    }
+
+    false
+}
+
+fn token_arg_has_sensitive_value(token: &str, workspace_root: Option<&str>) -> bool {
+    if is_sensitive_path_or_arg(token, workspace_root) {
+        return true;
+    }
+    if let Some((_, val)) = token.split_once('=')
+        && is_sensitive_path_or_arg(val, workspace_root)
+    {
+        return true;
+    }
+    // Check attached short-flag path forms such as `-C/etc/shadow` or `-f.env`.
+    token.starts_with('-')
+        && !token.starts_with("--")
+        && token.len() > 2
+        && is_sensitive_path_or_arg(&token[2..], workspace_root)
+}
+
+fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> bool {
+    // Parse git global flags strictly before the subcommand.
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let tok = args[idx].as_str();
+        if !tok.starts_with('-') {
+            break;
+        }
+        match tok {
+            "--no-pager" | "--literal-pathspecs" | "--no-optional-locks" | "--bare" => {
+                idx += 1;
+            }
+            "-C" => {
+                let Some(dir) = args.get(idx + 1) else {
+                    return false;
+                };
+                if dir.trim().is_empty() || is_sensitive_path_or_arg(dir, workspace_root) {
+                    return false;
+                }
+                if let Some(ws) = workspace_root
+                    && !is_path_strictly_within_workspace(dir, Path::new(ws))
+                {
+                    return false;
+                }
+                idx += 2;
+            }
+            _ if tok.starts_with("-C") && tok.len() > 2 => {
+                let dir = &tok[2..];
+                if dir.trim().is_empty() || is_sensitive_path_or_arg(dir, workspace_root) {
+                    return false;
+                }
+                if let Some(ws) = workspace_root
+                    && !is_path_strictly_within_workspace(dir, Path::new(ws))
+                {
+                    return false;
+                }
+                idx += 1;
+            }
+            // Reject `-c`, `--config-env`, `--git-dir`, `--work-tree`, `--exec-path`,
+            // `--upload-pack`, `--receive-pack`, and any other unknown global option fail-closed.
+            _ => return false,
+        }
+    }
+
+    let Some(subcmd) = args.get(idx).map(String::as_str) else {
+        return false;
+    };
+    let sub_args = &args[idx + 1..];
+
+    // Universally reject dangerous git options in any subcommand position.
+    for arg in sub_args {
+        let a = arg.as_str();
+        if a == "-c"
+            || a == "--config-env"
+            || a.starts_with("--config-env=")
+            || a == "--git-dir"
+            || a.starts_with("--git-dir=")
+            || a == "--work-tree"
+            || a.starts_with("--work-tree=")
+            || a == "--exec-path"
+            || a.starts_with("--exec-path=")
+            || a == "--upload-pack"
+            || a.starts_with("--upload-pack=")
+            || a == "--receive-pack"
+            || a.starts_with("--receive-pack=")
+            || a == "--output"
+            || a.starts_with("--output=")
+            || a == "-o"
+            || (a.starts_with("-o") && !a.starts_with("--"))
+            || a == "--ext-diff"
+            || a == "--no-index"
+            || a == "--open-files-in-pager"
+            || a == "-O"
+        {
+            return false;
+        }
+    }
+
+    if ALLOWED_GIT_READ_ONLY_SUBCOMMANDS.contains(&subcmd) {
+        return true;
+    }
+
+    match subcmd {
+        "branch" => {
+            let mut expect_ref_val = false;
+            let mut saw_list = false;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if expect_ref_val {
+                    if a.starts_with('-') {
+                        return false;
+                    }
+                    expect_ref_val = false;
+                    continue;
+                }
+                match a {
+                    "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--verbose"
+                    | "--show-current" | "--color" | "--no-color" | "--abbrev" | "--no-abbrev"
+                    | "-i" | "--ignore-case" | "--no-merged" | "--merged" => {}
+                    "--list" => {
+                        saw_list = true;
+                    }
+                    "--contains" | "--no-contains" | "--points-at" => {
+                        expect_ref_val = true;
+                    }
+                    _ if a.starts_with("--contains=")
+                        || a.starts_with("--no-contains=")
+                        || a.starts_with("--merged=")
+                        || a.starts_with("--no-merged=")
+                        || a.starts_with("--points-at=")
+                        || a.starts_with("--sort=")
+                        || a.starts_with("--format=")
+                        || a.starts_with("--color=")
+                        || a.starts_with("--abbrev=") => {}
+                    _ if a.starts_with('-') => return false,
+                    // Bare positional args are only permitted as filter patterns after `--list`.
+                    _ => {
+                        if !saw_list {
+                            return false;
+                        }
+                    }
+                }
+            }
+            !expect_ref_val
+        }
+        "tag" => {
+            let mut saw_list = false;
+            let mut expect_val = false;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if expect_val {
+                    if a.starts_with('-') {
+                        return false;
+                    }
+                    expect_val = false;
+                    continue;
+                }
+                match a {
+                    "-l" | "--list" => saw_list = true,
+                    "-i" | "--ignore-case" | "--no-merged" | "--merged" | "--color"
+                    | "--no-color" => {}
+                    "-n" | "--contains" | "--no-contains" | "--points-at" => {
+                        expect_val = true;
+                    }
+                    _ if a.starts_with("-n")
+                        || a.starts_with("--sort=")
+                        || a.starts_with("--format=")
+                        || a.starts_with("--contains=")
+                        || a.starts_with("--no-contains=")
+                        || a.starts_with("--merged=")
+                        || a.starts_with("--no-merged=")
+                        || a.starts_with("--points-at=") => {}
+                    _ if a.starts_with('-') => return false,
+                    _ => {
+                        if !saw_list {
+                            return false;
+                        }
+                    }
+                }
+            }
+            saw_list && !expect_val
+        }
+        "remote" => match sub_args {
+            [] => true,
+            [only] => matches!(only.as_str(), "-v" | "--verbose" | "show"),
+            [first, rest @ ..] if first == "show" => {
+                rest.iter().all(|r| r == "-n" || !r.starts_with('-'))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Fail-closed verifier for pre-tokenized shell argv slices (`Vec<String>` / `&[String]`)
+/// permitting ONLY curated read-only inspection commands without sensitive credential access
+/// or workspace traversal.
+pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Option<&str>) -> bool {
+    if argv.is_empty() {
+        return false;
+    }
+
+    for tok in argv {
+        if tok.is_empty() || contains_forbidden_raw_shell_chars(tok) {
+            return false;
+        }
+    }
+
+    let program = argv[0].as_str();
+    // Reject path-qualified binaries (e.g. `./ls`, `/bin/sh`) and whitespace-padded names.
+    if program != program.trim() || program.contains('/') || program.contains('\\') {
+        return false;
+    }
+    let program_lower = program.to_ascii_lowercase();
+    if FORBIDDEN_READ_ONLY_SHELL_COMMANDS.contains(&program_lower.as_str()) {
+        return false;
+    }
+
+    let args = &argv[1..];
+    for arg in args {
+        if token_arg_has_sensitive_value(arg, workspace_root) {
+            return false;
+        }
+    }
+
+    if ALLOWED_SIMPLE_READ_ONLY_COMMANDS.contains(&program) {
+        if program == "tail"
+            && args.iter().any(|a| {
+                matches!(a.as_str(), "-f" | "-F" | "--follow") || a.starts_with("--follow=")
+            })
+        {
+            return false;
+        }
+        if program == "tree"
+            && args
+                .iter()
+                .any(|a| a == "-o" || (a.starts_with("-o") && !a.starts_with("--")))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    match program {
+        "rg" | "grep" | "egrep" | "fgrep" => {
+            let mut idx = 0usize;
+            while idx < args.len() {
+                let a = args[idx].as_str();
+                if a == "--pre"
+                    || a.starts_with("--pre=")
+                    || a == "--pre-glob"
+                    || a.starts_with("--pre-glob=")
+                {
+                    return false;
+                }
+                if a == "-f" || a == "--file" {
+                    let Some(next) = args.get(idx + 1) else {
+                        return false;
+                    };
+                    if is_sensitive_path_or_arg(next, workspace_root) {
+                        return false;
+                    }
+                    if let Some(ws) = workspace_root
+                        && !is_path_strictly_within_workspace(next, Path::new(ws))
+                    {
+                        return false;
+                    }
+                    idx += 2;
+                    continue;
+                }
+                if let Some(val) = a.strip_prefix("--file=") {
+                    if val.is_empty() || is_sensitive_path_or_arg(val, workspace_root) {
+                        return false;
+                    }
+                    if let Some(ws) = workspace_root
+                        && !is_path_strictly_within_workspace(val, Path::new(ws))
+                    {
+                        return false;
+                    }
+                } else if a.starts_with("-f") && !a.starts_with("--") && a.len() > 2 {
+                    let val = &a[2..];
+                    if is_sensitive_path_or_arg(val, workspace_root) {
+                        return false;
+                    }
+                    if let Some(ws) = workspace_root
+                        && !is_path_strictly_within_workspace(val, Path::new(ws))
+                    {
+                        return false;
+                    }
+                }
+                idx += 1;
+            }
+            true
+        }
+        "find" => {
+            for arg in args {
+                let lower = arg.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "-exec"
+                        | "-execdir"
+                        | "-ok"
+                        | "-okdir"
+                        | "-delete"
+                        | "-fls"
+                        | "-fprint"
+                        | "-fprint0"
+                        | "-fprintf"
+                        | "-f"
+                ) || lower.starts_with("-exec=")
+                    || lower.starts_with("-execdir=")
+                    || lower.starts_with("-ok=")
+                    || lower.starts_with("-okdir=")
+                    || lower.starts_with("-fls=")
+                    || lower.starts_with("-fprint=")
+                    || lower.starts_with("-fprint0=")
+                    || lower.starts_with("-fprintf=")
+                    || lower.starts_with("-f=")
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        "git" => is_safe_git_read_only_argv(args, workspace_root),
+        _ => false,
+    }
+}
+
+/// Pure fail-closed verifier for single-string shell commands permitting ONLY curated read-only
+/// inspection commands without shell chaining, redirections, expansions, or sensitive paths.
+pub(crate) fn is_safe_read_only_shell_command(command: &str, workspace_root: Option<&str>) -> bool {
+    let Some(tokens) = parse_simple_posix_tokens(command) else {
+        return false;
+    };
+    is_safe_read_only_shell_argv(&tokens, workspace_root)
+}
+
+fn is_safe_read_only_command_value(val: &Value, workspace_root: Option<&str>) -> bool {
+    match val {
+        Value::String(s) => is_safe_read_only_shell_command(s, workspace_root),
+        Value::Array(arr) if !arr.is_empty() => {
+            let mut argv = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return false;
+                };
+                argv.push(s.to_string());
+            }
+            is_safe_read_only_shell_argv(&argv, workspace_root)
+        }
+        _ => false,
+    }
+}
+
+fn json_value_contains_sensitive_string(val: &Value, workspace_root: Option<&str>) -> bool {
+    match val {
+        Value::String(s) => is_sensitive_path_or_arg(s, workspace_root),
+        Value::Array(arr) => arr
+            .iter()
+            .any(|v| json_value_contains_sensitive_string(v, workspace_root)),
+        Value::Object(map) => map
+            .values()
+            .any(|v| json_value_contains_sensitive_string(v, workspace_root)),
+        _ => false,
+    }
+}
+
+/// Fail-closed verifier for ACP `session/request_permission` requests permitting ONLY verified
+/// safe read-only file/search inspection or curated read-only inspection commands.
+fn is_safe_read_only_acp_permission_request(
+    params: &Value,
+    tool_kind: &str,
+    _runtime_kind: RuntimeKind,
+    workspace_root: Option<&str>,
+) -> bool {
+    if contains_whitespace_padded_key(params) {
+        return false;
+    }
+    let tc_val = params.get("toolCall");
+    if tc_val.is_some_and(Value::is_array) {
+        return false;
+    }
+    let mut tool_calls = Vec::new();
+    collect_object_values(tc_val, &mut tool_calls);
+
+    let mut normalized_raw_inputs: Vec<Value> = Vec::new();
+    for tc in &tool_calls {
+        for input_key in ["rawInput", "args"] {
+            let (objs, had_err) = normalize_acp_raw_input_objects(tc.get(input_key));
+            if had_err {
+                return false;
+            }
+            for obj in objs {
+                if contains_whitespace_padded_key(&obj) {
+                    return false;
+                }
+                normalized_raw_inputs.push(obj);
+            }
+        }
+    }
+
+    let mut containers: Vec<&Value> =
+        Vec::with_capacity(1 + tool_calls.len() + normalized_raw_inputs.len());
+    containers.push(params);
+    containers.extend(tool_calls.iter().copied());
+    containers.extend(normalized_raw_inputs.iter());
+
+    // Reject any conflicting write/edit/patch/grant keys across all containers.
+    const MUTATING_KEYS: &[&str] = &[
+        "changes",
+        "patch",
+        "edits",
+        "content",
+        "new_content",
+        "old_content",
+        "newText",
+        "oldText",
+        "write",
+        "delete",
+        "move_path",
+        "grantRoot",
+    ];
+    for container in &containers {
+        let Some(map) = container.as_object() else {
+            continue;
+        };
+        for key in MUTATING_KEYS {
+            if map.get(*key).is_some_and(|v| !v.is_null()) {
+                return false;
+            }
+        }
+    }
+
+    let lower_kind = tool_kind.trim().to_ascii_lowercase();
+    // Explicitly reject mutating tool kinds fail-closed.
+    if matches!(
+        lower_kind.as_str(),
+        "write" | "edit" | "delete" | "move" | "rename" | "patch" | "apply_patch"
+    ) {
+        return false;
+    }
+
+    // Check `cwd` fields across all containers.
+    for container in &containers {
+        if let Some(cwd_val) = container.get("cwd")
+            && !cwd_val.is_null()
+        {
+            let Some(cwd_str) = cwd_val.as_str() else {
+                return false;
+            };
+            if cwd_str.trim().is_empty() || is_sensitive_path_or_arg(cwd_str, workspace_root) {
+                return false;
+            }
+            if let Some(ws) = workspace_root
+                && resolve_confined_cwd(cwd_str, Path::new(ws)).is_none()
+            {
+                return false;
+            }
+        }
+    }
+
+    // Branch 1: Read or Search tool kinds (no shell/command keys allowed).
+    if matches!(lower_kind.as_str(), "read" | "search") {
+        const COMMAND_KEYS: &[&str] = &["command", "cmd", "script", "argv", "parsedCmd"];
+        for container in &containers {
+            if let Some(map) = container.as_object() {
+                for key in COMMAND_KEYS {
+                    if map.get(*key).is_some_and(|v| !v.is_null()) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        let mut paths = Vec::new();
+        let mut cwds = Vec::new();
+        if collect_acp_target_paths_and_cwds(tool_kind, params, &mut paths, &mut cwds).is_err() {
+            return false;
+        }
+        for p in paths.iter().chain(cwds.iter()) {
+            if is_sensitive_path_or_arg(p, workspace_root) {
+                return false;
+            }
+        }
+        for raw_in in &normalized_raw_inputs {
+            if json_value_contains_sensitive_string(raw_in, workspace_root) {
+                return false;
+            }
+        }
+        if let Some(ws) = workspace_root
+            && (!paths.is_empty() || !cwds.is_empty())
+        {
+            if !paths.is_empty() {
+                if !verify_paths_and_cwds_confined(&paths, &cwds, Path::new(ws)) {
+                    return false;
+                }
+            } else {
+                for cwd in &cwds {
+                    if resolve_confined_cwd(cwd, Path::new(ws)).is_none() {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    // Branch 2: Execute / terminal / command-bearing request whose structured command passes
+    // `is_safe_read_only_shell_command`.
+    let mut found_command = false;
+    for container in &containers {
+        let Some(map) = container.as_object() else {
+            continue;
+        };
+        for key in ["command", "cmd", "parsedCmd"] {
+            if let Some(val) = map.get(key)
+                && !val.is_null()
+            {
+                if !is_safe_read_only_command_value(val, workspace_root) {
+                    return false;
+                }
+                found_command = true;
+            }
+        }
+    }
+    if !found_command {
+        return false;
+    }
+
+    // Also verify any declared paths/locations remain non-sensitive and workspace-confined.
+    let mut paths = Vec::new();
+    let mut cwds = Vec::new();
+    if collect_acp_target_paths_and_cwds(tool_kind, params, &mut paths, &mut cwds).is_err() {
+        return false;
+    }
+    for p in paths.iter().chain(cwds.iter()) {
+        if is_sensitive_path_or_arg(p, workspace_root) {
+            return false;
+        }
+    }
+    if let Some(ws) = workspace_root
+        && !paths.is_empty()
+        && !verify_paths_and_cwds_confined(&paths, &cwds, Path::new(ws))
+    {
+        return false;
+    }
+
+    true
+}
+
+/// Fail-closed verifier for Codex `item/commandExecution/requestApproval` payloads permitting ONLY
+/// curated read-only inspection commands without `grantRoot`, mutating fields, or sensitive paths.
+fn is_safe_read_only_codex_command_approval(params: &Value, workspace_root: Option<&str>) -> bool {
+    if contains_whitespace_padded_key(params) {
+        return false;
+    }
+    let Some(map) = params.as_object() else {
+        return false;
+    };
+    if map.get("grantRoot").is_some_and(|v| match v {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    }) {
+        return false;
+    }
+    for mutating_key in [
+        "changes",
+        "patch",
+        "edits",
+        "files",
+        "move_path",
+        "delete",
+        "write",
+    ] {
+        if map.get(mutating_key).is_some_and(|v| !v.is_null()) {
+            return false;
+        }
+    }
+    if let Some(cwd_val) = map.get("cwd")
+        && !cwd_val.is_null()
+    {
+        let Some(cwd_str) = cwd_val.as_str() else {
+            return false;
+        };
+        if cwd_str.trim().is_empty() || is_sensitive_path_or_arg(cwd_str, workspace_root) {
+            return false;
+        }
+        if let Some(ws) = workspace_root
+            && resolve_confined_cwd(cwd_str, Path::new(ws)).is_none()
+        {
+            return false;
+        }
+    }
+
+    let mut found_command = false;
+    for key in ["command", "cmd", "parsedCmd"] {
+        if let Some(val) = map.get(key)
+            && !val.is_null()
+        {
+            if !is_safe_read_only_command_value(val, workspace_root) {
+                return false;
+            }
+            found_command = true;
+        }
+    }
+    found_command
+}
+
 fn acp_permission_looks_like_mcp(params: &Value, tool_kind: &str) -> bool {
     let lower_kind = tool_kind.trim().to_ascii_lowercase();
     if matches!(lower_kind.as_str(), "mcp" | "mcp_tool" | "tool" | "other") {
@@ -6928,13 +7751,12 @@ impl HarnessProvider for AcpChatProvider {
                     let (tool_kind, action, summary) =
                         classify_acp_permission_request(&params, &secret_refs);
                     let allow = match req.effective_autonomy {
-                        ChatAutonomyMode::PlanReadOnly
-                            if is_comms_room_scoped_mcp
-                                && is_verified_comms_room_mcp_permission_request_for_runtime(
-                                    &params,
-                                    expected_comms_room_id,
-                                    self.runtime_kind,
-                                ) =>
+                        _ if is_comms_room_scoped_mcp
+                            && is_verified_comms_room_mcp_permission_request_for_runtime(
+                                &params,
+                                expected_comms_room_id,
+                                self.runtime_kind,
+                            ) =>
                         {
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
@@ -6942,7 +7764,7 @@ impl HarnessProvider for AcpChatProvider {
                                     approved: true,
                                     resolution: "auto_approved_comms_room_mcp".to_string(),
                                     reason: Some(
-                                        "verified room-scoped Dispatch MCP tool permitted under plan_read_only"
+                                        "verified room-scoped Dispatch MCP tool permitted"
                                             .to_string(),
                                     ),
                                 })
@@ -6988,6 +7810,29 @@ impl HarnessProvider for AcpChatProvider {
                                     resolution: "auto_approved_dispatch_mcp".to_string(),
                                     reason: Some(
                                         "verified Dispatch MCP tool permitted".to_string(),
+                                    ),
+                                })
+                                .await;
+                            true
+                        }
+                        ChatAutonomyMode::ApprovalRequired
+                            if (is_comms_room_scoped_mcp || req.approval_bridge.is_some())
+                                && !is_privileged_or_deploy_action(action)
+                                && is_safe_read_only_acp_permission_request(
+                                    &params,
+                                    &tool_kind,
+                                    self.runtime_kind,
+                                    effective_handle_cwd.as_deref(),
+                                ) =>
+                        {
+                            let _ = event_tx
+                                .send(ChatTurnEvent::ApprovalResolved {
+                                    decision_card_id: None,
+                                    approved: true,
+                                    resolution: "auto_approved_read_only_inspection".to_string(),
+                                    reason: Some(
+                                        "safe read-only inspection permitted under approval_required autonomy"
+                                            .to_string(),
                                     ),
                                 })
                                 .await;
@@ -8781,6 +9626,33 @@ impl HarnessProvider for CodexChatProvider {
                                     })
                                     .await;
                                 "decline"
+                            }
+                            ChatAutonomyMode::ApprovalRequired
+                                if !has_grant_root
+                                    && !is_privileged_or_deploy_action(action)
+                                    && matches!(
+                                        lower_method.as_str(),
+                                        "item/commandexecution/requestapproval"
+                                            | "item/command_execution/requestapproval"
+                                    )
+                                    && is_safe_read_only_codex_command_approval(
+                                        &params,
+                                        req.working_directory.as_deref(),
+                                    ) =>
+                            {
+                                let _ = event_tx
+                                    .send(ChatTurnEvent::ApprovalResolved {
+                                        decision_card_id: None,
+                                        approved: true,
+                                        resolution: "auto_approved_read_only_inspection"
+                                            .to_string(),
+                                        reason: Some(
+                                            "safe read-only inspection command permitted under approval_required autonomy"
+                                                .to_string(),
+                                        ),
+                                    })
+                                    .await;
+                                "accept"
                             }
                             ChatAutonomyMode::FullAccess
                                 if !is_privileged_or_deploy_action(action) =>
@@ -24532,5 +25404,682 @@ done
         };
         assert!(AntigravityChatProvider::new(bad_home_cfg.clone()).is_err());
         assert!(AcpChatProvider::cursor_local(bad_home_cfg).is_err());
+    }
+
+    #[test]
+    fn safe_read_only_shell_command_allows_curated_and_rejects_adversarial_inputs() {
+        let allowed = [
+            "ls -la",
+            "cat README.md",
+            "rg foo src",
+            "rg --glob '*.rs' CommsRuntimeEngine crates",
+            "grep -rn pattern crates/dispatch-server/src",
+            "git status",
+            "git status --short",
+            "git log -n 5",
+            "git diff",
+            "git diff --stat main..HEAD",
+            "git show HEAD",
+            "git rev-parse --abbrev-ref HEAD",
+            "git ls-files",
+            "git ls-tree HEAD",
+            "git describe --tags",
+            "git blame Cargo.toml",
+            "git shortlog -sn",
+            "git grep approval_bridge",
+            "git cat-file -t HEAD",
+            "git merge-base main HEAD",
+            "git rev-list --count HEAD",
+            "git branch",
+            "git branch -a",
+            "git branch --list 'feat/*'",
+            "git branch --show-current",
+            "git tag -l",
+            "git tag --list 'v*'",
+            "git remote",
+            "git remote -v",
+            "git remote show origin",
+            "find src -name '*.rs'",
+            "pwd",
+            "wc -l Cargo.toml",
+            "head -n 20 Cargo.toml",
+            "tail -n 20 Cargo.toml",
+            "stat Cargo.toml",
+            "file Cargo.toml",
+            "tree crates",
+            "which git",
+            "uname -a",
+            "whoami",
+            "id",
+        ];
+        for cmd in allowed {
+            assert!(
+                is_safe_read_only_shell_command(cmd, None),
+                "expected safe read-only command to be ALLOWED: `{cmd}`"
+            );
+        }
+
+        // Workspace-confined positive checks.
+        assert!(is_safe_read_only_shell_command(
+            "cat src/lib.rs",
+            Some("/tmp/ws_safe")
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git -C src status",
+            Some("/tmp/ws_safe")
+        ));
+        assert!(is_safe_read_only_shell_argv(
+            &["git".into(), "log".into(), "-n".into(), "5".into()],
+            Some("/tmp/ws_safe")
+        ));
+
+        let rejected = [
+            "",
+            "   ",
+            "ls\0",
+            "ls\nrm -rf /",
+            "ls\r",
+            "ls; rm -rf /",
+            "cat a && touch b",
+            "cat a || ls",
+            "git status | sh",
+            "ls &",
+            "cat $(whoami)",
+            "cat ${HOME}",
+            "cat `id`",
+            "cat \"$(whoami)\"",
+            "cat \"$HOME\"",
+            "cat 'unclosed",
+            "cat \"unclosed",
+            "cat a > out.txt",
+            "cat < /etc/passwd",
+            "ls \\; rm -rf /",
+            "cat .env",
+            "cat .env.local",
+            "cat .env.production",
+            "cat ~/.ssh/id_rsa",
+            "cat /root/.ssh/id_ed25519",
+            "cat id_ecdsa",
+            "cat /etc/shadow",
+            "cat /etc/passwd",
+            "cat config/credentials.json",
+            "cat oauth-token.json",
+            "cat antigravity-oauth.json",
+            "cat auth.json",
+            "cat host.json",
+            "cat .netrc",
+            "cat .pgpass",
+            "cat .npmrc",
+            "cat secrets/db.txt",
+            "cat private_key.txt",
+            "cat tls/server.pem",
+            "cat tls/server.key",
+            "cat ../escape.txt",
+            "git show HEAD:.env",
+            "git -c core.pager=sh log",
+            "git --config-env=core.pager=PAGER log",
+            "git --git-dir=/tmp/g status",
+            "git --work-tree=/tmp/w status",
+            "git --exec-path=/tmp status",
+            "git diff --output=/tmp/out",
+            "git diff -o /tmp/out",
+            "git diff --ext-diff",
+            "git push origin main",
+            "git commit -m oops",
+            "git branch -D foo",
+            "git branch -d foo",
+            "git branch -M main",
+            "git branch new_branch",
+            "git tag v1.0.0",
+            "git tag -d v1.0.0",
+            "git remote add origin https://example.com/repo.git",
+            "find . -exec sh {} \\;",
+            "find . -execdir sh {} +",
+            "find . -ok rm {} +",
+            "find . -delete",
+            "find . -fls /tmp/out",
+            "find . -fprint /tmp/out",
+            "find . -fprint0 /tmp/out",
+            "find . -fprintf /tmp/out '%p'",
+            "find . -f /etc",
+            "rg --pre sh foo",
+            "rg --pre=sh foo",
+            "rg --pre-glob='*' foo",
+            "rg -f .env foo",
+            "rg --file=.env foo",
+            "sed -i 's/a/b/' README.md",
+            "awk '{print}' README.md",
+            "xargs echo",
+            "env",
+            "printenv",
+            "export FOO=1",
+            "bash -c 'ls'",
+            "sh -c 'ls'",
+            "zsh -c 'ls'",
+            "python3 -c 'print(1)'",
+            "node -e 'console.log(1)'",
+            "curl https://example.com",
+            "wget https://example.com",
+            "rm -rf /tmp/x",
+            "touch foo",
+            "mkdir foo",
+            "tee out.txt",
+            "sudo ls",
+            "./ls",
+            "/bin/ls",
+            "tail -f app.log",
+            "tree -o out.txt",
+        ];
+        for cmd in rejected {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, None),
+                "expected adversarial/unsafe command to be REJECTED: `{cmd}`"
+            );
+        }
+
+        // Workspace confinement rejections when workspace_root is known.
+        assert!(!is_safe_read_only_shell_command(
+            "cat /etc/hosts",
+            Some("/tmp/ws_safe")
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "cat ../other/file.rs",
+            Some("/tmp/ws_safe")
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "git -C /etc status",
+            Some("/tmp/ws_safe")
+        ));
+        assert!(!is_safe_read_only_shell_argv(
+            &["ls;".into(), "rm".into()],
+            Some("/tmp/ws_safe")
+        ));
+    }
+
+    #[tokio::test]
+    async fn acp_approval_required_comms_room_auto_approves_mcp_and_safe_read_only_and_routes_mutations_to_bridge()
+     {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_acp_ro_test").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let outcomes: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let outcomes_c = Arc::clone(&outcomes);
+
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let outcomes_c = Arc::clone(&outcomes_c);
+            async move {
+                let init = rx.recv().await.expect("initialize");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": init["id"],
+                    "result": { "protocolVersion": 1 }
+                }))
+                .await
+                .unwrap();
+
+                let snew = rx.recv().await.expect("session/new");
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": snew["id"],
+                    "result": { "sessionId": "acp_comms_approval_req_1" }
+                }))
+                .await
+                .unwrap();
+
+                let prompt = rx.recv().await.expect("session/prompt");
+
+                let perm_requests = vec![
+                    // 1. Verified room-scoped Dispatch MCP -> AUTO-APPROVED (`auto_approved_comms_room_mcp`).
+                    (
+                        3001,
+                        json!({
+                            "toolCall": {
+                                "kind": "mcp",
+                                "serverName": "dispatch",
+                                "toolName": "post_room_message",
+                                "title": "Post room message",
+                                "rawInput": {
+                                    "room_id": "room_safe_1",
+                                    "content": "Checking code."
+                                }
+                            },
+                            "options": [
+                                { "optionId": "allow_1", "kind": "allow_once" },
+                                { "optionId": "reject_1", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    // 2. Safe read inspection -> AUTO-APPROVED (`auto_approved_read_only_inspection`).
+                    (
+                        3002,
+                        json!({
+                            "toolCall": {
+                                "kind": "read",
+                                "title": "Read README.md",
+                                "rawInput": { "path": "README.md" }
+                            },
+                            "options": [
+                                { "optionId": "allow_2", "kind": "allow_once" },
+                                { "optionId": "reject_2", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    // 3. Safe search inspection -> AUTO-APPROVED (`auto_approved_read_only_inspection`).
+                    (
+                        3003,
+                        json!({
+                            "toolCall": {
+                                "kind": "search",
+                                "title": "Search symbol",
+                                "rawInput": { "query": "CommsRuntimeEngine", "path": "crates" }
+                            },
+                            "options": [
+                                { "optionId": "allow_3", "kind": "allow_once" },
+                                { "optionId": "reject_3", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    // 4. Safe read-only execute (`git status`) -> AUTO-APPROVED (`auto_approved_read_only_inspection`).
+                    (
+                        3004,
+                        json!({
+                            "toolCall": {
+                                "kind": "execute",
+                                "title": "git status",
+                                "rawInput": { "command": "git status" }
+                            },
+                            "options": [
+                                { "optionId": "allow_4", "kind": "allow_once" },
+                                { "optionId": "reject_4", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    // 5. Sensitive read (`.env`) -> MUST hit approval_bridge!
+                    (
+                        3005,
+                        json!({
+                            "toolCall": {
+                                "kind": "read",
+                                "title": "Read .env",
+                                "rawInput": { "path": ".env" }
+                            },
+                            "options": [
+                                { "optionId": "allow_5", "kind": "allow_once" },
+                                { "optionId": "reject_5", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    // 6. Local file edit -> MUST hit approval_bridge!
+                    (
+                        3006,
+                        json!({
+                            "toolCall": {
+                                "kind": "edit",
+                                "title": "Edit src/lib.rs",
+                                "rawInput": { "path": "src/lib.rs", "content": "fn main() {}" }
+                            },
+                            "options": [
+                                { "optionId": "allow_6", "kind": "allow_once" },
+                                { "optionId": "reject_6", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    // 7. External git push -> MUST hit approval_bridge!
+                    (
+                        3007,
+                        json!({
+                            "toolCall": {
+                                "kind": "execute",
+                                "title": "git push origin main",
+                                "rawInput": { "command": "git push origin main" }
+                            },
+                            "options": [
+                                { "optionId": "allow_7", "kind": "allow_once" },
+                                { "optionId": "reject_7", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    // 8. Non-room Dispatch MCP tool (`open_agent_room`) -> MUST hit approval_bridge!
+                    (
+                        3008,
+                        json!({
+                            "toolCall": {
+                                "kind": "mcp",
+                                "serverName": "dispatch",
+                                "toolName": "open_agent_room",
+                                "title": "Open agent room",
+                                "rawInput": { "title": "Other" }
+                            },
+                            "options": [
+                                { "optionId": "allow_8", "kind": "allow_once" },
+                                { "optionId": "reject_8", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                ];
+
+                for (id, params) in perm_requests {
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "session/request_permission",
+                        "params": params
+                    }))
+                    .await
+                    .unwrap();
+                    let reply = rx.recv().await.expect("permission reply");
+                    outcomes_c
+                        .lock()
+                        .unwrap()
+                        .push(reply["result"]["outcome"].clone());
+                }
+
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "done" }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+
+        let provider = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_comms_acp_ar", 1, ChatAutonomyMode::ApprovalRequired);
+        let mut bridge_cfg = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_comms_acp_ar"),
+        )
+        .with_comms_room_scoped(true);
+        bridge_cfg.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_safe_1".to_string(),
+        );
+        req.mcp_bridge = Some(bridge_cfg);
+        let bridge_requests: Arc<StdMutex<Vec<(ActionType, String)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+            requests: Arc::clone(&bridge_requests),
+        }));
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        provider.run_turn(req, ev_tx).await.expect("turn succeeds");
+
+        let recorded = outcomes.lock().unwrap();
+        assert_eq!(recorded.len(), 8);
+        assert_eq!(
+            recorded[0],
+            json!({ "outcome": "selected", "optionId": "allow_1" })
+        );
+        assert_eq!(
+            recorded[1],
+            json!({ "outcome": "selected", "optionId": "allow_2" })
+        );
+        assert_eq!(
+            recorded[2],
+            json!({ "outcome": "selected", "optionId": "allow_3" })
+        );
+        assert_eq!(
+            recorded[3],
+            json!({ "outcome": "selected", "optionId": "allow_4" })
+        );
+        for idx in 4..8 {
+            assert_eq!(
+                recorded[idx],
+                json!({ "outcome": "selected", "optionId": format!("reject_{}", idx + 1) }),
+                "request #{} must be routed to approval_bridge and rejected",
+                idx + 1
+            );
+        }
+        assert_eq!(
+            bridge_requests.lock().unwrap().len(),
+            4,
+            "requests 5..=8 must hit approval_bridge"
+        );
+
+        let mut auto_resolutions = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved {
+                approved: true,
+                resolution,
+                ..
+            } = ev
+            {
+                auto_resolutions.push(resolution);
+            }
+        }
+        assert_eq!(
+            auto_resolutions,
+            vec![
+                "auto_approved_comms_room_mcp".to_string(),
+                "auto_approved_read_only_inspection".to_string(),
+                "auto_approved_read_only_inspection".to_string(),
+                "auto_approved_read_only_inspection".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_approval_required_auto_approves_safe_read_only_commands_and_routes_mutations_to_bridge()
+     {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_codex_ro_test").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let decisions_c = Arc::clone(&decisions);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v.get("id").cloned();
+                let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/start" => {
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "thread": { "id": "thr_codex_ro_1" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/start" => {
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "turn": { "id": "turn_codex_ro_1" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+
+                        for (req_id, req_method, req_params) in [
+                            // 1. Safe string command -> accept.
+                            (
+                                901,
+                                "item/commandExecution/requestApproval",
+                                json!({ "command": "git log -n 5" }),
+                            ),
+                            // 2. Safe argv command -> accept.
+                            (
+                                902,
+                                "item/commandExecution/requestApproval",
+                                json!({ "command": ["rg", "CommsRuntimeEngine", "crates"] }),
+                            ),
+                            // 3. Safe command with `grantRoot` -> bridge -> decline.
+                            (
+                                903,
+                                "item/commandExecution/requestApproval",
+                                json!({ "command": "git status", "grantRoot": "/tmp" }),
+                            ),
+                            // 4. Sensitive `.env` read -> bridge -> decline.
+                            (
+                                904,
+                                "item/commandExecution/requestApproval",
+                                json!({ "command": "cat .env" }),
+                            ),
+                            // 5. External git push -> bridge -> decline.
+                            (
+                                905,
+                                "item/commandExecution/requestApproval",
+                                json!({ "command": "git push origin main" }),
+                            ),
+                            // 6. File change -> bridge -> decline.
+                            (
+                                906,
+                                "item/fileChange/requestApproval",
+                                json!({ "changes": [{ "path": "src/lib.rs" }] }),
+                            ),
+                        ] {
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "method": req_method,
+                                    "params": req_params
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                                let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                                let dec = reply["result"]["decision"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string();
+                                decisions_c.lock().unwrap().push(dec);
+                            }
+                        }
+
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "turn_codex_ro_1", "status": "completed" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let codex = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
+            .expect("valid loopback codex config");
+
+        let mut req = sample_turn_request("t_codex_ro", 1, ChatAutonomyMode::ApprovalRequired);
+        let bridge_requests: Arc<StdMutex<Vec<(ActionType, String)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+            requests: Arc::clone(&bridge_requests),
+        }));
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        codex.run_turn(req, ev_tx).await.expect("codex turn ok");
+        server.await.unwrap();
+
+        assert_eq!(
+            *decisions.lock().unwrap(),
+            vec![
+                "accept", "accept", "decline", "decline", "decline", "decline"
+            ]
+        );
+        assert_eq!(
+            bridge_requests.lock().unwrap().len(),
+            4,
+            "requests 3..=6 must fall through to approval_bridge"
+        );
+
+        let mut auto_resolutions = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved {
+                approved: true,
+                resolution,
+                ..
+            } = ev
+            {
+                auto_resolutions.push(resolution);
+            }
+        }
+        assert_eq!(
+            auto_resolutions,
+            vec![
+                "auto_approved_read_only_inspection".to_string(),
+                "auto_approved_read_only_inspection".to_string(),
+            ]
+        );
     }
 }

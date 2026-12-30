@@ -237,6 +237,24 @@ pub struct InviteCommsParticipantRequest {
     pub agent_id: AgentId,
 }
 
+/// Request payload for `POST /api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveCommsApprovalRequest {
+    pub approve: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Response returned by `POST /api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ResolveCommsApprovalResponse {
+    pub room_id: RoomId,
+    pub decision_card_id: DecisionCardId,
+    pub approved: bool,
+    pub resolution: String,
+}
+
 /// Response returned by room lifecycle actions (`pause`, `continue`, `close`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct CommsRoomActionResponse {
