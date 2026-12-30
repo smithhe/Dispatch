@@ -244,6 +244,45 @@ function parsePersistedTools(
   return parsed;
 }
 
+type TranscriptEntry =
+  | { kind: "message"; at: number; message: CommsMessageItem }
+  | { kind: "notice"; at: number; turn: CommsTurnItem };
+
+function parseTimestamp(value: string): number {
+  return Date.parse(value) || 0;
+}
+
+/** Messages and failed/cancelled turn notices, oldest first. */
+function buildTranscriptTimeline(
+  messages: CommsMessageItem[],
+  noticeTurns: CommsTurnItem[],
+): TranscriptEntry[] {
+  const entries: TranscriptEntry[] = [
+    ...messages.map((message) => ({
+      kind: "message" as const,
+      at: parseTimestamp(message.created_at),
+      message,
+    })),
+    ...noticeTurns.map((turn) => ({
+      kind: "notice" as const,
+      at: parseTimestamp(turn.completed_at ?? turn.created_at),
+      turn,
+    })),
+  ];
+  return entries.sort((a, b) => {
+    if (a.at !== b.at) return a.at - b.at;
+    if (a.kind === "message") {
+      // On a tie, a notice never jumps ahead of the message that caused it.
+      return b.kind === "message" ? a.message.seq - b.message.seq : -1;
+    }
+    if (b.kind === "message") return 1;
+    return (
+      parseTimestamp(a.turn.created_at) - parseTimestamp(b.turn.created_at) ||
+      a.turn.id.localeCompare(b.turn.id)
+    );
+  });
+}
+
 function isTerminalTurnStatus(status: CommsTurnItem["status"]): boolean {
   return (
     status === "completed" ||
@@ -1353,6 +1392,11 @@ export function AgentCommsView({
         (t) => t.status === "failed" || t.status === "cancelled",
       ),
     [detail, effectiveRoomId],
+  );
+
+  const transcriptTimeline = useMemo(
+    () => buildTranscriptTimeline(detail?.messages ?? [], terminalNoticeTurns),
+    [detail, terminalNoticeTurns],
   );
 
   const queuedTurns = useMemo(
@@ -2471,15 +2515,77 @@ export function AgentCommsView({
                     ref={transcriptContentRef}
                     className="comms-transcript-inner"
                   >
-                  {detail.messages.length === 0 &&
-                  activeLiveTurns.length === 0 &&
-                  terminalNoticeTurns.length === 0 ? (
+                  {transcriptTimeline.length === 0 &&
+                  activeLiveTurns.length === 0 ? (
                     <div className="comms-transcript-empty">
                       No messages yet. Post a message below and @mention up to{" "}
                       {MAX_MENTIONS} participants to kick off the conversation.
                     </div>
                   ) : (
-                    detail.messages.map((msg) => {
+                    transcriptTimeline.map((entry) => {
+                      // Persisted failed / cancelled turn
+                      if (entry.kind === "notice") {
+                        const { turn } = entry;
+                        const participant = participantsById.get(
+                          turn.target_agent_id,
+                        );
+                        const displayName =
+                          participant?.agent_name ?? turn.target_agent_name;
+                        const isFailed = turn.status === "failed";
+                        return (
+                          <article
+                            key={`turn-${turn.id}`}
+                            className={`comms-msg-card is-turn-notice ${
+                              isFailed ? "is-turn-failed" : "is-turn-cancelled"
+                            }${speakerClass(turn.target_agent_id)}`}
+                            aria-label={`${isFailed ? "Failed" : "Cancelled"} turn for ${displayName}`}
+                          >
+                            <div className="comms-msg-head">
+                              <div className="comms-msg-sender">
+                                <span
+                                  className="comms-msg-avatar"
+                                  aria-hidden="true"
+                                >
+                                  {formatAgentInitials(displayName)}
+                                </span>
+                                <strong className="comms-msg-name">
+                                  {displayName}
+                                </strong>
+                                {participant ? (
+                                  <>
+                                    <span className="comms-role-badge">
+                                      {formatAgentRoleLabel(participant.agent_role)}
+                                    </span>
+                                    <span className="comms-team-badge">
+                                      {participant.team_name}
+                                    </span>
+                                  </>
+                                ) : null}
+                                <span
+                                  className={
+                                    isFailed ? "pill pill-stopped" : "pill"
+                                  }
+                                >
+                                  {isFailed ? "Turn Failed" : "Turn Cancelled"}
+                                </span>
+                              </div>
+                              <span className="comms-msg-time">
+                                {formatRelativeTime(
+                                  turn.completed_at ?? turn.created_at,
+                                )}
+                              </span>
+                            </div>
+                            <p className="comms-turn-error-text">
+                              {turn.error_message ||
+                                (isFailed
+                                  ? "Agent turn failed before posting a response."
+                                  : "Agent turn was cancelled.")}
+                            </p>
+                          </article>
+                        );
+                      }
+
+                      const msg = entry.message;
                       const isOwner = msg.sender_kind === "owner";
                       const isSystem = msg.sender_kind === "system";
                       const senderParticipant = msg.sender_agent_id
@@ -2609,67 +2715,6 @@ export function AgentCommsView({
                       );
                     })
                   )}
-
-                  {/* Persisted Failed / Cancelled Turns */}
-                  {terminalNoticeTurns.map((turn) => {
-                    const participant = participantsById.get(
-                      turn.target_agent_id,
-                    );
-                    const displayName =
-                      participant?.agent_name ?? turn.target_agent_name;
-                    const isFailed = turn.status === "failed";
-                    return (
-                      <article
-                        key={`turn-${turn.id}`}
-                        className={`comms-msg-card is-turn-notice ${
-                          isFailed ? "is-turn-failed" : "is-turn-cancelled"
-                        }${speakerClass(turn.target_agent_id)}`}
-                        aria-label={`${isFailed ? "Failed" : "Cancelled"} turn for ${displayName}`}
-                      >
-                        <div className="comms-msg-head">
-                          <div className="comms-msg-sender">
-                            <span
-                              className="comms-msg-avatar"
-                              aria-hidden="true"
-                            >
-                              {formatAgentInitials(displayName)}
-                            </span>
-                            <strong className="comms-msg-name">
-                              {displayName}
-                            </strong>
-                            {participant ? (
-                              <>
-                                <span className="comms-role-badge">
-                                  {formatAgentRoleLabel(participant.agent_role)}
-                                </span>
-                                <span className="comms-team-badge">
-                                  {participant.team_name}
-                                </span>
-                              </>
-                            ) : null}
-                            <span
-                              className={
-                                isFailed ? "pill pill-stopped" : "pill"
-                              }
-                            >
-                              {isFailed ? "Turn Failed" : "Turn Cancelled"}
-                            </span>
-                          </div>
-                          <span className="comms-msg-time">
-                            {formatRelativeTime(
-                              turn.completed_at ?? turn.created_at,
-                            )}
-                          </span>
-                        </div>
-                        <p className="comms-turn-error-text">
-                          {turn.error_message ||
-                            (isFailed
-                              ? "Agent turn failed before posting a response."
-                              : "Agent turn was cancelled.")}
-                        </p>
-                      </article>
-                    );
-                  })}
 
                   {/* Live Streaming Turns */}
                   {activeLiveTurns.map((turn) => {

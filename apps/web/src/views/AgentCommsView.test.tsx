@@ -2206,6 +2206,77 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     });
   });
 
+  it("interleaves failed and cancelled turn notices with messages in chronological order", async () => {
+    const harness = createCommsMockHarness();
+    const base = harness.getRoomDetail("room_active_1")!;
+    const at = (seconds: number) =>
+      new Date(Date.parse("2026-12-27T18:00:00Z") + seconds * 1000).toISOString();
+    const message = (
+      seq: number,
+      seconds: number,
+      content: string,
+    ): CommsMessageItem => ({
+      id: `rmsg_order_${seq}`,
+      room_id: "room_active_1",
+      seq,
+      sender_kind: "owner",
+      content,
+      mentioned_agent_ids: [],
+      created_at: at(seconds),
+    });
+    harness.setRoomDetail("room_active_1", {
+      ...base,
+      room: { ...base.room, active_turn_count: 0 },
+      messages: [
+        message(1, 0, "Please review the rollout plan."),
+        message(2, 30, "Owner Decision Card Response: Approved"),
+      ],
+      // Listed newest first, and created in the opposite order to completion.
+      turns: [
+        {
+          id: "rturn_order_cancelled",
+          room_id: "room_active_1",
+          triggered_by_message_id: "rmsg_order_1",
+          target_agent_id: "agent_ceo",
+          target_agent_name: "Chief Executive",
+          status: "cancelled",
+          created_at: at(1),
+          completed_at: at(20),
+        },
+        {
+          id: "rturn_order_failed",
+          room_id: "room_active_1",
+          triggered_by_message_id: "rmsg_order_1",
+          target_agent_id: "agent_qa_lead",
+          target_agent_name: "QA Lead",
+          status: "failed",
+          created_at: at(2),
+          completed_at: at(10),
+        },
+      ],
+      events: [],
+    });
+    render(
+      <App
+        apiClient={harness.client}
+        history={createMemoryHistory({
+          initialEntries: ["/comms?room=room_active_1"],
+        })}
+      />,
+    );
+
+    const transcript = await screen.findByRole("log", {
+      name: "Multi-agent transcript",
+    });
+    await within(transcript).findByText("Turn Failed");
+    const cards = within(transcript).getAllByRole("article");
+    expect(cards).toHaveLength(4);
+    expect(cards[0]).toHaveTextContent("Please review the rollout plan.");
+    expect(cards[1]).toHaveTextContent("Turn Failed");
+    expect(cards[2]).toHaveTextContent("Turn Cancelled");
+    expect(cards[3]).toHaveTextContent("Owner Decision Card Response: Approved");
+  });
+
   it("queries status buckets independently so 100 newer closed rooms never hide an older escalation from nav badge or sidebar", async () => {
     const harness = createCommsMockHarness();
     const olderEscalated: CommsRoomSummary = {
