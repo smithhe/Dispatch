@@ -7501,6 +7501,69 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     | "--operating-system"
             ) || is_short_flag_cluster(a.as_str(), &['a', 's', 'n', 'r', 'v', 'm', 'p', 'i', 'o'])
         }),
+        "echo" => {
+            // Allow optional leading `-n` / `-E` flags before non-`-`-prefixed literal text
+            // arguments; reject escape-enabling flags (`-e`, `-ne`, `-en`), trailing flags,
+            // overlong tokens, and any forbidden raw shell characters.
+            let mut saw_positional = false;
+            for arg in args {
+                let a = arg.as_str();
+                if a.len() > 1024 || contains_forbidden_raw_shell_chars(a) {
+                    return false;
+                }
+                if !saw_positional && matches!(a, "-n" | "-E") {
+                    continue;
+                }
+                if a.starts_with('-') {
+                    return false;
+                }
+                saw_positional = true;
+            }
+            true
+        }
+        "date" => {
+            // Strict positive allowlist: POSIX/BSD `date` sets the system clock when given a
+            // positional operand that does not start with `+`, and `-s`/`-f`/`-r`/`-d` can mutate
+            // the clock or read/stat arbitrary files. Allow only curated read-only format flags
+            // before at most one printable-ASCII `+<format>` operand (no `--` or trailing tokens).
+            let mut saw_format = false;
+            for arg in args {
+                if saw_format {
+                    return false;
+                }
+                let a = arg.as_str();
+                if matches!(
+                    a,
+                    "-u" | "--utc"
+                        | "--universal"
+                        | "-R"
+                        | "--rfc-email"
+                        | "--rfc-2822"
+                        | "-I"
+                        | "--iso-8601"
+                        | "--iso-8601=date"
+                        | "--iso-8601=hours"
+                        | "--iso-8601=minutes"
+                        | "--iso-8601=seconds"
+                        | "--iso-8601=ns"
+                        | "--rfc-3339=date"
+                        | "--rfc-3339=seconds"
+                        | "--rfc-3339=ns"
+                ) {
+                    continue;
+                }
+                if a.starts_with('+')
+                    && a.len() <= 128
+                    && !contains_forbidden_raw_shell_chars(a)
+                    && a.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                {
+                    saw_format = true;
+                    continue;
+                }
+                return false;
+            }
+            true
+        }
         "which" => {
             let mut count = 0usize;
             for arg in args {
@@ -37834,6 +37897,217 @@ done
                 "ACP MUST reject trailing-option or legacy-plus command: `{cmd}`"
             );
         }
+    }
+
+    #[test]
+    fn read_only_echo_and_date_strict_allowlist_and_fail_closed_guards() {
+        let ws_dir = tempfile::tempdir().expect("echo/date read-only workspace");
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        let allowed_commands = [
+            "echo",
+            "echo test-1",
+            "echo -n hello",
+            "echo -n ok",
+            "echo -E hello world",
+            "echo -n -E literal",
+            "echo test-1; echo test-2 | wc -w && date -u",
+            "date",
+            "date -u",
+            "date --utc",
+            "date --universal",
+            "date -R",
+            "date --rfc-email",
+            "date --rfc-2822",
+            "date -I",
+            "date --iso-8601",
+            "date --iso-8601=date",
+            "date --iso-8601=hours",
+            "date --iso-8601=minutes",
+            "date --iso-8601=seconds",
+            "date --iso-8601=ns",
+            "date --rfc-3339=date",
+            "date --rfc-3339=seconds",
+            "date --rfc-3339=ns",
+            "date -u +%Y-%m-%dT%H:%M:%SZ",
+            "date +%Y-%m-%d",
+        ];
+        for cmd in allowed_commands {
+            assert!(
+                is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected read-only echo/date command to be ALLOWED: `{cmd}`"
+            );
+            assert!(
+                !is_safe_read_only_shell_command(cmd, None),
+                "expected read-only echo/date command to FAIL CLOSED without workspace_root: `{cmd}`"
+            );
+            let acp_ok = json!({
+                "sessionId": "acp_echo_date_ok",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "Cwd": ws_str
+                    }
+                }
+            });
+            assert!(
+                is_safe_read_only_acp_permission_request(
+                    &acp_ok,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                ),
+                "ACP must allow safe echo/date command: `{cmd}`"
+            );
+        }
+
+        // Codex `/bin/bash -lc` wrapped pipeline with `echo`, `wc -w`, and `date -u`.
+        let codex_wrapped_str = json!({
+            "kind": "command",
+            "command": "/bin/bash -lc 'echo test-1; echo test-2 | wc -w && date -u'",
+            "cwd": ws_str,
+            "commandActions": [
+                { "type": "unknown", "command": "echo test-1" },
+                { "type": "unknown", "command": "echo test-2" },
+                { "type": "unknown", "command": "wc -w" },
+                { "type": "unknown", "command": "date -u" }
+            ],
+            "availableDecisions": ["accept", "cancel"]
+        });
+        assert!(is_safe_read_only_codex_command_approval(
+            &codex_wrapped_str,
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_codex_command_approval(
+            &codex_wrapped_str,
+            None
+        ));
+
+        let codex_wrapped_argv = json!({
+            "kind": "command",
+            "command": [
+                "/bin/bash",
+                "-lc",
+                "echo test-1; echo test-2 | wc -w && date -u"
+            ],
+            "cwd": ws_str,
+            "availableDecisions": ["accept", "cancel"]
+        });
+        assert!(is_safe_read_only_codex_command_approval(
+            &codex_wrapped_argv,
+            Some(ws_str)
+        ));
+
+        let rejected_commands = [
+            // POSIX/BSD clock-setting positional operands and `--` bypass attempts
+            "date 01010000",
+            "date -- 01010000",
+            "date -u 01010000",
+            "date -- +%Y",
+            // Clock-setting, file-reading, stat, and date-parsing flags
+            "date -s \"2026-01-01\"",
+            "date --set=\"2026-01-01\"",
+            "date -f /etc/passwd",
+            "date --file=/etc/passwd",
+            "date -r /etc/passwd",
+            "date --reference=/etc/passwd",
+            "date -d tomorrow",
+            "date --date=tomorrow",
+            // Invalid flag values and ordering / duplicate format operands
+            "date --iso-8601=bad",
+            "date --rfc-3339=bad",
+            "date -uI",
+            "date +%Y -u",
+            "date +%Y +%m",
+            "date +%Y --",
+            "date '+%Y;id'",
+            // Unsafe echo redirections, expansions, and flags
+            "echo hi > out.txt",
+            "echo hi >> out.txt",
+            "echo $HOME",
+            "echo $SECRET",
+            "echo \"$HOME\"",
+            "echo $(id)",
+            "echo ${HOME}",
+            "echo `id`",
+            "echo -e hello",
+            "echo -ne hello",
+            "echo -en hello",
+            "echo -- hello",
+            "echo hello -n",
+            "echo 'a;b'",
+        ];
+        for cmd in rejected_commands {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected unsafe echo/date command to FAIL CLOSED: `{cmd}`"
+            );
+            let acp_bad = json!({
+                "sessionId": "acp_echo_date_bad",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "Cwd": ws_str
+                    }
+                }
+            });
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &acp_bad,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                ),
+                "ACP MUST reject unsafe echo/date command: `{cmd}`"
+            );
+            let codex_bad = json!({
+                "kind": "command",
+                "command": ["/bin/bash", "-lc", cmd],
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            });
+            assert!(
+                !is_safe_read_only_codex_command_approval(&codex_bad, Some(ws_str)),
+                "Codex MUST reject unsafe echo/date command: `{cmd}`"
+            );
+        }
+
+        // Direct argv length and printable-ASCII bounds checks.
+        let long_echo = "a".repeat(1025);
+        assert!(!is_safe_read_only_shell_argv(
+            &["echo".into(), long_echo],
+            Some(ws_str)
+        ));
+        let max_echo = "a".repeat(1024);
+        assert!(is_safe_read_only_shell_argv(
+            &["echo".into(), max_echo],
+            Some(ws_str)
+        ));
+
+        let long_date_fmt = format!("+{}", "Y".repeat(128));
+        assert!(!is_safe_read_only_shell_argv(
+            &["date".into(), long_date_fmt],
+            Some(ws_str)
+        ));
+        let max_date_fmt = format!("+{}", "Y".repeat(127));
+        assert!(is_safe_read_only_shell_argv(
+            &["date".into(), max_date_fmt],
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_argv(
+            &["date".into(), "+%Y\t%m".into()],
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_argv(
+            &["date".into(), "+%Yé".into()],
+            Some(ws_str)
+        ));
     }
 
     #[test]
