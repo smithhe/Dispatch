@@ -57,6 +57,7 @@ pub struct McpConfig {
     worker_token: Zeroizing<String>,
     request_timeout: Duration,
     max_frame_bytes: usize,
+    comms_room_scoped: bool,
 }
 
 impl fmt::Debug for McpConfig {
@@ -66,6 +67,7 @@ impl fmt::Debug for McpConfig {
             .field("worker_token", &"[REDACTED]")
             .field("request_timeout", &self.request_timeout)
             .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("comms_room_scoped", &self.comms_room_scoped)
             .finish()
     }
 }
@@ -83,7 +85,13 @@ impl McpConfig {
             worker_token: token,
             request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            comms_room_scoped: false,
         })
+    }
+
+    pub fn with_comms_room_scoped(mut self, comms_room_scoped: bool) -> Self {
+        self.comms_room_scoped = comms_room_scoped;
+        self
     }
 
     pub fn with_request_timeout(mut self, timeout: Duration) -> Result<Self, McpConfigError> {
@@ -201,11 +209,16 @@ impl McpConfig {
             });
         }
 
+        let comms_room_scoped = lookup("DISPATCH_COMMS_ROOM_ID")
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty());
+
         Ok(Self {
             server_url,
             worker_token,
             request_timeout: Duration::from_secs(timeout_secs),
             max_frame_bytes,
+            comms_room_scoped,
         })
     }
 
@@ -225,6 +238,12 @@ impl McpConfig {
 
     pub const fn max_frame_bytes(&self) -> usize {
         self.max_frame_bytes
+    }
+
+    /// Returns `true` when `DISPATCH_COMMS_ROOM_ID` is set, restricting exposed MCP tools strictly
+    /// to the 5 room-scoped coordination tools.
+    pub const fn is_comms_room_scoped(&self) -> bool {
+        self.comms_room_scoped
     }
 }
 
@@ -388,5 +407,18 @@ mod tests {
             McpConfig::from_map(&env),
             Err(McpConfigError::AmbiguousWorkerTokenSource)
         ));
+    }
+
+    #[test]
+    fn config_sets_comms_room_scoped_only_when_room_id_env_is_non_empty() {
+        let mut env = HashMap::new();
+        env.insert("DISPATCH_WORKER_TOKEN".into(), "dsp_wrk_room_test".into());
+        assert!(!McpConfig::from_map(&env).unwrap().is_comms_room_scoped());
+
+        env.insert("DISPATCH_COMMS_ROOM_ID".into(), "   ".into());
+        assert!(!McpConfig::from_map(&env).unwrap().is_comms_room_scoped());
+
+        env.insert("DISPATCH_COMMS_ROOM_ID".into(), "room_abc123".into());
+        assert!(McpConfig::from_map(&env).unwrap().is_comms_room_scoped());
     }
 }

@@ -64,6 +64,8 @@ import {
   formatAgentAuthStatusLabel,
   formatProviderStatusLabel,
 } from "../lib/agentAuth";
+import { ActionIcon } from "./ActionIcon";
+import { ChatComposer, type SlashPaletteEntry } from "./ChatComposer";
 import { ModalLayer } from "./ModalLayer";
 import { SafeMarkdown } from "./SafeMarkdown";
 
@@ -82,13 +84,6 @@ const FALLBACK_CHAT_SKILLS_CATALOG: ChatSkillsCatalogResponse = {
   ],
   skills: [],
 };
-
-interface SlashPaletteEntry {
-  kind: "command" | "skill";
-  name: string;
-  description: string;
-  badge: string;
-}
 
 export interface AgentChatPanelProps {
   /** Render inside a slide-over drawer overlay or embedded directly within a page layout. */
@@ -109,6 +104,8 @@ export interface AgentChatPanelProps {
   onNavigateAgentSettings?: (agentId: string) => void;
   /** Optional callback to navigate to `Settings → Hosts` (`/settings?tab=hosts`). */
   onNavigateHosts?: () => void;
+  /** Optional callback to open a linked Agent Comms room (`/comms?room=...`). */
+  onOpenCommsRoom?: (roomId: string) => void;
   /** Optional organization scope override. */
   orgId?: string;
   /** Optional fixed scope kind; defaults to "workspace" when creating sessions. */
@@ -591,6 +588,7 @@ export function AgentChatPanel({
   onNavigateProviders,
   onNavigateAgentSettings,
   onNavigateHosts,
+  onOpenCommsRoom,
   orgId,
   scopeKind,
   productId,
@@ -758,7 +756,6 @@ export function AgentChatPanel({
   const [messageDraft, setMessageDraft] = useState("");
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composerWrapRef = useRef<HTMLDivElement | null>(null);
-  const slashPaletteListRef = useRef<HTMLDivElement | null>(null);
   const [slashPaletteManualOpen, setSlashPaletteManualOpen] = useState(false);
   const [slashDismissedDraft, setSlashDismissedDraft] = useState<string | null>(
     null,
@@ -3108,17 +3105,6 @@ export function AgentChatPanel({
     setSlashActiveIndex(0);
   }, [slashQuery, slashPaletteOpen]);
 
-  // Keep the highlighted slash palette option scrolled into view on keyboard navigation.
-  useEffect(() => {
-    if (!slashPaletteOpen) return;
-    const listEl = slashPaletteListRef.current;
-    if (!listEl) return;
-    const activeEl = listEl.querySelector<HTMLElement>(
-      `[data-slash-index="${slashActiveIndex}"]`,
-    );
-    activeEl?.scrollIntoView?.({ block: "nearest" });
-  }, [slashActiveIndex, slashPaletteOpen]);
-
   // Dismiss slash palette on outside pointerdown.
   useEffect(() => {
     if (!slashPaletteOpen) return;
@@ -3905,7 +3891,7 @@ export function AgentChatPanel({
             <div className="agent-chat-rail-head">
               <button
                 type="button"
-                className="inbox-btn inbox-btn-primary roster-btn-sm"
+                className="header-action is-primary"
                 disabled={isScopeArchived || selectableAgents.length === 0}
                 onClick={openNewChatForm}
               >
@@ -4297,14 +4283,14 @@ export function AgentChatPanel({
                         />
                         <button
                           type="submit"
-                          className="inbox-btn inbox-btn-primary roster-btn-sm"
+                          className="header-action is-primary"
                           disabled={isScopeArchived || isUpdatePendingForActive}
                         >
                           Save
                         </button>
                         <button
                           type="button"
-                          className="btn btn-sm btn-ghost"
+                          className="header-action"
                           onClick={() => {
                             setRenaming(false);
                             setRenameDraft("");
@@ -4402,11 +4388,11 @@ export function AgentChatPanel({
                   </div>
                 </div>
 
-                <div className="agent-chat-session-bar-actions">
+                <div className="agent-chat-session-bar-actions header-actions">
                   {!renaming ? (
                     <button
                       type="button"
-                      className="btn btn-sm btn-ghost"
+                      className="header-action"
                       disabled={isScopeArchived || isUpdatePendingForActive}
                       onClick={() => {
                         setActionError(null);
@@ -4414,12 +4400,13 @@ export function AgentChatPanel({
                         setRenaming(true);
                       }}
                     >
+                      <ActionIcon name="rename" />
                       Rename
                     </button>
                   ) : null}
                   <button
                     type="button"
-                    className="btn btn-sm btn-ghost"
+                    className="header-action"
                     disabled={isScopeArchived || isUpdatePendingForActive}
                     onClick={() => {
                       setActionError(null);
@@ -4431,13 +4418,14 @@ export function AgentChatPanel({
                       });
                     }}
                   >
+                    <ActionIcon name="pin" />
                     {activeSession.pinned ? "Unpin" : "Pin"}
                   </button>
                   {activeSession.status === "active" && !isScopeArchived ? (
                     <div className="chat-snooze-wrap" ref={snoozeWrapRef}>
                       <button
                         type="button"
-                        className="btn btn-sm btn-ghost"
+                        className="header-action"
                         aria-haspopup="menu"
                         aria-expanded={snoozeMenuOpen}
                         disabled={isUpdatePendingForActive}
@@ -4447,6 +4435,7 @@ export function AgentChatPanel({
                           setSnoozeMenuOpen((open) => !open);
                         }}
                       >
+                        <ActionIcon name="snooze" />
                         {isSnoozed ? "Snoozed" : "Snooze"}
                       </button>
                       {snoozeMenuOpen ? (
@@ -4535,7 +4524,7 @@ export function AgentChatPanel({
                   ) : null}
                   <button
                     type="button"
-                    className="btn btn-sm btn-ghost"
+                    className="header-action"
                     disabled={
                       isUpdatePendingForActive ||
                       isTurnBusy ||
@@ -4554,6 +4543,13 @@ export function AgentChatPanel({
                       });
                     }}
                   >
+                    <ActionIcon
+                      name={
+                        activeSession.status === "archived"
+                          ? "restore"
+                          : "archive"
+                      }
+                    />
                     {activeSession.status === "archived"
                       ? "Restore"
                       : "Archive"}
@@ -4701,6 +4697,7 @@ export function AgentChatPanel({
                   </div>
                 ) : messages.length === 0 &&
                   reconciledTerminalBubbles.length === 0 &&
+                  runtimeState.commsRoomsOpened.length === 0 &&
                   !runtimeState.toolCalls.some((c) =>
                     isTurnInVisibleWindow(c.turnId),
                   ) &&
@@ -4993,6 +4990,39 @@ export function AgentChatPanel({
                           </div>
                         );
                       })}
+
+                    {/* Agent Comms room jump link chips (keeps multi-agent transcripts out of personal /chat) */}
+                    {runtimeState.commsRoomsOpened.length > 0 ? (
+                      <div
+                        className="chat-comms-links"
+                        aria-label="Opened Agent Comms rooms"
+                      >
+                        {runtimeState.commsRoomsOpened.map((room) => (
+                          <a
+                            key={room.roomId}
+                            href={`/comms?room=${encodeURIComponent(room.roomId)}`}
+                            className="chat-comms-room-chip"
+                            onClick={(e) => {
+                              if (onOpenCommsRoom) {
+                                e.preventDefault();
+                                onOpenCommsRoom(room.roomId);
+                              }
+                            }}
+                          >
+                            <span className="chat-comms-room-chip-label">
+                              Opened Agent Comms room:{" "}
+                              <strong>{room.title}</strong>
+                            </span>
+                            <span
+                              className="chat-comms-room-chip-arrow"
+                              aria-hidden="true"
+                            >
+                              →
+                            </span>
+                          </a>
+                        ))}
+                      </div>
+                    ) : null}
 
                     {/* Reconciled fallback bubbles for terminal turns before DB message commits */}
                     {reconciledTerminalBubbles.map((item) => (
@@ -5324,280 +5354,201 @@ export function AgentChatPanel({
                 />
               )}
 
-              {/* Composer */}
-              <div
-                ref={composerWrapRef}
-                className="agent-chat-composer-wrap"
-              >
-                {isSessionArchived && !isScopeArchived ? (
-                  <div className="agent-chat-notice" role="status">
-                    This chat session is archived. Restore it to send new
-                    messages.
-                  </div>
-                ) : null}
-                {isAgentDisabled ? (
-                  <div className="agent-chat-notice" role="status">
-                    {activeSession.agent_name} is disabled. Existing transcripts
-                    remain readable, but new messages are disabled.
-                  </div>
-                ) : null}
-                {sendError ? (
-                  <div className="form-error" role="alert">
-                    {sendError}
-                  </div>
-                ) : null}
-
-                {slashPaletteOpen ? (
-                  <div
-                    className="chat-slash-palette"
-                    role="listbox"
-                    aria-label="Slash commands and skills"
-                  >
-                    <div className="chat-slash-palette-head">
-                      <span>
-                        Commands &amp; Skills ({filteredSlashEntries.length})
-                      </span>
-                      <span className="chat-slash-palette-hint">
-                        ↑↓ navigate · Enter/Tab select · Esc close
-                      </span>
-                    </div>
-                    {filteredSlashEntries.length === 0 ? (
-                      <div className="chat-slash-empty">
-                        No matching commands or skills for &ldquo;/{slashQuery}
-                        &rdquo;.
+              <ChatComposer
+                wrapRef={composerWrapRef}
+                textareaRef={composerTextareaRef}
+                textareaLabel={`Message ${activeSession.agent_name}`}
+                placeholder={
+                  isScopeArchived
+                    ? "Product is archived — messaging disabled"
+                    : isSessionArchived
+                      ? "Session is archived — restore to reply"
+                      : isAgentDisabled
+                        ? "Agent is disabled — messaging disabled"
+                        : hasActiveTurn
+                          ? canSteerNow
+                            ? `Queue a follow-up or Steer ${activeSession.agent_name} mid-turn...`
+                            : `Queue a follow-up for ${activeSession.agent_name}...`
+                          : `Message ${activeSession.agent_name}... (Type / for commands & skills, Shift+Enter for newline)`
+                }
+                value={messageDraft}
+                disabled={composerDisabled}
+                onValueChange={(nextVal) => {
+                  setMessageDraft(nextVal);
+                  if (slashDismissedDraft !== null) {
+                    setSlashDismissedDraft(null);
+                  }
+                  if (
+                    slashPaletteManualOpen &&
+                    !/(?:^|\s)\/[a-zA-Z0-9_.:-]*$/.test(nextVal)
+                  ) {
+                    setSlashPaletteManualOpen(false);
+                  }
+                }}
+                onKeyDown={handleComposerKeyDown}
+                onSubmit={handleSendSubmit}
+                slash={{
+                  open: slashPaletteOpen,
+                  query: slashQuery,
+                  entries: filteredSlashEntries,
+                  activeIndex: slashActiveIndex,
+                  onActiveIndexChange: setSlashActiveIndex,
+                  onSelect: applySlashEntry,
+                  onToggle: () => {
+                    if (slashPaletteOpen) {
+                      setSlashPaletteManualOpen(false);
+                      setSlashDismissedDraft(messageDraft);
+                    } else {
+                      setSlashDismissedDraft(null);
+                      setSlashPaletteManualOpen(true);
+                    }
+                    composerTextareaRef.current?.focus();
+                  },
+                }}
+                sendLabel={
+                  isClientSendPending
+                    ? "Sending..."
+                    : hasActiveTurn
+                      ? "Queue Follow-up"
+                      : "Send"
+                }
+                sendDisabled={
+                  composerDisabled || messageDraft.trim().length === 0
+                }
+                notices={
+                  <>
+                    {isSessionArchived && !isScopeArchived ? (
+                      <div className="agent-chat-notice" role="status">
+                        This chat session is archived. Restore it to send new
+                        messages.
                       </div>
-                    ) : (
-                      <div
-                        ref={slashPaletteListRef}
-                        className="chat-slash-items chat-slash-palette-list"
-                      >
-                        {filteredSlashEntries.map((entry, idx) => (
-                          <button
-                            key={`${entry.kind}:${entry.name}`}
-                            type="button"
-                            role="option"
-                            data-slash-index={idx}
-                            aria-selected={idx === slashActiveIndex}
-                            className={`chat-slash-item${idx === slashActiveIndex ? " is-active" : ""}`}
-                            onMouseEnter={() => setSlashActiveIndex(idx)}
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              applySlashEntry(entry);
-                            }}
+                    ) : null}
+                    {isAgentDisabled ? (
+                      <div className="agent-chat-notice" role="status">
+                        {activeSession.agent_name} is disabled. Existing transcripts
+                        remain readable, but new messages are disabled.
+                      </div>
+                    ) : null}
+                    {sendError ? (
+                      <div className="form-error" role="alert">
+                        {sendError}
+                      </div>
+                    ) : null}
+                  </>
+                }
+                tools={
+                  <>
+                    {(() => {
+                      const usage = runtimeState.contextUsage;
+                      const pct =
+                        usage?.percent_used !== undefined &&
+                        usage?.percent_used !== null
+                          ? Math.max(0, Math.min(100, usage.percent_used))
+                          : null;
+                      const tone =
+                        pct === null
+                          ? "is-unknown"
+                          : pct >= 90
+                            ? "is-danger"
+                            : pct >= 70
+                              ? "is-warn"
+                              : "is-ok";
+                      const radius = 6.5;
+                      const circumference = 2 * Math.PI * radius;
+                      const dashOffset =
+                        pct === null
+                          ? circumference
+                          : circumference * (1 - pct / 100);
+                      const tokenText =
+                        usage?.used_tokens !== undefined &&
+                        usage?.max_tokens !== undefined
+                          ? `${formatCompactTokens(usage.used_tokens)} / ${formatCompactTokens(usage.max_tokens)}`
+                          : usage?.used_tokens !== undefined
+                            ? `${formatCompactTokens(usage.used_tokens)} tokens`
+                            : null;
+                      const meterLabel =
+                        pct !== null
+                          ? tokenText
+                            ? `${Math.round(pct)}% · ${tokenText}`
+                            : `${Math.round(pct)}%`
+                          : usage?.compacted_at
+                            ? "Context · Compacted"
+                            : "Context · Ready";
+                      const meterTitle =
+                        pct !== null
+                          ? `Context window: ${Math.round(pct)}% used${tokenText ? ` (${tokenText})` : ""}${usage?.compacted_at ? ` · Last compacted ${formatRelativeTime(usage.compacted_at)}` : ""}`
+                          : "Context window telemetry updates as provider token usage is reported.";
+                      return (
+                        <div
+                          className={`chat-context-meter ${tone}`}
+                          title={meterTitle}
+                          aria-label={`Context window ${meterLabel}`}
+                        >
+                          <svg
+                            className="chat-context-ring"
+                            width="16"
+                            height="16"
+                            viewBox="0 0 16 16"
+                            aria-hidden="true"
                           >
-                            <div className="chat-slash-item-top">
-                              <span className="chat-slash-item-name">
-                                /{entry.name}
-                              </span>
-                              <span className="chat-slash-item-badge">
-                                {entry.badge}
-                              </span>
-                            </div>
-                            <span className="chat-slash-item-desc">
-                              {entry.description}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ) : null}
+                            <circle
+                              className="chat-context-ring-track"
+                              cx="8"
+                              cy="8"
+                              r={radius}
+                              fill="none"
+                              strokeWidth="2"
+                            />
+                            <circle
+                              className="chat-context-ring-fill"
+                              cx="8"
+                              cy="8"
+                              r={radius}
+                              fill="none"
+                              strokeWidth="2"
+                              strokeDasharray={circumference}
+                              strokeDashoffset={dashOffset}
+                              strokeLinecap="round"
+                              transform="rotate(-90 8 8)"
+                            />
+                          </svg>
+                          <span className="chat-context-label">
+                            {meterLabel}
+                          </span>
+                        </div>
+                      );
+                    })()}
 
-                <form
-                  className="agent-chat-composer"
-                  onSubmit={handleSendSubmit}
-                >
-                  <div
-                    className={`agent-chat-composer-box${composerDisabled ? " is-disabled" : ""}`}
-                  >
-                    <textarea
-                      ref={composerTextareaRef}
-                      className="agent-chat-textarea"
-                      aria-label={`Message ${activeSession.agent_name}`}
-                      rows={2}
-                      maxLength={8192}
-                      placeholder={
-                        isScopeArchived
-                          ? "Product is archived — messaging disabled"
-                          : isSessionArchived
-                            ? "Session is archived — restore to reply"
-                            : isAgentDisabled
-                              ? "Agent is disabled — messaging disabled"
-                              : hasActiveTurn
-                                ? canSteerNow
-                                  ? `Queue a follow-up or Steer ${activeSession.agent_name} mid-turn...`
-                                  : `Queue a follow-up for ${activeSession.agent_name}...`
-                                : `Message ${activeSession.agent_name}... (Type / for commands & skills, Shift+Enter for newline)`
+                    <button
+                      type="button"
+                      className="chat-composer-tool-btn"
+                      disabled={!canCompactNow}
+                      title="Compact conversation context (/compact)"
+                      onClick={triggerCompactSession}
+                    >
+                      {isCompactPendingForActive
+                        ? "Compacting..."
+                        : "Compact"}
+                    </button>
+                  </>
+                }
+                secondaryActions={
+                  canSteerNow ? (
+                    <button
+                      type="button"
+                      className="inbox-btn agent-chat-send-btn"
+                      disabled={
+                        composerDisabled ||
+                        messageDraft.trim().length === 0 ||
+                        isSteerPendingForActive
                       }
-                      value={messageDraft}
-                      disabled={composerDisabled}
-                      onChange={(e) => {
-                        const nextVal = e.target.value;
-                        setMessageDraft(nextVal);
-                        if (slashDismissedDraft !== null) {
-                          setSlashDismissedDraft(null);
-                        }
-                        if (
-                          slashPaletteManualOpen &&
-                          !/(?:^|\s)\/[a-zA-Z0-9_.:-]*$/.test(nextVal)
-                        ) {
-                          setSlashPaletteManualOpen(false);
-                        }
-                      }}
-                      onKeyDown={handleComposerKeyDown}
-                    />
-                    <div className="agent-chat-composer-footer">
-                      <div className="agent-chat-composer-meta">
-                        <button
-                          type="button"
-                          className={`chat-composer-tool-btn${slashPaletteOpen ? " is-active" : ""}`}
-                          aria-haspopup="listbox"
-                          aria-expanded={slashPaletteOpen}
-                          aria-label="Commands and skills"
-                          title="Slash commands & skills (/)"
-                          disabled={composerDisabled}
-                          onClick={() => {
-                            if (slashPaletteOpen) {
-                              setSlashPaletteManualOpen(false);
-                              setSlashDismissedDraft(messageDraft);
-                            } else {
-                              setSlashDismissedDraft(null);
-                              setSlashPaletteManualOpen(true);
-                            }
-                            composerTextareaRef.current?.focus();
-                          }}
-                        >
-                          <span className="chat-composer-slash-glyph">/</span>
-                          <span>Commands</span>
-                        </button>
-
-                        {(() => {
-                          const usage = runtimeState.contextUsage;
-                          const pct =
-                            usage?.percent_used !== undefined &&
-                            usage?.percent_used !== null
-                              ? Math.max(0, Math.min(100, usage.percent_used))
-                              : null;
-                          const tone =
-                            pct === null
-                              ? "is-unknown"
-                              : pct >= 90
-                                ? "is-danger"
-                                : pct >= 70
-                                  ? "is-warn"
-                                  : "is-ok";
-                          const radius = 6.5;
-                          const circumference = 2 * Math.PI * radius;
-                          const dashOffset =
-                            pct === null
-                              ? circumference
-                              : circumference * (1 - pct / 100);
-                          const tokenText =
-                            usage?.used_tokens !== undefined &&
-                            usage?.max_tokens !== undefined
-                              ? `${formatCompactTokens(usage.used_tokens)} / ${formatCompactTokens(usage.max_tokens)}`
-                              : usage?.used_tokens !== undefined
-                                ? `${formatCompactTokens(usage.used_tokens)} tokens`
-                                : null;
-                          const meterLabel =
-                            pct !== null
-                              ? tokenText
-                                ? `${Math.round(pct)}% · ${tokenText}`
-                                : `${Math.round(pct)}%`
-                              : usage?.compacted_at
-                                ? "Context · Compacted"
-                                : "Context · Ready";
-                          const meterTitle =
-                            pct !== null
-                              ? `Context window: ${Math.round(pct)}% used${tokenText ? ` (${tokenText})` : ""}${usage?.compacted_at ? ` · Last compacted ${formatRelativeTime(usage.compacted_at)}` : ""}`
-                              : "Context window telemetry updates as provider token usage is reported.";
-                          return (
-                            <div
-                              className={`chat-context-meter ${tone}`}
-                              title={meterTitle}
-                              aria-label={`Context window ${meterLabel}`}
-                            >
-                              <svg
-                                className="chat-context-ring"
-                                width="16"
-                                height="16"
-                                viewBox="0 0 16 16"
-                                aria-hidden="true"
-                              >
-                                <circle
-                                  className="chat-context-ring-track"
-                                  cx="8"
-                                  cy="8"
-                                  r={radius}
-                                  fill="none"
-                                  strokeWidth="2"
-                                />
-                                <circle
-                                  className="chat-context-ring-fill"
-                                  cx="8"
-                                  cy="8"
-                                  r={radius}
-                                  fill="none"
-                                  strokeWidth="2"
-                                  strokeDasharray={circumference}
-                                  strokeDashoffset={dashOffset}
-                                  strokeLinecap="round"
-                                  transform="rotate(-90 8 8)"
-                                />
-                              </svg>
-                              <span className="chat-context-label">
-                                {meterLabel}
-                              </span>
-                            </div>
-                          );
-                        })()}
-
-                        <button
-                          type="button"
-                          className="chat-composer-tool-btn"
-                          disabled={!canCompactNow}
-                          title="Compact conversation context (/compact)"
-                          onClick={triggerCompactSession}
-                        >
-                          {isCompactPendingForActive
-                            ? "Compacting..."
-                            : "Compact"}
-                        </button>
-                      </div>
-
-                      <div className="agent-chat-composer-btns">
-                        {canSteerNow ? (
-                          <button
-                            type="button"
-                            className="inbox-btn roster-btn-sm"
-                            disabled={
-                              composerDisabled ||
-                              messageDraft.trim().length === 0 ||
-                              isSteerPendingForActive
-                            }
-                            onClick={handleSteerClick}
-                          >
-                            {isSteerPendingForActive ? "Steering..." : "Steer"}
-                          </button>
-                        ) : null}
-                        <button
-                          type="submit"
-                          className="inbox-btn inbox-btn-primary roster-btn-sm"
-                          disabled={
-                            composerDisabled || messageDraft.trim().length === 0
-                          }
-                        >
-                          {isClientSendPending
-                            ? "Sending..."
-                            : hasActiveTurn
-                              ? "Queue Follow-up"
-                              : "Send"}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </form>
-              </div>
+                      onClick={handleSteerClick}
+                    >
+                      {isSteerPendingForActive ? "Steering..." : "Steer"}
+                    </button>
+                  ) : null
+                }
+              />
             </>
           ) : activeSessionId && detailQuery.isLoading ? (
             <div className="agent-chat-empty-state" role="status">
@@ -5636,7 +5587,7 @@ export function AgentChatPanel({
               {!isScopeArchived && selectableAgents.length > 0 ? (
                 <button
                   type="button"
-                  className="inbox-btn inbox-btn-primary roster-btn-sm"
+                  className="header-action is-primary"
                   onClick={openNewChatForm}
                 >
                   + New Chat

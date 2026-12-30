@@ -3,6 +3,7 @@
 //! and configuration shared across Dispatch services and tooling.
 
 pub mod chat;
+pub mod comms;
 pub mod config;
 pub mod decision;
 pub mod domain;
@@ -26,6 +27,14 @@ pub use chat::{
     validate_chat_base_ref, validate_chat_message_content, validate_chat_scope_binding,
     validate_chat_session_title, validate_session_autonomy_override,
 };
+pub use comms::{
+    COMMS_ROOM_CONTINUE_TURN_INCREMENT, CommsError, CommsMessageSenderKind, CommsRoomKind,
+    CommsRoomStatus, CommsTurnStatus, DEFAULT_COMMS_ROOM_TURN_LIMIT,
+    MAX_ACTIVE_COMMS_ROOMS_PER_AGENT, MAX_COMMS_MENTIONS_PER_MESSAGE,
+    MAX_COMMS_MESSAGE_CONTENT_LEN, MAX_COMMS_ROOM_TITLE_LEN, MAX_COMMS_ROOM_TOPIC_LEN,
+    MAX_COMMS_ROOM_TURN_LIMIT, validate_comms_mentions, validate_comms_message_content,
+    validate_comms_room_title, validate_comms_room_topic, validate_comms_turn_limit,
+};
 pub use config::{ConfigError, ObjectStoreBackend, ObjectStoreConfig, OidcConfig, ServerConfig};
 pub use decision::{
     DecisionActor, DecisionCard, DecisionCardKind, DecisionError, DecisionResolution,
@@ -44,7 +53,7 @@ pub use guardrails::{
 pub use ids::{
     AgentId, ChatMessageId, ChatSessionId, ChatTurnId, CredentialId, DecisionCardId, DigestError,
     ExecutionId, GitCommitSha, HostId, IdError, LOCAL_HOST_ID, OrgId, ProductId, ProjectId,
-    ReviewId, Sha256Digest, TeamId, TicketId,
+    ReviewId, RoomId, RoomMessageId, RoomTurnId, Sha256Digest, TeamId, TicketId,
 };
 pub use org::{Agent, AgentStatus, OrgRoster, Organization, RosterError, Team};
 pub use policy::{

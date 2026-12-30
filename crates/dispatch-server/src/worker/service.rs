@@ -87,6 +87,11 @@ impl WorkerService {
         principal: &WorkerPrincipal,
         ticket_id: &TicketId,
     ) -> Result<WorkerTaskContextResponse, WorkerError> {
+        if principal.is_comms_room_scoped() {
+            return Err(WorkerError::Forbidden(
+                "comms room token cannot read ticket task context",
+            ));
+        }
         let (ticket, _agent, active_execution) =
             self.authorize_ticket(principal, ticket_id).await?;
         let project = self
@@ -178,6 +183,11 @@ impl WorkerService {
         ticket_id: &TicketId,
         req: WorkerProgressRequest,
     ) -> Result<WorkerProgressResponse, WorkerError> {
+        if principal.is_comms_room_scoped() {
+            return Err(WorkerError::Forbidden(
+                "comms room token cannot report ticket execution progress",
+            ));
+        }
         let note = validate_non_empty_bounded(&req.note, MAX_NOTE_LEN, "progress note is invalid")?;
         if req.elapsed_secs_delta < 0 || req.elapsed_secs_delta > MAX_ELAPSED_DELTA_SECS {
             return Err(WorkerError::BadRequest(
@@ -279,6 +289,11 @@ impl WorkerService {
         ticket_id: &TicketId,
         req: WorkerAskQuestionRequest,
     ) -> Result<WorkerAskQuestionResponse, WorkerError> {
+        if principal.is_comms_room_scoped() {
+            return Err(WorkerError::Forbidden(
+                "comms room token cannot submit ticket clarification questions; use room escalation",
+            ));
+        }
         let question_text =
             validate_non_empty_bounded(&req.question, MAX_NOTE_LEN, "question is invalid")?;
         if req.options.len() > MAX_OPTIONS_COUNT {
@@ -444,6 +459,11 @@ impl WorkerService {
         ticket_id: &TicketId,
         req: WorkerConsultAgentRequest,
     ) -> Result<WorkerConsultAgentResponse, WorkerError> {
+        if principal.is_comms_room_scoped() {
+            return Err(WorkerError::Forbidden(
+                "comms room token cannot create ticket consultations",
+            ));
+        }
         let topic = validate_non_empty_bounded(&req.topic, MAX_TITLE_LEN, "topic is invalid")?;
         let prompt = validate_non_empty_bounded(&req.prompt, MAX_PROMPT_LEN, "prompt is invalid")?;
 
@@ -549,6 +569,11 @@ impl WorkerService {
         ticket_id: &TicketId,
         req: WorkerCreateChildTicketRequest,
     ) -> Result<WorkerCreateChildTicketResponse, WorkerError> {
+        if principal.is_comms_room_scoped() {
+            return Err(WorkerError::Forbidden(
+                "comms room token cannot create child tickets",
+            ));
+        }
         let title = validate_non_empty_bounded(&req.title, MAX_TITLE_LEN, "title is invalid")?;
         if req.description.len() > MAX_DESCRIPTION_LEN
             || req
@@ -654,6 +679,11 @@ impl WorkerService {
         ticket_id: &TicketId,
         req: WorkerUploadArtifactRequest,
     ) -> Result<WorkerUploadArtifactResponse, WorkerError> {
+        if principal.is_comms_room_scoped() {
+            return Err(WorkerError::Forbidden(
+                "comms room token cannot upload execution artifacts",
+            ));
+        }
         let store = self
             .artifacts
             .as_ref()
@@ -778,6 +808,11 @@ impl WorkerService {
         ticket_id: &TicketId,
         req: WorkerReportPullRequestRequest,
     ) -> Result<WorkerReportPullRequestResponse, WorkerError> {
+        if principal.is_comms_room_scoped() {
+            return Err(WorkerError::Forbidden(
+                "comms room token cannot report pull requests",
+            ));
+        }
         let base_branch = validate_branch_name(&req.base_branch)?;
         let pr_ref = PullRequestRef::new(req.repository.clone(), req.pr_number)
             .map_err(|_| WorkerError::BadRequest("pull request number must be positive"))?;

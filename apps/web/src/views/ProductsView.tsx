@@ -1483,6 +1483,10 @@ export function ProductsView() {
           onNavigateHosts={() =>
             void navigate({ to: "/settings", search: { tab: "hosts" } })
           }
+          onOpenCommsRoom={(roomId) => {
+            setChatProductId(null);
+            void navigate({ to: "/comms", search: { room: roomId } });
+          }}
           onClose={() => setChatProductId(null)}
         />
       ) : null}

@@ -6,7 +6,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use dispatch_core::TicketId;
+use dispatch_core::{RoomId, TicketId};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::{Client, Method, StatusCode};
 use serde::Serialize;
@@ -29,6 +29,8 @@ pub enum WorkerClientError {
     ClientBuild,
     #[error("invalid ticket_id parameter")]
     InvalidTicketId,
+    #[error("invalid room_id parameter")]
+    InvalidRoomId,
     #[error("request transport error: {0}")]
     Transport(String),
     #[error("dispatch-server response exceeded maximum allowed size")]
@@ -167,6 +169,70 @@ impl DispatchWorkerClient {
         self.send_json(Method::POST, &path, Some(body), true).await
     }
 
+    /// `GET /api/v1/worker/comms/reachable-agents`
+    pub async fn list_reachable_agents(&self) -> Result<Value, WorkerClientError> {
+        self.send_json::<(), Value>(
+            Method::GET,
+            "/api/v1/worker/comms/reachable-agents",
+            None,
+            true,
+        )
+        .await
+    }
+
+    /// `POST /api/v1/worker/comms/rooms`
+    pub async fn open_agent_room<B: Serialize>(
+        &self,
+        body: &B,
+    ) -> Result<Value, WorkerClientError> {
+        self.send_json(Method::POST, "/api/v1/worker/comms/rooms", Some(body), true)
+            .await
+    }
+
+    /// `POST /api/v1/worker/comms/rooms/{room_id}/messages`
+    pub async fn post_room_message<B: Serialize>(
+        &self,
+        room_id: &str,
+        body: &B,
+    ) -> Result<Value, WorkerClientError> {
+        let id = validate_room_id(room_id)?;
+        let path = format!("/api/v1/worker/comms/rooms/{}/messages", id.as_str());
+        self.send_json(Method::POST, &path, Some(body), true).await
+    }
+
+    /// `POST /api/v1/worker/comms/rooms/{room_id}/invite`
+    pub async fn invite_to_room<B: Serialize>(
+        &self,
+        room_id: &str,
+        body: &B,
+    ) -> Result<Value, WorkerClientError> {
+        let id = validate_room_id(room_id)?;
+        let path = format!("/api/v1/worker/comms/rooms/{}/invite", id.as_str());
+        self.send_json(Method::POST, &path, Some(body), true).await
+    }
+
+    /// `POST /api/v1/worker/comms/rooms/{room_id}/escalate`
+    pub async fn escalate_to_owner<B: Serialize>(
+        &self,
+        room_id: &str,
+        body: &B,
+    ) -> Result<Value, WorkerClientError> {
+        let id = validate_room_id(room_id)?;
+        let path = format!("/api/v1/worker/comms/rooms/{}/escalate", id.as_str());
+        self.send_json(Method::POST, &path, Some(body), true).await
+    }
+
+    /// `POST /api/v1/worker/comms/rooms/{room_id}/close`
+    pub async fn close_agent_room<B: Serialize>(
+        &self,
+        room_id: &str,
+        body: &B,
+    ) -> Result<Value, WorkerClientError> {
+        let id = validate_room_id(room_id)?;
+        let path = format!("/api/v1/worker/comms/rooms/{}/close", id.as_str());
+        self.send_json(Method::POST, &path, Some(body), true).await
+    }
+
     async fn send_json<B, R>(
         &self,
         method: Method,
@@ -292,6 +358,10 @@ fn build_authorization_header(worker_token: &str) -> Result<HeaderValue, WorkerC
 
 fn validate_ticket_id(raw: &str) -> Result<TicketId, WorkerClientError> {
     TicketId::new(raw).map_err(|_| WorkerClientError::InvalidTicketId)
+}
+
+fn validate_room_id(raw: &str) -> Result<RoomId, WorkerClientError> {
+    RoomId::new(raw).map_err(|_| WorkerClientError::InvalidRoomId)
 }
 
 async fn read_bounded_response(

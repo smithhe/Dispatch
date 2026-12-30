@@ -25,6 +25,7 @@ const NAV_ITEMS: readonly {
     | "/dashboard"
     | "/board"
     | "/chat"
+    | "/comms"
     | "/inbox"
     | "/agents"
     | "/routines"
@@ -35,6 +36,7 @@ const NAV_ITEMS: readonly {
   { id: "dashboard", label: "Dashboard", to: "/dashboard" },
   { id: "board", label: "Board", to: "/board" },
   { id: "chat", label: "Chat", to: "/chat" },
+  { id: "comms", label: "Agent Comms", to: "/comms" },
   { id: "inbox", label: "Inbox", to: "/inbox" },
   { id: "agents", label: "Agents & Teams", to: "/agents" },
   { id: "routines", label: "Routines", to: "/routines" },
@@ -130,6 +132,29 @@ export function ShellLayout() {
     staleTime: 15_000,
     retry: false,
   });
+
+  const commsRoomsBadgeQuery = useQuery({
+    queryKey: ["comms-rooms", "shell-badge"],
+    queryFn: async ({ signal }) => {
+      const [needsInputRes, pausedRes] = await Promise.all([
+        api.listCommsRooms({ status: "needs_owner_input" }, signal),
+        api.listCommsRooms({ status: "paused" }, signal),
+      ]);
+      const attentionIds = new Set<string>();
+      for (const room of [...needsInputRes.rooms, ...pausedRes.rooms]) {
+        if (room.status === "needs_owner_input" || room.status === "paused") {
+          attentionIds.add(room.id);
+        }
+      }
+      return { attentionCount: attentionIds.size };
+    },
+    staleTime: 15_000,
+    refetchInterval: 20_000,
+    refetchIntervalInBackground: false,
+    retry: false,
+  });
+
+  const commsAttentionCount = commsRoomsBadgeQuery.data?.attentionCount ?? 0;
 
   const resolvedOrgId =
     dashboard?.org_id ?? chatSessionsBadgeQuery.data?.org_id;
@@ -505,6 +530,14 @@ export function ShellLayout() {
                       {chatAttentionCount}
                     </span>
                   ) : null}
+                  {item.id === "comms" && commsAttentionCount > 0 ? (
+                    <span
+                      className="nav-badge"
+                      aria-label={`${commsAttentionCount} agent comms rooms need attention`}
+                    >
+                      {commsAttentionCount}
+                    </span>
+                  ) : null}
                   {item.id === "inbox" && attentionCount > 0 ? (
                     <span className="nav-badge">{attentionCount}</span>
                   ) : null}
@@ -537,7 +570,9 @@ export function ShellLayout() {
         </aside>
 
         <main
-          className={`main-pane${pathname === "/chat" ? " is-chat-hub" : ""}`}
+          className={`main-pane${
+            pathname === "/chat" || pathname === "/comms" ? " is-chat-hub" : ""
+          }`}
         >
           <GlobalChatStreamContext.Provider value={globalChatStreamValue}>
             <Outlet />

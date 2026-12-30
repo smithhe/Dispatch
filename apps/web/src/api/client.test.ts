@@ -1256,4 +1256,154 @@ describe("createApiClient", () => {
     await expect(client.getAgentAuth("../bad")).rejects.toThrow(TypeError);
     await expect(client.listAgentModels("../bad")).rejects.toThrow(TypeError);
   });
+
+  it("wires updateTeam and all Agent Comms REST & SSE endpoints with CSRF and ID validation", async () => {
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, _init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/v1/auth/csrf")) {
+          return jsonResponse({ csrf_token: "csrf_comms_1" });
+        }
+        if (url.includes("/api/v1/comms/events/stream")) {
+          const frame = `event: turn_started\ndata: ${JSON.stringify({
+            org_id: "org_1",
+            room_id: "room_1",
+            turn_id: "rturn_1",
+            event_type: "turn_started",
+            payload_json: { turn_id: "rturn_1" },
+            created_at: "2026-12-27T18:00:00Z",
+          })}\n\n`;
+          return new Response(frame, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+          });
+        }
+        return jsonResponse({ ok: true });
+      },
+    );
+
+    const client = createApiClient({
+      baseUrl: "https://dispatch.example.test",
+      fetchImpl: fetchMock,
+    });
+
+    await client.updateTeam(
+      "team_eng",
+      { lead_agent_id: "agent_lead" },
+      { orgId: "org_1" },
+    );
+    await client.listCommsRooms("org_1");
+    await client.createCommsRoom({
+      org_id: "org_1",
+      title: "Sync Room",
+      participant_agent_ids: ["agent_lead"],
+    });
+    await client.getCommsRoomDetail("room_1", "org_1");
+    await client.postCommsRoomMessage(
+      "room_1",
+      { content: "Hello", mentioned_agent_ids: ["agent_lead"] },
+      { orgId: "org_1" },
+    );
+    await client.pauseCommsRoom("room_1", "org_1");
+    await client.continueCommsRoom("room_1", "org_1");
+    await client.closeCommsRoom("room_1", "org_1");
+    await client.inviteCommsRoomParticipant(
+      "room_1",
+      { agent_id: "agent_qa" },
+      { orgId: "org_1" },
+    );
+
+    expect(client.commsEventsStreamUrl("org_1")).toBe(
+      "https://dispatch.example.test/api/v1/comms/events/stream?org_id=org_1",
+    );
+
+    const receivedTypes: string[] = [];
+    const ac = new AbortController();
+    await new Promise<void>((resolve) => {
+      client.openCommsEventsStream({
+        orgId: "org_1",
+        signal: ac.signal,
+        onEvent: (ev) => {
+          receivedTypes.push(ev.event_type);
+          ac.abort();
+          resolve();
+        },
+      });
+    });
+    expect(receivedTypes).toEqual(["turn_started"]);
+
+    const calls = fetchMock.mock.calls.map(([url, init]) => ({
+      url: String(url),
+      method: init?.method ?? "GET",
+      csrf: new Headers(init?.headers).get(CSRF_HEADER_NAME),
+    }));
+
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/teams/team_eng?org_id=org_1",
+        method: "PATCH",
+        csrf: "csrf_comms_1",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/comms/rooms?org_id=org_1",
+        method: "GET",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/comms/rooms",
+        method: "POST",
+        csrf: "csrf_comms_1",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/comms/rooms/room_1?org_id=org_1",
+        method: "GET",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/comms/rooms/room_1/messages?org_id=org_1",
+        method: "POST",
+        csrf: "csrf_comms_1",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/comms/rooms/room_1/pause?org_id=org_1",
+        method: "POST",
+        csrf: "csrf_comms_1",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/comms/rooms/room_1/continue?org_id=org_1",
+        method: "POST",
+        csrf: "csrf_comms_1",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/comms/rooms/room_1/close?org_id=org_1",
+        method: "POST",
+        csrf: "csrf_comms_1",
+      }),
+    );
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        url: "https://dispatch.example.test/api/v1/comms/rooms/room_1/participants?org_id=org_1",
+        method: "POST",
+        csrf: "csrf_comms_1",
+      }),
+    );
+
+    await expect(client.updateTeam("../bad", {})).rejects.toThrow(TypeError);
+    await expect(client.getCommsRoomDetail("../bad")).rejects.toThrow(
+      TypeError,
+    );
+    await expect(client.pauseCommsRoom("../bad")).rejects.toThrow(TypeError);
+  });
 });

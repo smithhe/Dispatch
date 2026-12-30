@@ -317,6 +317,11 @@ function createMockClient() {
           kind: "question",
           reference: "Which callback origin should be added first?",
         },
+        {
+          label: "Callback audit",
+          kind: "log",
+          reference: "oidc-callback-audit.log",
+        },
       ],
       impact: "Unblocks OIDC callback verification ticket.",
       after_your_answer: "Restores blocked ticket to Ready.",
@@ -1032,12 +1037,32 @@ function createMockClient() {
           profile: body.clear_profile
             ? undefined
             : (body.profile ?? existing.profile),
+          reports_to: body.clear_reports_to
+            ? undefined
+            : (body.reports_to ?? existing.reports_to),
         };
         agentsState = {
           ...agentsState,
           agents: agentsState.agents.map((a) =>
             a.id === agentId ? updated : a,
           ),
+        };
+        return updated;
+      },
+    ),
+    updateTeam: vi.fn<DispatchApiClient["updateTeam"]>(
+      async (teamId, body) => {
+        const existing = agentsState.teams.find((t) => t.id === teamId)!;
+        const updated = {
+          ...existing,
+          name: body.name ?? existing.name,
+          lead_agent_id: body.clear_lead_agent_id
+            ? undefined
+            : (body.lead_agent_id ?? existing.lead_agent_id),
+        };
+        agentsState = {
+          ...agentsState,
+          teams: agentsState.teams.map((t) => (t.id === teamId ? updated : t)),
         };
         return updated;
       },
@@ -2078,6 +2103,177 @@ function createMockClient() {
     openGlobalChatStream: vi.fn<DispatchApiClient["openGlobalChatStream"]>(
       () => ({ close: vi.fn() }),
     ),
+    listCommsRooms: vi.fn<DispatchApiClient["listCommsRooms"]>(async () => ({
+      org_id: "org_demo",
+      rooms: [],
+    })),
+    createCommsRoom: vi.fn<DispatchApiClient["createCommsRoom"]>(
+      async (body) => ({
+        room: {
+          id: "room_created_1",
+          org_id: body.org_id ?? "org_demo",
+          title: body.title,
+          topic: body.topic ?? "",
+          kind: "intra_team",
+          status: "active",
+          created_by_owner: true,
+          turn_count: 0,
+          turn_limit: body.turn_limit ?? 20,
+          participants: [],
+          message_count: 0,
+          active_turn_count: 0,
+          created_at: now,
+          updated_at: now,
+        },
+        participants: [],
+        messages: [],
+        turns: [],
+        events: [],
+      }),
+    ),
+    getCommsRoomDetail: vi.fn<DispatchApiClient["getCommsRoomDetail"]>(
+      async (roomId) => ({
+        room: {
+          id: roomId,
+          org_id: "org_demo",
+          title: "Room",
+          topic: "",
+          kind: "intra_team",
+          status: "active",
+          created_by_owner: true,
+          turn_count: 0,
+          turn_limit: 20,
+          participants: [],
+          message_count: 0,
+          active_turn_count: 0,
+          created_at: now,
+          updated_at: now,
+        },
+        participants: [],
+        messages: [],
+        turns: [],
+        events: [],
+      }),
+    ),
+    postCommsRoomMessage: vi.fn<DispatchApiClient["postCommsRoomMessage"]>(
+      async (roomId, body) => ({
+        room: {
+          id: roomId,
+          org_id: "org_demo",
+          title: "Room",
+          topic: "",
+          kind: "intra_team",
+          status: "active",
+          created_by_owner: true,
+          turn_count: 0,
+          turn_limit: 20,
+          participants: [],
+          message_count: 1,
+          active_turn_count: 0,
+          created_at: now,
+          updated_at: now,
+        },
+        message: {
+          id: "rmsg_1",
+          room_id: roomId,
+          seq: 1,
+          sender_kind: "owner",
+          sender_name: "Owner",
+          content: body.content,
+          mentioned_agent_ids: body.mentioned_agent_ids ?? [],
+          created_at: now,
+        },
+        enqueued_turns: [],
+        auto_paused: false,
+      }),
+    ),
+    pauseCommsRoom: vi.fn<DispatchApiClient["pauseCommsRoom"]>(
+      async (roomId) => ({
+        room: {
+          id: roomId,
+          org_id: "org_demo",
+          title: "Room",
+          topic: "",
+          kind: "intra_team",
+          status: "paused",
+          created_by_owner: true,
+          turn_count: 0,
+          turn_limit: 20,
+          participants: [],
+          message_count: 0,
+          active_turn_count: 0,
+          created_at: now,
+          updated_at: now,
+        },
+        interrupted_active_turn: false,
+        cancelled_queued_turns: 0,
+      }),
+    ),
+    continueCommsRoom: vi.fn<DispatchApiClient["continueCommsRoom"]>(
+      async (roomId) => ({
+        room: {
+          id: roomId,
+          org_id: "org_demo",
+          title: "Room",
+          topic: "",
+          kind: "intra_team",
+          status: "active",
+          created_by_owner: true,
+          turn_count: 0,
+          turn_limit: 20,
+          participants: [],
+          message_count: 0,
+          active_turn_count: 0,
+          created_at: now,
+          updated_at: now,
+        },
+        interrupted_active_turn: false,
+        cancelled_queued_turns: 0,
+      }),
+    ),
+    closeCommsRoom: vi.fn<DispatchApiClient["closeCommsRoom"]>(
+      async (roomId) => ({
+        room: {
+          id: roomId,
+          org_id: "org_demo",
+          title: "Room",
+          topic: "",
+          kind: "intra_team",
+          status: "closed",
+          created_by_owner: true,
+          turn_count: 0,
+          turn_limit: 20,
+          participants: [],
+          message_count: 0,
+          active_turn_count: 0,
+          created_at: now,
+          updated_at: now,
+          closed_at: now,
+        },
+        interrupted_active_turn: false,
+        cancelled_queued_turns: 0,
+      }),
+    ),
+    inviteCommsRoomParticipant: vi.fn<
+      DispatchApiClient["inviteCommsRoomParticipant"]
+    >(async (roomId, body) => ({
+      room_id: roomId,
+      agent_id: body.agent_id,
+      agent_name: "Agent",
+      agent_role: "Engineer",
+      team_id: "team_eng",
+      team_name: "Engineering",
+      is_team_lead: false,
+      status: "active",
+      invited_by_owner: true,
+      joined_at: now,
+    })),
+    commsEventsStreamUrl: vi.fn<DispatchApiClient["commsEventsStreamUrl"]>(
+      () => "/api/v1/comms/events/stream",
+    ),
+    openCommsEventsStream: vi.fn<DispatchApiClient["openCommsEventsStream"]>(
+      () => ({ close: vi.fn() }),
+    ),
   };
 
   return { client, transitionTicketStage, stopTicket, createTicket };
@@ -2903,25 +3099,74 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     expect(
       await screen.findByRole("heading", { name: "Decision Inbox" }),
     ).toBeInTheDocument();
-    expect(
-      await screen.findByText("Owner approval required to add a new callback origin."),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("Approve https://app.example.com first."),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("Unblocks OIDC callback verification ticket."),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("Restores blocked ticket to Ready."),
-    ).toBeInTheDocument();
+    const card = await screen.findByRole("region", {
+      name: "Decision Card: Approve OIDC callback origin list",
+    });
 
-    await user.selectOptions(
-      screen.getByLabelText("Alternative options"),
-      "https://staging.example.com",
+    // Default view answers: what is asked, what is recommended, which buttons to press.
+    expect(
+      within(card).getByText(
+        "Owner approval required to add a new callback origin.",
+      ),
+    ).toBeVisible();
+    expect(
+      within(card).getByRole("heading", { name: "Recommended approach" }),
+    ).toBeVisible();
+    expect(
+      within(card).getByText("Approve https://app.example.com first."),
+    ).toBeVisible();
+    for (const name of [
+      "Accept",
+      "Choose alternative",
+      "Request changes",
+      "Ask a question",
+    ]) {
+      expect(within(card).getByRole("button", { name })).toBeVisible();
+    }
+
+    // The question the agent asked is part of the default view, and shown only once.
+    expect(
+      within(card).getByText("Which callback origin should be added first?"),
+    ).toBeVisible();
+
+    // Secondary brief fields stay collapsed until asked for.
+    const impact = within(card).getByText(
+      "Unblocks OIDC callback verification ticket.",
     );
+    const evidence = within(card).getByText("oidc-callback-audit.log");
+    expect(impact).not.toBeVisible();
+    expect(evidence).not.toBeVisible();
+    expect(
+      within(card).getByText("Impact, 1 evidence item, linked ticket"),
+    ).toBeVisible();
+    await user.click(within(card).getByText("Details and context"));
+    expect(impact).toBeVisible();
+    expect(evidence).toBeVisible();
+    expect(
+      within(card).getByText("Restores blocked ticket to Ready."),
+    ).toBeVisible();
+    expect(
+      within(card).getByRole("button", {
+        name: "Verify OIDC callback origins",
+      }),
+    ).toBeVisible();
+
+    // Choosing an alternative opens a picker; nothing is submitted without a choice.
     await user.click(
-      screen.getByRole("button", { name: "Choose alternative" }),
+      within(card).getByRole("button", { name: "Choose alternative" }),
+    );
+    expect(
+      within(card).queryByRole("button", { name: "Accept" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(card).getByRole("button", { name: "Submit alternative" }),
+    ).toBeDisabled();
+    await user.click(
+      within(card).getByRole("radio", { name: "https://staging.example.com" }),
+    );
+    expect(client.resolveInboxCard).not.toHaveBeenCalled();
+    await user.click(
+      within(card).getByRole("button", { name: "Submit alternative" }),
     );
 
     await waitFor(() => {
@@ -2936,6 +3181,218 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       "Alternative Chosen",
     );
   });
+
+  it("requires a note for change requests, never sends a cancelled note with Accept, and sends an explicit Accept note", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/inbox"] })}
+      />,
+    );
+    const card = await screen.findByRole("region", {
+      name: "Decision Card: Approve OIDC callback origin list",
+    });
+
+    await user.click(
+      within(card).getByRole("button", { name: "Request changes" }),
+    );
+    const changes = within(card).getByLabelText("What should change?");
+    await waitFor(() => expect(changes).toHaveFocus());
+    await user.click(
+      within(card).getByRole("button", { name: "Send change request" }),
+    );
+    expect(within(card).getByRole("alert")).toHaveTextContent(
+      "Describe the changes you want before sending.",
+    );
+    expect(client.resolveInboxCard).not.toHaveBeenCalled();
+
+    // Escape backs out, clears the error, and returns focus to the trigger.
+    await user.type(changes, "Use the staging origin{Escape}");
+    await waitFor(() =>
+      expect(
+        within(card).getByRole("button", { name: "Request changes" }),
+      ).toHaveFocus(),
+    );
+    expect(within(card).queryByRole("alert")).not.toBeInTheDocument();
+
+    vi.mocked(client.resolveInboxCard).mockRejectedValueOnce(
+      new ApiError(503, "unavailable", "Try again shortly."),
+    );
+    await user.click(within(card).getByRole("button", { name: "Accept" }));
+    await waitFor(() =>
+      expect(client.resolveInboxCard).toHaveBeenLastCalledWith(
+        "card_inbox_1",
+        expect.objectContaining({ action: "accept", note: undefined }),
+      ),
+    );
+    expect(await within(card).findByRole("alert")).toHaveTextContent(
+      "Try again shortly.",
+    );
+
+    await user.click(within(card).getByRole("button", { name: "Add a note" }));
+    const note = within(card).getByLabelText("Note (optional)");
+    await user.clear(note);
+    await user.type(note, "Ship it after standup");
+    await user.click(within(card).getByRole("button", { name: "Accept" }));
+    await waitFor(() =>
+      expect(client.resolveInboxCard).toHaveBeenLastCalledWith(
+        "card_inbox_1",
+        expect.objectContaining({
+          action: "accept",
+          note: "Ship it after standup",
+        }),
+      ),
+    );
+  });
+
+  it("keeps the Accept note and reply drafts separate when a reply is cancelled", async () => {
+    const user = userEvent.setup();
+    const { client } = createMockClient();
+    vi.mocked(client.resolveInboxCard).mockRejectedValue(
+      new ApiError(503, "unavailable", "Try again shortly."),
+    );
+    render(
+      <App
+        apiClient={client}
+        history={createMemoryHistory({ initialEntries: ["/inbox"] })}
+      />,
+    );
+    const card = await screen.findByRole("region", {
+      name: "Decision Card: Approve OIDC callback origin list",
+    });
+    const press = (name: string) =>
+      user.click(within(card).getByRole("button", { name }));
+
+    await press("Add a note");
+    await user.type(
+      within(card).getByLabelText("Note (optional)"),
+      "Ship it after standup",
+    );
+    await press("Ask a question");
+    const question = within(card).getByLabelText("What do you want to know?");
+    expect(question).toHaveValue("");
+    await user.type(question, "Is staging affected?{Escape}");
+
+    // The acceptance note survives; the cancelled question is gone everywhere.
+    expect(within(card).getByLabelText("Note (optional)")).toHaveValue(
+      "Ship it after standup",
+    );
+    await press("Accept");
+    await waitFor(() =>
+      expect(client.resolveInboxCard).toHaveBeenLastCalledWith(
+        "card_inbox_1",
+        expect.objectContaining({
+          action: "accept",
+          note: "Ship it after standup",
+        }),
+      ),
+    );
+    await within(card).findByRole("alert");
+
+    await press("Request changes");
+    expect(within(card).queryByRole("alert")).not.toBeInTheDocument();
+    expect(within(card).getByLabelText("What should change?")).toHaveValue("");
+    await press("Cancel");
+
+    // Removing the note discards it rather than hiding it.
+    await press("Remove note");
+    await press("Add a note");
+    expect(within(card).getByLabelText("Note (optional)")).toHaveValue("");
+    await press("Accept");
+    await waitFor(() =>
+      expect(client.resolveInboxCard).toHaveBeenLastCalledWith(
+        "card_inbox_1",
+        expect.objectContaining({ action: "accept", note: undefined }),
+      ),
+    );
+  });
+
+  it.each([
+    ["one option", ["Yes"]],
+    ["several options", ["Yes", "No"]],
+  ])(
+    "requires an explicit alternative on every open with %s",
+    async (_label, options) => {
+      const user = userEvent.setup();
+      const { client } = createMockClient();
+      const inbox = await client.listInbox({ status: "pending" });
+      vi.mocked(client.listInbox).mockResolvedValue({
+        ...inbox,
+        cards: inbox.cards.map((c) => ({ ...c, options })),
+      });
+      render(
+        <App
+          apiClient={client}
+          history={createMemoryHistory({ initialEntries: ["/inbox"] })}
+        />,
+      );
+      const card = await screen.findByRole("region", {
+        name: "Decision Card: Approve OIDC callback origin list",
+      });
+
+      // The second pass proves a cancelled choice is not remembered.
+      for (const close of ["Cancel", "Submit alternative"]) {
+        await user.click(
+          within(card).getByRole("button", { name: "Choose alternative" }),
+        );
+        const submit = within(card).getByRole("button", {
+          name: "Submit alternative",
+        });
+        expect(submit).toBeDisabled();
+        for (const radio of within(card).getAllByRole("radio")) {
+          expect(radio).not.toBeChecked();
+        }
+        await user.click(within(card).getByRole("radio", { name: "Yes" }));
+        expect(submit).toBeEnabled();
+        expect(client.resolveInboxCard).not.toHaveBeenCalled();
+        await user.click(within(card).getByRole("button", { name: close }));
+      }
+      await waitFor(() =>
+        expect(client.resolveInboxCard).toHaveBeenCalledWith(
+          "card_inbox_1",
+          expect.objectContaining({
+            action: "choose_alternative",
+            selected_option: "Yes",
+          }),
+        ),
+      );
+    },
+  );
+
+  it.each([
+    ["the title", { title: "Which callback origin should be added first?" }],
+    [
+      "the reason",
+      {
+        why_you:
+          "Agent requested owner clarification: Which callback origin should be added first?",
+      },
+    ],
+  ])(
+    "does not repeat a Decision Card question already stated in %s",
+    async (_label, overrides) => {
+      const { client } = createMockClient();
+      const inbox = await client.listInbox({ status: "pending" });
+      vi.mocked(client.listInbox).mockResolvedValue({
+        ...inbox,
+        cards: inbox.cards.map((c) => ({ ...c, ...overrides })),
+      });
+      render(
+        <App
+          apiClient={client}
+          history={createMemoryHistory({ initialEntries: ["/inbox"] })}
+        />,
+      );
+      const card = await screen.findByRole("region", {
+        name: /^Decision Card:/,
+      });
+      expect(
+        within(card).getAllByText(/Which callback origin should be added/),
+      ).toHaveLength(1);
+    },
+  );
 
   it("renders Agents & Teams, edits runtime config, rotates one-time token (scrubbing on close), and submits roster request", async () => {
     const user = userEvent.setup();
@@ -3336,11 +3793,12 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
       screen.queryByRole("button", { name: "Request changes" }),
     ).not.toBeInTheDocument();
 
+    await user.click(screen.getByRole("button", { name: "Ask a question" }));
     await user.type(
-      screen.getByLabelText("Note / change request / follow-up question"),
+      screen.getByLabelText("What do you want to know?"),
       "Did the worker exit?",
     );
-    await user.click(screen.getByRole("button", { name: "Ask a question" }));
+    await user.click(screen.getByRole("button", { name: "Send question" }));
     await waitFor(() => {
       expect(client.resolveInboxCard).toHaveBeenCalledWith(
         "card_hold_ui_1",
@@ -3360,13 +3818,23 @@ describe("Atlas Shell, Dashboard, and 6-Column Kanban Board", () => {
     ).toBeInTheDocument();
 
     // Selecting an explicit terminal outcome enables Reconcile Hold.
-    await user.selectOptions(
-      screen.getByLabelText(
-        "Confirmed terminal outcome (required to reconcile hold)",
-      ),
-      "failed",
-    );
-    expect(reconcileBtn).toBeEnabled();
+    const outcomes = await screen.findByRole("group", {
+      name: "Confirmed terminal outcome (required to reconcile hold)",
+    });
+    expect(
+      screen.getByRole("button", { name: "Reconcile Hold" }),
+    ).toBeDisabled();
+    await user.click(within(outcomes).getByRole("radio", { name: "Failed" }));
+    await user.click(screen.getByRole("button", { name: "Reconcile Hold" }));
+    await waitFor(() => {
+      expect(client.resolveInboxCard).toHaveBeenLastCalledWith(
+        "card_hold_ui_1",
+        expect.objectContaining({
+          action: "accept",
+          terminal_outcome: "failed",
+        }),
+      );
+    });
     inboxRender.unmount();
 
     // 2. Hire Agent modal omits Model/Profile fields and submits cleanly.
@@ -7413,5 +7881,70 @@ describe("Interactive Agent Chat Sessions (/agents and /products)", () => {
         }),
       );
     });
+  });
+
+  it("deep-links /inbox?card=<id> to the requested pending or resolved decision card", async () => {
+    const { client } = createMockClient();
+    const baseCards = (await client.listInbox({ status: "all" })).cards;
+    const secondCard: InboxCardItem = {
+      ...baseCards[0]!,
+      id: "card_inbox_2",
+      title: "Approve staging deployment window",
+      status: "pending",
+      comms_room_id: "room_escalated_2",
+    };
+    const resolvedCard: InboxCardItem = {
+      ...baseCards[0]!,
+      id: "card_inbox_resolved",
+      title: "Historical resolved escalation",
+      status: "resolved",
+      resolution: {
+        action: "accept",
+        summary: "Approved by owner",
+        resolved_by: "Owner",
+        resolved_at: "2026-12-27T17:00:00Z",
+      },
+    };
+    const allCards = [...baseCards, secondCard, resolvedCard];
+    vi.mocked(client.listInbox).mockImplementation(async (params) => {
+      const status = params?.status ?? "pending";
+      const filtered = allCards.filter((c) => {
+        if (status !== "all" && c.status !== status) return false;
+        if (params?.kind && c.kind !== params.kind) return false;
+        return true;
+      });
+      return {
+        org_id: "org_demo",
+        cards: filtered,
+        total: filtered.length,
+        pending_count: allCards.filter((c) => c.status === "pending").length,
+        resolved_count: allCards.filter((c) => c.status === "resolved").length,
+      };
+    });
+
+    // Pending card deep-link selects card_inbox_2 instead of defaulting to card_inbox_1
+    const pendingHistory = createMemoryHistory({
+      initialEntries: ["/inbox?card=card_inbox_2"],
+    });
+    const firstRender = render(
+      <App apiClient={client} history={pendingHistory} />,
+    );
+    expect(
+      await screen.findByRole("region", {
+        name: "Decision Card: Approve staging deployment window",
+      }),
+    ).toBeInTheDocument();
+    firstRender.unmount();
+
+    // Resolved card deep-link switches filter to All and selects the resolved card
+    const resolvedHistory = createMemoryHistory({
+      initialEntries: ["/inbox?card=card_inbox_resolved"],
+    });
+    render(<App apiClient={client} history={resolvedHistory} />);
+    expect(
+      await screen.findByRole("region", {
+        name: "Decision Card: Historical resolved escalation",
+      }),
+    ).toBeInTheDocument();
   });
 });

@@ -37,11 +37,12 @@ use dispatch_server::runtime::{
     AcpChatProvider, AntigravityChatProvider, CancelApprovalOutcome, ChatApprovalBridge,
     ChatApprovalDecision, ChatApprovalRequest, ChatProviderError, ChatProviderTurnRequest,
     ChatTurnEvent, CodexAdapterConfig, CodexChatProvider, CursorCloudAdapterConfig,
-    CursorCloudChatProvider, DEFAULT_CURSOR_ACP_ARGS, HarnessProvider, ManagedCodexChatProvider,
-    ManagedCodexConfig, ManagedCodexSupervisor, ManagedCodexTransport, McpBridgeConfig,
-    PendingChatApproval, ProviderAuthError, ProviderAuthManager, ProviderCliTransport,
-    RuntimeSecret, StdManagedCodexTransport, build_official_login_spec, build_official_status_spec,
-    ensure_persistent_restricted_dir_under, extract_account_hint, is_cli_authenticated,
+    CursorCloudChatProvider, DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT, DEFAULT_CURSOR_ACP_ARGS,
+    HarnessProvider, ManagedCodexChatProvider, ManagedCodexConfig, ManagedCodexSupervisor,
+    ManagedCodexTransport, McpBridgeConfig, PendingChatApproval, ProviderAuthError,
+    ProviderAuthManager, ProviderCliTransport, RuntimeSecret, StdManagedCodexTransport,
+    build_official_login_spec, build_official_status_spec, ensure_persistent_restricted_dir_under,
+    extract_account_hint, is_cli_authenticated,
 };
 use dispatch_server::writing::config::{AcpHarnessConfig, DEFAULT_ACP_ARGS};
 
@@ -923,6 +924,7 @@ impl HostRuntimeExecutor {
                     args: DEFAULT_ACP_ARGS.iter().map(|s| (*s).to_string()).collect(),
                     inherit_user_home: false,
                     isolated_home_dir: Some(isolated_home),
+                    handshake_timeout: DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT,
                     ..AcpHarnessConfig::default()
                 };
                 let provider: Arc<dyn HarnessProvider> = AntigravityChatProvider::new(acp_cfg)
@@ -962,6 +964,7 @@ impl HostRuntimeExecutor {
                         .collect(),
                     inherit_user_home: false,
                     isolated_home_dir: Some(isolated_home),
+                    handshake_timeout: DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT,
                     ..AcpHarnessConfig::default()
                 };
                 let provider: Arc<dyn HarnessProvider> = AcpChatProvider::cursor_local(acp_cfg)
@@ -1095,6 +1098,7 @@ impl HostRuntimeExecutor {
         let mcp_bridge = req.mcp_bridge.map(|m| {
             let mut cfg = McpBridgeConfig::new(m.server_url, RuntimeSecret::new(m.worker_token));
             cfg.extra_env = m.extra_env;
+            cfg.comms_room_scoped = m.comms_room_scoped;
             cfg
         });
 

@@ -7,7 +7,7 @@ use axum::http::{HeaderMap, Method, header};
 use chrono::{DateTime, Utc};
 use cookie::Cookie;
 use dispatch_core::config::canonicalize_strict_origin;
-use dispatch_core::{AgentId, CredentialId, OrgId};
+use dispatch_core::{AgentId, CredentialId, OrgId, RoomId, RoomTurnId};
 
 use crate::AppState;
 
@@ -38,7 +38,28 @@ pub struct WorkerPrincipal {
     pub org_id: OrgId,
     pub agent_id: AgentId,
     pub label: Option<String>,
+    /// When set, this token is strictly restricted to a single active comms room turn
+    /// (allowing only room-scoped comms actions for this room; all `/api/v1/worker/tasks/*`
+    /// endpoints and `open_agent_room` return `403 Forbidden`).
+    pub comms_room_id: Option<RoomId>,
+    /// Specific comms turn bound to this ephemeral room token, when room-scoped.
+    pub comms_turn_id: Option<RoomTurnId>,
     pub expires_at: DateTime<Utc>,
+}
+
+impl WorkerPrincipal {
+    /// Returns `true` when this worker token is strictly scoped to a single comms room turn.
+    pub fn is_comms_room_scoped(&self) -> bool {
+        self.comms_room_id.is_some()
+    }
+
+    /// Verifies that if this token is room-scoped, it matches `room_id`.
+    pub fn allows_comms_room(&self, room_id: &RoomId) -> bool {
+        match &self.comms_room_id {
+            Some(bound) => bound == room_id,
+            None => true,
+        }
+    }
 }
 
 impl FromRequestParts<AppState> for OwnerPrincipal {
@@ -106,6 +127,8 @@ impl FromRequestParts<AppState> for WorkerPrincipal {
             org_id: record.org_id,
             agent_id: record.agent_id,
             label: record.label,
+            comms_room_id: record.comms_room_id,
+            comms_turn_id: record.comms_turn_id,
             expires_at: record.expires_at,
         })
     }

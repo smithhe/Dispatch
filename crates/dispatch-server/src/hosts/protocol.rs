@@ -480,6 +480,8 @@ pub struct RemoteMcpBridgePayload {
     pub worker_token: String,
     #[serde(default)]
     pub extra_env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub comms_room_scoped: bool,
 }
 
 impl fmt::Debug for RemoteMcpBridgePayload {
@@ -488,6 +490,7 @@ impl fmt::Debug for RemoteMcpBridgePayload {
             .field("server_url", &self.server_url)
             .field("worker_token", &"[REDACTED]")
             .field("extra_env_keys", &self.extra_env.keys().collect::<Vec<_>>())
+            .field("comms_room_scoped", &self.comms_room_scoped)
             .finish()
     }
 }

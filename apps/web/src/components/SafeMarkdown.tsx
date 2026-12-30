@@ -148,8 +148,11 @@ const MARKDOWN_COMPONENTS: Components = {
       {children}
     </ul>
   ),
-  ol: ({ children }) => (
-    <ol className="md-list md-list-ordered">{children}</ol>
+  // `start` keeps the author's numbering when a list resumes after other content.
+  ol: ({ children, start }) => (
+    <ol className="md-list md-list-ordered" start={start}>
+      {children}
+    </ol>
   ),
   li: ({ children, className: liClass }) => (
     <li

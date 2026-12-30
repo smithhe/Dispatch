@@ -9,6 +9,11 @@ import { ShellLayout } from "./components/ShellLayout";
 import type { ChatHubBucket } from "./lib/chatRuntime";
 import type { TicketKind, TicketStage } from "./types";
 import { AgentsTeamsView } from "./views/AgentsTeamsView";
+import {
+  AgentCommsView,
+  type AgentCommsSearchParams,
+  type CommsRoomBucket,
+} from "./views/AgentCommsView";
 import { BoardView, type BoardSearchParams } from "./views/BoardView";
 import { ChatHubView, type ChatHubSearchParams } from "./views/ChatHubView";
 import { DashboardView } from "./views/DashboardView";
@@ -136,10 +141,49 @@ const chatRoute = createRoute({
   },
 });
 
+function parseOptionalCommsStatus(
+  value: unknown,
+): CommsRoomBucket | undefined {
+  if (typeof value !== "string") return undefined;
+  switch (value) {
+    case "all":
+    case "needs_input":
+    case "active":
+    case "closed":
+      return value;
+    case "paused":
+    case "needs_owner_input":
+      return "needs_input";
+    default:
+      return undefined;
+  }
+}
+
+const commsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/comms",
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): AgentCommsSearchParams => ({
+    room: parseOptionalString(search.room),
+    status: parseOptionalCommsStatus(search.status),
+  }),
+  component: function CommsRouteComponent() {
+    const search = commsRoute.useSearch();
+    return <AgentCommsView initialSearch={search} />;
+  },
+});
+
 const inboxRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/inbox",
-  component: InboxView,
+  validateSearch: (search: Record<string, unknown>): { card?: string } => ({
+    card: parseOptionalString(search.card),
+  }),
+  component: function InboxRouteComponent() {
+    const search = inboxRoute.useSearch();
+    return <InboxView initialCardId={search.card} />;
+  },
 });
 
 const agentsRoute = createRoute({
@@ -232,6 +276,7 @@ const routeTree = rootRoute.addChildren([
   dashboardRoute,
   boardRoute,
   chatRoute,
+  commsRoute,
   inboxRoute,
   agentsRoute,
   routinesRoute,

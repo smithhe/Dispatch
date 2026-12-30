@@ -92,6 +92,28 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
         }
+        match state
+            .comms_runtime
+            .recover_stale_turns(
+                &state.owner,
+                &state.auth,
+                &state.ai_chat,
+                &state.chat_runtime,
+                &state.hosts,
+            )
+            .await
+        {
+            Ok(0) => {}
+            Ok(recovered) => {
+                tracing::info!(recovered, "recovered stale comms turns after startup");
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = ?err,
+                    "failed to recover stale comms turns during startup"
+                );
+            }
+        }
         state
     } else {
         tracing::warn!(
@@ -103,6 +125,7 @@ async fn main() -> anyhow::Result<()> {
     let providers_for_shutdown = state.providers.clone();
     let hosts_for_shutdown = state.hosts.clone();
     let chat_runtime_for_shutdown = state.chat_runtime.clone();
+    let comms_runtime_for_shutdown = state.comms_runtime.clone();
     let router = build_router(state).context("failed to initialize Dispatch HTTP router")?;
 
     let listener = TcpListener::bind(bind_addr)
@@ -116,6 +139,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("dispatch-server terminated with error");
 
+    comms_runtime_for_shutdown.shutdown();
     chat_runtime_for_shutdown.shutdown();
     hosts_for_shutdown.shutdown_all().await;
     providers_for_shutdown.shutdown_all().await;

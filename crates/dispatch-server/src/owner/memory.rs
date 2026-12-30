@@ -4,16 +4,18 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dispatch_core::{
-    Agent, AgentId, AgentStatus, ChatMessageRole, ChatMessageStatus, ChatSessionId,
-    ChatSessionStatus, ChatTurnId, ChatTurnStatus, DecisionCard, DecisionCardId, ExecutionId,
-    ExecutionOutcome, ExecutionRecord, HostId, OrgId, OrgRoster, Organization, Product, ProductId,
+    Agent, AgentId, AgentStatus, COMMS_ROOM_CONTINUE_TURN_INCREMENT, ChatMessageRole,
+    ChatMessageStatus, ChatSessionId, ChatSessionStatus, ChatTurnId, ChatTurnStatus,
+    CommsMessageSenderKind, CommsRoomKind, CommsRoomStatus, CommsTurnStatus, DecisionCard,
+    DecisionCardId, ExecutionId, ExecutionOutcome, ExecutionRecord, HostId,
+    MAX_ACTIVE_COMMS_ROOMS_PER_AGENT, OrgId, OrgRoster, Organization, Product, ProductId,
     ProductPolicy, ProductStatus, ProjectGuardrails, ProjectId, ProjectScope, RepoIdentifier,
-    ReviewGate, RosterError, RuntimeKind, StopControl, StopScope, Team, TeamId, TicketId,
-    TicketStage, default_product_name_from_id, slugify_product_name, validate_chat_base_ref,
-    validate_chat_message_content, validate_chat_scope_binding, validate_chat_session_title,
-    validate_session_autonomy_override,
+    ReviewGate, RoomId, RoomTurnId, RosterError, RuntimeKind, StopControl, StopScope, Team, TeamId,
+    TicketId, TicketStage, default_product_name_from_id, slugify_product_name,
+    validate_chat_base_ref, validate_chat_message_content, validate_chat_scope_binding,
+    validate_chat_session_title, validate_session_autonomy_override,
 };
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
@@ -28,13 +30,18 @@ use super::OwnerError;
 use super::backend::{
     AgentChatEventRecord, AgentChatMessageRecord, AgentChatRuntimeHandleRecord,
     AgentChatSessionRecord, AgentChatTurnRecord, AgentConfigMutation, AgentHarnessAuthRecord,
-    AgentMetadata, AppendChatEventInput, AppendChatMessageInput, ChatSessionMutation,
-    ClaimNextChatTurnResult, CompleteChatTurnInput, ConsumeHostPairingInput, DecisionCardRecord,
-    DecisionCardResolutionPlan, EnqueueChatTurnInput, HostPairingTokenRecord, LinkedHostRecord,
-    NewChatSessionInput, OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation,
-    ProductPolicyMutation, ResolveDecisionCardInput, ResolveDecisionCardOutcome, RoutineMutation,
-    RuntimeProviderConfigRecord, TicketMutation, UpdateLinkedHostInput,
-    UpdateLinkedHostPresenceInput, format_chat_message_preview, merge_locked_product_policy,
+    AgentMetadata, AppendChatEventInput, AppendChatMessageInput, AppendCommsEventInput,
+    AppendCommsMessageInput, AppendCommsMessageResult, COMMS_ERR_ESCALATION_CARD_MISMATCH,
+    COMMS_ERR_ROOM_CLOSED, COMMS_ERR_ROOM_NOT_ACTIVE, ChatSessionMutation, ClaimNextChatTurnResult,
+    ClaimNextCommsTurnResult, CommsEventRecord, CommsMessageRecord, CommsParticipantRecord,
+    CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput, CompleteCommsTurnInput,
+    ConsumeHostPairingInput, DecisionCardRecord, DecisionCardResolutionPlan, EnqueueChatTurnInput,
+    EnqueueCommsTurnInput, EscalateCommsRoomInput, EscalateCommsRoomResult, HostPairingTokenRecord,
+    LinkedHostRecord, NewChatSessionInput, NewCommsRoomInput, OrgRuntimeModelPolicyRecord,
+    OwnerBackend, ProductMutation, ProductPolicyMutation, ResolveDecisionCardInput,
+    ResolveDecisionCardOutcome, RoutineMutation, RuntimeProviderConfigRecord, TeamMutation,
+    TicketMutation, UpdateLinkedHostInput, UpdateLinkedHostPresenceInput,
+    extend_turn_limit_if_exhausted, format_chat_message_preview, merge_locked_product_policy,
     resolve_locked_decision_card, resolve_locked_workflow,
 };
 
@@ -73,6 +80,12 @@ struct MemoryOwnerState {
     host_pairing_tokens: HashMap<String, HostPairingTokenRecord>,
     agent_harness_auth: HashMap<(OrgId, AgentId), AgentHarnessAuthRecord>,
     org_runtime_model_policies: HashMap<(OrgId, RuntimeKind), OrgRuntimeModelPolicyRecord>,
+    fail_org_runtime_model_policy_reads: bool,
+    comms_rooms: HashMap<(OrgId, RoomId), CommsRoomRecord>,
+    comms_participants: HashMap<(OrgId, RoomId), Vec<CommsParticipantRecord>>,
+    comms_messages: HashMap<(OrgId, RoomId), Vec<CommsMessageRecord>>,
+    comms_turns: HashMap<(OrgId, RoomId), Vec<CommsTurnRecord>>,
+    comms_events: HashMap<(OrgId, RoomId), Vec<CommsEventRecord>>,
 }
 
 /// Reference in-memory [`OwnerBackend`] used by `AppState::new` and offline test harnesses.
@@ -91,6 +104,12 @@ impl fmt::Debug for InMemoryOwnerBackend {
 impl InMemoryOwnerBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Fault-injection hook for tests verifying fail-closed model policy enforcement.
+    pub async fn set_fail_org_runtime_model_policy_reads(&self, fail: bool) {
+        let mut guard = self.inner.write().await;
+        guard.fail_org_runtime_model_policy_reads = fail;
     }
 
     pub async fn seed_organization(&self, org: Organization) -> Result<(), RosterError> {
@@ -982,6 +1001,44 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(teams)
     }
 
+    async fn mutate_team(
+        &self,
+        org_id: &OrgId,
+        team_id: &TeamId,
+        mutation: &TeamMutation,
+    ) -> Result<Option<Team>, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), team_id.clone());
+        let Some(existing) = guard.teams.get(&key).cloned() else {
+            return Ok(None);
+        };
+
+        let mut roster = build_memory_org_roster(&guard, org_id)?;
+        let next_lead = match &mutation.lead_agent_id {
+            Some(opt) => {
+                roster
+                    .set_team_lead(team_id, opt.clone())
+                    .map_err(map_roster_err_to_owner)?;
+                opt.clone()
+            }
+            None => existing.lead_agent_id().cloned(),
+        };
+
+        let next_name = mutation.name.as_deref().unwrap_or_else(|| existing.name());
+        let mut rebuilt = Team::new(
+            existing.id().clone(),
+            existing.org_id().clone(),
+            next_name,
+            existing.key(),
+        )
+        .map_err(|_| OwnerError::BadRequest("invalid team attributes"))?;
+        if let Some(lead) = next_lead {
+            rebuilt = rebuilt.with_lead(lead);
+        }
+        guard.teams.insert(key, rebuilt.clone());
+        Ok(Some(rebuilt))
+    }
+
     async fn list_agent_metadata_for_org(
         &self,
         org_id: &OrgId,
@@ -1177,11 +1234,22 @@ impl OwnerBackend for InMemoryOwnerBackend {
             }
         }
 
+        let next_reports_to = match &mutation.reports_to {
+            Some(opt) => {
+                let mut roster = build_memory_org_roster(&guard, org_id)?;
+                roster
+                    .set_manager(agent_id, opt.clone())
+                    .map_err(map_roster_err_to_owner)?;
+                opt.clone()
+            }
+            None => existing.reports_to().cloned(),
+        };
+
         let mut rebuilt = match next_host {
             Some(host) => Agent::new_with_host(
                 existing.id().clone(),
                 existing.org_id().clone(),
-                next_team,
+                next_team.clone(),
                 next_name,
                 next_role,
                 next_runtime,
@@ -1190,7 +1258,7 @@ impl OwnerBackend for InMemoryOwnerBackend {
             None => Agent::new(
                 existing.id().clone(),
                 existing.org_id().clone(),
-                next_team,
+                next_team.clone(),
                 next_name,
                 next_role,
                 next_runtime,
@@ -1202,10 +1270,75 @@ impl OwnerBackend for InMemoryOwnerBackend {
         .with_status(next_status)
         .with_chat_autonomy_mode(next_autonomy);
 
-        if let Some(manager_id) = existing.reports_to() {
+        if let Some(manager_id) = next_reports_to {
             rebuilt = rebuilt
-                .with_manager(manager_id.clone())
+                .with_manager(manager_id)
+                .map_err(|_| OwnerError::BadRequest("invalid reports_to manager"))?;
+        }
+
+        if team_changes {
+            let old_team_key = (org_id.clone(), existing.team_id().clone());
+            if let Some(old_team) = guard.teams.get(&old_team_key).cloned()
+                && old_team.lead_agent_id() == Some(agent_id)
+            {
+                let cleared = Team::new(
+                    old_team.id().clone(),
+                    old_team.org_id().clone(),
+                    old_team.name(),
+                    old_team.key(),
+                )
                 .map_err(|_| OwnerError::Internal)?;
+                guard.teams.insert(old_team_key, cleared);
+            }
+
+            // Remove the reassigned agent from any `intra_team` comms rooms of their previous
+            // team, cancel their queued turns there, and pause any room left with 0 participants.
+            let now = Utc::now();
+            let affected_room_keys: Vec<(OrgId, RoomId)> = guard
+                .comms_rooms
+                .iter()
+                .filter(|((r_org, _), room)| {
+                    r_org == org_id && room.kind == CommsRoomKind::IntraTeam
+                })
+                .filter_map(|(r_key, _)| {
+                    let is_member = guard
+                        .comms_participants
+                        .get(r_key)
+                        .is_some_and(|list| list.iter().any(|p| &p.agent_id == agent_id));
+                    is_member.then(|| r_key.clone())
+                })
+                .collect();
+
+            for r_key in affected_room_keys {
+                let remaining_count = if let Some(list) = guard.comms_participants.get_mut(&r_key) {
+                    list.retain(|p| &p.agent_id != agent_id);
+                    list.len()
+                } else {
+                    0
+                };
+                if let Some(turns) = guard.comms_turns.get_mut(&r_key) {
+                    for t in turns.iter_mut() {
+                        if t.status == CommsTurnStatus::Queued
+                            && (&t.target_agent_id == agent_id || remaining_count == 0)
+                        {
+                            t.status = CommsTurnStatus::Cancelled;
+                            t.error_message =
+                                Some("Target agent moved to a different team".to_string());
+                            t.completed_at = Some(now);
+                        }
+                    }
+                }
+                if let Some(room) = guard.comms_rooms.get_mut(&r_key) {
+                    room.updated_at = advance_timestamp(room.updated_at, now);
+                    if remaining_count == 0 && !room.status.is_closed() {
+                        room.status = CommsRoomStatus::Paused;
+                        room.pause_reason = Some(
+                            "Paused after last team participant moved to a different team"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
         }
 
         guard.agents.insert(key.clone(), rebuilt);
@@ -3562,6 +3695,9 @@ impl OwnerBackend for InMemoryOwnerBackend {
         runtime_kind: RuntimeKind,
     ) -> Result<Option<OrgRuntimeModelPolicyRecord>, OwnerError> {
         let guard = self.inner.read().await;
+        if guard.fail_org_runtime_model_policy_reads {
+            return Err(OwnerError::Internal);
+        }
         Ok(guard
             .org_runtime_model_policies
             .get(&(org_id.clone(), runtime_kind))
@@ -3580,6 +3716,1028 @@ impl OwnerBackend for InMemoryOwnerBackend {
             .org_runtime_model_policies
             .insert((record.org_id.clone(), record.runtime_kind), record.clone());
         Ok(record.clone())
+    }
+
+    async fn list_comms_rooms_for_org(
+        &self,
+        org_id: &OrgId,
+        status: Option<CommsRoomStatus>,
+        limit: usize,
+    ) -> Result<Vec<CommsRoomRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut rooms: Vec<CommsRoomRecord> = guard
+            .comms_rooms
+            .values()
+            .filter(|r| r.org_id == *org_id && status.is_none_or(|s| r.status == s))
+            .cloned()
+            .collect();
+        rooms.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        rooms.truncate(limit);
+        Ok(rooms)
+    }
+
+    async fn get_comms_room(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Option<CommsRoomRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .comms_rooms
+            .get(&(org_id.clone(), room_id.clone()))
+            .cloned())
+    }
+
+    async fn create_comms_room(
+        &self,
+        input: &NewCommsRoomInput,
+    ) -> Result<(CommsRoomRecord, Vec<CommsParticipantRecord>), OwnerError> {
+        let mut guard = self.inner.write().await;
+        if !guard.organizations.contains_key(&input.room.org_id) {
+            return Err(OwnerError::NotFound("organization not found"));
+        }
+        let key = (input.room.org_id.clone(), input.room.id.clone());
+        if guard.comms_rooms.contains_key(&key) {
+            return Err(OwnerError::Conflict("comms room already exists"));
+        }
+        if let Some(ref creator_id) = input.room.created_by_agent_id {
+            if !guard
+                .agents
+                .contains_key(&(input.room.org_id.clone(), creator_id.clone()))
+            {
+                return Err(OwnerError::NotFound(
+                    "creator agent not found in organization",
+                ));
+            }
+            let active_count = guard
+                .comms_rooms
+                .values()
+                .filter(|r| {
+                    r.org_id == input.room.org_id
+                        && !r.status.is_closed()
+                        && r.created_by_agent_id.as_ref() == Some(creator_id)
+                })
+                .count();
+            if active_count >= MAX_ACTIVE_COMMS_ROOMS_PER_AGENT {
+                return Err(OwnerError::Conflict(
+                    "agent has reached the maximum number of active communication rooms",
+                ));
+            }
+        }
+        if let Some(ref sid) = input.room.parent_chat_session_id
+            && !guard
+                .chat_sessions
+                .contains_key(&(input.room.org_id.clone(), sid.clone()))
+        {
+            return Err(OwnerError::NotFound(
+                "parent chat session not found in organization",
+            ));
+        }
+        if let Some(ref pid) = input.room.product_id
+            && !guard
+                .products
+                .contains_key(&(input.room.org_id.clone(), pid.clone()))
+        {
+            return Err(OwnerError::NotFound("product not found in organization"));
+        }
+        if let Some(ref prid) = input.room.project_id
+            && !guard
+                .projects
+                .contains_key(&(input.room.org_id.clone(), prid.clone()))
+        {
+            return Err(OwnerError::NotFound("project not found in organization"));
+        }
+        if let Some(ref tid) = input.room.ticket_id
+            && !guard
+                .tickets
+                .contains_key(&(input.room.org_id.clone(), tid.clone()))
+        {
+            return Err(OwnerError::NotFound("ticket not found in organization"));
+        }
+        if let Some(ref cid) = input.room.escalation_card_id
+            && !guard
+                .decision_cards
+                .contains_key(&(input.room.org_id.clone(), cid.clone()))
+        {
+            return Err(OwnerError::NotFound(
+                "escalation decision card not found in organization",
+            ));
+        }
+        for p in &input.participants {
+            if !guard
+                .agents
+                .contains_key(&(p.org_id.clone(), p.agent_id.clone()))
+            {
+                return Err(OwnerError::NotFound(
+                    "participant agent not found in organization",
+                ));
+            }
+        }
+        guard.comms_rooms.insert(key.clone(), input.room.clone());
+        guard
+            .comms_participants
+            .insert(key.clone(), input.participants.clone());
+        guard.comms_messages.insert(key.clone(), Vec::new());
+        guard.comms_turns.insert(key.clone(), Vec::new());
+        guard.comms_events.insert(key, Vec::new());
+        Ok((input.room.clone(), input.participants.clone()))
+    }
+
+    async fn list_comms_participants(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Vec<CommsParticipantRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut list = guard
+            .comms_participants
+            .get(&(org_id.clone(), room_id.clone()))
+            .cloned()
+            .unwrap_or_default();
+        list.sort_by(|a, b| {
+            a.joined_at
+                .cmp(&b.joined_at)
+                .then_with(|| a.agent_id.cmp(&b.agent_id))
+        });
+        Ok(list)
+    }
+
+    async fn list_comms_participants_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<CommsParticipantRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut out = Vec::new();
+        for ((p_org, _), list) in &guard.comms_participants {
+            if p_org == org_id {
+                out.extend(list.iter().cloned());
+            }
+        }
+        out.sort_by(|a, b| {
+            a.joined_at
+                .cmp(&b.joined_at)
+                .then_with(|| a.agent_id.cmp(&b.agent_id))
+        });
+        Ok(out)
+    }
+
+    async fn add_comms_participant(
+        &self,
+        participant: &CommsParticipantRecord,
+        upgrade_to_cross_team: bool,
+    ) -> Result<CommsParticipantRecord, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (participant.org_id.clone(), participant.room_id.clone());
+        if !guard
+            .agents
+            .contains_key(&(participant.org_id.clone(), participant.agent_id.clone()))
+        {
+            return Err(OwnerError::NotFound("agent not found in organization"));
+        }
+        let Some(room_status) = guard.comms_rooms.get(&key).map(|r| r.status) else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        if room_status.is_closed() {
+            return Err(OwnerError::Conflict(
+                "cannot invite participants to a closed room",
+            ));
+        }
+        // Check duplicate membership BEFORE mutating `room.kind` or `room.updated_at`.
+        if guard
+            .comms_participants
+            .get(&key)
+            .is_some_and(|list| list.iter().any(|p| p.agent_id == participant.agent_id))
+        {
+            return Err(OwnerError::Conflict(
+                "agent is already a participant in this room",
+            ));
+        }
+
+        let now = Utc::now();
+        if let Some(room) = guard.comms_rooms.get_mut(&key) {
+            if upgrade_to_cross_team {
+                room.kind = CommsRoomKind::CrossTeam;
+            }
+            room.updated_at = advance_timestamp(room.updated_at, now);
+        }
+
+        guard
+            .comms_participants
+            .entry(key)
+            .or_default()
+            .push(participant.clone());
+        Ok(participant.clone())
+    }
+
+    async fn list_comms_messages(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Vec<CommsMessageRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .comms_messages
+            .get(&(org_id.clone(), room_id.clone()))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn list_latest_comms_messages_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<HashMap<RoomId, (CommsMessageRecord, u64)>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut out = HashMap::new();
+        for ((m_org, room_id), list) in &guard.comms_messages {
+            if m_org == org_id
+                && let Some(last) = list.last()
+            {
+                out.insert(room_id.clone(), (last.clone(), list.len() as u64));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn append_comms_message(
+        &self,
+        input: &AppendCommsMessageInput,
+    ) -> Result<(CommsRoomRecord, CommsMessageRecord), OwnerError> {
+        let res = self
+            .append_comms_message_and_enqueue_turns(input, &[])
+            .await?;
+        Ok((res.room, res.message))
+    }
+
+    async fn append_comms_message_and_enqueue_turns(
+        &self,
+        input: &AppendCommsMessageInput,
+        turns: &[EnqueueCommsTurnInput],
+    ) -> Result<AppendCommsMessageResult, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (input.org_id.clone(), input.room_id.clone());
+        let now = Utc::now();
+
+        if !guard.comms_rooms.contains_key(&key) {
+            return Err(OwnerError::NotFound("comms room not found"));
+        }
+        if input.sender_kind == CommsMessageSenderKind::Agent
+            && let Some(ref sender_id) = input.sender_agent_id
+        {
+            let is_member = guard
+                .comms_participants
+                .get(&key)
+                .is_some_and(|list| list.iter().any(|p| &p.agent_id == sender_id));
+            if !is_member {
+                return Err(OwnerError::Forbidden(
+                    "agent is not a participant in this room",
+                ));
+            }
+        }
+
+        if let Some(existing_msg) = guard
+            .comms_messages
+            .get(&key)
+            .and_then(|msgs| msgs.iter().find(|m| m.id == input.id))
+            .cloned()
+        {
+            let room_snapshot = guard.comms_rooms.get(&key).unwrap().clone();
+            return Ok(AppendCommsMessageResult {
+                room: room_snapshot,
+                message: existing_msg,
+                enqueued_turns: Vec::new(),
+                resumed_from_owner_input: false,
+                already_existed: true,
+            });
+        }
+
+        let next_seq = guard
+            .comms_messages
+            .get(&key)
+            .and_then(|v| v.last().map(|m| m.seq + 1))
+            .unwrap_or(1);
+
+        let mut resumed_from_owner_input = false;
+        let room_snapshot = {
+            let room = guard.comms_rooms.get_mut(&key).unwrap();
+            if room.status.is_closed() {
+                return Err(OwnerError::Conflict(COMMS_ERR_ROOM_CLOSED));
+            }
+            if room.status == CommsRoomStatus::NeedsOwnerInput && input.resume_from_owner_input {
+                if let Some(ref expected_card_id) = input.expected_escalation_card_id
+                    && room.escalation_card_id.as_ref() != Some(expected_card_id)
+                {
+                    return Err(OwnerError::Conflict(COMMS_ERR_ESCALATION_CARD_MISMATCH));
+                }
+                room.turn_limit = extend_turn_limit_if_exhausted(
+                    room.turn_count,
+                    room.turn_limit,
+                    COMMS_ROOM_CONTINUE_TURN_INCREMENT,
+                )?;
+                room.status = CommsRoomStatus::Active;
+                room.pause_reason = None;
+                room.escalation_card_id = None;
+                resumed_from_owner_input = true;
+            } else if room.status == CommsRoomStatus::Paused
+                && input.resume_from_owner_input
+                && let Some(ref expected_card_id) = input.expected_escalation_card_id
+            {
+                match room.escalation_card_id.as_ref() {
+                    Some(current_card_id) if current_card_id == expected_card_id => {
+                        room.turn_limit = extend_turn_limit_if_exhausted(
+                            room.turn_count,
+                            room.turn_limit,
+                            COMMS_ROOM_CONTINUE_TURN_INCREMENT,
+                        )?;
+                        room.status = CommsRoomStatus::Active;
+                        room.pause_reason = None;
+                        room.escalation_card_id = None;
+                        resumed_from_owner_input = true;
+                    }
+                    Some(_) => {
+                        return Err(OwnerError::Conflict(COMMS_ERR_ESCALATION_CARD_MISMATCH));
+                    }
+                    None => {
+                        return Err(OwnerError::Conflict(COMMS_ERR_ROOM_NOT_ACTIVE));
+                    }
+                }
+            } else if input.allow_non_active_for_close {
+                // Closing summary allowed on active, paused, or needs_owner_input rooms.
+            } else if room.status != CommsRoomStatus::Active {
+                return Err(OwnerError::Conflict(COMMS_ERR_ROOM_NOT_ACTIVE));
+            }
+            room.updated_at = advance_timestamp(room.updated_at, now);
+            room.clone()
+        };
+
+        let msg = CommsMessageRecord {
+            id: input.id.clone(),
+            org_id: input.org_id.clone(),
+            room_id: input.room_id.clone(),
+            seq: next_seq,
+            sender_kind: input.sender_kind,
+            sender_agent_id: input.sender_agent_id.clone(),
+            turn_id: input.turn_id.clone(),
+            content: input.content.clone(),
+            mentioned_agent_ids: input.mentioned_agent_ids.clone(),
+            model: input.model.clone(),
+            tool_summary_json: input.tool_summary_json.clone(),
+            created_at: now,
+        };
+        guard
+            .comms_messages
+            .entry(key.clone())
+            .or_default()
+            .push(msg.clone());
+
+        let mut created_turns = Vec::with_capacity(turns.len());
+        let room_turns = guard.comms_turns.entry(key.clone()).or_default();
+        for t in turns {
+            // Deduplicate queued turns per (room_id, target_agent_id) so repeated mentions do not
+            // double-enqueue or double-charge turn_limit while a turn is already queued.
+            // If the agent only has a Running turn (and no Queued turn), 1 follow-up IS queued.
+            let already_queued = room_turns.iter().any(|existing| {
+                existing.status == CommsTurnStatus::Queued
+                    && existing.target_agent_id == t.target_agent_id
+            });
+            if already_queued {
+                continue;
+            }
+            let rec = CommsTurnRecord {
+                id: t.id.clone(),
+                org_id: t.org_id.clone(),
+                room_id: t.room_id.clone(),
+                target_agent_id: t.target_agent_id.clone(),
+                triggered_by_message_id: t.triggered_by_message_id.clone(),
+                status: CommsTurnStatus::Queued,
+                error_message: None,
+                created_at: now,
+                started_at: None,
+                completed_at: None,
+            };
+            room_turns.push(rec.clone());
+            created_turns.push(rec);
+        }
+
+        Ok(AppendCommsMessageResult {
+            room: room_snapshot,
+            message: msg,
+            enqueued_turns: created_turns,
+            resumed_from_owner_input,
+            already_existed: false,
+        })
+    }
+
+    async fn enqueue_comms_turns(
+        &self,
+        turns: &[EnqueueCommsTurnInput],
+    ) -> Result<Vec<CommsTurnRecord>, OwnerError> {
+        if turns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut guard = self.inner.write().await;
+        let now = Utc::now();
+        for t in turns {
+            let key = (t.org_id.clone(), t.room_id.clone());
+            let Some(room) = guard.comms_rooms.get(&key) else {
+                return Err(OwnerError::NotFound("comms room not found"));
+            };
+            if room.status.is_closed() {
+                return Err(OwnerError::Conflict("comms room is closed"));
+            }
+        }
+        let mut created = Vec::with_capacity(turns.len());
+        for t in turns {
+            let key = (t.org_id.clone(), t.room_id.clone());
+            let rec = CommsTurnRecord {
+                id: t.id.clone(),
+                org_id: t.org_id.clone(),
+                room_id: t.room_id.clone(),
+                target_agent_id: t.target_agent_id.clone(),
+                triggered_by_message_id: t.triggered_by_message_id.clone(),
+                status: CommsTurnStatus::Queued,
+                error_message: None,
+                created_at: now,
+                started_at: None,
+                completed_at: None,
+            };
+            guard.comms_turns.entry(key).or_default().push(rec.clone());
+            created.push(rec);
+        }
+        Ok(created)
+    }
+
+    async fn list_comms_turns(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Vec<CommsTurnRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .comms_turns
+            .get(&(org_id.clone(), room_id.clone()))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn list_active_comms_turns(&self) -> Result<Vec<CommsTurnRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut out = Vec::new();
+        for list in guard.comms_turns.values() {
+            for t in list {
+                if t.status.is_active() {
+                    out.push(t.clone());
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(out)
+    }
+
+    async fn claim_next_queued_comms_turn(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<ClaimNextCommsTurnResult, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), room_id.clone());
+        let Some(room_status) = guard.comms_rooms.get(&key).map(|r| r.status) else {
+            return Ok(ClaimNextCommsTurnResult::NotActive);
+        };
+        if room_status != CommsRoomStatus::Active {
+            return Ok(ClaimNextCommsTurnResult::NotActive);
+        }
+
+        let has_running = guard
+            .comms_turns
+            .get(&key)
+            .is_some_and(|list| list.iter().any(|t| t.status == CommsTurnStatus::Running));
+        if has_running {
+            return Ok(ClaimNextCommsTurnResult::Empty);
+        }
+
+        let now = Utc::now();
+        let participant_ids: HashSet<AgentId> = guard
+            .comms_participants
+            .get(&key)
+            .map(|list| list.iter().map(|p| p.agent_id.clone()).collect())
+            .unwrap_or_default();
+
+        // Cancel any queued turns whose target agent is no longer a participant in the room.
+        let mut next_idx: Option<usize> = None;
+        let mut cancelled_any = false;
+        if let Some(turns) = guard.comms_turns.get_mut(&key) {
+            for (idx, t) in turns.iter_mut().enumerate() {
+                if t.status != CommsTurnStatus::Queued {
+                    continue;
+                }
+                if !participant_ids.contains(&t.target_agent_id) {
+                    t.status = CommsTurnStatus::Cancelled;
+                    t.error_message =
+                        Some("Target agent is no longer a participant in this room".to_string());
+                    t.completed_at = Some(now);
+                    cancelled_any = true;
+                    continue;
+                }
+                next_idx = Some(idx);
+                break;
+            }
+        }
+        if cancelled_any && let Some(room) = guard.comms_rooms.get_mut(&key) {
+            room.updated_at = advance_timestamp(room.updated_at, now);
+        }
+        let Some(idx) = next_idx else {
+            return Ok(ClaimNextCommsTurnResult::Empty);
+        };
+
+        let (over_limit, room_snapshot) = {
+            let room = guard.comms_rooms.get_mut(&key).unwrap();
+            if room.turn_count >= room.turn_limit {
+                room.status = CommsRoomStatus::Paused;
+                room.pause_reason = Some(format!(
+                    "Turn limit reached ({} turns). Continue (+{} turns) or Close.",
+                    room.turn_limit, COMMS_ROOM_CONTINUE_TURN_INCREMENT
+                ));
+                room.updated_at = advance_timestamp(room.updated_at, now);
+                (true, room.clone())
+            } else {
+                room.turn_count += 1;
+                room.updated_at = advance_timestamp(room.updated_at, now);
+                (false, room.clone())
+            }
+        };
+
+        if over_limit {
+            return Ok(ClaimNextCommsTurnResult::TurnLimitReached {
+                room: room_snapshot,
+            });
+        }
+
+        let turn = &mut guard.comms_turns.get_mut(&key).unwrap()[idx];
+        turn.status = CommsTurnStatus::Running;
+        turn.started_at = Some(now);
+        Ok(ClaimNextCommsTurnResult::Claimed {
+            room: room_snapshot,
+            turn: turn.clone(),
+        })
+    }
+
+    async fn complete_comms_turn(
+        &self,
+        input: &CompleteCommsTurnInput,
+    ) -> Result<Option<CommsTurnRecord>, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (input.org_id.clone(), input.room_id.clone());
+        let now = Utc::now();
+        let (transitioned, updated_turn) = {
+            let Some(list) = guard.comms_turns.get_mut(&key) else {
+                return Ok(None);
+            };
+            let Some(turn) = list.iter_mut().find(|t| t.id == input.turn_id) else {
+                return Ok(None);
+            };
+            if turn.status.is_terminal() {
+                (false, turn.clone())
+            } else {
+                turn.status = input.status;
+                turn.error_message = input.error_message.clone();
+                turn.completed_at = Some(now);
+                (true, turn.clone())
+            }
+        };
+        if transitioned && let Some(room) = guard.comms_rooms.get_mut(&key) {
+            room.updated_at = advance_timestamp(room.updated_at, now);
+        }
+        Ok(Some(updated_turn))
+    }
+
+    async fn pause_comms_room(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        status: CommsRoomStatus,
+        pause_reason: &str,
+        escalation_card_id: Option<&DecisionCardId>,
+    ) -> Result<Option<CommsRoomRecord>, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), room_id.clone());
+        let Some(room) = guard.comms_rooms.get_mut(&key) else {
+            return Ok(None);
+        };
+        if room.status.is_closed() {
+            return Err(OwnerError::Conflict("closed room cannot be paused"));
+        }
+        let now = Utc::now();
+        room.status = status;
+        room.pause_reason = Some(pause_reason.to_string());
+        if let Some(cid) = escalation_card_id {
+            room.escalation_card_id = Some(cid.clone());
+        }
+        room.updated_at = advance_timestamp(room.updated_at, now);
+        Ok(Some(room.clone()))
+    }
+
+    async fn escalate_comms_room(
+        &self,
+        input: &EscalateCommsRoomInput,
+    ) -> Result<EscalateCommsRoomResult, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (input.org_id.clone(), input.room_id.clone());
+        let Some(room_status) = guard.comms_rooms.get(&key).map(|r| r.status) else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        match room_status {
+            CommsRoomStatus::Closed => {
+                return Err(OwnerError::Conflict("cannot escalate a closed room"));
+            }
+            CommsRoomStatus::Paused => {
+                return Err(OwnerError::Conflict("cannot escalate a paused room"));
+            }
+            CommsRoomStatus::NeedsOwnerInput => {
+                let existing = guard.comms_rooms.get(&key).unwrap().clone();
+                let card_id = existing.escalation_card_id.clone();
+                return Ok(EscalateCommsRoomResult {
+                    room: existing,
+                    escalation_card_id: card_id,
+                    already_escalated: true,
+                });
+            }
+            CommsRoomStatus::Active => {}
+        }
+
+        let now = Utc::now();
+        let mut created_card_id = None;
+        if let Some(ref card) = input.decision_card {
+            let Some(product_record) = guard
+                .products
+                .get(&(card.org_id().clone(), card.product_id().clone()))
+            else {
+                return Err(OwnerError::NotFound("product not found in organization"));
+            };
+            if product_record.product.status().is_archived() {
+                return Err(OwnerError::Conflict(
+                    "cannot create decision cards under an archived product",
+                ));
+            }
+            let card_key = (card.org_id().clone(), card.id().clone());
+            if guard.decision_cards.contains_key(&card_key) {
+                return Err(OwnerError::Conflict(
+                    "decision card identifier already exists",
+                ));
+            }
+            guard.decision_cards.insert(
+                card_key,
+                DecisionCardRecord {
+                    card: card.clone(),
+                    inbox_metadata: input.inbox_metadata.clone(),
+                    created_at: now,
+                    resolved_at: None,
+                },
+            );
+            created_card_id = Some(card.id().clone());
+        }
+
+        let room_snapshot = {
+            let room = guard.comms_rooms.get_mut(&key).unwrap();
+            room.status = CommsRoomStatus::NeedsOwnerInput;
+            room.pause_reason = Some(input.pause_reason.clone());
+            if let Some(ref cid) = created_card_id {
+                room.escalation_card_id = Some(cid.clone());
+            }
+            room.updated_at = advance_timestamp(room.updated_at, now);
+            room.clone()
+        };
+        if let Some(turns) = guard.comms_turns.get_mut(&key) {
+            for t in turns.iter_mut() {
+                if t.status == CommsTurnStatus::Queued {
+                    t.status = CommsTurnStatus::Cancelled;
+                    t.error_message = Some("Cancelled because room escalated to owner".to_string());
+                    t.completed_at = Some(now);
+                }
+            }
+        }
+        Ok(EscalateCommsRoomResult {
+            escalation_card_id: room_snapshot.escalation_card_id.clone(),
+            room: room_snapshot,
+            already_escalated: false,
+        })
+    }
+
+    async fn continue_comms_room(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        extend_by: i32,
+    ) -> Result<Option<CommsRoomRecord>, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), room_id.clone());
+        let Some(room) = guard.comms_rooms.get_mut(&key) else {
+            return Ok(None);
+        };
+        if room.status.is_closed() {
+            return Err(OwnerError::Conflict("closed room cannot be continued"));
+        }
+        room.turn_limit =
+            extend_turn_limit_if_exhausted(room.turn_count, room.turn_limit, extend_by)?;
+        let now = Utc::now();
+        room.status = CommsRoomStatus::Active;
+        room.pause_reason = None;
+        room.escalation_card_id = None;
+        room.updated_at = advance_timestamp(room.updated_at, now);
+        Ok(Some(room.clone()))
+    }
+
+    async fn close_comms_room(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Option<(CommsRoomRecord, u64)>, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), room_id.clone());
+        let now = Utc::now();
+        let room_snapshot = {
+            let Some(room) = guard.comms_rooms.get_mut(&key) else {
+                return Ok(None);
+            };
+            room.status = CommsRoomStatus::Closed;
+            room.pause_reason = None;
+            room.updated_at = advance_timestamp(room.updated_at, now);
+            if room.closed_at.is_none() {
+                room.closed_at = Some(now);
+            }
+            room.clone()
+        };
+        let mut cancelled = 0u64;
+        if let Some(turns) = guard.comms_turns.get_mut(&key) {
+            for t in turns.iter_mut() {
+                if t.status == CommsTurnStatus::Queued {
+                    t.status = CommsTurnStatus::Cancelled;
+                    t.error_message = Some("Room closed".to_string());
+                    t.completed_at = Some(now);
+                    cancelled += 1;
+                }
+            }
+        }
+        Ok(Some((room_snapshot, cancelled)))
+    }
+
+    async fn append_comms_event(
+        &self,
+        input: &AppendCommsEventInput,
+    ) -> Result<CommsEventRecord, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (input.org_id.clone(), input.room_id.clone());
+        if !guard.comms_rooms.contains_key(&key) {
+            return Err(OwnerError::NotFound("comms room not found"));
+        }
+        let next_seq = guard
+            .comms_events
+            .get(&key)
+            .and_then(|v| v.last().map(|e| e.seq + 1))
+            .unwrap_or(1);
+        let rec = CommsEventRecord {
+            org_id: input.org_id.clone(),
+            room_id: input.room_id.clone(),
+            seq: next_seq,
+            turn_id: input.turn_id.clone(),
+            event_type: input.event_type.clone(),
+            payload_json: input.payload_json.clone(),
+            created_at: Utc::now(),
+        };
+        guard.comms_events.entry(key).or_default().push(rec.clone());
+        Ok(rec)
+    }
+
+    async fn list_comms_events(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        since_seq: i64,
+    ) -> Result<Vec<CommsEventRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .comms_events
+            .get(&(org_id.clone(), room_id.clone()))
+            .map(|list| list.iter().filter(|e| e.seq > since_seq).cloned().collect())
+            .unwrap_or_default())
+    }
+
+    async fn list_comms_events_filtered(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        since_seq: i64,
+        exclude_historical_deltas: bool,
+        limit: usize,
+    ) -> Result<Vec<CommsEventRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let key = (org_id.clone(), room_id.clone());
+        let Some(list) = guard.comms_events.get(&key) else {
+            return Ok(Vec::new());
+        };
+        if !exclude_historical_deltas {
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let mut events: Vec<CommsEventRecord> =
+                list.iter().filter(|e| e.seq > since_seq).cloned().collect();
+            events.sort_by_key(|e| e.seq);
+            if events.len() > limit {
+                let drain_count = events.len() - limit;
+                events.drain(..drain_count);
+            }
+            return Ok(events);
+        }
+
+        let active_turn_ids: HashSet<&RoomTurnId> = guard
+            .comms_turns
+            .get(&key)
+            .map(|turns| {
+                turns
+                    .iter()
+                    .filter(|t| t.status.is_active())
+                    .map(|t| &t.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut non_delta_events: Vec<CommsEventRecord> = Vec::new();
+        let mut active_delta_events: Vec<CommsEventRecord> = Vec::new();
+        for ev in list.iter().filter(|e| e.seq > since_seq) {
+            if ev.event_type == "delta_text" {
+                if ev
+                    .turn_id
+                    .as_ref()
+                    .is_some_and(|tid| active_turn_ids.contains(tid))
+                {
+                    active_delta_events.push(ev.clone());
+                }
+            } else {
+                non_delta_events.push(ev.clone());
+            }
+        }
+        non_delta_events.sort_by_key(|e| e.seq);
+        if non_delta_events.len() > limit {
+            let drain_count = non_delta_events.len() - limit;
+            non_delta_events.drain(..drain_count);
+        }
+        non_delta_events.extend(active_delta_events);
+        non_delta_events.sort_by_key(|e| e.seq);
+        Ok(non_delta_events)
+    }
+
+    async fn has_comms_turn_room_action_event(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+    ) -> Result<bool, OwnerError> {
+        let guard = self.inner.read().await;
+        Ok(guard
+            .comms_events
+            .get(&(org_id.clone(), room_id.clone()))
+            .is_some_and(|list| {
+                list.iter().any(|ev| {
+                    ev.turn_id.as_ref() == Some(turn_id)
+                        && matches!(
+                            ev.event_type.as_str(),
+                            "participant_invited" | "room_escalated" | "room_closed"
+                        )
+                })
+            }))
+    }
+
+    async fn prune_comms_turn_deltas(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+    ) -> Result<u64, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), room_id.clone());
+        let Some(events) = guard.comms_events.get_mut(&key) else {
+            return Ok(0);
+        };
+        let before = events.len();
+        events.retain(|e| !(e.event_type == "delta_text" && e.turn_id.as_ref() == Some(turn_id)));
+        Ok((before - events.len()) as u64)
+    }
+}
+
+fn advance_timestamp(prev: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    let min_next = prev
+        .checked_add_signed(ChronoDuration::microseconds(1))
+        .unwrap_or(now);
+    if now > min_next { now } else { min_next }
+}
+
+fn build_memory_org_roster(
+    state: &MemoryOwnerState,
+    org_id: &OrgId,
+) -> Result<OrgRoster, OwnerError> {
+    let org = state
+        .organizations
+        .get(org_id)
+        .ok_or(OwnerError::NotFound("organization not found"))?;
+    let mut roster = OrgRoster::new();
+    roster
+        .register_organization(org.clone())
+        .map_err(|_| OwnerError::Internal)?;
+
+    let mut pending_leads = Vec::new();
+    for ((t_org, _), team) in &state.teams {
+        if t_org != org_id {
+            continue;
+        }
+        let base = Team::new(
+            team.id().clone(),
+            team.org_id().clone(),
+            team.name(),
+            team.key(),
+        )
+        .map_err(|_| OwnerError::Internal)?;
+        roster
+            .register_team(base)
+            .map_err(|_| OwnerError::Internal)?;
+        if let Some(lead) = team.lead_agent_id() {
+            pending_leads.push((team.id().clone(), lead.clone()));
+        }
+    }
+
+    let mut pending_managers = Vec::new();
+    for ((a_org, _), agent) in &state.agents {
+        if a_org != org_id {
+            continue;
+        }
+        let base = match agent.host_id() {
+            Some(h) => Agent::new_with_host(
+                agent.id().clone(),
+                agent.org_id().clone(),
+                agent.team_id().clone(),
+                agent.name(),
+                agent.role(),
+                agent.runtime(),
+                h.clone(),
+            ),
+            None => Agent::new(
+                agent.id().clone(),
+                agent.org_id().clone(),
+                agent.team_id().clone(),
+                agent.name(),
+                agent.role(),
+                agent.runtime(),
+            ),
+        }
+        .map_err(|_| OwnerError::Internal)?
+        .with_credentials(agent.credential_grants().iter().cloned())
+        .with_permissions(agent.execution_permissions().iter().copied())
+        .with_status(agent.status())
+        .with_chat_autonomy_mode(agent.chat_autonomy_mode());
+        roster
+            .register_agent(base)
+            .map_err(|_| OwnerError::Internal)?;
+        if let Some(mgr) = agent.reports_to() {
+            pending_managers.push((agent.id().clone(), mgr.clone()));
+        }
+    }
+    for (aid, mgr) in pending_managers {
+        roster
+            .set_manager(&aid, Some(mgr))
+            .map_err(|_| OwnerError::Internal)?;
+    }
+    for (tid, lead) in pending_leads {
+        roster
+            .set_team_lead_hydrated(&tid, Some(lead))
+            .map_err(|_| OwnerError::Internal)?;
+    }
+    Ok(roster)
+}
+
+pub(super) fn map_roster_err_to_owner(err: RosterError) -> OwnerError {
+    match err {
+        RosterError::SelfReporting(_) => OwnerError::BadRequest("agent cannot report to itself"),
+        RosterError::ReportingCycle { .. } => {
+            OwnerError::BadRequest("assigning this manager would create a reporting cycle")
+        }
+        RosterError::CrossOrgReporting { .. } => {
+            OwnerError::BadRequest("reporting manager must belong to the same organization")
+        }
+        RosterError::AgentNotFound(_) => OwnerError::NotFound("agent not found in organization"),
+        RosterError::TeamNotFound(_) => OwnerError::NotFound("team not found in organization"),
+        RosterError::InvalidTeamLead { .. } => {
+            OwnerError::BadRequest("team lead must belong to the same organization and team")
+        }
+        RosterError::AgentNotActive { .. } => {
+            OwnerError::BadRequest("referenced agent must be active")
+        }
+        _ => OwnerError::BadRequest("organization roster invariant violation"),
     }
 }
 

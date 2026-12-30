@@ -1220,6 +1220,7 @@
           "context_usage_updated",
           "context_compacted",
           "sub_agent_updated",
+          "comms_room_opened",
           "turn_completed",
           "turn_interrupted",
           "turn_failed"
@@ -1278,6 +1279,493 @@
           "interrupted",
           "failed",
           "unavailable"
+        ],
+        "type": "string"
+      },
+      "CommsEventItem": {
+        "description": "Persisted live event item in `agent_comms_events`.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "event_type": {
+            "type": "string"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "payload_json": {},
+          "room_id": {
+            "$ref": "#/components/schemas/RoomId"
+          },
+          "seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "turn_id": {
+            "$ref": "#/components/schemas/RoomTurnId"
+          }
+        },
+        "required": [
+          "org_id",
+          "room_id",
+          "seq",
+          "event_type",
+          "payload_json",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "CommsMessageItem": {
+        "description": "Persisted message inside a multi-agent communication room.",
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "$ref": "#/components/schemas/RoomMessageId"
+          },
+          "mentioned_agent_ids": {
+            "items": {
+              "$ref": "#/components/schemas/AgentId"
+            },
+            "type": "array"
+          },
+          "model": {
+            "type": "string"
+          },
+          "room_id": {
+            "$ref": "#/components/schemas/RoomId"
+          },
+          "sender_agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "sender_kind": {
+            "$ref": "#/components/schemas/CommsMessageSenderKind"
+          },
+          "sender_name": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "tool_summary_json": {}
+        },
+        "required": [
+          "id",
+          "room_id",
+          "seq",
+          "sender_kind",
+          "content",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "CommsMessageSenderKind": {
+        "description": "Author category of a persisted message inside an agent communication room.",
+        "enum": [
+          "agent",
+          "owner",
+          "system"
+        ],
+        "type": "string"
+      },
+      "CommsParticipantItem": {
+        "description": "Detailed participant entry including invite provenance (`invited_by`).",
+        "properties": {
+          "agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "agent_name": {
+            "type": "string"
+          },
+          "agent_role": {
+            "type": "string"
+          },
+          "invited_by_agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "invited_by_agent_name": {
+            "type": "string"
+          },
+          "invited_by_owner": {
+            "type": "boolean"
+          },
+          "is_team_lead": {
+            "type": "boolean"
+          },
+          "joined_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "room_id": {
+            "$ref": "#/components/schemas/RoomId"
+          },
+          "status": {
+            "$ref": "#/components/schemas/OwnerAgentStatus"
+          },
+          "team_id": {
+            "$ref": "#/components/schemas/TeamId"
+          },
+          "team_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "room_id",
+          "agent_id",
+          "agent_name",
+          "agent_role",
+          "team_id",
+          "team_name",
+          "is_team_lead",
+          "status",
+          "invited_by_owner",
+          "joined_at"
+        ],
+        "type": "object"
+      },
+      "CommsParticipantSummary": {
+        "description": "Compact participant summary included in room lists.",
+        "properties": {
+          "agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "agent_name": {
+            "type": "string"
+          },
+          "agent_role": {
+            "type": "string"
+          },
+          "is_team_lead": {
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/components/schemas/OwnerAgentStatus"
+          },
+          "team_id": {
+            "$ref": "#/components/schemas/TeamId"
+          },
+          "team_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent_id",
+          "agent_name",
+          "agent_role",
+          "team_id",
+          "team_name",
+          "is_team_lead",
+          "status"
+        ],
+        "type": "object"
+      },
+      "CommsRoomActionResponse": {
+        "description": "Response returned by room lifecycle actions (`pause`, `continue`, `close`).",
+        "properties": {
+          "cancelled_queued_turns": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "interrupted_active_turn": {
+            "type": "boolean"
+          },
+          "room": {
+            "$ref": "#/components/schemas/CommsRoomSummary"
+          }
+        },
+        "required": [
+          "room",
+          "interrupted_active_turn",
+          "cancelled_queued_turns"
+        ],
+        "type": "object"
+      },
+      "CommsRoomDetailResponse": {
+        "description": "Full room detail returned by `GET /api/v1/comms/rooms/{room_id}` and `POST /api/v1/comms/rooms`.",
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/CommsEventItem"
+            },
+            "type": "array"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/CommsMessageItem"
+            },
+            "type": "array"
+          },
+          "participants": {
+            "items": {
+              "$ref": "#/components/schemas/CommsParticipantItem"
+            },
+            "type": "array"
+          },
+          "room": {
+            "$ref": "#/components/schemas/CommsRoomSummary"
+          },
+          "turns": {
+            "items": {
+              "$ref": "#/components/schemas/CommsTurnItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "room",
+          "participants",
+          "messages",
+          "turns",
+          "events"
+        ],
+        "type": "object"
+      },
+      "CommsRoomKind": {
+        "description": "Organizational scope of an agent communication room.",
+        "enum": [
+          "intra_team",
+          "cross_team"
+        ],
+        "type": "string"
+      },
+      "CommsRoomListResponse": {
+        "description": "Response returned by `GET /api/v1/comms/rooms`.",
+        "properties": {
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "rooms": {
+            "items": {
+              "$ref": "#/components/schemas/CommsRoomSummary"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "rooms"
+        ],
+        "type": "object"
+      },
+      "CommsRoomStatus": {
+        "description": "Lifecycle state of an agent communication room.",
+        "enum": [
+          "active",
+          "paused",
+          "needs_owner_input",
+          "closed"
+        ],
+        "type": "string"
+      },
+      "CommsRoomSummary": {
+        "description": "Summary of a multi-agent communication room returned by `GET /api/v1/comms/rooms`.",
+        "properties": {
+          "active_turn_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "closed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by_agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "created_by_owner": {
+            "type": "boolean"
+          },
+          "escalation_card_id": {
+            "$ref": "#/components/schemas/DecisionCardId"
+          },
+          "id": {
+            "$ref": "#/components/schemas/RoomId"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/CommsRoomKind"
+          },
+          "latest_message_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "latest_message_preview": {
+            "type": "string"
+          },
+          "latest_message_sender": {
+            "type": "string"
+          },
+          "message_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "parent_chat_session_id": {
+            "$ref": "#/components/schemas/ChatSessionId"
+          },
+          "participants": {
+            "items": {
+              "$ref": "#/components/schemas/CommsParticipantSummary"
+            },
+            "type": "array"
+          },
+          "pause_reason": {
+            "type": "string"
+          },
+          "product_id": {
+            "$ref": "#/components/schemas/ProductId"
+          },
+          "project_id": {
+            "$ref": "#/components/schemas/ProjectId"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CommsRoomStatus"
+          },
+          "ticket_id": {
+            "$ref": "#/components/schemas/TicketId"
+          },
+          "title": {
+            "type": "string"
+          },
+          "topic": {
+            "type": "string"
+          },
+          "turn_count": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "turn_limit": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "org_id",
+          "title",
+          "topic",
+          "kind",
+          "status",
+          "created_by_owner",
+          "turn_count",
+          "turn_limit",
+          "participants",
+          "message_count",
+          "active_turn_count",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "CommsStreamEvent": {
+        "description": "Live SSE event payload broadcast on `GET /api/v1/comms/events/stream`.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "event_type": {
+            "type": "string"
+          },
+          "org_id": {
+            "$ref": "#/components/schemas/OrgId"
+          },
+          "payload_json": {},
+          "room_id": {
+            "$ref": "#/components/schemas/RoomId"
+          },
+          "seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "turn_id": {
+            "$ref": "#/components/schemas/RoomTurnId"
+          }
+        },
+        "required": [
+          "org_id",
+          "room_id",
+          "event_type",
+          "payload_json",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "CommsTurnItem": {
+        "description": "Persisted `@mention`-triggered turn inside a multi-agent communication room.",
+        "properties": {
+          "completed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "error_message": {
+            "type": "string"
+          },
+          "id": {
+            "$ref": "#/components/schemas/RoomTurnId"
+          },
+          "room_id": {
+            "$ref": "#/components/schemas/RoomId"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/CommsTurnStatus"
+          },
+          "target_agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "target_agent_name": {
+            "type": "string"
+          },
+          "triggered_by_message_id": {
+            "$ref": "#/components/schemas/RoomMessageId"
+          }
+        },
+        "required": [
+          "id",
+          "room_id",
+          "target_agent_id",
+          "target_agent_name",
+          "triggered_by_message_id",
+          "status",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "CommsTurnStatus": {
+        "description": "Durable execution status of an `@mention`-triggered room turn.",
+        "enum": [
+          "queued",
+          "running",
+          "completed",
+          "failed",
+          "interrupted",
+          "cancelled"
         ],
         "type": "string"
       },
@@ -1496,6 +1984,103 @@
           "session",
           "turn",
           "owner_message"
+        ],
+        "type": "object"
+      },
+      "CreateCommsRoomRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for owner `POST /api/v1/comms/rooms`.",
+        "properties": {
+          "initial_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mentioned_agent_ids": {
+            "items": {
+              "$ref": "#/components/schemas/AgentId"
+            },
+            "type": "array"
+          },
+          "org_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OrgId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parent_chat_session_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ChatSessionId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "participant_agent_ids": {
+            "items": {
+              "$ref": "#/components/schemas/AgentId"
+            },
+            "type": "array"
+          },
+          "product_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProductId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ticket_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TicketId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "topic": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "turn_limit": {
+            "format": "int32",
+            "maximum": 200,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "title",
+          "participant_agent_ids"
         ],
         "type": "object"
       },
@@ -2649,6 +3234,9 @@
           "after_your_answer": {
             "type": "string"
           },
+          "comms_room_id": {
+            "$ref": "#/components/schemas/RoomId"
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -2937,6 +3525,19 @@
         "required": [
           "turn",
           "interrupt_requested"
+        ],
+        "type": "object"
+      },
+      "InviteCommsParticipantRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /api/v1/comms/rooms/{room_id}/participants` and worker invite.",
+        "properties": {
+          "agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          }
+        },
+        "required": [
+          "agent_id"
         ],
         "type": "object"
       },
@@ -3933,7 +4534,7 @@
         "type": "object"
       },
       "OwnerTeamItem": {
-        "description": "Team summary returned by `GET /api/v1/agents`.",
+        "description": "Team summary returned by `GET /api/v1/agents` and `PATCH /api/v1/teams/{team_id}`.",
         "properties": {
           "agent_count": {
             "format": "int64",
@@ -3945,6 +4546,9 @@
           },
           "key": {
             "type": "string"
+          },
+          "lead_agent_id": {
+            "$ref": "#/components/schemas/AgentId"
           },
           "name": {
             "type": "string"
@@ -4102,6 +4706,19 @@
         ],
         "type": "object"
       },
+      "PauseCommsRoomRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /api/v1/comms/rooms/{room_id}/pause`.",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "PolicyScope": {
         "description": "Policy scope boundary governing allowed repositories, target environments, and action types.\n\nInvariant: every environment `name` inside `environments` maps to a single [`EnvironmentTier`]\n(conflicting tiers for the same environment name are rejected at construction and\ndeserialization).",
         "properties": {
@@ -4201,6 +4818,52 @@
           "owner_message",
           "agent_message",
           "assistant_status"
+        ],
+        "type": "object"
+      },
+      "PostCommsMessageRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for posting a message to a room (owner or worker).",
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "mentioned_agent_ids": {
+            "items": {
+              "$ref": "#/components/schemas/AgentId"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "content"
+        ],
+        "type": "object"
+      },
+      "PostCommsMessageResponse": {
+        "description": "Response returned when posting a message into a room.",
+        "properties": {
+          "auto_paused": {
+            "type": "boolean"
+          },
+          "enqueued_turns": {
+            "items": {
+              "$ref": "#/components/schemas/CommsTurnItem"
+            },
+            "type": "array"
+          },
+          "message": {
+            "$ref": "#/components/schemas/CommsMessageItem"
+          },
+          "room": {
+            "$ref": "#/components/schemas/CommsRoomSummary"
+          }
+        },
+        "required": [
+          "room",
+          "message",
+          "enqueued_turns",
+          "auto_paused"
         ],
         "type": "object"
       },
@@ -4580,6 +5243,10 @@
           "card": {
             "$ref": "#/components/schemas/InboxCardItem"
           },
+          "comms_room_delivered": {
+            "description": "Present for comms-room escalation cards: `true` when the resolution was delivered to the\nlinked comms room (or cleanly skipped because the room was already closed or moved on to\na newer escalation), or `false` if a transient backend error prevented delivery after\nbounded retries. Omitted when the card is not linked to a comms room or the resolution is\nsuperseded/expired.",
+            "type": "boolean"
+          },
           "ticket_unblocked": {
             "type": "boolean"
           }
@@ -4686,6 +5353,27 @@
           "audit_event_seq"
         ],
         "type": "object"
+      },
+      "RoomId": {
+        "description": "Strongly typed multi-agent communication room identifier (`room_*`).",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
+      },
+      "RoomMessageId": {
+        "description": "Strongly typed multi-agent communication room message identifier (`rmsg_*`).",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
+      },
+      "RoomTurnId": {
+        "description": "Strongly typed multi-agent communication room turn identifier (`rturn_*`).",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*$",
+        "type": "string"
       },
       "RosterChangeAction": {
         "description": "Roster change action submitted via `POST /api/v1/agents/roster-requests`.",
@@ -5812,6 +6500,10 @@
             "description": "Set `true` to clear the agent's configured profile metadata.",
             "type": "boolean"
           },
+          "clear_reports_to": {
+            "description": "Set `true` to clear the agent's direct reporting manager.",
+            "type": "boolean"
+          },
           "host_id": {
             "oneOf": [
               {
@@ -5842,6 +6534,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "reports_to": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentId",
+                "description": "Optional updated direct reporting manager within the same organization."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "role": {
@@ -6275,6 +6978,32 @@
         },
         "type": "object"
       },
+      "UpdateTeamRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for `PATCH /api/v1/teams/{team_id}`.",
+        "properties": {
+          "clear_lead_agent_id": {
+            "type": "boolean"
+          },
+          "lead_agent_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "UpdateTicketRequest": {
         "description": "Request body for `PATCH /api/v1/tickets/{ticket_id}`.",
         "properties": {
@@ -6429,6 +7158,19 @@
           "status",
           "created_at"
         ],
+        "type": "object"
+      },
+      "WorkerCloseCommsRoomRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /api/v1/worker/comms/rooms/{room_id}/close`.",
+        "properties": {
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "WorkerConsultAgentRequest": {
@@ -6607,6 +7349,46 @@
         ],
         "type": "object"
       },
+      "WorkerEscalateCommsRoomRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /api/v1/worker/comms/rooms/{room_id}/escalate`.",
+        "properties": {
+          "options": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "question": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "WorkerEscalateCommsRoomResponse": {
+        "description": "Response returned by `POST /api/v1/worker/comms/rooms/{room_id}/escalate`.",
+        "properties": {
+          "escalation_card_id": {
+            "$ref": "#/components/schemas/DecisionCardId"
+          },
+          "room": {
+            "$ref": "#/components/schemas/CommsRoomSummary"
+          }
+        },
+        "required": [
+          "room"
+        ],
+        "type": "object"
+      },
       "WorkerMeResponse": {
         "description": "Authenticated worker principal metadata returned by `/api/v1/worker/me`.",
         "properties": {
@@ -6632,6 +7414,116 @@
           "org_id",
           "agent_id",
           "expires_at"
+        ],
+        "type": "object"
+      },
+      "WorkerOpenCommsRoomRequest": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /api/v1/worker/comms/rooms`.",
+        "properties": {
+          "initial_message": {
+            "type": "string"
+          },
+          "mentioned_agent_ids": {
+            "items": {
+              "$ref": "#/components/schemas/AgentId"
+            },
+            "type": "array"
+          },
+          "parent_chat_session_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ChatSessionId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "participant_agent_ids": {
+            "items": {
+              "$ref": "#/components/schemas/AgentId"
+            },
+            "type": "array"
+          },
+          "product_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProductId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ticket_id": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TicketId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "topic": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "title",
+          "participant_agent_ids",
+          "initial_message"
+        ],
+        "type": "object"
+      },
+      "WorkerOpenCommsRoomResponse": {
+        "description": "Response returned by `POST /api/v1/worker/comms/rooms`.",
+        "properties": {
+          "enqueued_turns": {
+            "items": {
+              "$ref": "#/components/schemas/CommsTurnItem"
+            },
+            "type": "array"
+          },
+          "initial_message": {
+            "$ref": "#/components/schemas/CommsMessageItem"
+          },
+          "parent_chat_linked": {
+            "type": "boolean"
+          },
+          "participants": {
+            "items": {
+              "$ref": "#/components/schemas/CommsParticipantItem"
+            },
+            "type": "array"
+          },
+          "room": {
+            "$ref": "#/components/schemas/CommsRoomSummary"
+          }
+        },
+        "required": [
+          "room",
+          "participants",
+          "initial_message",
+          "enqueued_turns",
+          "parent_chat_linked"
         ],
         "type": "object"
       },
@@ -6797,6 +7689,77 @@
           "description",
           "status",
           "usage"
+        ],
+        "type": "object"
+      },
+      "WorkerReachableAgentItem": {
+        "description": "Contact entry returned by `GET /api/v1/worker/comms/reachable-agents`.",
+        "properties": {
+          "agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "is_team_lead": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "relationship": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "team_id": {
+            "$ref": "#/components/schemas/TeamId"
+          },
+          "team_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent_id",
+          "name",
+          "role",
+          "team_id",
+          "team_name",
+          "is_team_lead",
+          "relationship"
+        ],
+        "type": "object"
+      },
+      "WorkerReachableAgentsResponse": {
+        "description": "Response returned by `GET /api/v1/worker/comms/reachable-agents`.",
+        "properties": {
+          "can_open_cross_team_room": {
+            "type": "boolean"
+          },
+          "contacts": {
+            "items": {
+              "$ref": "#/components/schemas/WorkerReachableAgentItem"
+            },
+            "type": "array"
+          },
+          "is_executive": {
+            "type": "boolean"
+          },
+          "is_team_lead": {
+            "type": "boolean"
+          },
+          "requester_agent_id": {
+            "$ref": "#/components/schemas/AgentId"
+          },
+          "requester_team_id": {
+            "$ref": "#/components/schemas/TeamId"
+          }
+        },
+        "required": [
+          "requester_agent_id",
+          "requester_team_id",
+          "is_team_lead",
+          "is_executive",
+          "can_open_cross_team_room",
+          "contacts"
         ],
         "type": "object"
       },
@@ -11315,6 +12278,845 @@
         ]
       }
     },
+    "/api/v1/comms/events/stream": {
+      "get": {
+        "operationId": "stream_comms_events",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {}
+            },
+            "description": "Org-level live SSE feed of CommsStreamEvent updates"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid org_id parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Requested organization not found"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Live comms stream capacity exceeded"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/comms/events/stream` — org-scoped SSE stream delivering live room lifecycle\nupdates, messages, streaming text deltas, tool cards, turn transitions, pauses, and escalations.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/comms/rooms": {
+      "get": {
+        "operationId": "list_comms_rooms",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/CommsRoomStatus"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommsRoomListResponse"
+                }
+              }
+            },
+            "description": "Organization multi-agent communication rooms"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid query parameters"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Requested organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/comms/rooms` — lists multi-agent communication rooms for the organization with\nparticipant summaries, latest message previews, status, and turn budget counters.",
+        "tags": [
+          "owner"
+        ]
+      },
+      "post": {
+        "operationId": "create_comms_room",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCommsRoomRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommsRoomDetailResponse"
+                }
+              }
+            },
+            "description": "Created multi-agent communication room"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid room attributes, participants, or >3 mentions"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Organization or participant agent not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/comms/rooms` — creates a new multi-agent communication room directly as the\norganization owner, optionally posting an initial message with up to 3 `@mentions`.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/comms/rooms/{room_id}": {
+      "get": {
+        "operationId": "get_comms_room",
+        "parameters": [
+          {
+            "description": "Communication room identifier",
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RoomId"
+            }
+          },
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommsRoomDetailResponse"
+                }
+              }
+            },
+            "description": "Full communication room detail"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid room_id or query parameters"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Room or organization not found"
+          }
+        },
+        "security": [
+          {
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/comms/rooms/{room_id}` — returns full room detail including participants with\ninvite provenance, ordered messages, active/historical turns, and recent events.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/comms/rooms/{room_id}/close": {
+      "post": {
+        "operationId": "close_comms_room",
+        "parameters": [
+          {
+            "description": "Communication room identifier",
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RoomId"
+            }
+          },
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommsRoomActionResponse"
+                }
+              }
+            },
+            "description": "Room closed"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid room_id or query parameters"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Room not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/comms/rooms/{room_id}/close` — interrupts any active turn, cancels queued turns,\nand permanently closes the room.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/comms/rooms/{room_id}/continue": {
+      "post": {
+        "operationId": "continue_comms_room",
+        "parameters": [
+          {
+            "description": "Communication room identifier",
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RoomId"
+            }
+          },
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommsRoomActionResponse"
+                }
+              }
+            },
+            "description": "Room continued and queued turns resumed"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid room_id or query parameters"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Room not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Closed room or maximum turn limit reached"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/comms/rooms/{room_id}/continue` — extends `turn_limit` by `+20` if at limit,\nsets status to `active`, and resumes queued turns.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/comms/rooms/{room_id}/messages": {
+      "post": {
+        "operationId": "post_owner_comms_message",
+        "parameters": [
+          {
+            "description": "Communication room identifier",
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RoomId"
+            }
+          },
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PostCommsMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PostCommsMessageResponse"
+                }
+              }
+            },
+            "description": "Owner message persisted and mentioned turns enqueued"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid message body, >3 mentions, or non-participant mention"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Room not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Room is closed or paused, or mentioned participant is inactive"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/comms/rooms/{room_id}/messages` — posts an owner chime-in message with up to\n3 `@mentions`, automatically resuming a `needs_owner_input` room and triggering async turns.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/comms/rooms/{room_id}/participants": {
+      "post": {
+        "operationId": "invite_owner_comms_participant",
+        "parameters": [
+          {
+            "description": "Communication room identifier",
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RoomId"
+            }
+          },
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InviteCommsParticipantRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommsParticipantItem"
+                }
+              }
+            },
+            "description": "Participant added to room"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid invite request or inactive agent"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Room or agent not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Room is closed or agent is already a participant"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/comms/rooms/{room_id}/participants` — invites any active organization agent\ninto the room as the human owner.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
+    "/api/v1/comms/rooms/{room_id}/pause": {
+      "post": {
+        "operationId": "pause_comms_room",
+        "parameters": [
+          {
+            "description": "Communication room identifier",
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RoomId"
+            }
+          },
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/PauseCommsRoomRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          "description": "Optional pause reason"
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommsRoomActionResponse"
+                }
+              }
+            },
+            "description": "Room paused and active turn interrupted if running"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Room not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Closed room cannot be paused"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/comms/rooms/{room_id}/pause` — interrupts any active turn and pauses the room.",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
     "/api/v1/dashboard": {
       "get": {
         "operationId": "get_dashboard",
@@ -14433,6 +16235,105 @@
         ]
       }
     },
+    "/api/v1/teams/{team_id}": {
+      "patch": {
+        "operationId": "update_team",
+        "parameters": [
+          {
+            "description": "Team identifier to update",
+            "in": "path",
+            "name": "team_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/TeamId"
+            }
+          },
+          {
+            "in": "query",
+            "name": "org_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTeamRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerTeamItem"
+                }
+              }
+            },
+            "description": "Updated team summary"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid team update payload or invalid team lead"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Owner authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "CSRF verification failed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Team, organization, or lead agent not found"
+          }
+        },
+        "security": [
+          {
+            "csrf_token": [],
+            "owner_cookie": []
+          },
+          {
+            "owner_bearer": []
+          }
+        ],
+        "summary": "`PATCH /api/v1/teams/{team_id}` — updates a team's display name or assigned `lead_agent_id`\n(validated to belong to the same organization and team and be active).",
+        "tags": [
+          "owner"
+        ]
+      }
+    },
     "/api/v1/tickets": {
       "get": {
         "operationId": "list_tickets",
@@ -15155,6 +17056,513 @@
         "summary": "`POST /api/v1/tickets/{ticket_id}/stop` — records a durable `StopScope::Ticket` control and\npropagates cancellation to active executions on the ticket and its descendant subtree.",
         "tags": [
           "owner"
+        ]
+      }
+    },
+    "/api/v1/worker/comms/reachable-agents": {
+      "get": {
+        "operationId": "worker_list_reachable_agents",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerReachableAgentsResponse"
+                }
+              }
+            },
+            "description": "Topology-authorized reachable contacts for the worker"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker bearer authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Authenticated worker is inactive or not in roster"
+          }
+        },
+        "security": [
+          {
+            "worker_bearer": []
+          }
+        ],
+        "summary": "`GET /api/v1/worker/comms/reachable-agents` — returns the active same-organization agents\nreachable by the authenticated worker under the fail-closed communication topology.",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/v1/worker/comms/rooms": {
+      "post": {
+        "operationId": "worker_open_comms_room",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkerOpenCommsRoomRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerOpenCommsRoomResponse"
+                }
+              }
+            },
+            "description": "Multi-agent room created and initial message posted"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid room attributes, empty participants, or >3 mentions"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker bearer authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Participants violate communication topology or cross-team rules"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Referenced agent or parent chat session not found"
+          }
+        },
+        "security": [
+          {
+            "worker_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/worker/comms/rooms` — opens a topology-authorized multi-agent communication room\n(optionally linked to a parent `/chat` session), posts the initial message, and enqueues\n`@mention` turns.",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/v1/worker/comms/rooms/{room_id}/close": {
+      "post": {
+        "operationId": "worker_close_comms_room",
+        "parameters": [
+          {
+            "description": "Communication room identifier",
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RoomId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/WorkerCloseCommsRoomRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          "description": "Optional closing summary"
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommsRoomActionResponse"
+                }
+              }
+            },
+            "description": "Room closed"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid close request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker bearer authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Agent is not a participant in this room"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Room not found"
+          }
+        },
+        "security": [
+          {
+            "worker_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/worker/comms/rooms/{room_id}/close` — closes a room as an active participant,\noptionally appending a closing summary message and cancelling queued turns.",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/v1/worker/comms/rooms/{room_id}/escalate": {
+      "post": {
+        "operationId": "worker_escalate_comms_room",
+        "parameters": [
+          {
+            "description": "Communication room identifier",
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RoomId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkerEscalateCommsRoomRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerEscalateCommsRoomResponse"
+                }
+              }
+            },
+            "description": "Room escalated to Decision Inbox and paused for owner input"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid escalation payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker bearer authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Agent is not a participant in this room"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Room not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Closed room cannot be escalated"
+          }
+        },
+        "security": [
+          {
+            "worker_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/worker/comms/rooms/{room_id}/escalate` — pauses the room as `needs_owner_input`,\ncreates a linked Decision Inbox card pointing to `/comms?room=<id>`, and broadcasts `room_escalated`.",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/v1/worker/comms/rooms/{room_id}/invite": {
+      "post": {
+        "operationId": "worker_invite_comms_participant",
+        "parameters": [
+          {
+            "description": "Communication room identifier",
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RoomId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InviteCommsParticipantRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommsParticipantItem"
+                }
+              }
+            },
+            "description": "Invitee added to communication room"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid invite payload"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker bearer authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Inviter lacks Lead/Executive role or invitee is outside own team/subtree"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Room or invitee agent not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Room is closed or invitee is already in the room"
+          }
+        },
+        "security": [
+          {
+            "worker_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/worker/comms/rooms/{room_id}/invite` — Lead/Executive-only invite adding an\nactive agent from the inviter's own team or reporting subtree into the room.",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/v1/worker/comms/rooms/{room_id}/messages": {
+      "post": {
+        "operationId": "worker_post_comms_message",
+        "parameters": [
+          {
+            "description": "Communication room identifier",
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/RoomId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PostCommsMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PostCommsMessageResponse"
+                }
+              }
+            },
+            "description": "Agent room message persisted and mentioned turns enqueued"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid message body, >3 mentions, or non-participant mention"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Worker bearer authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Agent is inactive or not a participant in this room"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Room not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Room is not active or mentioned participant is inactive"
+          }
+        },
+        "security": [
+          {
+            "worker_bearer": []
+          }
+        ],
+        "summary": "`POST /api/v1/worker/comms/rooms/{room_id}/messages` — posts an agent message to an active\nroom with up to 3 `@mentions`, triggering async turns or auto-pausing at the turn limit.",
+        "tags": [
+          "worker"
         ]
       }
     },

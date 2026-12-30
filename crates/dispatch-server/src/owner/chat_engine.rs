@@ -760,6 +760,22 @@ impl ChatRuntimeEngine {
         self.publish_org_event(org_event_from_session(session, kind, None, None));
     }
 
+    /// Publishes a `comms_room_opened` telemetry event onto a parent `/chat` session's live
+    /// session stream and org stream so `/chat` renders a jump link chip immediately.
+    pub fn publish_comms_room_opened(
+        &self,
+        session: &AgentChatSessionRecord,
+        event: &AgentChatEventItem,
+    ) {
+        self.publish_session_event(event);
+        self.publish_org_event(org_event_from_session(
+            session,
+            "comms_room_opened",
+            None,
+            None,
+        ));
+    }
+
     /// Recovers stale `running` turns left behind by a prior server crash/restart (finalizing them
     /// as `interrupted` with a durable terminal event) and restarts serial drain workers for any
     /// sessions that still have `queued` turns.
@@ -5167,6 +5183,20 @@ fn sanitize_chat_event(
             },
             false,
         ),
+        ChatTurnEvent::CommsRoomOpened {
+            room_id,
+            title,
+            topic,
+            participant_agent_ids,
+        } => (
+            ChatTurnEvent::CommsRoomOpened {
+                room_id,
+                title: redact(&title, dispatch_core::MAX_COMMS_ROOM_TITLE_LEN),
+                topic: redact(&topic, dispatch_core::MAX_COMMS_ROOM_TOPIC_LEN),
+                participant_agent_ids,
+            },
+            false,
+        ),
         ChatTurnEvent::TurnCompleted { final_text, model } => (
             ChatTurnEvent::TurnCompleted {
                 final_text: redact(&final_text, dispatch_core::MAX_CHAT_MESSAGE_CONTENT_LEN),
@@ -7573,6 +7603,8 @@ mod tests {
                     chat_autonomy_mode: Some(ChatAutonomyMode::AutoApprove),
                     host_id: None,
                     clear_host_id: false,
+                    reports_to: None,
+                    clear_reports_to: false,
                     model: None,
                     clear_model: false,
                     profile: None,

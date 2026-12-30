@@ -28,15 +28,15 @@ use crate::db::runtime_kind_to_str;
 use crate::runtime::cursor_cloud::DEFAULT_CURSOR_CLOUD_API_URL;
 use crate::runtime::{
     AcpChatProvider, AntigravityChatProvider, CodexAdapterConfig, CodexChatProvider,
-    CursorCloudAdapterConfig, CursorCloudChatProvider, DEFAULT_CODEX_BINARY,
-    DEFAULT_CURSOR_ACP_ARGS, DEFAULT_CURSOR_ACP_BINARY, HarnessProvider, ManagedCodexChatProvider,
-    ManagedCodexConfig, ManagedCodexSupervisor, ManagedCodexTransport, OnAuthCompletedCallback,
-    ProviderAuthError, ProviderAuthManager, ProviderAuthSessionSnapshot, ProviderCliTransport,
-    RuntimeSecret, StdManagedCodexTransport, build_official_login_spec, build_official_logout_spec,
-    build_official_status_spec, connect_pinned_ws, ensure_persistent_restricted_dir_under,
-    extract_account_hint, is_cli_authenticated, is_cli_explicitly_signed_out,
-    is_forbidden_always_ip, is_local_or_private_ip, is_loopback_ip, read_redacted_error_snippet,
-    validate_http_endpoint_url, validate_ws_endpoint_url,
+    CursorCloudAdapterConfig, CursorCloudChatProvider, DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT,
+    DEFAULT_CODEX_BINARY, DEFAULT_CURSOR_ACP_ARGS, DEFAULT_CURSOR_ACP_BINARY, HarnessProvider,
+    ManagedCodexChatProvider, ManagedCodexConfig, ManagedCodexSupervisor, ManagedCodexTransport,
+    OnAuthCompletedCallback, ProviderAuthError, ProviderAuthManager, ProviderAuthSessionSnapshot,
+    ProviderCliTransport, RuntimeSecret, StdManagedCodexTransport, build_official_login_spec,
+    build_official_logout_spec, build_official_status_spec, connect_pinned_ws,
+    ensure_persistent_restricted_dir_under, extract_account_hint, is_cli_authenticated,
+    is_cli_explicitly_signed_out, is_forbidden_always_ip, is_local_or_private_ip, is_loopback_ip,
+    read_redacted_error_snippet, validate_http_endpoint_url, validate_ws_endpoint_url,
 };
 use crate::storage::Redactor;
 use crate::writing::config::{AcpHarnessConfig, DEFAULT_ACP_ARGS, DEFAULT_ACP_BINARY};
@@ -2129,6 +2129,7 @@ impl ProviderSetupService {
             args,
             inherit_user_home,
             isolated_home_dir,
+            handshake_timeout: DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT,
             ..AcpHarnessConfig::default()
         })
     }

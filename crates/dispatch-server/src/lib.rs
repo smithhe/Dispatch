@@ -36,8 +36,9 @@ use crate::auth::{AuthPolicy, AuthService, CSRF_HEADER_NAME, system_clock};
 use crate::db::{PostgresSessionStore, PostgresWorkerTokenStore, Repositories};
 use crate::hosts::HostService;
 use crate::owner::{
-    ChatRuntimeEngine, ChatWorktreeManager, InMemoryOwnerBackend, OwnerBackend, OwnerService,
-    PostgresOwnerBackend, ProviderSetupService, WorkspaceAiHarness, WorkspaceAiService,
+    ChatRuntimeEngine, ChatWorktreeManager, CommsRuntimeEngine, InMemoryOwnerBackend, OwnerBackend,
+    OwnerService, PostgresOwnerBackend, ProviderSetupService, WorkspaceAiHarness,
+    WorkspaceAiService,
 };
 use crate::runtime::{
     HarnessProvider, HarnessProviderRegistry, ManagedCodexTransport, ProviderAuthManager,
@@ -56,6 +57,7 @@ pub struct AppState {
     pub writing_pipeline: Option<Arc<WritingPipeline>>,
     pub ai_chat: WorkspaceAiService,
     pub chat_runtime: ChatRuntimeEngine,
+    pub comms_runtime: CommsRuntimeEngine,
     pub providers: ProviderSetupService,
     pub hosts: HostService,
 }
@@ -163,6 +165,7 @@ impl AppState {
         let providers = ProviderSetupService::in_memory_default();
         let hosts = providers.build_host_service();
         let chat_runtime = ChatRuntimeEngine::from_env().with_host_service(hosts.clone());
+        let comms_runtime = CommsRuntimeEngine::new();
         Self {
             config,
             auth,
@@ -172,6 +175,7 @@ impl AppState {
             writing_pipeline,
             ai_chat,
             chat_runtime,
+            comms_runtime,
             providers,
             hosts,
         }
@@ -190,6 +194,7 @@ impl AppState {
         let providers = ProviderSetupService::in_memory_default();
         let hosts = providers.build_host_service();
         let chat_runtime = ChatRuntimeEngine::from_env().with_host_service(hosts.clone());
+        let comms_runtime = CommsRuntimeEngine::new();
         Self {
             config,
             auth,
@@ -199,6 +204,7 @@ impl AppState {
             writing_pipeline,
             ai_chat,
             chat_runtime,
+            comms_runtime,
             providers,
             hosts,
         }
@@ -234,6 +240,7 @@ impl AppState {
         let providers = ProviderSetupService::in_memory_default();
         let hosts = providers.build_host_service();
         let chat_runtime = ChatRuntimeEngine::from_env().with_host_service(hosts.clone());
+        let comms_runtime = CommsRuntimeEngine::new();
         Self {
             config,
             auth,
@@ -243,6 +250,7 @@ impl AppState {
             writing_pipeline,
             ai_chat,
             chat_runtime,
+            comms_runtime,
             providers,
             hosts,
         }
@@ -515,6 +523,56 @@ define_api_routes!(
         "/api/v1/agents/roster-requests",
         owner::handlers::create_roster_request
     ),
+    (
+        patch,
+        "/api/v1/teams/{team_id}",
+        owner::comms_handlers::update_team
+    ),
+    (
+        get,
+        "/api/v1/comms/rooms",
+        owner::comms_handlers::list_comms_rooms
+    ),
+    (
+        post,
+        "/api/v1/comms/rooms",
+        owner::comms_handlers::create_comms_room
+    ),
+    (
+        get,
+        "/api/v1/comms/rooms/{room_id}",
+        owner::comms_handlers::get_comms_room
+    ),
+    (
+        get,
+        "/api/v1/comms/events/stream",
+        owner::comms_handlers::stream_comms_events
+    ),
+    (
+        post,
+        "/api/v1/comms/rooms/{room_id}/messages",
+        owner::comms_handlers::post_owner_comms_message
+    ),
+    (
+        post,
+        "/api/v1/comms/rooms/{room_id}/pause",
+        owner::comms_handlers::pause_comms_room
+    ),
+    (
+        post,
+        "/api/v1/comms/rooms/{room_id}/continue",
+        owner::comms_handlers::continue_comms_room
+    ),
+    (
+        post,
+        "/api/v1/comms/rooms/{room_id}/close",
+        owner::comms_handlers::close_comms_room
+    ),
+    (
+        post,
+        "/api/v1/comms/rooms/{room_id}/participants",
+        owner::comms_handlers::invite_owner_comms_participant
+    ),
     (get, "/api/v1/projects", owner::handlers::list_projects),
     (post, "/api/v1/projects", owner::handlers::create_project),
     (
@@ -785,6 +843,36 @@ define_api_routes!(
         post,
         "/api/v1/worker/tasks/{ticket_id}/pull-requests",
         worker::handlers::report_pull_request
+    ),
+    (
+        get,
+        "/api/v1/worker/comms/reachable-agents",
+        owner::comms_handlers::worker_list_reachable_agents
+    ),
+    (
+        post,
+        "/api/v1/worker/comms/rooms",
+        owner::comms_handlers::worker_open_comms_room
+    ),
+    (
+        post,
+        "/api/v1/worker/comms/rooms/{room_id}/messages",
+        owner::comms_handlers::worker_post_comms_message
+    ),
+    (
+        post,
+        "/api/v1/worker/comms/rooms/{room_id}/invite",
+        owner::comms_handlers::worker_invite_comms_participant
+    ),
+    (
+        post,
+        "/api/v1/worker/comms/rooms/{room_id}/escalate",
+        owner::comms_handlers::worker_escalate_comms_room
+    ),
+    (
+        post,
+        "/api/v1/worker/comms/rooms/{room_id}/close",
+        owner::comms_handlers::worker_close_comms_room
     ),
 );
 

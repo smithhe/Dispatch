@@ -825,9 +825,12 @@ pub struct InboxCardItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub plan_sha256: Option<Sha256Digest>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub execution_id: Option<ExecutionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub comms_room_id: Option<dispatch_core::RoomId>,
     pub is_unknown_outcome_hold: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub follow_up_questions: Vec<InboxFollowUpQuestion>,
@@ -873,6 +876,14 @@ pub struct ResolveInboxCardResponse {
     pub card: InboxCardItem,
     pub answered_questions: u64,
     pub ticket_unblocked: bool,
+    /// Present for comms-room escalation cards: `true` when the resolution was delivered to the
+    /// linked comms room (or cleanly skipped because the room was already closed or moved on to
+    /// a newer escalation), or `false` if a transient backend error prevented delivery after
+    /// bounded retries. Omitted when the card is not linked to a comms room or the resolution is
+    /// superseded/expired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub comms_room_delivered: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -894,13 +905,16 @@ pub struct AgentWorkerTokenMetadata {
     pub active: bool,
 }
 
-/// Team summary returned by `GET /api/v1/agents`.
+/// Team summary returned by `GET /api/v1/agents` and `PATCH /api/v1/teams/{team_id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct OwnerTeamItem {
     pub id: TeamId,
     pub org_id: OrgId,
     pub name: String,
     pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub lead_agent_id: Option<AgentId>,
     pub agent_count: u64,
 }
 
@@ -988,6 +1002,12 @@ pub struct UpdateAgentConfigRequest {
     /// Set `true` to remove the agent's host binding.
     #[serde(default)]
     pub clear_host_id: bool,
+    /// Optional updated direct reporting manager within the same organization.
+    #[serde(default)]
+    pub reports_to: Option<AgentId>,
+    /// Set `true` to clear the agent's direct reporting manager.
+    #[serde(default)]
+    pub clear_reports_to: bool,
     /// Updated roster availability status (`active`, `paused`, or `disabled`).
     #[serde(default)]
     pub availability: Option<OwnerAgentStatus>,

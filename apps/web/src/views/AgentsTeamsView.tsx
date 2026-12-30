@@ -106,6 +106,42 @@ function formatElapsedCompact(startedAt?: string | null): string | null {
   return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
 }
 
+function collectExcludedManagerIds(
+  agentId: string,
+  agents: readonly OwnerAgentDetail[],
+): Set<string> {
+  const excluded = new Set<string>([agentId]);
+  const childrenByManager = new Map<string, string[]>();
+  for (const agent of agents) {
+    if (agent.reports_to) {
+      const list = childrenByManager.get(agent.reports_to) ?? [];
+      list.push(agent.id);
+      childrenByManager.set(agent.reports_to, list);
+    }
+    if (agent.direct_report_ids.length > 0) {
+      const list = childrenByManager.get(agent.id) ?? [];
+      for (const reportId of agent.direct_report_ids) {
+        if (!list.includes(reportId)) {
+          list.push(reportId);
+        }
+      }
+      childrenByManager.set(agent.id, list);
+    }
+  }
+  const queue = [agentId];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const children = childrenByManager.get(current) ?? [];
+    for (const childId of children) {
+      if (!excluded.has(childId)) {
+        excluded.add(childId);
+        queue.push(childId);
+      }
+    }
+  }
+  return excluded;
+}
+
 export function AgentsTeamsView({
   initialAgentId,
 }: {
@@ -158,7 +194,9 @@ export function AgentsTeamsView({
   const [editChatAutonomyMode, setEditChatAutonomyMode] =
     useState<ChatAutonomyMode>("approval_required");
   const [editModel, setEditModel] = useState<string>("");
+  const [editReportsTo, setEditReportsTo] = useState<string>("");
   const [editError, setEditError] = useState<string | null>(null);
+  const [teamLeadError, setTeamLeadError] = useState<string | null>(null);
   const editingAgentIdRef = useRef<string | null>(null);
   const editingSessionRef = useRef(0);
 
@@ -170,6 +208,7 @@ export function AgentsTeamsView({
   const [hireName, setHireName] = useState<string>("");
   const [hireRole, setHireRole] = useState<string>("");
   const [hireTeamId, setHireTeamId] = useState<string>("");
+  const [hireReportsTo, setHireReportsTo] = useState<string>("");
   const [hireHostId, setHireHostId] = useState<string>(LOCAL_HOST_ID);
   const [hireRuntime, setHireRuntime] = useState<RuntimeKind>("codex");
   const [hireChatAutonomyMode, setHireChatAutonomyMode] =
@@ -215,6 +254,7 @@ export function AgentsTeamsView({
         : initialAutonomy,
     );
     setEditModel(agent.model ?? "");
+    setEditReportsTo(agent.reports_to ?? "");
     setEditError(null);
   }
 
@@ -255,6 +295,8 @@ export function AgentsTeamsView({
       chat_autonomy_mode?: ChatAutonomyMode;
       model?: string;
       clear_model?: boolean;
+      reports_to?: string;
+      clear_reports_to?: boolean;
     }) =>
       api.updateAgentConfig(payload.agent.id, {
         name: payload.name,
@@ -267,6 +309,8 @@ export function AgentsTeamsView({
         chat_autonomy_mode: payload.chat_autonomy_mode,
         model: payload.model,
         clear_model: payload.clear_model,
+        reports_to: payload.reports_to,
+        clear_reports_to: payload.clear_reports_to,
       }),
     onSuccess: (_res, variables) => {
       if (
@@ -294,6 +338,42 @@ export function AgentsTeamsView({
         err instanceof ApiError
           ? err.message
           : "Failed to save agent configuration.",
+      );
+    },
+  });
+
+  const updateTeamLeadMutation = useMutation({
+    mutationFn: (payload: { teamId: string; leadAgentId: string | null }) =>
+      api.updateTeam(
+        payload.teamId,
+        payload.leadAgentId
+          ? { lead_agent_id: payload.leadAgentId }
+          : { clear_lead_agent_id: true },
+        { orgId: agentsQuery.data?.org_id },
+      ),
+    onSuccess: (updatedTeam) => {
+      setTeamLeadError(null);
+      queryClient.setQueryData<AgentsTeamsResponse>(
+        ["agents-teams"],
+        (prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            teams: prev.teams.map((t) =>
+              t.id === updatedTeam.id ? updatedTeam : t,
+            ),
+          };
+        },
+      );
+      void queryClient.invalidateQueries({ queryKey: ["agents-teams"] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+      void queryClient.invalidateQueries({ queryKey: ["comms-rooms"] });
+    },
+    onError: (err) => {
+      setTeamLeadError(
+        err instanceof ApiError
+          ? err.message
+          : "Failed to update team lead.",
       );
     },
   });
@@ -396,6 +476,7 @@ export function AgentsTeamsView({
         runtime_kind: hireRuntime,
         host_id: hireHostId || LOCAL_HOST_ID,
         chat_autonomy_mode: hireChatAutonomyMode,
+        reports_to: hireReportsTo || undefined,
       },
     });
   }
@@ -1036,6 +1117,36 @@ export function AgentsTeamsView({
               );
             })()}
 
+            {(() => {
+              const excludedIds = collectExcludedManagerIds(agent.id, agents);
+              const eligibleManagers = agents.filter(
+                (candidate) =>
+                  !excludedIds.has(candidate.id) &&
+                  (candidate.status === "active" ||
+                    candidate.id === agent.reports_to),
+              );
+              return (
+                <div className="form-field">
+                  <label htmlFor={`reports-to-${agent.id}`}>Reports To</label>
+                  <select
+                    id={`reports-to-${agent.id}`}
+                    className="field-select inbox-field-control"
+                    value={editReportsTo}
+                    onChange={(e) => setEditReportsTo(e.target.value)}
+                  >
+                    <option value="">(None — Root / Executive)</option>
+                    {eligibleManagers.map((candidate) => (
+                      <option key={candidate.id} value={candidate.id}>
+                        {candidate.name} —{" "}
+                        {formatAgentRoleLabel(candidate.role)} (
+                        {candidate.team_name})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              );
+            })()}
+
             {editError ? (
               <div className="form-error" role="alert">
                 {editError}
@@ -1073,6 +1184,9 @@ export function AgentsTeamsView({
                 const prevModel = (agent.model ?? "").trim();
                 const trimmedModel = editModel.trim();
                 const modelChanged = trimmedModel !== prevModel;
+                const prevReportsTo = agent.reports_to ?? "";
+                const nextReportsTo = editReportsTo.trim();
+                const reportsToChanged = nextReportsTo !== prevReportsTo;
                 updateAgentMutation.mutate({
                   agent,
                   sessionId: editingSessionRef.current,
@@ -1109,6 +1223,16 @@ export function AgentsTeamsView({
                     : modelChanged &&
                         trimmedModel.length === 0 &&
                         prevModel.length > 0
+                      ? true
+                      : undefined,
+                  reports_to:
+                    reportsToChanged && nextReportsTo.length > 0
+                      ? nextReportsTo
+                      : undefined,
+                  clear_reports_to:
+                    reportsToChanged &&
+                    nextReportsTo.length === 0 &&
+                    prevReportsTo.length > 0
                       ? true
                       : undefined,
                 });
@@ -1157,9 +1281,16 @@ export function AgentsTeamsView({
             className="dash-action-btn dash-action-primary"
             onClick={() => {
               hireSessionRef.current += 1;
+              const defaultTeam = teams[0];
+              const defaultLead =
+                defaultTeam?.lead_agent_id &&
+                agentsById.get(defaultTeam.lead_agent_id)?.status === "active"
+                  ? defaultTeam.lead_agent_id
+                  : "";
               setHireName("");
               setHireRole(prefs.agentRoles[0] ?? "Engineer");
-              setHireTeamId(teams[0]?.id ?? "");
+              setHireTeamId(defaultTeam?.id ?? "");
+              setHireReportsTo(defaultLead);
               setHireHostId(LOCAL_HOST_ID);
               setHireRuntime("codex");
               setHireChatAutonomyMode("approval_required");
@@ -1242,6 +1373,12 @@ export function AgentsTeamsView({
         </div>
       ) : null}
 
+      {teamLeadError ? (
+        <div className="form-error" role="alert">
+          {teamLeadError}
+        </div>
+      ) : null}
+
       {agentsQuery.isLoading && !data ? (
         <section className="inbox-empty-card">
           <p className="inbox-empty-sub">
@@ -1281,6 +1418,12 @@ export function AgentsTeamsView({
             const teamIdle = teamAgents.filter(
               (a) => a.presence === "idle",
             ).length;
+            const teamLead = team.lead_agent_id
+              ? agentsById.get(team.lead_agent_id)
+              : undefined;
+            const eligibleTeamLeads = teamAgents.filter(
+              (a) => a.status === "active" || a.id === team.lead_agent_id,
+            );
             return (
               <section
                 key={team.id}
@@ -1291,8 +1434,40 @@ export function AgentsTeamsView({
                   <div className="agents-team-title-group">
                     <h2 className="agents-team-title">{team.name}</h2>
                     <span className="agents-team-key">{team.key}</span>
+                    <span
+                      className={`agents-team-lead-badge${teamLead ? "" : " is-unset"}`}
+                    >
+                      {teamLead
+                        ? `Team Lead: ${teamLead.name}`
+                        : "No Team Lead"}
+                    </span>
                   </div>
                   <div className="agents-team-stats">
+                    <label className="agents-team-lead-control">
+                      <span className="sr-only">
+                        Team Lead for {team.name}
+                      </span>
+                      <select
+                        className="field-select agents-team-lead-select"
+                        aria-label={`Team Lead for ${team.name}`}
+                        value={team.lead_agent_id ?? ""}
+                        disabled={updateTeamLeadMutation.isPending}
+                        onChange={(e) => {
+                          const nextLead = e.target.value || null;
+                          updateTeamLeadMutation.mutate({
+                            teamId: team.id,
+                            leadAgentId: nextLead,
+                          });
+                        }}
+                      >
+                        <option value="">(No lead)</option>
+                        {eligibleTeamLeads.map((candidate) => (
+                          <option key={candidate.id} value={candidate.id}>
+                            Lead: {candidate.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
                     {teamBusy > 0 ? (
                       <span className="agents-team-stat is-busy">
                         {teamBusy} busy
@@ -1638,7 +1813,20 @@ export function AgentsTeamsView({
                       id="hire-team"
                       className="field-select inbox-field-control"
                       value={hireTeamId || teams[0]?.id || ""}
-                      onChange={(e) => setHireTeamId(e.target.value)}
+                      onChange={(e) => {
+                        const nextTeamId = e.target.value;
+                        setHireTeamId(nextTeamId);
+                        const nextTeam = teams.find(
+                          (t) => t.id === nextTeamId,
+                        );
+                        const nextLead =
+                          nextTeam?.lead_agent_id &&
+                          agentsById.get(nextTeam.lead_agent_id)?.status ===
+                            "active"
+                            ? nextTeam.lead_agent_id
+                            : "";
+                        setHireReportsTo(nextLead);
+                      }}
                     >
                       {teams.map((t) => (
                         <option key={t.id} value={t.id}>
@@ -1687,6 +1875,27 @@ export function AgentsTeamsView({
                     )}
                   </select>
                 </div>
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="hire-reports-to">Reports To (optional)</label>
+                <select
+                  id="hire-reports-to"
+                  className="field-select inbox-field-control"
+                  value={hireReportsTo}
+                  onChange={(e) => setHireReportsTo(e.target.value)}
+                >
+                  <option value="">(None — Root / Executive)</option>
+                  {agents
+                    .filter((candidate) => candidate.status === "active")
+                    .map((candidate) => (
+                      <option key={candidate.id} value={candidate.id}>
+                        {candidate.name} —{" "}
+                        {formatAgentRoleLabel(candidate.role)} (
+                        {candidate.team_name})
+                      </option>
+                    ))}
+                </select>
               </div>
 
               <div className="form-field">
@@ -1857,6 +2066,10 @@ export function AgentsTeamsView({
           onNavigateHosts={() => {
             setChatAgentId(null);
             void navigate({ to: "/settings", search: { tab: "hosts" } });
+          }}
+          onOpenCommsRoom={(roomId) => {
+            setChatAgentId(null);
+            void navigate({ to: "/comms", search: { room: roomId } });
           }}
           onClose={() => setChatAgentId(null)}
         />

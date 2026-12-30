@@ -1,0 +1,7053 @@
+//! Async `@mention` multi-agent communication room turn runner, topology authorization
+//! orchestrator, Decision Inbox escalation bridge, and live SSE pub/sub engine.
+//!
+//! Security & safety invariants:
+//! - Every agent turn inside a room executes strictly with `ChatAutonomyMode::PlanReadOnly`
+//!   (discussion and read-only coordination; no direct code edits or task mutations).
+//! - Every message is bounded to at most 3 `@mentions`, never self-mentions the sender, and
+//!   only mentions active participants of the room.
+//! - Rooms auto-pause cleanly when reaching `turn_limit` (default 60), and `Continue` extends
+//!   by `+20` turns and resumes queued turns.
+//! - Ephemeral per-turn `dispatch-mcp` worker tokens are strictly restricted to the active room
+//!   turn (the 5 room-scoped tools) and are automatically revoked on turn drop.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::Duration;
+
+use chrono::{Duration as ChronoDuration, Utc};
+use dispatch_core::{
+    Agent, AgentId, AgentStatus, COMMS_ROOM_CONTINUE_TURN_INCREMENT, ChatAutonomyMode,
+    ChatSessionId, ChatTurnId, CommsError, CommsMessageSenderKind, CommsRoomKind, CommsRoomStatus,
+    CommsTurnStatus, CredentialId, DEFAULT_COMMS_ROOM_TURN_LIMIT, DecisionCard, DecisionCardId,
+    DecisionCardKind, DecisionResolution, MAX_COMMS_MENTIONS_PER_MESSAGE,
+    MAX_COMMS_MESSAGE_CONTENT_LEN, OrgId, OrgRoster, Organization, ProductId, RoomId,
+    RoomMessageId, RoomTurnId, RosterError, Team, TeamId, validate_comms_mentions,
+    validate_comms_message_content, validate_comms_room_title, validate_comms_room_topic,
+    validate_comms_turn_limit,
+};
+use rand::TryRngCore as _;
+use rand::rngs::OsRng;
+use serde_json::{Value, json};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
+
+use crate::auth::{AuthService, WorkerPrincipal};
+use crate::hosts::{HostService, HostSlotAcquireOutcome, effective_agent_host_id};
+use crate::runtime::{
+    ChatProviderTurnRequest, ChatTurnEvent, HarnessProvider, McpBridgeConfig, RuntimeSecret,
+};
+
+use super::OwnerError;
+use super::ai::WorkspaceAiService;
+use super::backend::{
+    AppendChatEventInput, AppendCommsEventInput, AppendCommsMessageInput,
+    COMMS_ERR_ESCALATION_CARD_MISMATCH, COMMS_ERR_ROOM_CLOSED, ClaimNextCommsTurnResult,
+    CommsEventRecord, CommsMessageRecord, CommsParticipantRecord, CommsRoomRecord, CommsTurnRecord,
+    CompleteCommsTurnInput, DecisionCardRecord, EnqueueCommsTurnInput, EscalateCommsRoomInput,
+    NewCommsRoomInput, OWNER_ERR_TRANSIENT_DB_CONFLICT, OwnerBackend, format_chat_message_preview,
+    terminal_outcome_str,
+};
+use super::chat_engine::{ChatRuntimeEngine, format_chat_event};
+use super::comms_types::{
+    CommsEventItem, CommsMessageItem, CommsParticipantItem, CommsParticipantSummary,
+    CommsRoomActionResponse, CommsRoomDetailResponse, CommsRoomListResponse, CommsRoomSummary,
+    CommsStreamEvent, CommsTurnItem, CreateCommsRoomRequest, InviteCommsParticipantRequest,
+    PauseCommsRoomRequest, PostCommsMessageRequest, PostCommsMessageResponse,
+    WorkerCloseCommsRoomRequest, WorkerEscalateCommsRoomRequest, WorkerEscalateCommsRoomResponse,
+    WorkerOpenCommsRoomRequest, WorkerOpenCommsRoomResponse, WorkerReachableAgentItem,
+    WorkerReachableAgentsResponse,
+};
+use super::service::OwnerService;
+
+const COMMS_ORG_BUS_CAPACITY: usize = 2048;
+const DEFAULT_MAX_COMMS_STREAMS: usize = 256;
+const DEFAULT_ROOM_TURN_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_ESCALATION_REASON_CHARS: usize = 4000;
+const MAX_ESCALATION_QUESTION_CHARS: usize = 4000;
+const MAX_ESCALATION_OPTION_CHARS: usize = 400;
+const ORPHAN_RUNNING_TURN_GRACE: Duration = Duration::from_secs(60);
+const MIN_LEASE_WAKE_DELAY: Duration = Duration::from_millis(50);
+const LEASE_WAKE_SAFETY_BUFFER: Duration = Duration::from_millis(25);
+const MAX_LEASE_WAKE_RETRIES: u8 = 5;
+const DEFAULT_LEASE_WAKE_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+const MAX_LEASE_WAKE_RETRY_DELAY: Duration = Duration::from_secs(30);
+const COMMS_DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(120);
+const COMMS_DELTA_FLUSH_MAX_BYTES: usize = 2048;
+const MAX_ROOM_DETAIL_EVENTS: usize = 200;
+const EPHEMERAL_COMMS_MCP_TOKEN_TTL_SECS: i64 = 900;
+const MAX_ROOM_HISTORY_MESSAGES: usize = 24;
+const MAX_ROOM_HISTORY_MSG_BYTES: usize = 2048;
+const MAX_ROOM_LIST_LIMIT: usize = 200;
+const DEFAULT_ROOM_LIST_LIMIT: usize = 100;
+
+#[derive(Clone)]
+struct ActiveRoomTurnControl {
+    turn_id: RoomTurnId,
+    provider: Option<Arc<dyn HarnessProvider>>,
+    interrupt_flag: Arc<AtomicBool>,
+    interrupt_reason: Arc<StdMutex<Option<String>>>,
+    wait_notify: Arc<Notify>,
+    cancel_notify: Arc<Notify>,
+    token_id: Arc<StdMutex<Option<CredentialId>>>,
+    performed_room_action: Arc<AtomicBool>,
+    auth: AuthService,
+}
+
+struct RoomSlotGuard {
+    slots: Arc<StdMutex<HashSet<(OrgId, RoomId)>>>,
+    key: (OrgId, RoomId),
+    released: bool,
+}
+
+impl RoomSlotGuard {
+    fn release(&mut self) {
+        if !self.released {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.remove(&self.key);
+            self.released = true;
+        }
+    }
+}
+
+impl Drop for RoomSlotGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+struct ActiveRoomTurnGuard {
+    active: Arc<StdMutex<HashMap<(OrgId, RoomId), ActiveRoomTurnControl>>>,
+    key: (OrgId, RoomId),
+}
+
+impl Drop for ActiveRoomTurnGuard {
+    fn drop(&mut self) {
+        let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.key);
+    }
+}
+
+struct EphemeralCommsTokenGuard {
+    auth: AuthService,
+    token_id: Option<CredentialId>,
+}
+
+impl EphemeralCommsTokenGuard {
+    fn new(auth: AuthService, token_id: CredentialId) -> Self {
+        Self {
+            auth,
+            token_id: Some(token_id),
+        }
+    }
+
+    async fn revoke_now(&mut self) {
+        if let Some(id) = self.token_id.take() {
+            let _ = self.auth.revoke_worker_token(&id).await;
+        }
+    }
+}
+
+impl Drop for EphemeralCommsTokenGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.token_id.take() {
+            let auth = self.auth.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = auth.revoke_worker_token(&id).await;
+                });
+            }
+        }
+    }
+}
+
+type RoomEventLocks = Arc<StdMutex<HashMap<(OrgId, RoomId), Weak<tokio::sync::Mutex<()>>>>>;
+type OrgCommsBusMap = HashMap<OrgId, broadcast::Sender<CommsStreamEvent>>;
+
+/// Pruned per-organization broadcast subscription for live comms room SSE streams.
+///
+/// When the last live subscriber for an organization drops, its channel entry is removed
+/// from `org_buses` so high-throughput streaming in one org never lags another org and idle
+/// org entries do not accumulate unboundedly.
+pub struct CommsOrgBusSubscription {
+    buses: Arc<StdMutex<OrgCommsBusMap>>,
+    org_id: OrgId,
+    rx: Option<broadcast::Receiver<CommsStreamEvent>>,
+}
+
+impl CommsOrgBusSubscription {
+    pub async fn recv(&mut self) -> Result<CommsStreamEvent, broadcast::error::RecvError> {
+        match self.rx.as_mut() {
+            Some(rx) => rx.recv().await,
+            None => Err(broadcast::error::RecvError::Closed),
+        }
+    }
+}
+
+impl Drop for CommsOrgBusSubscription {
+    fn drop(&mut self) {
+        let _ = self.rx.take();
+        let mut map = self.buses.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = map.get(&self.org_id)
+            && tx.receiver_count() == 0
+        {
+            map.remove(&self.org_id);
+        }
+    }
+}
+
+struct RoomEventLockGuard {
+    locks: RoomEventLocks,
+    key: (OrgId, RoomId),
+}
+
+impl Drop for RoomEventLockGuard {
+    fn drop(&mut self) {
+        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        if locks
+            .get(&self.key)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            locks.remove(&self.key);
+        }
+    }
+}
+
+enum RecheckOutcome {
+    Resume,
+    ScheduleLeaseWake(Duration),
+    ScheduleRetryWake,
+    Exit,
+}
+
+#[derive(Debug)]
+enum DeliveryAttemptOutcome {
+    Delivered,
+    CleanSkip(&'static str),
+    DeliveryBlocked(&'static str),
+    RetryableError(OwnerError),
+}
+
+fn classify_delivery_error(err: OwnerError) -> DeliveryAttemptOutcome {
+    match err {
+        OwnerError::NotFound(reason) => DeliveryAttemptOutcome::CleanSkip(reason),
+        OwnerError::Conflict(msg)
+            if msg == COMMS_ERR_ROOM_CLOSED || msg == COMMS_ERR_ESCALATION_CARD_MISMATCH =>
+        {
+            DeliveryAttemptOutcome::CleanSkip(msg)
+        }
+        OwnerError::Conflict(msg) if msg == OWNER_ERR_TRANSIENT_DB_CONFLICT => {
+            DeliveryAttemptOutcome::RetryableError(err)
+        }
+        OwnerError::Conflict(msg) => DeliveryAttemptOutcome::DeliveryBlocked(msg),
+        OwnerError::Internal | OwnerError::ServiceUnavailable(_) => {
+            DeliveryAttemptOutcome::RetryableError(err)
+        }
+        OwnerError::BadRequest(msg)
+        | OwnerError::Forbidden(msg)
+        | OwnerError::Unauthorized(msg) => DeliveryAttemptOutcome::DeliveryBlocked(msg),
+    }
+}
+
+struct PendingLeaseWake {
+    deadline: tokio::time::Instant,
+    generation: u64,
+    cancel: Arc<Notify>,
+    claim_retry_attempt: u8,
+}
+
+/// Async multi-agent room coordinator driving `@mention` turns, read-only `PlanReadOnly`
+/// harness execution, turn-budget auto-pausing, Decision Inbox escalations, and SSE fan-out.
+#[derive(Clone)]
+pub struct CommsRuntimeEngine {
+    org_buses: Arc<StdMutex<OrgCommsBusMap>>,
+    stream_permits: Arc<Semaphore>,
+    room_slots: Arc<StdMutex<HashSet<(OrgId, RoomId)>>>,
+    pending_lease_wakes: Arc<StdMutex<HashMap<(OrgId, RoomId), PendingLeaseWake>>>,
+    next_lease_wake_generation: Arc<AtomicU64>,
+    active_turns: Arc<StdMutex<HashMap<(OrgId, RoomId), ActiveRoomTurnControl>>>,
+    room_event_locks: RoomEventLocks,
+    shutting_down: Arc<AtomicBool>,
+    shutdown_notify: Arc<Notify>,
+    turn_timeout: Duration,
+    orphan_running_grace: Duration,
+    lease_wake_retry_base_delay: Duration,
+    #[cfg(test)]
+    test_fail_wake_get_comms_room_remaining: Arc<StdMutex<usize>>,
+    #[cfg(test)]
+    test_fail_wake_list_comms_turns_remaining: Arc<StdMutex<usize>>,
+    #[cfg(test)]
+    test_fail_claim_next_turn_remaining: Arc<StdMutex<usize>>,
+    #[cfg(test)]
+    test_wake_get_comms_room_calls: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    test_wake_list_comms_turns_calls: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    test_claim_next_turn_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl fmt::Debug for CommsRuntimeEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommsRuntimeEngine")
+            .field("turn_timeout", &self.turn_timeout)
+            .field("orphan_running_grace", &self.orphan_running_grace)
+            .field(
+                "lease_wake_retry_base_delay",
+                &self.lease_wake_retry_base_delay,
+            )
+            .finish()
+    }
+}
+
+impl Default for CommsRuntimeEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CommsRuntimeEngine {
+    pub fn new() -> Self {
+        Self {
+            org_buses: Arc::new(StdMutex::new(HashMap::new())),
+            stream_permits: Arc::new(Semaphore::new(DEFAULT_MAX_COMMS_STREAMS)),
+            room_slots: Arc::new(StdMutex::new(HashSet::new())),
+            pending_lease_wakes: Arc::new(StdMutex::new(HashMap::new())),
+            next_lease_wake_generation: Arc::new(AtomicU64::new(0)),
+            active_turns: Arc::new(StdMutex::new(HashMap::new())),
+            room_event_locks: Arc::new(StdMutex::new(HashMap::new())),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            shutdown_notify: Arc::new(Notify::new()),
+            turn_timeout: DEFAULT_ROOM_TURN_TIMEOUT,
+            orphan_running_grace: ORPHAN_RUNNING_TURN_GRACE,
+            lease_wake_retry_base_delay: DEFAULT_LEASE_WAKE_RETRY_BASE_DELAY,
+            #[cfg(test)]
+            test_fail_wake_get_comms_room_remaining: Arc::new(StdMutex::new(0)),
+            #[cfg(test)]
+            test_fail_wake_list_comms_turns_remaining: Arc::new(StdMutex::new(0)),
+            #[cfg(test)]
+            test_fail_claim_next_turn_remaining: Arc::new(StdMutex::new(0)),
+            #[cfg(test)]
+            test_wake_get_comms_room_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_wake_list_comms_turns_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            test_claim_next_turn_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn with_turn_timeout(mut self, timeout: Duration) -> Self {
+        self.turn_timeout = timeout.max(Duration::from_millis(50));
+        self
+    }
+
+    pub fn with_orphan_running_grace(mut self, grace: Duration) -> Self {
+        self.orphan_running_grace = grace;
+        self
+    }
+
+    pub fn with_lease_wake_retry_base_delay(mut self, base_delay: Duration) -> Self {
+        self.lease_wake_retry_base_delay =
+            base_delay.clamp(Duration::from_millis(10), MAX_LEASE_WAKE_RETRY_DELAY);
+        self
+    }
+
+    fn lease_duration(&self) -> Duration {
+        self.turn_timeout.saturating_add(self.orphan_running_grace)
+    }
+
+    fn lease_wake_retry_delay(&self, retry_attempt: u8) -> Duration {
+        let shift = retry_attempt.saturating_sub(1).min(5);
+        let factor = 1u32 << shift;
+        self.lease_wake_retry_base_delay
+            .saturating_mul(factor)
+            .min(MAX_LEASE_WAKE_RETRY_DELAY)
+    }
+
+    async fn load_comms_room_for_wake(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Option<CommsRoomRecord>, OwnerError> {
+        #[cfg(test)]
+        {
+            self.test_wake_get_comms_room_calls
+                .fetch_add(1, Ordering::SeqCst);
+            let mut rem = self
+                .test_fail_wake_get_comms_room_remaining
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *rem > 0 {
+                *rem -= 1;
+                return Err(OwnerError::Internal);
+            }
+        }
+        backend.get_comms_room(org_id, room_id).await
+    }
+
+    async fn list_comms_turns_for_wake(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<Vec<CommsTurnRecord>, OwnerError> {
+        #[cfg(test)]
+        {
+            self.test_wake_list_comms_turns_calls
+                .fetch_add(1, Ordering::SeqCst);
+            let mut rem = self
+                .test_fail_wake_list_comms_turns_remaining
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *rem > 0 {
+                *rem -= 1;
+                return Err(OwnerError::Internal);
+            }
+        }
+        backend.list_comms_turns(org_id, room_id).await
+    }
+
+    async fn claim_next_queued_comms_turn_for_worker(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<ClaimNextCommsTurnResult, OwnerError> {
+        #[cfg(test)]
+        {
+            self.test_claim_next_turn_calls
+                .fetch_add(1, Ordering::SeqCst);
+            let mut rem = self
+                .test_fail_claim_next_turn_remaining
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *rem > 0 {
+                *rem -= 1;
+                return Err(OwnerError::Conflict("simulated transient claim conflict"));
+            }
+        }
+        backend.claim_next_queued_comms_turn(org_id, room_id).await
+    }
+
+    pub fn subscribe_org(&self, org_id: &OrgId) -> CommsOrgBusSubscription {
+        let rx = {
+            let mut map = self.org_buses.lock().unwrap_or_else(|e| e.into_inner());
+            let sender = map
+                .entry(org_id.clone())
+                .or_insert_with(|| broadcast::channel(COMMS_ORG_BUS_CAPACITY).0);
+            sender.subscribe()
+        };
+        CommsOrgBusSubscription {
+            buses: Arc::clone(&self.org_buses),
+            org_id: org_id.clone(),
+            rx: Some(rx),
+        }
+    }
+
+    pub fn active_room_event_lock_count(&self) -> usize {
+        self.room_event_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn active_org_bus_count(&self) -> usize {
+        self.org_buses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn active_room_slot_count(&self) -> usize {
+        self.room_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn pending_lease_wake_count(&self) -> usize {
+        self.pending_lease_wakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn try_acquire_stream_permit(&self) -> Result<OwnedSemaphorePermit, OwnerError> {
+        Arc::clone(&self.stream_permits)
+            .try_acquire_owned()
+            .map_err(|_| OwnerError::ServiceUnavailable("live comms stream capacity exceeded"))
+    }
+
+    pub fn publish_event(&self, ev: CommsStreamEvent) {
+        let sender = {
+            let map = self.org_buses.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&ev.org_id).cloned()
+        };
+        if let Some(tx) = sender {
+            let _ = tx.send(ev);
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
+        let controls: Vec<ActiveRoomTurnControl> = {
+            let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            map.values().cloned().collect()
+        };
+        for ctrl in controls {
+            ctrl.interrupt_flag.store(true, Ordering::SeqCst);
+            if let Ok(mut reason) = ctrl.interrupt_reason.lock() {
+                *reason = Some("Server shutting down".to_string());
+            }
+            ctrl.wait_notify.notify_one();
+            ctrl.wait_notify.notify_waiters();
+            ctrl.cancel_notify.notify_one();
+            ctrl.cancel_notify.notify_waiters();
+            let active_token = ctrl
+                .token_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(tid) = active_token
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                let auth = ctrl.auth.clone();
+                handle.spawn(async move {
+                    let _ = auth.revoke_worker_token(&tid).await;
+                });
+            }
+        }
+    }
+
+    /// Requests interruption of the currently running turn in `(org_id, room_id)`, if any.
+    /// When `exclude_turn_id` matches the active turn (e.g. a worker closing or escalating the
+    /// room from inside its own active turn), interruption is skipped so the calling turn
+    /// finishes cleanly instead of self-interrupting mid-MCP response.
+    pub async fn interrupt_room_turn(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        reason: &str,
+        exclude_turn_id: Option<&RoomTurnId>,
+    ) -> bool {
+        let ctrl = {
+            let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&(org_id.clone(), room_id.clone())).cloned()
+        };
+        let Some(ctrl) = ctrl else {
+            return false;
+        };
+        if exclude_turn_id.is_some_and(|excl| &ctrl.turn_id == excl) {
+            return false;
+        }
+        ctrl.interrupt_flag.store(true, Ordering::SeqCst);
+        if let Ok(mut r) = ctrl.interrupt_reason.lock() {
+            *r = Some(reason.to_string());
+        }
+        ctrl.wait_notify.notify_one();
+        ctrl.wait_notify.notify_waiters();
+        ctrl.cancel_notify.notify_one();
+        ctrl.cancel_notify.notify_waiters();
+        let active_token = ctrl
+            .token_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(tid) = active_token {
+            let _ = ctrl.auth.revoke_worker_token(&tid).await;
+        }
+        if let Some(provider) = ctrl.provider
+            && let Ok(chat_sid) = ChatSessionId::new(room_id.as_str())
+            && let Ok(chat_tid) = ChatTurnId::new(ctrl.turn_id.as_str())
+        {
+            let _ = provider.interrupt_turn(&chat_sid, &chat_tid, reason).await;
+        }
+        true
+    }
+
+    /// Recovers stale `running` comms turns after a server restart and restarts drainers for
+    /// active rooms with `queued` turns.
+    pub async fn recover_stale_turns(
+        &self,
+        owner: &OwnerService,
+        auth: &AuthService,
+        ai_service: &WorkspaceAiService,
+        chat_runtime: &ChatRuntimeEngine,
+        hosts: &HostService,
+    ) -> Result<usize, OwnerError> {
+        let backend = owner.backend();
+        let active = backend.list_active_comms_turns().await?;
+        let mut recovered = 0usize;
+        let mut rooms_to_wake: Vec<(OrgId, RoomId)> = Vec::new();
+        let mut seen: HashSet<(OrgId, RoomId)> = HashSet::new();
+
+        for turn in active {
+            let key = (turn.org_id.clone(), turn.room_id.clone());
+            match turn.status {
+                CommsTurnStatus::Running => {
+                    let is_local = {
+                        let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                        map.get(&key).is_some_and(|c| c.turn_id == turn.id)
+                    };
+                    if is_local {
+                        continue;
+                    }
+                    self.finish_turn(
+                        backend.as_ref(),
+                        &turn.org_id,
+                        &turn.room_id,
+                        &turn,
+                        CommsTurnStatus::Interrupted,
+                        Some("Interrupted by server restart".to_string()),
+                        "turn_interrupted",
+                    )
+                    .await;
+                    recovered += 1;
+                    if seen.insert(key.clone()) {
+                        rooms_to_wake.push(key);
+                    }
+                }
+                CommsTurnStatus::Queued if seen.insert(key.clone()) => {
+                    rooms_to_wake.push(key);
+                }
+                _ => {}
+            }
+        }
+
+        for (org_id, room_id) in rooms_to_wake {
+            if let Ok(Some(room)) = backend.get_comms_room(&org_id, &room_id).await
+                && room.status == CommsRoomStatus::Active
+            {
+                self.ensure_room_worker(
+                    owner.clone(),
+                    auth.clone(),
+                    ai_service.clone(),
+                    chat_runtime.clone(),
+                    hosts.clone(),
+                    org_id,
+                    room_id,
+                );
+            }
+        }
+
+        Ok(recovered)
+    }
+
+    // -----------------------------------------------------------------------
+    // Owner Operations (`/api/v1/comms/*`)
+    // -----------------------------------------------------------------------
+
+    pub async fn list_rooms(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        status: Option<CommsRoomStatus>,
+        limit: Option<usize>,
+    ) -> Result<CommsRoomListResponse, OwnerError> {
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Ok(CommsRoomListResponse {
+                org_id: None,
+                rooms: Vec::new(),
+            });
+        };
+        let limit = limit
+            .unwrap_or(DEFAULT_ROOM_LIST_LIMIT)
+            .clamp(1, MAX_ROOM_LIST_LIMIT);
+        let backend = owner.backend();
+        let rooms = backend
+            .list_comms_rooms_for_org(&org_id, status, limit)
+            .await?;
+        let summaries = self
+            .build_room_summaries(backend.as_ref(), &org_id, &rooms)
+            .await?;
+        Ok(CommsRoomListResponse {
+            org_id: Some(org_id),
+            rooms: summaries,
+        })
+    }
+
+    pub async fn get_room_detail(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        room_id: &RoomId,
+    ) -> Result<CommsRoomDetailResponse, OwnerError> {
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        self.load_room_detail(owner.backend().as_ref(), &org_id, room_id)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_room_as_owner(
+        &self,
+        owner: &OwnerService,
+        auth: &AuthService,
+        ai_service: &WorkspaceAiService,
+        chat_runtime: &ChatRuntimeEngine,
+        hosts: &HostService,
+        req: CreateCommsRoomRequest,
+    ) -> Result<CommsRoomDetailResponse, OwnerError> {
+        let org_id = owner.resolve_required_org(req.org_id.as_ref()).await?;
+        let title = redact_and_validate_title(ai_service, &req.title)?;
+        let topic = match req.topic.as_deref() {
+            Some(raw) => redact_and_validate_topic(ai_service, raw)?,
+            None => String::new(),
+        };
+        let turn_limit = match req.turn_limit {
+            Some(lim) => validate_comms_turn_limit(lim).map_err(map_comms_err)?,
+            None => DEFAULT_COMMS_ROOM_TURN_LIMIT,
+        };
+
+        let mut participant_ids = Vec::new();
+        for pid in &req.participant_agent_ids {
+            if !participant_ids.contains(pid) {
+                participant_ids.push(pid.clone());
+            }
+        }
+        if participant_ids.is_empty() {
+            return Err(OwnerError::BadRequest(
+                "participant_agent_ids must include at least one active agent",
+            ));
+        }
+
+        let backend = owner.backend();
+        let agents = backend.list_agents_for_org(&org_id).await?;
+        let agent_by_id: HashMap<&AgentId, &Agent> = agents.iter().map(|a| (a.id(), a)).collect();
+
+        let mut teams_seen: HashSet<&TeamId> = HashSet::new();
+        for pid in &participant_ids {
+            let agent = agent_by_id.get(pid).ok_or(OwnerError::NotFound(
+                "participant agent not found in organization",
+            ))?;
+            if agent.status() != AgentStatus::Active {
+                return Err(OwnerError::BadRequest(
+                    "all room participants must be active agents",
+                ));
+            }
+            teams_seen.insert(agent.team_id());
+        }
+
+        let initial_content = match req.initial_message.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(redact_and_validate_message_content(ai_service, raw)?)
+            }
+            _ => None,
+        };
+        let mentions = if initial_content.is_some() {
+            let deduped =
+                validate_comms_mentions(&req.mentioned_agent_ids).map_err(map_comms_err)?;
+            for m in &deduped {
+                if !participant_ids.contains(m) {
+                    return Err(OwnerError::BadRequest(
+                        "every mentioned agent must be an active participant in the room",
+                    ));
+                }
+            }
+            deduped
+        } else {
+            if !req.mentioned_agent_ids.is_empty() {
+                return Err(OwnerError::BadRequest(
+                    "mentioned_agent_ids requires an initial_message",
+                ));
+            }
+            Vec::new()
+        };
+
+        let kind = if teams_seen.len() > 1 {
+            CommsRoomKind::CrossTeam
+        } else {
+            CommsRoomKind::IntraTeam
+        };
+        let now = Utc::now();
+        let room_id = RoomId::new(generate_hex_id("room_")?).map_err(|_| OwnerError::Internal)?;
+        let room_record = CommsRoomRecord {
+            id: room_id.clone(),
+            org_id: org_id.clone(),
+            title: title.clone(),
+            topic: topic.clone(),
+            kind,
+            status: CommsRoomStatus::Active,
+            pause_reason: None,
+            created_by_agent_id: None,
+            created_by_owner: true,
+            parent_chat_session_id: req.parent_chat_session_id.clone(),
+            product_id: req.product_id.clone(),
+            project_id: req.project_id.clone(),
+            ticket_id: req.ticket_id.clone(),
+            turn_count: 0,
+            turn_limit,
+            escalation_card_id: None,
+            created_at: now,
+            updated_at: now,
+            closed_at: None,
+        };
+        let participants: Vec<CommsParticipantRecord> = participant_ids
+            .iter()
+            .map(|aid| CommsParticipantRecord {
+                room_id: room_id.clone(),
+                agent_id: aid.clone(),
+                org_id: org_id.clone(),
+                invited_by_agent_id: None,
+                invited_by_owner: true,
+                joined_at: now,
+            })
+            .collect();
+
+        let (created_room, _) = backend
+            .create_comms_room(&NewCommsRoomInput {
+                room: room_record,
+                participants,
+            })
+            .await?;
+
+        let _ = self
+            .record_and_publish_event(
+                backend.as_ref(),
+                &org_id,
+                &room_id,
+                None,
+                "room_created",
+                json!({
+                    "room_id": room_id,
+                    "title": created_room.title,
+                    "topic": created_room.topic,
+                    "kind": created_room.kind,
+                    "created_by_owner": true,
+                    "participant_agent_ids": participant_ids,
+                }),
+            )
+            .await;
+
+        if let Some(content) = initial_content {
+            let _ = self
+                .post_message_internal(
+                    owner,
+                    auth,
+                    ai_service,
+                    chat_runtime,
+                    hosts,
+                    &org_id,
+                    &room_id,
+                    CommsMessageSenderKind::Owner,
+                    None,
+                    None,
+                    content,
+                    mentions,
+                    true,
+                )
+                .await?;
+        }
+
+        self.load_room_detail(backend.as_ref(), &org_id, &room_id)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_message_as_owner(
+        &self,
+        owner: &OwnerService,
+        auth: &AuthService,
+        ai_service: &WorkspaceAiService,
+        chat_runtime: &ChatRuntimeEngine,
+        hosts: &HostService,
+        requested_org_id: Option<&str>,
+        room_id: &RoomId,
+        req: PostCommsMessageRequest,
+    ) -> Result<PostCommsMessageResponse, OwnerError> {
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        let content = validate_comms_message_content(&req.content).map_err(map_comms_err)?;
+        let mentions = validate_comms_mentions(&req.mentioned_agent_ids).map_err(map_comms_err)?;
+        self.post_message_internal(
+            owner,
+            auth,
+            ai_service,
+            chat_runtime,
+            hosts,
+            &org_id,
+            room_id,
+            CommsMessageSenderKind::Owner,
+            None,
+            None,
+            content,
+            mentions,
+            true,
+        )
+        .await
+    }
+
+    pub async fn pause_room_as_owner(
+        &self,
+        owner: &OwnerService,
+        ai_service: &WorkspaceAiService,
+        requested_org_id: Option<&str>,
+        room_id: &RoomId,
+        req: PauseCommsRoomRequest,
+    ) -> Result<CommsRoomActionResponse, OwnerError> {
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        let raw_reason = req
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Paused by owner");
+        let (safe_reason, _) = ai_service.redact_text(raw_reason);
+        let reason = safe_reason.chars().take(500).collect::<String>();
+
+        let backend = owner.backend();
+        let Some(updated) = backend
+            .pause_comms_room(&org_id, room_id, CommsRoomStatus::Paused, &reason, None)
+            .await?
+        else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        let interrupted = self
+            .interrupt_room_turn(&org_id, room_id, &reason, None)
+            .await;
+        let _ = self
+            .record_and_publish_event(
+                backend.as_ref(),
+                &org_id,
+                room_id,
+                None,
+                "room_paused",
+                json!({
+                    "room_id": room_id,
+                    "status": updated.status,
+                    "pause_reason": updated.pause_reason,
+                    "turn_count": updated.turn_count,
+                    "turn_limit": updated.turn_limit,
+                }),
+            )
+            .await;
+
+        let summary = self
+            .build_single_room_summary(backend.as_ref(), &org_id, &updated)
+            .await?;
+        Ok(CommsRoomActionResponse {
+            room: summary,
+            interrupted_active_turn: interrupted,
+            cancelled_queued_turns: 0,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn continue_room_as_owner(
+        &self,
+        owner: &OwnerService,
+        auth: &AuthService,
+        ai_service: &WorkspaceAiService,
+        chat_runtime: &ChatRuntimeEngine,
+        hosts: &HostService,
+        requested_org_id: Option<&str>,
+        room_id: &RoomId,
+    ) -> Result<CommsRoomActionResponse, OwnerError> {
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        let backend = owner.backend();
+        let Some(updated) = backend
+            .continue_comms_room(&org_id, room_id, COMMS_ROOM_CONTINUE_TURN_INCREMENT)
+            .await?
+        else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        let _ = self
+            .record_and_publish_event(
+                backend.as_ref(),
+                &org_id,
+                room_id,
+                None,
+                "room_continued",
+                json!({
+                    "room_id": room_id,
+                    "status": updated.status,
+                    "turn_count": updated.turn_count,
+                    "turn_limit": updated.turn_limit,
+                }),
+            )
+            .await;
+
+        self.ensure_room_worker(
+            owner.clone(),
+            auth.clone(),
+            ai_service.clone(),
+            chat_runtime.clone(),
+            hosts.clone(),
+            org_id.clone(),
+            room_id.clone(),
+        );
+
+        let summary = self
+            .build_single_room_summary(backend.as_ref(), &org_id, &updated)
+            .await?;
+        Ok(CommsRoomActionResponse {
+            room: summary,
+            interrupted_active_turn: false,
+            cancelled_queued_turns: 0,
+        })
+    }
+
+    pub async fn close_room_as_owner(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        room_id: &RoomId,
+    ) -> Result<CommsRoomActionResponse, OwnerError> {
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        self.close_room_internal(
+            owner.backend().as_ref(),
+            &org_id,
+            room_id,
+            "Closed by owner",
+            None,
+        )
+        .await
+    }
+
+    pub async fn invite_participant_as_owner(
+        &self,
+        owner: &OwnerService,
+        requested_org_id: Option<&str>,
+        room_id: &RoomId,
+        req: InviteCommsParticipantRequest,
+    ) -> Result<CommsParticipantItem, OwnerError> {
+        let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        let backend = owner.backend();
+        let Some(_room) = backend.get_comms_room(&org_id, room_id).await? else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        let agents = backend.list_agents_for_org(&org_id).await?;
+        let teams = backend.list_teams_for_org(&org_id).await?;
+        let invitee = agents
+            .iter()
+            .find(|a| a.id() == &req.agent_id)
+            .ok_or(OwnerError::NotFound("agent not found in organization"))?;
+        if invitee.status() != AgentStatus::Active {
+            return Err(OwnerError::BadRequest(
+                "only active agents can be invited to a room",
+            ));
+        }
+
+        let existing = backend.list_comms_participants(&org_id, room_id).await?;
+        let upgrade_to_cross_team = existing.iter().any(|p| {
+            agents
+                .iter()
+                .find(|a| a.id() == &p.agent_id)
+                .is_some_and(|a| a.team_id() != invitee.team_id())
+        });
+
+        let added = backend
+            .add_comms_participant(
+                &CommsParticipantRecord {
+                    room_id: room_id.clone(),
+                    agent_id: req.agent_id.clone(),
+                    org_id: org_id.clone(),
+                    invited_by_agent_id: None,
+                    invited_by_owner: true,
+                    joined_at: Utc::now(),
+                },
+                upgrade_to_cross_team,
+            )
+            .await?;
+
+        let _ = self
+            .record_and_publish_event(
+                backend.as_ref(),
+                &org_id,
+                room_id,
+                None,
+                "participant_invited",
+                json!({
+                    "room_id": room_id,
+                    "agent_id": added.agent_id,
+                    "agent_name": invitee.name(),
+                    "invited_by_owner": true,
+                }),
+            )
+            .await;
+
+        Ok(format_participant_item(&added, &agents, &teams))
+    }
+
+    // -----------------------------------------------------------------------
+    // Worker Operations (`/api/v1/worker/comms/*`)
+    // -----------------------------------------------------------------------
+
+    pub async fn list_reachable_agents_for_worker(
+        &self,
+        owner: &OwnerService,
+        worker: &WorkerPrincipal,
+    ) -> Result<WorkerReachableAgentsResponse, OwnerError> {
+        let backend = owner.backend();
+        let (roster, teams, _agents) =
+            load_org_roster_snapshot(backend.as_ref(), &worker.org_id).await?;
+        let requester = roster.agent(&worker.agent_id).ok_or(OwnerError::Forbidden(
+            "authenticated agent not found in roster",
+        ))?;
+        let reachable = roster
+            .reachable_agents_for(&worker.agent_id)
+            .map_err(map_comms_roster_err)?;
+        let team_name_by_id: HashMap<&TeamId, &str> =
+            teams.iter().map(|t| (t.id(), t.name())).collect();
+
+        let contacts = reachable
+            .into_iter()
+            .map(|target| {
+                let relationship = if target.team_id() == requester.team_id() {
+                    if roster.is_team_lead(target.id()) {
+                        "team_lead"
+                    } else {
+                        "teammate"
+                    }
+                } else if requester.reports_to() == Some(target.id()) {
+                    "direct_manager"
+                } else if target.reports_to() == Some(requester.id()) {
+                    "direct_report"
+                } else if roster.is_team_lead(target.id()) {
+                    "other_team_lead"
+                } else {
+                    "reporting_subtree"
+                };
+                WorkerReachableAgentItem {
+                    agent_id: target.id().clone(),
+                    name: target.name().to_string(),
+                    role: target.role().to_string(),
+                    team_id: target.team_id().clone(),
+                    team_name: team_name_by_id
+                        .get(target.team_id())
+                        .copied()
+                        .unwrap_or_else(|| target.team_id().as_str())
+                        .to_string(),
+                    is_team_lead: roster.is_team_lead(target.id()),
+                    relationship: relationship.to_string(),
+                }
+            })
+            .collect();
+
+        Ok(WorkerReachableAgentsResponse {
+            requester_agent_id: worker.agent_id.clone(),
+            requester_team_id: requester.team_id().clone(),
+            is_team_lead: roster.is_team_lead(&worker.agent_id),
+            is_executive: roster.is_executive(&worker.agent_id),
+            can_open_cross_team_room: roster.can_bridge_cross_team(&worker.agent_id),
+            contacts,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_room_as_worker(
+        &self,
+        owner: &OwnerService,
+        auth: &AuthService,
+        ai_service: &WorkspaceAiService,
+        chat_runtime: &ChatRuntimeEngine,
+        hosts: &HostService,
+        worker: &WorkerPrincipal,
+        req: WorkerOpenCommsRoomRequest,
+    ) -> Result<WorkerOpenCommsRoomResponse, OwnerError> {
+        if worker.is_comms_room_scoped() {
+            return Err(OwnerError::Forbidden(
+                "comms room turn token cannot open new communication rooms",
+            ));
+        }
+        let title = redact_and_validate_title(ai_service, &req.title)?;
+        let topic = match req.topic.as_deref() {
+            Some(raw) => redact_and_validate_topic(ai_service, raw)?,
+            None => String::new(),
+        };
+        let initial_content =
+            redact_and_validate_message_content(ai_service, &req.initial_message)?;
+        let mentions = validate_comms_mentions(&req.mentioned_agent_ids).map_err(map_comms_err)?;
+
+        let backend = owner.backend();
+        let (roster, teams, agents) =
+            load_org_roster_snapshot(backend.as_ref(), &worker.org_id).await?;
+        let kind = roster
+            .authorize_open_room(&worker.agent_id, &req.participant_agent_ids)
+            .map_err(map_comms_roster_err)?;
+
+        // Build deduplicated participant list always starting with creator.
+        let mut participant_ids = vec![worker.agent_id.clone()];
+        for pid in &req.participant_agent_ids {
+            if !participant_ids.contains(pid) {
+                participant_ids.push(pid.clone());
+            }
+        }
+        for m in &mentions {
+            if !participant_ids.contains(m) {
+                return Err(OwnerError::BadRequest(
+                    "every mentioned agent must be an active participant in the room",
+                ));
+            }
+        }
+
+        // Validate optional parent chat session belongs to same org and worker agent.
+        let parent_chat_session = if let Some(ref parent_sid) = req.parent_chat_session_id {
+            let session = backend
+                .get_chat_session(&worker.org_id, parent_sid)
+                .await?
+                .ok_or(OwnerError::NotFound("parent chat session not found"))?;
+            if session.agent_id != worker.agent_id {
+                return Err(OwnerError::Forbidden(
+                    "cannot link comms room to another agent's chat session",
+                ));
+            }
+            Some(session)
+        } else {
+            None
+        };
+
+        let now = Utc::now();
+        let room_id = RoomId::new(generate_hex_id("room_")?).map_err(|_| OwnerError::Internal)?;
+        let room_record = CommsRoomRecord {
+            id: room_id.clone(),
+            org_id: worker.org_id.clone(),
+            title: title.clone(),
+            topic: topic.clone(),
+            kind,
+            status: CommsRoomStatus::Active,
+            pause_reason: None,
+            created_by_agent_id: Some(worker.agent_id.clone()),
+            created_by_owner: false,
+            parent_chat_session_id: req.parent_chat_session_id.clone(),
+            product_id: req.product_id.clone(),
+            project_id: req.project_id.clone(),
+            ticket_id: req.ticket_id.clone(),
+            turn_count: 0,
+            turn_limit: DEFAULT_COMMS_ROOM_TURN_LIMIT,
+            escalation_card_id: None,
+            created_at: now,
+            updated_at: now,
+            closed_at: None,
+        };
+        let participants: Vec<CommsParticipantRecord> = participant_ids
+            .iter()
+            .map(|aid| CommsParticipantRecord {
+                room_id: room_id.clone(),
+                agent_id: aid.clone(),
+                org_id: worker.org_id.clone(),
+                invited_by_agent_id: if aid == &worker.agent_id {
+                    None
+                } else {
+                    Some(worker.agent_id.clone())
+                },
+                invited_by_owner: false,
+                joined_at: now,
+            })
+            .collect();
+
+        let (created_room, created_participants) = backend
+            .create_comms_room(&NewCommsRoomInput {
+                room: room_record,
+                participants,
+            })
+            .await?;
+
+        let _ = self
+            .record_and_publish_event(
+                backend.as_ref(),
+                &worker.org_id,
+                &room_id,
+                None,
+                "room_created",
+                json!({
+                    "room_id": room_id,
+                    "title": created_room.title,
+                    "topic": created_room.topic,
+                    "kind": created_room.kind,
+                    "created_by_agent_id": worker.agent_id,
+                    "created_by_owner": false,
+                    "parent_chat_session_id": created_room.parent_chat_session_id,
+                    "participant_agent_ids": participant_ids,
+                }),
+            )
+            .await;
+
+        // Emit jump-link telemetry event onto the parent `/chat` session so personal `/chat`
+        // renders a compact jump chip to `/comms?room=<id>`.
+        let mut parent_chat_linked = false;
+        if let Some(parent_session) = parent_chat_session {
+            let link_event = ChatTurnEvent::CommsRoomOpened {
+                room_id: room_id.clone(),
+                title: title.clone(),
+                topic: topic.clone(),
+                participant_agent_ids: participant_ids.clone(),
+            };
+            if let Ok(persisted) = backend
+                .append_chat_event(&AppendChatEventInput {
+                    org_id: worker.org_id.clone(),
+                    session_id: parent_session.id.clone(),
+                    turn_id: None,
+                    event_type: link_event.kind().as_str().to_string(),
+                    payload_json: link_event.to_payload_json(),
+                    mark_needs_attention: false,
+                })
+                .await
+            {
+                let item = format_chat_event(persisted);
+                chat_runtime.publish_comms_room_opened(&parent_session, &item);
+                parent_chat_linked = true;
+            }
+        }
+
+        let posted = self
+            .post_message_internal(
+                owner,
+                auth,
+                ai_service,
+                chat_runtime,
+                hosts,
+                &worker.org_id,
+                &room_id,
+                CommsMessageSenderKind::Agent,
+                Some(worker.agent_id.clone()),
+                None,
+                initial_content,
+                mentions,
+                false,
+            )
+            .await?;
+
+        let participant_items = created_participants
+            .iter()
+            .map(|p| format_participant_item(p, &agents, &teams))
+            .collect();
+
+        Ok(WorkerOpenCommsRoomResponse {
+            room: posted.room,
+            participants: participant_items,
+            initial_message: posted.message,
+            enqueued_turns: posted.enqueued_turns,
+            parent_chat_linked,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn post_message_as_worker(
+        &self,
+        owner: &OwnerService,
+        auth: &AuthService,
+        ai_service: &WorkspaceAiService,
+        chat_runtime: &ChatRuntimeEngine,
+        hosts: &HostService,
+        worker: &WorkerPrincipal,
+        room_id: &RoomId,
+        req: PostCommsMessageRequest,
+    ) -> Result<PostCommsMessageResponse, OwnerError> {
+        if !worker.allows_comms_room(room_id) {
+            return Err(OwnerError::Forbidden(
+                "worker token is scoped to a different communication room",
+            ));
+        }
+        let content = validate_comms_message_content(&req.content).map_err(map_comms_err)?;
+        let mentions = validate_comms_mentions(&req.mentioned_agent_ids).map_err(map_comms_err)?;
+
+        let backend = owner.backend();
+        let Some(_room) = backend.get_comms_room(&worker.org_id, room_id).await? else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        let Some(agent) = backend.get_agent(&worker.org_id, &worker.agent_id).await? else {
+            return Err(OwnerError::Forbidden("authenticated agent not found"));
+        };
+        if agent.status() != AgentStatus::Active {
+            return Err(OwnerError::Forbidden("authenticated agent is not active"));
+        }
+        let participants = backend
+            .list_comms_participants(&worker.org_id, room_id)
+            .await?;
+        if !participants.iter().any(|p| p.agent_id == worker.agent_id) {
+            return Err(OwnerError::Forbidden(
+                "agent is not a participant in this room",
+            ));
+        }
+
+        self.post_message_internal(
+            owner,
+            auth,
+            ai_service,
+            chat_runtime,
+            hosts,
+            &worker.org_id,
+            room_id,
+            CommsMessageSenderKind::Agent,
+            Some(worker.agent_id.clone()),
+            worker.comms_turn_id.clone(),
+            content,
+            mentions,
+            false,
+        )
+        .await
+    }
+
+    pub async fn invite_participant_as_worker(
+        &self,
+        owner: &OwnerService,
+        worker: &WorkerPrincipal,
+        room_id: &RoomId,
+        req: InviteCommsParticipantRequest,
+    ) -> Result<CommsParticipantItem, OwnerError> {
+        if !worker.allows_comms_room(room_id) {
+            return Err(OwnerError::Forbidden(
+                "worker token is scoped to a different communication room",
+            ));
+        }
+        let backend = owner.backend();
+        let Some(room) = backend.get_comms_room(&worker.org_id, room_id).await? else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        if room.status != CommsRoomStatus::Active {
+            return Err(OwnerError::Conflict(
+                "cannot invite participants unless the room is active",
+            ));
+        }
+
+        let (roster, teams, agents) =
+            load_org_roster_snapshot(backend.as_ref(), &worker.org_id).await?;
+        let existing = backend
+            .list_comms_participants(&worker.org_id, room_id)
+            .await?;
+        let current_set: BTreeSet<AgentId> = existing.iter().map(|p| p.agent_id.clone()).collect();
+
+        roster
+            .authorize_invite_to_room(&worker.agent_id, &current_set, &req.agent_id)
+            .map_err(map_comms_roster_err)?;
+
+        let invitee = agents
+            .iter()
+            .find(|a| a.id() == &req.agent_id)
+            .ok_or(OwnerError::NotFound("agent not found in organization"))?;
+        let upgrade_to_cross_team = existing.iter().any(|p| {
+            agents
+                .iter()
+                .find(|a| a.id() == &p.agent_id)
+                .is_some_and(|a| a.team_id() != invitee.team_id())
+        });
+
+        let added = backend
+            .add_comms_participant(
+                &CommsParticipantRecord {
+                    room_id: room_id.clone(),
+                    agent_id: req.agent_id.clone(),
+                    org_id: worker.org_id.clone(),
+                    invited_by_agent_id: Some(worker.agent_id.clone()),
+                    invited_by_owner: false,
+                    joined_at: Utc::now(),
+                },
+                upgrade_to_cross_team,
+            )
+            .await?;
+
+        self.mark_active_turn_room_action(&worker.org_id, room_id, worker.comms_turn_id.as_ref());
+
+        let _ = self
+            .record_and_publish_event(
+                backend.as_ref(),
+                &worker.org_id,
+                room_id,
+                worker.comms_turn_id.clone(),
+                "participant_invited",
+                json!({
+                    "room_id": room_id,
+                    "agent_id": added.agent_id,
+                    "agent_name": invitee.name(),
+                    "invited_by_agent_id": worker.agent_id,
+                    "invited_by_owner": false,
+                }),
+            )
+            .await;
+
+        Ok(format_participant_item(&added, &agents, &teams))
+    }
+
+    pub async fn escalate_room_as_worker(
+        &self,
+        owner: &OwnerService,
+        ai_service: &WorkspaceAiService,
+        worker: &WorkerPrincipal,
+        room_id: &RoomId,
+        req: WorkerEscalateCommsRoomRequest,
+    ) -> Result<WorkerEscalateCommsRoomResponse, OwnerError> {
+        if !worker.allows_comms_room(room_id) {
+            return Err(OwnerError::Forbidden(
+                "worker token is scoped to a different communication room",
+            ));
+        }
+        let raw_reason = req.reason.trim();
+        if raw_reason.is_empty() || raw_reason.contains('\0') {
+            return Err(OwnerError::BadRequest(
+                "escalation reason must not be empty",
+            ));
+        }
+        let (safe_reason, _) = ai_service.redact_text(raw_reason);
+        let reason_bounded: String = safe_reason
+            .trim()
+            .chars()
+            .take(MAX_ESCALATION_REASON_CHARS)
+            .collect();
+        if reason_bounded.is_empty() {
+            return Err(OwnerError::BadRequest(
+                "escalation reason must not be empty",
+            ));
+        }
+
+        let raw_question = req
+            .question
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(q) = raw_question
+            && q.contains('\0')
+        {
+            return Err(OwnerError::BadRequest(
+                "escalation question contains invalid characters",
+            ));
+        }
+        let question_text = match raw_question {
+            Some(q) => {
+                let (safe_q, _) = ai_service.redact_text(q);
+                let bounded: String = safe_q
+                    .trim()
+                    .chars()
+                    .take(MAX_ESCALATION_QUESTION_CHARS)
+                    .collect();
+                if bounded.is_empty() {
+                    reason_bounded.clone()
+                } else {
+                    bounded
+                }
+            }
+            None => reason_bounded.clone(),
+        };
+
+        let mut cleaned_options = Vec::new();
+        for opt in &req.options {
+            let trimmed = opt.trim();
+            if trimmed.contains('\0') {
+                return Err(OwnerError::BadRequest(
+                    "escalation option contains invalid characters",
+                ));
+            }
+            if !trimmed.is_empty() {
+                let (safe_opt, _) = ai_service.redact_text(trimmed);
+                let bounded: String = safe_opt
+                    .trim()
+                    .chars()
+                    .take(MAX_ESCALATION_OPTION_CHARS)
+                    .collect();
+                if !bounded.is_empty() {
+                    cleaned_options.push(bounded);
+                }
+            }
+        }
+        if cleaned_options.len() > 8 {
+            return Err(OwnerError::BadRequest(
+                "escalation may specify at most 8 options",
+            ));
+        }
+
+        let backend = owner.backend();
+        let Some(agent) = backend.get_agent(&worker.org_id, &worker.agent_id).await? else {
+            return Err(OwnerError::Forbidden("authenticated agent not found"));
+        };
+        if agent.status() != AgentStatus::Active {
+            return Err(OwnerError::Forbidden("authenticated agent is not active"));
+        }
+        let Some(room) = backend.get_comms_room(&worker.org_id, room_id).await? else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        let participants = backend
+            .list_comms_participants(&worker.org_id, room_id)
+            .await?;
+        if !participants.iter().any(|p| p.agent_id == worker.agent_id) {
+            return Err(OwnerError::Forbidden(
+                "agent is not a participant in this room",
+            ));
+        }
+
+        // Fast-path idempotent / status checks before preparing a new card; the backend
+        // `escalate_comms_room` enforces the exact same checks atomically under row lock.
+        match room.status {
+            CommsRoomStatus::Closed => {
+                return Err(OwnerError::Conflict("cannot escalate a closed room"));
+            }
+            CommsRoomStatus::Paused => {
+                return Err(OwnerError::Conflict("cannot escalate a paused room"));
+            }
+            CommsRoomStatus::NeedsOwnerInput => {
+                self.mark_active_turn_room_action(
+                    &worker.org_id,
+                    room_id,
+                    worker.comms_turn_id.as_ref(),
+                );
+                let summary = self
+                    .build_single_room_summary(backend.as_ref(), &worker.org_id, &room)
+                    .await?;
+                return Ok(WorkerEscalateCommsRoomResponse {
+                    room: summary,
+                    escalation_card_id: room.escalation_card_id,
+                });
+            }
+            CommsRoomStatus::Active => {}
+        }
+
+        // Resolve an active product for Decision Inbox card routing without ever picking an
+        // archived product (which would fail with 409) and only attach project_id/ticket_id
+        // when they belong to that resolved active product (satisfying composite DB FKs).
+        let products = backend.list_products_for_org(&worker.org_id).await?;
+        let is_active_product = |pid: &ProductId| {
+            products
+                .iter()
+                .any(|p| p.product.id() == pid && !p.product.status().is_archived())
+        };
+        let ticket_rec = match room.ticket_id.as_ref() {
+            Some(tid) => backend.get_ticket(&worker.org_id, tid).await?,
+            None => None,
+        };
+        let project_rec = match room.project_id.as_ref() {
+            Some(proj_id) => backend.get_project(&worker.org_id, proj_id).await?,
+            None => None,
+        };
+        let target_product_id: Option<ProductId> = match room.product_id.as_ref() {
+            Some(pid) => is_active_product(pid).then(|| pid.clone()),
+            None => ticket_rec
+                .as_ref()
+                .map(|t| &t.product_id)
+                .filter(|pid| is_active_product(pid))
+                .cloned()
+                .or_else(|| {
+                    project_rec
+                        .as_ref()
+                        .map(|p| &p.product_id)
+                        .filter(|pid| is_active_product(pid))
+                        .cloned()
+                })
+                .or_else(|| {
+                    products
+                        .iter()
+                        .find(|p| !p.product.status().is_archived())
+                        .map(|p| p.product.id().clone())
+                }),
+        };
+
+        let (decision_card, inbox_metadata) = if let Some(product_id) = target_product_id {
+            let mut card_project_id = project_rec
+                .as_ref()
+                .filter(|p| p.product_id == product_id)
+                .map(|p| p.id.clone());
+            let matched_ticket = ticket_rec.as_ref().filter(|t| {
+                t.product_id == product_id
+                    && card_project_id
+                        .as_ref()
+                        .is_none_or(|pid| &t.project_id == pid)
+            });
+            let card_ticket_id = matched_ticket.map(|t| t.id.clone());
+            if card_project_id.is_none()
+                && let Some(ticket) = matched_ticket
+            {
+                card_project_id = Some(ticket.project_id.clone());
+            }
+            let card_id =
+                DecisionCardId::new(generate_hex_id("card_")?).map_err(|_| OwnerError::Internal)?;
+            let card_title = format!("Room Escalation: {}", room.title)
+                .chars()
+                .take(160)
+                .collect::<String>();
+            let card = DecisionCard::new(
+                card_id,
+                worker.org_id.clone(),
+                product_id,
+                card_title,
+                DecisionCardKind::ClarificationQuestion {
+                    question: question_text.clone(),
+                    options: cleaned_options.clone(),
+                },
+            )
+            .map_err(|_| OwnerError::BadRequest("invalid escalation decision card"))?
+            .with_context(
+                card_project_id,
+                card_ticket_id,
+                Some(worker.agent_id.clone()),
+            )
+            .map_err(|_| OwnerError::Internal)?;
+
+            let meta = json!({
+                "source": "agent_comms_room",
+                "comms_room_id": room_id,
+                "comms_room_title": room.title,
+                "comms_room_url": format!("/comms?room={}", room_id.as_str()),
+                "escalated_by_agent_id": worker.agent_id,
+                "why_you": reason_bounded,
+                "after_your_answer": format!("Reply or resume room {} in /comms?room={}", room.title, room_id.as_str()),
+            });
+            (Some(card), meta)
+        } else {
+            (None, json!({}))
+        };
+
+        let escalated = backend
+            .escalate_comms_room(&EscalateCommsRoomInput {
+                org_id: worker.org_id.clone(),
+                room_id: room_id.clone(),
+                pause_reason: reason_bounded,
+                decision_card,
+                inbox_metadata,
+            })
+            .await?;
+
+        self.mark_active_turn_room_action(&worker.org_id, room_id, worker.comms_turn_id.as_ref());
+
+        if !escalated.already_escalated {
+            let interrupt_msg = escalated
+                .room
+                .pause_reason
+                .as_deref()
+                .unwrap_or("Escalated to owner");
+            let _ = self
+                .interrupt_room_turn(
+                    &worker.org_id,
+                    room_id,
+                    interrupt_msg,
+                    worker.comms_turn_id.as_ref(),
+                )
+                .await;
+            let _ = self
+                .record_and_publish_event(
+                    backend.as_ref(),
+                    &worker.org_id,
+                    room_id,
+                    worker.comms_turn_id.clone(),
+                    "room_escalated",
+                    json!({
+                        "room_id": room_id,
+                        "status": escalated.room.status,
+                        "pause_reason": escalated.room.pause_reason,
+                        "escalated_by_agent_id": worker.agent_id,
+                        "escalation_card_id": escalated.escalation_card_id,
+                    }),
+                )
+                .await;
+        }
+
+        let summary = self
+            .build_single_room_summary(backend.as_ref(), &worker.org_id, &escalated.room)
+            .await?;
+        Ok(WorkerEscalateCommsRoomResponse {
+            room: summary,
+            escalation_card_id: escalated.escalation_card_id,
+        })
+    }
+
+    fn mark_active_turn_room_action(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: Option<&RoomTurnId>,
+    ) {
+        let Some(turn_id) = turn_id else {
+            return;
+        };
+        let active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ctrl) = active.get(&(org_id.clone(), room_id.clone()))
+            && &ctrl.turn_id == turn_id
+        {
+            ctrl.performed_room_action.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Hook invoked after an owner resolves a Decision Inbox card so any comms-room escalation
+    /// card automatically resumes the room, delivers the owner's resolution as an Owner message,
+    /// and enqueues + wakes a follow-up turn for the escalating agent.
+    ///
+    /// Returns:
+    /// - `None` when the card is not linked to a comms room or the resolution is
+    ///   `Superseded`/`Expired`.
+    /// - `Some(true)` when the resolution was delivered (including idempotent retry hits) or
+    ///   cleanly skipped because the room is deleted, already closed, or moved on to a newer
+    ///   escalation card.
+    /// - `Some(false)` when a delivery-blocking conflict (e.g. room manually paused without a
+    ///   matching escalation card, or paused at `MAX_COMMS_ROOM_TURN_LIMIT`) or a transient
+    ///   backend error after bounded retries prevented delivery.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn on_decision_card_resolved(
+        &self,
+        owner: &OwnerService,
+        auth: &AuthService,
+        ai_service: &WorkspaceAiService,
+        chat_runtime: &ChatRuntimeEngine,
+        hosts: &HostService,
+        record: &DecisionCardRecord,
+    ) -> Option<bool> {
+        if record.inbox_metadata.get("source").and_then(Value::as_str) != Some("agent_comms_room") {
+            return None;
+        }
+        let room_id = record
+            .inbox_metadata
+            .get("comms_room_id")
+            .and_then(Value::as_str)
+            .and_then(|raw| RoomId::new(raw).ok())?;
+
+        let raw_owner_message = format_decision_card_resolution_owner_message(record)?;
+
+        let (redacted, _) = ai_service.redact_text(&raw_owner_message);
+        let cleaned = redacted.replace('\0', "");
+        let bounded = truncate_utf8(cleaned.trim(), MAX_COMMS_MESSAGE_CONTENT_LEN);
+        let Ok(safe_content) = validate_comms_message_content(&bounded) else {
+            return Some(false);
+        };
+
+        // Generate a single deterministic `RoomMessageId` ONCE before the retry loop so a retry
+        // after a transient commit-ack drop is idempotent and cannot insert duplicate messages.
+        let Ok(msg_id_raw) = generate_hex_id("rmsg_") else {
+            return Some(false);
+        };
+        let Ok(message_id) = RoomMessageId::new(msg_id_raw) else {
+            return Some(false);
+        };
+
+        let org_id = record.card.org_id().clone();
+        const RETRY_BACKOFFS_MS: [Option<u64>; 3] = [Some(50), Some(150), None];
+        for (attempt, backoff_ms) in RETRY_BACKOFFS_MS.into_iter().enumerate() {
+            match self
+                .try_deliver_decision_card_resolution(
+                    owner,
+                    auth,
+                    ai_service,
+                    chat_runtime,
+                    hosts,
+                    record,
+                    &org_id,
+                    &room_id,
+                    &message_id,
+                    &safe_content,
+                )
+                .await
+            {
+                DeliveryAttemptOutcome::Delivered => return Some(true),
+                DeliveryAttemptOutcome::CleanSkip(reason) => {
+                    tracing::debug!(
+                        org_id = %org_id,
+                        room_id = %room_id,
+                        card_id = %record.card.id(),
+                        reason,
+                        "skipping stale or closed comms room delivery on decision card resolution"
+                    );
+                    return Some(true);
+                }
+                DeliveryAttemptOutcome::DeliveryBlocked(reason) => {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        room_id = %room_id,
+                        card_id = %record.card.id(),
+                        reason,
+                        "delivery of decision card resolution to comms room blocked by room state"
+                    );
+                    return Some(false);
+                }
+                DeliveryAttemptOutcome::RetryableError(err) => {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        room_id = %room_id,
+                        card_id = %record.card.id(),
+                        attempt = attempt + 1,
+                        error = ?err,
+                        "transient failure delivering decision card resolution to comms room"
+                    );
+                    let Some(delay_ms) = backoff_ms else {
+                        return Some(false);
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
+        }
+        Some(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_deliver_decision_card_resolution(
+        &self,
+        owner: &OwnerService,
+        auth: &AuthService,
+        ai_service: &WorkspaceAiService,
+        chat_runtime: &ChatRuntimeEngine,
+        hosts: &HostService,
+        record: &DecisionCardRecord,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        message_id: &RoomMessageId,
+        safe_content: &str,
+    ) -> DeliveryAttemptOutcome {
+        let backend = owner.backend();
+        match backend.get_comms_room(org_id, room_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return DeliveryAttemptOutcome::CleanSkip("comms room not found"),
+            Err(err) => return classify_delivery_error(err),
+        }
+
+        let participants = match backend.list_comms_participants(org_id, room_id).await {
+            Ok(p) => p,
+            Err(err) => return classify_delivery_error(err),
+        };
+        let agents = match backend.list_agents_for_org(org_id).await {
+            Ok(a) => a,
+            Err(err) => return classify_delivery_error(err),
+        };
+
+        let is_active_participant = |aid: &AgentId| {
+            participants.iter().any(|p| &p.agent_id == aid)
+                && agents
+                    .iter()
+                    .any(|a| a.id() == aid && a.status() == AgentStatus::Active)
+        };
+
+        let target_agent_id = record
+            .inbox_metadata
+            .get("escalated_by_agent_id")
+            .and_then(Value::as_str)
+            .and_then(|raw| AgentId::new(raw).ok())
+            .filter(|aid| is_active_participant(aid))
+            .or_else(|| {
+                record
+                    .card
+                    .requested_by()
+                    .filter(|aid| is_active_participant(aid))
+                    .cloned()
+            })
+            .or_else(|| {
+                participants
+                    .iter()
+                    .map(|p| &p.agent_id)
+                    .find(|aid| is_active_participant(aid))
+                    .cloned()
+            });
+
+        let target_vec: Vec<AgentId> = target_agent_id.into_iter().collect();
+        let turn_inputs = match build_comms_turn_inputs(org_id, room_id, message_id, &target_vec) {
+            Ok(t) => t,
+            Err(err) => return classify_delivery_error(err),
+        };
+
+        // Atomically verify escalation_card_id, resume `NeedsOwnerInput` or matching-card `Paused`
+        // (extending `turn_limit` if needed under the same lock/tx), deduplicate retries by
+        // `message_id`, append the owner message, and enqueue follow-up turns.
+        let append_res = match backend
+            .append_comms_message_and_enqueue_turns(
+                &AppendCommsMessageInput {
+                    id: message_id.clone(),
+                    org_id: org_id.clone(),
+                    room_id: room_id.clone(),
+                    sender_kind: CommsMessageSenderKind::Owner,
+                    sender_agent_id: None,
+                    turn_id: None,
+                    content: safe_content.to_string(),
+                    mentioned_agent_ids: target_vec.clone(),
+                    model: None,
+                    tool_summary_json: None,
+                    resume_from_owner_input: true,
+                    expected_escalation_card_id: Some(record.card.id().clone()),
+                    allow_non_active_for_close: false,
+                },
+                &turn_inputs,
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => return classify_delivery_error(err),
+        };
+
+        if append_res.already_existed {
+            // Reconcile SSE/history events if the previous attempt committed the message and room
+            // resume in the database before a transient commit-ack drop prevented event publishing.
+            let msg_id_str = append_res.message.id.as_str();
+            let card_id_str = record.card.id().as_str();
+            let (has_message_posted, needs_room_resumed) = match backend
+                .list_comms_events_filtered(org_id, room_id, 0, true, MAX_ROOM_DETAIL_EVENTS)
+                .await
+            {
+                Ok(events) => {
+                    let has_msg = events.iter().any(|ev| {
+                        ev.event_type == "message_posted"
+                            && ev
+                                .payload_json
+                                .get("message")
+                                .and_then(|m| m.get("id"))
+                                .and_then(Value::as_str)
+                                == Some(msg_id_str)
+                    });
+                    let escalated_seq = events
+                        .iter()
+                        .rev()
+                        .find(|ev| {
+                            ev.event_type == "room_escalated"
+                                && ev
+                                    .payload_json
+                                    .get("escalation_card_id")
+                                    .and_then(Value::as_str)
+                                    == Some(card_id_str)
+                        })
+                        .map(|ev| ev.seq);
+                    let has_resumed = match escalated_seq {
+                        Some(esc_seq) => events
+                            .iter()
+                            .any(|ev| ev.seq > esc_seq && ev.event_type == "room_resumed"),
+                        None => events.iter().any(|ev| {
+                            ev.event_type == "room_resumed"
+                                && ev
+                                    .payload_json
+                                    .get("decision_card_id")
+                                    .and_then(Value::as_str)
+                                    == Some(card_id_str)
+                        }),
+                    };
+                    (
+                        has_msg,
+                        append_res.room.status == CommsRoomStatus::Active && !has_resumed,
+                    )
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        room_id = %room_id,
+                        message_id = %append_res.message.id,
+                        error = ?err,
+                        "failed to inspect room events while reconciling idempotent decision card delivery"
+                    );
+                    (true, false)
+                }
+            };
+
+            if !has_message_posted {
+                if needs_room_resumed {
+                    let _ = self
+                        .record_and_publish_event(
+                            backend.as_ref(),
+                            org_id,
+                            room_id,
+                            None,
+                            "room_resumed",
+                            json!({
+                                "room_id": room_id,
+                                "status": append_res.room.status,
+                                "resumed_by": "decision_card_resolved",
+                                "decision_card_id": record.card.id(),
+                            }),
+                        )
+                        .await;
+                }
+                let msg_item = format_message_item(&append_res.message, &agents);
+                let _ = self
+                    .record_and_publish_event(
+                        backend.as_ref(),
+                        org_id,
+                        room_id,
+                        None,
+                        "message_posted",
+                        json!({
+                            "message": msg_item,
+                        }),
+                    )
+                    .await;
+            }
+
+            if append_res.room.status == CommsRoomStatus::Active {
+                self.ensure_room_worker(
+                    owner.clone(),
+                    auth.clone(),
+                    ai_service.clone(),
+                    chat_runtime.clone(),
+                    hosts.clone(),
+                    org_id.clone(),
+                    room_id.clone(),
+                );
+            }
+            return DeliveryAttemptOutcome::Delivered;
+        }
+
+        let resumed = append_res.resumed_from_owner_input;
+        if resumed {
+            let _ = self
+                .record_and_publish_event(
+                    backend.as_ref(),
+                    org_id,
+                    room_id,
+                    None,
+                    "room_resumed",
+                    json!({
+                        "room_id": room_id,
+                        "status": append_res.room.status,
+                        "resumed_by": "decision_card_resolved",
+                        "decision_card_id": record.card.id(),
+                    }),
+                )
+                .await;
+        }
+
+        let msg_item = format_message_item(&append_res.message, &agents);
+        let _ = self
+            .record_and_publish_event(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                None,
+                "message_posted",
+                json!({
+                    "message": msg_item,
+                }),
+            )
+            .await;
+
+        if (!append_res.enqueued_turns.is_empty() || !target_vec.is_empty() || resumed)
+            && append_res.room.status == CommsRoomStatus::Active
+        {
+            self.ensure_room_worker(
+                owner.clone(),
+                auth.clone(),
+                ai_service.clone(),
+                chat_runtime.clone(),
+                hosts.clone(),
+                org_id.clone(),
+                room_id.clone(),
+            );
+        }
+        DeliveryAttemptOutcome::Delivered
+    }
+
+    pub async fn close_room_as_worker(
+        &self,
+        owner: &OwnerService,
+        ai_service: &WorkspaceAiService,
+        worker: &WorkerPrincipal,
+        room_id: &RoomId,
+        req: WorkerCloseCommsRoomRequest,
+    ) -> Result<CommsRoomActionResponse, OwnerError> {
+        if !worker.allows_comms_room(room_id) {
+            return Err(OwnerError::Forbidden(
+                "worker token is scoped to a different communication room",
+            ));
+        }
+        let backend = owner.backend();
+        let Some(agent) = backend.get_agent(&worker.org_id, &worker.agent_id).await? else {
+            return Err(OwnerError::Forbidden("authenticated agent not found"));
+        };
+        if agent.status() != AgentStatus::Active {
+            return Err(OwnerError::Forbidden("authenticated agent is not active"));
+        }
+        let Some(_room) = backend.get_comms_room(&worker.org_id, room_id).await? else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        let participants = backend
+            .list_comms_participants(&worker.org_id, room_id)
+            .await?;
+        if !participants.iter().any(|p| p.agent_id == worker.agent_id) {
+            return Err(OwnerError::Forbidden(
+                "agent is not a participant in this room",
+            ));
+        }
+
+        if let Some(summary) = req
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let safe_summary = redact_and_validate_message_content(ai_service, summary)?;
+            let msg_id =
+                RoomMessageId::new(generate_hex_id("rmsg_")?).map_err(|_| OwnerError::Internal)?;
+            let (_, persisted_msg) = backend
+                .append_comms_message(&AppendCommsMessageInput {
+                    id: msg_id,
+                    org_id: worker.org_id.clone(),
+                    room_id: room_id.clone(),
+                    sender_kind: CommsMessageSenderKind::Agent,
+                    sender_agent_id: Some(worker.agent_id.clone()),
+                    turn_id: worker.comms_turn_id.clone(),
+                    content: safe_summary,
+                    mentioned_agent_ids: Vec::new(),
+                    model: None,
+                    tool_summary_json: None,
+                    resume_from_owner_input: false,
+                    expected_escalation_card_id: None,
+                    allow_non_active_for_close: true,
+                })
+                .await?;
+            let agents = backend.list_agents_for_org(&worker.org_id).await?;
+            let msg_item = format_message_item(&persisted_msg, &agents);
+            let _ = self
+                .record_and_publish_event(
+                    backend.as_ref(),
+                    &worker.org_id,
+                    room_id,
+                    worker.comms_turn_id.clone(),
+                    "message_posted",
+                    json!({ "message": msg_item }),
+                )
+                .await;
+        }
+
+        let res = self
+            .close_room_internal(
+                backend.as_ref(),
+                &worker.org_id,
+                room_id,
+                &format!("Closed by {}", worker.agent_id),
+                worker.comms_turn_id.as_ref(),
+            )
+            .await?;
+        self.mark_active_turn_room_action(&worker.org_id, room_id, worker.comms_turn_id.as_ref());
+        Ok(res)
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal Message / Turn Enqueueing & Background Turn Runner
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    async fn post_message_internal(
+        &self,
+        owner: &OwnerService,
+        auth: &AuthService,
+        ai_service: &WorkspaceAiService,
+        chat_runtime: &ChatRuntimeEngine,
+        hosts: &HostService,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        sender_kind: CommsMessageSenderKind,
+        sender_agent_id: Option<AgentId>,
+        turn_id: Option<RoomTurnId>,
+        content: String,
+        mentions: Vec<AgentId>,
+        resume_from_owner_input: bool,
+    ) -> Result<PostCommsMessageResponse, OwnerError> {
+        let backend = owner.backend();
+        if backend.get_comms_room(org_id, room_id).await?.is_none() {
+            return Err(OwnerError::NotFound("comms room not found"));
+        }
+
+        let participants = backend.list_comms_participants(org_id, room_id).await?;
+        let agents = backend.list_agents_for_org(org_id).await?;
+        let agent_by_id: HashMap<&AgentId, &Agent> = agents.iter().map(|a| (a.id(), a)).collect();
+
+        // Validate every mentioned agent is an active participant, and drop self-mentions so an
+        // agent never triggers a turn on itself.
+        let mut target_mentions = Vec::with_capacity(mentions.len());
+        for mentioned_id in &mentions {
+            if sender_agent_id.as_ref() == Some(mentioned_id) {
+                continue;
+            }
+            if !participants.iter().any(|p| &p.agent_id == mentioned_id) {
+                return Err(OwnerError::BadRequest(
+                    "every mentioned agent must be an active participant in the room",
+                ));
+            }
+            let target_agent = agent_by_id
+                .get(mentioned_id)
+                .ok_or(OwnerError::NotFound("mentioned agent not found"))?;
+            if target_agent.status() != AgentStatus::Active {
+                return Err(OwnerError::Conflict(
+                    "mentioned participant is paused or disabled",
+                ));
+            }
+            target_mentions.push(mentioned_id.clone());
+        }
+
+        let safe_content = redact_and_validate_message_content(ai_service, &content)?;
+        let msg_id =
+            RoomMessageId::new(generate_hex_id("rmsg_")?).map_err(|_| OwnerError::Internal)?;
+        let turn_inputs = build_comms_turn_inputs(org_id, room_id, &msg_id, &target_mentions)?;
+
+        let append_res = backend
+            .append_comms_message_and_enqueue_turns(
+                &AppendCommsMessageInput {
+                    id: msg_id,
+                    org_id: org_id.clone(),
+                    room_id: room_id.clone(),
+                    sender_kind,
+                    sender_agent_id: sender_agent_id.clone(),
+                    turn_id: turn_id.clone(),
+                    content: safe_content,
+                    mentioned_agent_ids: target_mentions.clone(),
+                    model: None,
+                    tool_summary_json: None,
+                    resume_from_owner_input,
+                    expected_escalation_card_id: None,
+                    allow_non_active_for_close: false,
+                },
+                &turn_inputs,
+            )
+            .await?;
+        let room = append_res.room;
+        let message = append_res.message;
+        let enqueued_records = append_res.enqueued_turns;
+        let resumed_from_owner_input = append_res.resumed_from_owner_input;
+        if resumed_from_owner_input {
+            let _ = self
+                .record_and_publish_event(
+                    backend.as_ref(),
+                    org_id,
+                    room_id,
+                    None,
+                    "room_resumed",
+                    json!({
+                        "room_id": room_id,
+                        "status": room.status,
+                        "resumed_by": "owner_message",
+                    }),
+                )
+                .await;
+        }
+
+        let msg_item = format_message_item(&message, &agents);
+        let _ = self
+            .record_and_publish_event(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                turn_id,
+                "message_posted",
+                json!({
+                    "message": msg_item,
+                }),
+            )
+            .await;
+
+        // Always wake the room worker when mentions were enqueued OR when an owner reply resumed
+        // `needs_owner_input` (so any previously queued turns drain). Turn-limit auto-pausing is
+        // handled atomically inside `claim_next_queued_comms_turn` once any active turn finishes.
+        if (!target_mentions.is_empty() || resumed_from_owner_input)
+            && room.status == CommsRoomStatus::Active
+        {
+            self.ensure_room_worker(
+                owner.clone(),
+                auth.clone(),
+                ai_service.clone(),
+                chat_runtime.clone(),
+                hosts.clone(),
+                org_id.clone(),
+                room_id.clone(),
+            );
+        }
+
+        let summary = self
+            .build_single_room_summary(backend.as_ref(), org_id, &room)
+            .await?;
+        let enqueued_turns = enqueued_records
+            .iter()
+            .map(|t| format_turn_item(t, &agents))
+            .collect();
+
+        Ok(PostCommsMessageResponse {
+            room: summary,
+            message: msg_item,
+            enqueued_turns,
+            auto_paused: false,
+        })
+    }
+
+    async fn close_room_internal(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        reason: &str,
+        exclude_turn_id: Option<&RoomTurnId>,
+    ) -> Result<CommsRoomActionResponse, OwnerError> {
+        let Some((closed_room, cancelled_queued)) =
+            backend.close_comms_room(org_id, room_id).await?
+        else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        let interrupted = self
+            .interrupt_room_turn(org_id, room_id, reason, exclude_turn_id)
+            .await;
+        let _ = self
+            .record_and_publish_event(
+                backend,
+                org_id,
+                room_id,
+                exclude_turn_id.cloned(),
+                "room_closed",
+                json!({
+                    "room_id": room_id,
+                    "status": closed_room.status,
+                    "reason": reason,
+                    "cancelled_queued_turns": cancelled_queued,
+                }),
+            )
+            .await;
+
+        let summary = self
+            .build_single_room_summary(backend, org_id, &closed_room)
+            .await?;
+        Ok(CommsRoomActionResponse {
+            room: summary,
+            interrupted_active_turn: interrupted,
+            cancelled_queued_turns: cancelled_queued,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_room_worker(
+        &self,
+        owner: OwnerService,
+        auth: AuthService,
+        ai_service: WorkspaceAiService,
+        chat_runtime: ChatRuntimeEngine,
+        hosts: HostService,
+        org_id: OrgId,
+        room_id: RoomId,
+    ) {
+        self.ensure_room_worker_with_claim_retry(
+            owner,
+            auth,
+            ai_service,
+            chat_runtime,
+            hosts,
+            org_id,
+            room_id,
+            0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_room_worker_with_claim_retry(
+        &self,
+        owner: OwnerService,
+        auth: AuthService,
+        ai_service: WorkspaceAiService,
+        chat_runtime: ChatRuntimeEngine,
+        hosts: HostService,
+        org_id: OrgId,
+        room_id: RoomId,
+        claim_retry_attempt: u8,
+    ) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let key = (org_id.clone(), room_id.clone());
+        {
+            let mut slots = self.room_slots.lock().unwrap_or_else(|e| e.into_inner());
+            if !slots.insert(key.clone()) {
+                return;
+            }
+        }
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let slot_guard = RoomSlotGuard {
+                slots: Arc::clone(&engine.room_slots),
+                key,
+                released: false,
+            };
+            engine
+                .drain_room_turns(
+                    owner,
+                    auth,
+                    ai_service,
+                    chat_runtime,
+                    hosts,
+                    org_id,
+                    room_id,
+                    slot_guard,
+                    claim_retry_attempt,
+                )
+                .await;
+        });
+    }
+
+    /// Schedules at most one bounded delayed wake per `(org_id, room_id)` so that if a peer
+    /// replica holding a fresh `Running` turn crashes before completion, this replica wakes once
+    /// the turn's lease expires, recovers the orphaned turn, and drains any `Queued` turns.
+    ///
+    /// Returns `true` if a new delayed wake was scheduled (including superseding a strictly later
+    /// pending wake), or `false` if an equal-or-earlier wake is already pending for the room (or
+    /// the engine is shutting down).
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_lease_expiry_wake(
+        &self,
+        owner: OwnerService,
+        auth: AuthService,
+        ai_service: WorkspaceAiService,
+        chat_runtime: ChatRuntimeEngine,
+        hosts: HostService,
+        org_id: OrgId,
+        room_id: RoomId,
+        delay: Duration,
+    ) -> bool {
+        self.schedule_lease_expiry_wake_attempt(
+            owner,
+            auth,
+            ai_service,
+            chat_runtime,
+            hosts,
+            org_id,
+            room_id,
+            delay,
+            0,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_lease_expiry_wake_attempt(
+        &self,
+        owner: OwnerService,
+        auth: AuthService,
+        ai_service: WorkspaceAiService,
+        chat_runtime: ChatRuntimeEngine,
+        hosts: HostService,
+        org_id: OrgId,
+        room_id: RoomId,
+        delay: Duration,
+        retry_attempt: u8,
+        claim_retry_attempt: u8,
+    ) -> bool {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return false;
+        }
+        let bounded_delay = if retry_attempt == 0 && claim_retry_attempt == 0 {
+            let max_delay = self
+                .lease_duration()
+                .saturating_add(LEASE_WAKE_SAFETY_BUFFER);
+            delay.clamp(MIN_LEASE_WAKE_DELAY, max_delay.max(MIN_LEASE_WAKE_DELAY))
+        } else {
+            delay.clamp(Duration::from_millis(10), MAX_LEASE_WAKE_RETRY_DELAY)
+        };
+        let new_deadline = tokio::time::Instant::now() + bounded_delay;
+        let key = (org_id.clone(), room_id.clone());
+        let (generation, cancel, scheduled_claim_retry) = {
+            let mut wakes = self
+                .pending_lease_wakes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = wakes.get_mut(&key) {
+                if new_deadline < existing.deadline {
+                    existing.cancel.notify_one();
+                    let generation = self
+                        .next_lease_wake_generation
+                        .fetch_add(1, Ordering::Relaxed)
+                        .wrapping_add(1);
+                    let cancel = Arc::new(Notify::new());
+                    let effective_claim_retry =
+                        existing.claim_retry_attempt.max(claim_retry_attempt);
+                    *existing = PendingLeaseWake {
+                        deadline: new_deadline,
+                        generation,
+                        cancel: Arc::clone(&cancel),
+                        claim_retry_attempt: effective_claim_retry,
+                    };
+                    (generation, cancel, effective_claim_retry)
+                } else {
+                    if claim_retry_attempt > existing.claim_retry_attempt {
+                        existing.claim_retry_attempt = claim_retry_attempt;
+                    }
+                    return false;
+                }
+            } else {
+                let generation = self
+                    .next_lease_wake_generation
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1);
+                let cancel = Arc::new(Notify::new());
+                wakes.insert(
+                    key.clone(),
+                    PendingLeaseWake {
+                        deadline: new_deadline,
+                        generation,
+                        cancel: Arc::clone(&cancel),
+                        claim_retry_attempt,
+                    },
+                );
+                (generation, cancel, claim_retry_attempt)
+            }
+        };
+        let engine = self.clone();
+        tokio::spawn(async move {
+            struct PendingLeaseWakeGuard {
+                wakes: Arc<StdMutex<HashMap<(OrgId, RoomId), PendingLeaseWake>>>,
+                key: (OrgId, RoomId),
+                generation: u64,
+                evicted: bool,
+            }
+            impl PendingLeaseWakeGuard {
+                fn evict(&mut self) -> Option<PendingLeaseWake> {
+                    if !self.evicted {
+                        let mut wakes = self.wakes.lock().unwrap_or_else(|e| e.into_inner());
+                        self.evicted = true;
+                        if wakes
+                            .get(&self.key)
+                            .is_some_and(|entry| entry.generation == self.generation)
+                        {
+                            return wakes.remove(&self.key);
+                        }
+                    }
+                    None
+                }
+            }
+            impl Drop for PendingLeaseWakeGuard {
+                fn drop(&mut self) {
+                    let _ = self.evict();
+                }
+            }
+
+            let mut wake_guard = PendingLeaseWakeGuard {
+                wakes: Arc::clone(&engine.pending_lease_wakes),
+                key,
+                generation,
+                evicted: false,
+            };
+
+            let shutdown_fut = engine.shutdown_notify.notified();
+            tokio::pin!(shutdown_fut);
+            shutdown_fut.as_mut().enable();
+            if engine.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = &mut shutdown_fut => {
+                    return;
+                }
+                _ = cancel.notified() => {
+                    return;
+                }
+                _ = tokio::time::sleep_until(new_deadline) => {}
+            }
+
+            // Evict right before checking/waking so idle/closed rooms never leak entries and a
+            // newly scheduled wake or bounded retry can register cleanly. If a strictly earlier
+            // wake superseded this generation at the same instant, `evict()` returns `None` and
+            // we exit without running a duplicate wake check.
+            let Some(evicted) = wake_guard.evict() else {
+                return;
+            };
+            let effective_claim_retry_attempt =
+                evicted.claim_retry_attempt.max(scheduled_claim_retry);
+
+            if engine.shutting_down.load(Ordering::SeqCst) {
+                return;
+            }
+            enum WakeCheckOutcome {
+                Wake,
+                Noop,
+                BackendErr(OwnerError),
+            }
+            let backend = owner.backend();
+            let check = match engine
+                .load_comms_room_for_wake(backend.as_ref(), &org_id, &room_id)
+                .await
+            {
+                Ok(Some(room)) if room.status == CommsRoomStatus::Active => {
+                    match engine
+                        .list_comms_turns_for_wake(backend.as_ref(), &org_id, &room_id)
+                        .await
+                    {
+                        Ok(turns) => {
+                            if turns.iter().any(|t| t.status == CommsTurnStatus::Queued) {
+                                WakeCheckOutcome::Wake
+                            } else {
+                                WakeCheckOutcome::Noop
+                            }
+                        }
+                        Err(err) => WakeCheckOutcome::BackendErr(err),
+                    }
+                }
+                Ok(_) => WakeCheckOutcome::Noop,
+                Err(err) => WakeCheckOutcome::BackendErr(err),
+            };
+            match check {
+                WakeCheckOutcome::Wake => {
+                    engine.ensure_room_worker_with_claim_retry(
+                        owner,
+                        auth,
+                        ai_service,
+                        chat_runtime,
+                        hosts,
+                        org_id,
+                        room_id,
+                        effective_claim_retry_attempt,
+                    );
+                }
+                WakeCheckOutcome::Noop => {}
+                WakeCheckOutcome::BackendErr(err) => {
+                    if retry_attempt < MAX_LEASE_WAKE_RETRIES {
+                        let next_attempt = retry_attempt + 1;
+                        let retry_delay = engine.lease_wake_retry_delay(next_attempt);
+                        tracing::warn!(
+                            org_id = %org_id,
+                            room_id = %room_id,
+                            retry_attempt = next_attempt,
+                            max_retries = MAX_LEASE_WAKE_RETRIES,
+                            retry_delay_ms = retry_delay.as_millis() as u64,
+                            error = ?err,
+                            "comms room lease-expiry wake check failed; rescheduling bounded retry"
+                        );
+                        engine.schedule_lease_expiry_wake_attempt(
+                            owner,
+                            auth,
+                            ai_service,
+                            chat_runtime,
+                            hosts,
+                            org_id,
+                            room_id,
+                            retry_delay,
+                            next_attempt,
+                            effective_claim_retry_attempt,
+                        );
+                    } else {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            room_id = %room_id,
+                            retry_attempt,
+                            max_retries = MAX_LEASE_WAKE_RETRIES,
+                            error = ?err,
+                            "comms room lease-expiry wake check exhausted retries after backend errors"
+                        );
+                    }
+                }
+            }
+        });
+        true
+    }
+
+    fn remaining_remote_turn_lease(
+        &self,
+        key: &(OrgId, RoomId),
+        running: &CommsTurnRecord,
+        now: chrono::DateTime<Utc>,
+    ) -> Option<Duration> {
+        let is_local = {
+            let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(key).is_some_and(|c| c.turn_id == running.id)
+        };
+        if is_local {
+            return None;
+        }
+        let lease_chrono = ChronoDuration::from_std(self.lease_duration())
+            .unwrap_or_else(|_| ChronoDuration::seconds(180));
+        let started = running.started_at.unwrap_or(running.created_at);
+        let stale_deadline = started + lease_chrono;
+        let remaining = (stale_deadline - now).to_std().unwrap_or(Duration::ZERO);
+        let max_delay = self
+            .lease_duration()
+            .saturating_add(LEASE_WAKE_SAFETY_BUFFER);
+        Some(
+            remaining
+                .saturating_add(LEASE_WAKE_SAFETY_BUFFER)
+                .clamp(MIN_LEASE_WAKE_DELAY, max_delay.max(MIN_LEASE_WAKE_DELAY)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drain_room_turns(
+        &self,
+        owner: OwnerService,
+        auth: AuthService,
+        ai_service: WorkspaceAiService,
+        chat_runtime: ChatRuntimeEngine,
+        hosts: HostService,
+        org_id: OrgId,
+        room_id: RoomId,
+        mut slot_guard: RoomSlotGuard,
+        mut claim_retry_attempt: u8,
+    ) {
+        let backend = owner.backend();
+        let key = (org_id.clone(), room_id.clone());
+        loop {
+            if self.shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
+            match self
+                .claim_next_queued_comms_turn_for_worker(backend.as_ref(), &org_id, &room_id)
+                .await
+            {
+                Ok(ClaimNextCommsTurnResult::Claimed { room, turn }) => {
+                    claim_retry_attempt = 0;
+                    self.execute_claimed_turn(
+                        &owner,
+                        &auth,
+                        &ai_service,
+                        &chat_runtime,
+                        &hosts,
+                        room,
+                        turn,
+                    )
+                    .await;
+                }
+                Ok(ClaimNextCommsTurnResult::TurnLimitReached { room }) => {
+                    claim_retry_attempt = 0;
+                    let _ = self
+                        .record_and_publish_event(
+                            backend.as_ref(),
+                            &org_id,
+                            &room_id,
+                            None,
+                            "room_paused",
+                            json!({
+                                "room_id": room_id,
+                                "status": room.status,
+                                "pause_reason": room.pause_reason,
+                                "turn_count": room.turn_count,
+                                "turn_limit": room.turn_limit,
+                            }),
+                        )
+                        .await;
+                    match self
+                        .release_slot_and_recheck_queued(
+                            backend.as_ref(),
+                            &org_id,
+                            &room_id,
+                            &mut slot_guard,
+                        )
+                        .await
+                    {
+                        RecheckOutcome::Resume => continue,
+                        RecheckOutcome::ScheduleLeaseWake(delay) => {
+                            self.schedule_lease_expiry_wake(
+                                owner,
+                                auth,
+                                ai_service,
+                                chat_runtime,
+                                hosts,
+                                org_id,
+                                room_id,
+                                delay,
+                            );
+                            break;
+                        }
+                        RecheckOutcome::ScheduleRetryWake => {
+                            let retry_delay = self.lease_wake_retry_delay(1);
+                            self.schedule_lease_expiry_wake_attempt(
+                                owner,
+                                auth,
+                                ai_service,
+                                chat_runtime,
+                                hosts,
+                                org_id,
+                                room_id,
+                                retry_delay,
+                                1,
+                                0,
+                            );
+                            break;
+                        }
+                        RecheckOutcome::Exit => break,
+                    }
+                }
+                Ok(ClaimNextCommsTurnResult::NotActive) => {
+                    claim_retry_attempt = 0;
+                    match self
+                        .release_slot_and_recheck_queued(
+                            backend.as_ref(),
+                            &org_id,
+                            &room_id,
+                            &mut slot_guard,
+                        )
+                        .await
+                    {
+                        RecheckOutcome::Resume => continue,
+                        RecheckOutcome::ScheduleLeaseWake(delay) => {
+                            self.schedule_lease_expiry_wake(
+                                owner,
+                                auth,
+                                ai_service,
+                                chat_runtime,
+                                hosts,
+                                org_id,
+                                room_id,
+                                delay,
+                            );
+                            break;
+                        }
+                        RecheckOutcome::ScheduleRetryWake => {
+                            let retry_delay = self.lease_wake_retry_delay(1);
+                            self.schedule_lease_expiry_wake_attempt(
+                                owner,
+                                auth,
+                                ai_service,
+                                chat_runtime,
+                                hosts,
+                                org_id,
+                                room_id,
+                                retry_delay,
+                                1,
+                                0,
+                            );
+                            break;
+                        }
+                        RecheckOutcome::Exit => break,
+                    }
+                }
+                Ok(ClaimNextCommsTurnResult::Empty) => {
+                    claim_retry_attempt = 0;
+                    // Only recover a `running` turn absent from local `active_turns` if its
+                    // runtime exceeds `turn_timeout + orphan_running_grace`, so in a
+                    // multi-replica PostgreSQL deployment one replica never kills another
+                    // replica's live turn. Unconditional restart recovery runs at startup in
+                    // `recover_stale_turns`.
+                    let stale_cutoff = Utc::now()
+                        - ChronoDuration::from_std(self.lease_duration())
+                            .unwrap_or_else(|_| ChronoDuration::seconds(180));
+                    let orphaned_running: Option<CommsTurnRecord> = backend
+                        .list_comms_turns(&org_id, &room_id)
+                        .await
+                        .ok()
+                        .and_then(|turns| {
+                            turns
+                                .into_iter()
+                                .find(|t| t.status == CommsTurnStatus::Running)
+                        })
+                        .filter(|running| {
+                            let started = running.started_at.unwrap_or(running.created_at);
+                            if started > stale_cutoff {
+                                return false;
+                            }
+                            let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+                            !map.get(&key).is_some_and(|c| c.turn_id == running.id)
+                        });
+                    if let Some(orphan) = orphaned_running {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            room_id = %room_id,
+                            turn_id = %orphan.id,
+                            "recovering stale running comms turn past lease timeout"
+                        );
+                        self.finish_turn(
+                            backend.as_ref(),
+                            &org_id,
+                            &room_id,
+                            &orphan,
+                            CommsTurnStatus::Interrupted,
+                            Some("Recovered stale running turn".to_string()),
+                            "turn_interrupted",
+                        )
+                        .await;
+                        continue;
+                    }
+
+                    match self
+                        .release_slot_and_recheck_queued(
+                            backend.as_ref(),
+                            &org_id,
+                            &room_id,
+                            &mut slot_guard,
+                        )
+                        .await
+                    {
+                        RecheckOutcome::Resume => continue,
+                        RecheckOutcome::ScheduleLeaseWake(delay) => {
+                            self.schedule_lease_expiry_wake(
+                                owner,
+                                auth,
+                                ai_service,
+                                chat_runtime,
+                                hosts,
+                                org_id,
+                                room_id,
+                                delay,
+                            );
+                            break;
+                        }
+                        RecheckOutcome::ScheduleRetryWake => {
+                            let retry_delay = self.lease_wake_retry_delay(1);
+                            self.schedule_lease_expiry_wake_attempt(
+                                owner,
+                                auth,
+                                ai_service,
+                                chat_runtime,
+                                hosts,
+                                org_id,
+                                room_id,
+                                retry_delay,
+                                1,
+                                0,
+                            );
+                            break;
+                        }
+                        RecheckOutcome::Exit => break,
+                    }
+                }
+                Err(err) => {
+                    slot_guard.release();
+                    if self.shutting_down.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if claim_retry_attempt < MAX_LEASE_WAKE_RETRIES {
+                        let next_attempt = claim_retry_attempt + 1;
+                        let retry_delay = self.lease_wake_retry_delay(next_attempt);
+                        tracing::warn!(
+                            org_id = %org_id,
+                            room_id = %room_id,
+                            claim_retry_attempt = next_attempt,
+                            max_retries = MAX_LEASE_WAKE_RETRIES,
+                            retry_delay_ms = retry_delay.as_millis() as u64,
+                            error = ?err,
+                            "comms room worker failed claiming next queued turn; scheduling bounded retry wake"
+                        );
+                        self.schedule_lease_expiry_wake_attempt(
+                            owner,
+                            auth,
+                            ai_service,
+                            chat_runtime,
+                            hosts,
+                            org_id,
+                            room_id,
+                            retry_delay,
+                            0,
+                            next_attempt,
+                        );
+                    } else {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            room_id = %room_id,
+                            claim_retry_attempt,
+                            max_retries = MAX_LEASE_WAKE_RETRIES,
+                            error = ?err,
+                            "comms room worker exhausted claim retries after persistent claim errors"
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_claimed_turn(
+        &self,
+        owner: &OwnerService,
+        auth: &AuthService,
+        ai_service: &WorkspaceAiService,
+        chat_runtime: &ChatRuntimeEngine,
+        hosts: &HostService,
+        room: CommsRoomRecord,
+        turn: CommsTurnRecord,
+    ) {
+        let backend = owner.backend();
+        let org_id = &room.org_id;
+        let room_id = &room.id;
+
+        let interrupt_flag = Arc::new(AtomicBool::new(false));
+        let interrupt_reason: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+        let wait_notify = Arc::new(Notify::new());
+        let cancel_notify = Arc::new(Notify::new());
+        let token_id_slot: Arc<StdMutex<Option<CredentialId>>> = Arc::new(StdMutex::new(None));
+        let performed_room_action = Arc::new(AtomicBool::new(false));
+        let key = (org_id.clone(), room_id.clone());
+        {
+            let mut active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            active.insert(
+                key.clone(),
+                ActiveRoomTurnControl {
+                    turn_id: turn.id.clone(),
+                    provider: None,
+                    interrupt_flag: Arc::clone(&interrupt_flag),
+                    interrupt_reason: Arc::clone(&interrupt_reason),
+                    wait_notify: Arc::clone(&wait_notify),
+                    cancel_notify: Arc::clone(&cancel_notify),
+                    token_id: Arc::clone(&token_id_slot),
+                    performed_room_action: Arc::clone(&performed_room_action),
+                    auth: auth.clone(),
+                },
+            );
+        }
+        let _active_guard = ActiveRoomTurnGuard {
+            active: Arc::clone(&self.active_turns),
+            key: key.clone(),
+        };
+
+        // Re-read authoritative room status AFTER registering in `active_turns` so a concurrent
+        // `pause_room` or `close_room` that raced between claim and registration is never missed.
+        match backend.get_comms_room(org_id, room_id).await {
+            Ok(Some(fresh_room)) if fresh_room.status == CommsRoomStatus::Active => {}
+            Ok(Some(fresh_room)) => {
+                let (status, event_type, reason) = if fresh_room.status.is_closed() {
+                    (
+                        CommsTurnStatus::Cancelled,
+                        "turn_cancelled",
+                        "Room closed before turn started".to_string(),
+                    )
+                } else {
+                    (
+                        CommsTurnStatus::Interrupted,
+                        "turn_interrupted",
+                        fresh_room
+                            .pause_reason
+                            .unwrap_or_else(|| "Room paused before turn started".to_string()),
+                    )
+                };
+                self.finish_turn(
+                    backend.as_ref(),
+                    org_id,
+                    room_id,
+                    &turn,
+                    status,
+                    Some(reason),
+                    event_type,
+                )
+                .await;
+                return;
+            }
+            Ok(None) => {
+                self.finish_turn(
+                    backend.as_ref(),
+                    org_id,
+                    room_id,
+                    &turn,
+                    CommsTurnStatus::Cancelled,
+                    Some("Room no longer exists".to_string()),
+                    "turn_cancelled",
+                )
+                .await;
+                return;
+            }
+            Err(_) => {
+                self.finish_turn(
+                    backend.as_ref(),
+                    org_id,
+                    room_id,
+                    &turn,
+                    CommsTurnStatus::Failed,
+                    Some("Failed to verify room status before execution".to_string()),
+                    "turn_failed",
+                )
+                .await;
+                return;
+            }
+        }
+
+        if interrupt_flag.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
+            let reason = interrupt_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "Interrupted".to_string());
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Interrupted,
+                Some(reason),
+                "turn_interrupted",
+            )
+            .await;
+            return;
+        }
+
+        let Some(agent) = backend
+            .get_agent(org_id, &turn.target_agent_id)
+            .await
+            .ok()
+            .flatten()
+        else {
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Cancelled,
+                Some("Target agent no longer exists".to_string()),
+                "turn_cancelled",
+            )
+            .await;
+            return;
+        };
+
+        if agent.status() != AgentStatus::Active {
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Cancelled,
+                Some("Target agent is paused or disabled".to_string()),
+                "turn_cancelled",
+            )
+            .await;
+            return;
+        }
+
+        // Acquire per-host concurrency slot via HostConcurrencyScheduler using the registered
+        // `wait_notify` so Pause/Close wakes slot waiters immediately.
+        let host_id = effective_agent_host_id(&agent);
+        let db_limit = backend
+            .get_linked_host(org_id, &host_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|h| h.max_concurrent_runs);
+        if interrupt_flag.load(Ordering::SeqCst) {
+            let reason = interrupt_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "Interrupted".to_string());
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Interrupted,
+                Some(reason),
+                "turn_interrupted",
+            )
+            .await;
+            return;
+        }
+        let _host_permit = match hosts
+            .scheduler()
+            .acquire(org_id.clone(), host_id, db_limit, Arc::clone(&wait_notify))
+            .await
+        {
+            HostSlotAcquireOutcome::Acquired(permit) => Some(permit),
+            HostSlotAcquireOutcome::Interrupted => {
+                let reason = interrupt_reason
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| {
+                        "Interrupted while waiting for host execution slot".to_string()
+                    });
+                self.finish_turn(
+                    backend.as_ref(),
+                    org_id,
+                    room_id,
+                    &turn,
+                    CommsTurnStatus::Interrupted,
+                    Some(reason),
+                    "turn_interrupted",
+                )
+                .await;
+                return;
+            }
+        };
+
+        if interrupt_flag.load(Ordering::SeqCst)
+            || !backend
+                .get_comms_room(org_id, room_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.status == CommsRoomStatus::Active)
+        {
+            let reason = interrupt_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "Interrupted".to_string());
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Interrupted,
+                Some(reason),
+                "turn_interrupted",
+            )
+            .await;
+            return;
+        }
+
+        let agents = backend
+            .list_agents_for_org(org_id)
+            .await
+            .unwrap_or_default();
+        let teams = backend.list_teams_for_org(org_id).await.unwrap_or_default();
+        let agent_meta = backend
+            .list_agent_metadata_for_org(org_id)
+            .await
+            .ok()
+            .and_then(|mut m| m.remove(agent.id()));
+        let participants = backend
+            .list_comms_participants(org_id, room_id)
+            .await
+            .unwrap_or_default();
+        if !participants.iter().any(|p| p.agent_id == *agent.id()) {
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Cancelled,
+                Some("Target agent is no longer a participant in this room".to_string()),
+                "turn_cancelled",
+            )
+            .await;
+            return;
+        }
+        let messages = backend
+            .list_comms_messages(org_id, room_id)
+            .await
+            .unwrap_or_default();
+
+        let runtime_kind = agent.runtime();
+
+        // Enforce org runtime model allowlist FAIL-CLOSED: any backend error verifying policy
+        // must fail the turn rather than silently bypassing policy.
+        let configured_model = agent_meta
+            .as_ref()
+            .and_then(|m| m.model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match backend
+            .get_org_runtime_model_policy(org_id, runtime_kind)
+            .await
+        {
+            Ok(Some(policy)) if !policy.allowed_models.is_empty() => {
+                let policy_err = match configured_model {
+                    None => Some(format!(
+                        "Organization model policy requires an explicitly allowlisted model for {}",
+                        crate::db::runtime_kind_to_str(runtime_kind)
+                    )),
+                    Some(m)
+                        if !crate::hosts::model_allowed_by_policy(m, &policy.allowed_models) =>
+                    {
+                        Some(format!(
+                            "Model `{m}` is not permitted by the organization model policy"
+                        ))
+                    }
+                    Some(_) => None,
+                };
+                if let Some(err_msg) = policy_err {
+                    self.finish_turn(
+                        backend.as_ref(),
+                        org_id,
+                        room_id,
+                        &turn,
+                        CommsTurnStatus::Failed,
+                        Some(err_msg),
+                        "turn_failed",
+                    )
+                    .await;
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    org_id = %org_id,
+                    room_id = %room_id,
+                    turn_id = %turn.id,
+                    error = ?err,
+                    "failed to load organization runtime model policy; failing turn closed"
+                );
+                self.finish_turn(
+                    backend.as_ref(),
+                    org_id,
+                    room_id,
+                    &turn,
+                    CommsTurnStatus::Failed,
+                    Some("Failed to verify organization model policy".to_string()),
+                    "turn_failed",
+                )
+                .await;
+                return;
+            }
+        }
+
+        // Resolve live HarnessProvider (supports BOTH Local Host AND linked remote dispatch-host!).
+        let (live_provider, auth_err) = match hosts
+            .resolve_harness_provider_for_agent(owner, org_id, &agent)
+            .await
+        {
+            crate::hosts::ResolvedAgentHarness::Resolved(p) => (Some(p), None),
+            crate::hosts::ResolvedAgentHarness::AuthRequired(msg) => (None, Some(msg)),
+            crate::hosts::ResolvedAgentHarness::LegacyFallback => (
+                chat_runtime.configured_provider_for_org(org_id, runtime_kind),
+                None,
+            ),
+        };
+
+        if let Some(err_msg) = auth_err {
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Failed,
+                Some(err_msg),
+                "turn_failed",
+            )
+            .await;
+            return;
+        }
+
+        {
+            let mut active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ctrl) = active.get_mut(&key)
+                && ctrl.turn_id == turn.id
+            {
+                ctrl.provider = live_provider.clone();
+            }
+        }
+
+        if interrupt_flag.load(Ordering::SeqCst) {
+            let reason = interrupt_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "Interrupted".to_string());
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Interrupted,
+                Some(reason),
+                "turn_interrupted",
+            )
+            .await;
+            return;
+        }
+
+        let _ = self
+            .record_and_publish_event(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                Some(turn.id.clone()),
+                "turn_started",
+                json!({
+                    "turn_id": turn.id,
+                    "target_agent_id": agent.id(),
+                    "target_agent_name": agent.name(),
+                    "runtime_kind": runtime_kind,
+                    "turn_count": room.turn_count,
+                    "turn_limit": room.turn_limit,
+                }),
+            )
+            .await;
+
+        let Some(provider) = live_provider else {
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Failed,
+                Some("No configured runtime harness provider available for agent".to_string()),
+                "turn_failed",
+            )
+            .await;
+            return;
+        };
+
+        // Mint short-lived per-turn ephemeral room-scoped worker token for dispatch-mcp
+        // (strictly bound to `(room_id, turn_id)` and auto-revoked on drop or interrupt).
+        let mut token_guard: Option<EphemeralCommsTokenGuard> = None;
+        let mcp_bridge = if !interrupt_flag.load(Ordering::SeqCst)
+            && provider.capabilities().supports_mcp
+        {
+            let label = format!("comms:{}:{}", room_id.as_str(), turn.id.as_str());
+            match auth
+                .issue_comms_turn_worker_token(
+                    org_id.clone(),
+                    agent.id().clone(),
+                    room_id.clone(),
+                    turn.id.clone(),
+                    Some(label),
+                    Some(EPHEMERAL_COMMS_MCP_TOKEN_TTL_SECS),
+                )
+                .await
+            {
+                Ok(issued) => {
+                    let issued_token_id = issued.record.token_id.clone();
+                    let mut guard =
+                        EphemeralCommsTokenGuard::new(auth.clone(), issued_token_id.clone());
+                    {
+                        let mut slot = token_id_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        *slot = Some(issued_token_id);
+                    }
+                    if interrupt_flag.load(Ordering::SeqCst) {
+                        {
+                            let mut slot = token_id_slot.lock().unwrap_or_else(|e| e.into_inner());
+                            slot.take();
+                        }
+                        guard.revoke_now().await;
+                        None
+                    } else {
+                        let endpoint = owner.public_url().trim_end_matches('/').to_string();
+                        let mut bridge = McpBridgeConfig::new(
+                            endpoint,
+                            RuntimeSecret::new(issued.bearer_token.expose().to_string()),
+                        )
+                        .with_comms_room_scoped(true);
+                        let mut extra = BTreeMap::new();
+                        extra.insert(
+                            "DISPATCH_COMMS_ROOM_ID".to_string(),
+                            room_id.as_str().to_string(),
+                        );
+                        extra.insert(
+                            "DISPATCH_COMMS_TURN_ID".to_string(),
+                            turn.id.as_str().to_string(),
+                        );
+                        extra.insert(
+                            "DISPATCH_CHAT_AUTONOMY_MODE".to_string(),
+                            ChatAutonomyMode::PlanReadOnly.as_str().to_string(),
+                        );
+                        if let Some(ref pid) = room.product_id {
+                            extra.insert(
+                                "DISPATCH_PRODUCT_ID".to_string(),
+                                pid.as_str().to_string(),
+                            );
+                        }
+                        if let Some(ref proj) = room.project_id {
+                            extra.insert(
+                                "DISPATCH_PROJECT_ID".to_string(),
+                                proj.as_str().to_string(),
+                            );
+                        }
+                        if let Some(ref tid) = room.ticket_id {
+                            extra
+                                .insert("DISPATCH_TICKET_ID".to_string(), tid.as_str().to_string());
+                        }
+                        bridge.extra_env = extra;
+                        if bridge.validate().is_ok() {
+                            token_guard = Some(guard);
+                            Some(bridge)
+                        } else {
+                            {
+                                let mut slot =
+                                    token_id_slot.lock().unwrap_or_else(|e| e.into_inner());
+                                slot.take();
+                            }
+                            guard.revoke_now().await;
+                            None
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        org_id = %org_id,
+                        room_id = %room_id,
+                        error = ?err,
+                        "failed to mint ephemeral comms worker token"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if interrupt_flag.load(Ordering::SeqCst) {
+            if let Some(mut guard) = token_guard {
+                guard.revoke_now().await;
+            }
+            let reason = interrupt_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "Interrupted".to_string());
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Interrupted,
+                Some(reason),
+                "turn_interrupted",
+            )
+            .await;
+            return;
+        }
+
+        let (workspace_context, prompt, history) = build_room_turn_prompt(
+            ai_service,
+            &room,
+            &agent,
+            &participants,
+            &agents,
+            &teams,
+            &messages,
+        );
+
+        let (ev_tx, mut ev_rx) = mpsc::channel::<ChatTurnEvent>(64);
+        let partial_acc = Arc::new(StdMutex::new(String::new()));
+        let tool_calls_acc: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let declined_approvals_acc: Arc<StdMutex<Vec<String>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let consumer_partial = Arc::clone(&partial_acc);
+        let consumer_tools = Arc::clone(&tool_calls_acc);
+        let consumer_declined = Arc::clone(&declined_approvals_acc);
+        let consumer_engine = self.clone();
+        let consumer_backend = Arc::clone(backend);
+        let consumer_ai = ai_service.clone();
+        let consumer_org = org_id.clone();
+        let consumer_room = room_id.clone();
+        let consumer_turn = turn.id.clone();
+        let consumer_agent_id = agent.id().clone();
+
+        let consumer = tokio::spawn(async move {
+            let mut pending_delta = String::new();
+            let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+            loop {
+                let maybe_ev = if let Some(deadline) = flush_deadline {
+                    tokio::select! {
+                        biased;
+                        ev = ev_rx.recv() => Some(ev),
+                        _ = tokio::time::sleep_until(deadline) => None,
+                    }
+                } else {
+                    Some(ev_rx.recv().await)
+                };
+
+                match maybe_ev {
+                    None => {
+                        flush_deadline = None;
+                        if !pending_delta.is_empty() {
+                            let chunk = std::mem::take(&mut pending_delta);
+                            let _ = consumer_engine
+                                .record_and_publish_event(
+                                    consumer_backend.as_ref(),
+                                    &consumer_org,
+                                    &consumer_room,
+                                    Some(consumer_turn.clone()),
+                                    "delta_text",
+                                    json!({
+                                        "turn_id": consumer_turn,
+                                        "target_agent_id": consumer_agent_id,
+                                        "delta": chunk,
+                                    }),
+                                )
+                                .await;
+                        }
+                    }
+                    Some(None) => {
+                        if !pending_delta.is_empty() {
+                            let chunk = std::mem::take(&mut pending_delta);
+                            let _ = consumer_engine
+                                .record_and_publish_event(
+                                    consumer_backend.as_ref(),
+                                    &consumer_org,
+                                    &consumer_room,
+                                    Some(consumer_turn.clone()),
+                                    "delta_text",
+                                    json!({
+                                        "turn_id": consumer_turn,
+                                        "target_agent_id": consumer_agent_id,
+                                        "delta": chunk,
+                                    }),
+                                )
+                                .await;
+                        }
+                        break;
+                    }
+                    Some(Some(ev)) => match ev {
+                        ChatTurnEvent::DeltaText { delta } => {
+                            let (safe, _) = consumer_ai.redact_text(&delta);
+                            {
+                                let mut buf =
+                                    consumer_partial.lock().unwrap_or_else(|e| e.into_inner());
+                                buf.push_str(&safe);
+                            }
+                            pending_delta.push_str(&safe);
+                            if pending_delta.len() >= COMMS_DELTA_FLUSH_MAX_BYTES {
+                                flush_deadline = None;
+                                let chunk = std::mem::take(&mut pending_delta);
+                                let _ = consumer_engine
+                                    .record_and_publish_event(
+                                        consumer_backend.as_ref(),
+                                        &consumer_org,
+                                        &consumer_room,
+                                        Some(consumer_turn.clone()),
+                                        "delta_text",
+                                        json!({
+                                            "turn_id": consumer_turn,
+                                            "target_agent_id": consumer_agent_id,
+                                            "delta": chunk,
+                                        }),
+                                    )
+                                    .await;
+                            } else if flush_deadline.is_none() {
+                                flush_deadline =
+                                    Some(tokio::time::Instant::now() + COMMS_DELTA_FLUSH_INTERVAL);
+                            }
+                        }
+                        ChatTurnEvent::ToolCallStarted {
+                            call_id,
+                            tool_name,
+                            summary,
+                        } => {
+                            if !pending_delta.is_empty() {
+                                flush_deadline = None;
+                                let chunk = std::mem::take(&mut pending_delta);
+                                let _ = consumer_engine
+                                    .record_and_publish_event(
+                                        consumer_backend.as_ref(),
+                                        &consumer_org,
+                                        &consumer_room,
+                                        Some(consumer_turn.clone()),
+                                        "delta_text",
+                                        json!({
+                                            "turn_id": consumer_turn,
+                                            "target_agent_id": consumer_agent_id,
+                                            "delta": chunk,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                            let safe_summary = summary.map(|s| consumer_ai.redact_text(&s).0);
+                            let _ = consumer_engine
+                                .record_and_publish_event(
+                                    consumer_backend.as_ref(),
+                                    &consumer_org,
+                                    &consumer_room,
+                                    Some(consumer_turn.clone()),
+                                    "tool_call_started",
+                                    json!({
+                                        "turn_id": consumer_turn,
+                                        "target_agent_id": consumer_agent_id,
+                                        "call_id": call_id,
+                                        "tool_name": tool_name,
+                                        "summary": safe_summary,
+                                    }),
+                                )
+                                .await;
+                        }
+                        ChatTurnEvent::ToolCallCompleted {
+                            call_id,
+                            tool_name,
+                            succeeded,
+                            summary,
+                        } => {
+                            if !pending_delta.is_empty() {
+                                flush_deadline = None;
+                                let chunk = std::mem::take(&mut pending_delta);
+                                let _ = consumer_engine
+                                    .record_and_publish_event(
+                                        consumer_backend.as_ref(),
+                                        &consumer_org,
+                                        &consumer_room,
+                                        Some(consumer_turn.clone()),
+                                        "delta_text",
+                                        json!({
+                                            "turn_id": consumer_turn,
+                                            "target_agent_id": consumer_agent_id,
+                                            "delta": chunk,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                            let safe_summary = summary.map(|s| consumer_ai.redact_text(&s).0);
+                            {
+                                let mut list =
+                                    consumer_tools.lock().unwrap_or_else(|e| e.into_inner());
+                                if list.len() < 16 || (!succeeded && list.len() < 24) {
+                                    list.push(json!({
+                                        "tool_name": tool_name,
+                                        "succeeded": succeeded,
+                                        "summary": safe_summary,
+                                    }));
+                                }
+                            }
+                            let _ = consumer_engine
+                                .record_and_publish_event(
+                                    consumer_backend.as_ref(),
+                                    &consumer_org,
+                                    &consumer_room,
+                                    Some(consumer_turn.clone()),
+                                    "tool_call_completed",
+                                    json!({
+                                        "turn_id": consumer_turn,
+                                        "target_agent_id": consumer_agent_id,
+                                        "call_id": call_id,
+                                        "tool_name": tool_name,
+                                        "succeeded": succeeded,
+                                        "summary": safe_summary,
+                                    }),
+                                )
+                                .await;
+                        }
+                        ChatTurnEvent::ApprovalResolved {
+                            approved: false,
+                            resolution,
+                            reason,
+                            ..
+                        } => {
+                            let detail =
+                                match reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                    Some(r) => format!("{resolution}: {r}"),
+                                    None => resolution,
+                                };
+                            let (safe_detail, _) = consumer_ai.redact_text(&detail);
+                            let bounded = truncate_utf8(safe_detail.trim(), 160);
+                            if !bounded.is_empty() {
+                                let mut list =
+                                    consumer_declined.lock().unwrap_or_else(|e| e.into_inner());
+                                if list.len() < 8 {
+                                    list.push(bounded);
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                }
+            }
+        });
+
+        let Ok(chat_sid) = ChatSessionId::new(room_id.as_str()) else {
+            drop(ev_tx);
+            let _ = consumer.await;
+            if let Some(mut guard) = token_guard {
+                guard.revoke_now().await;
+            }
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Failed,
+                Some("Invalid room identifier for harness execution".to_string()),
+                "turn_failed",
+            )
+            .await;
+            return;
+        };
+        let Ok(chat_tid) = ChatTurnId::new(turn.id.as_str()) else {
+            drop(ev_tx);
+            let _ = consumer.await;
+            if let Some(mut guard) = token_guard {
+                guard.revoke_now().await;
+            }
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Failed,
+                Some("Invalid turn identifier for harness execution".to_string()),
+                "turn_failed",
+            )
+            .await;
+            return;
+        };
+
+        // HARD INVARIANT: Multi-agent rooms ALWAYS run in strict `PlanReadOnly` autonomy mode.
+        let provider_req = ChatProviderTurnRequest {
+            org_id: org_id.clone(),
+            session_id: chat_sid.clone(),
+            turn_id: chat_tid.clone(),
+            turn_seq: i64::from(room.turn_count.max(1)),
+            agent_id: agent.id().clone(),
+            agent_name: agent.name().to_string(),
+            agent_role: agent.role().to_string(),
+            model: agent_meta.as_ref().and_then(|m| m.model.clone()),
+            profile: agent_meta.as_ref().and_then(|m| m.profile.clone()),
+            prompt,
+            workspace_context,
+            history,
+            effective_autonomy: ChatAutonomyMode::PlanReadOnly,
+            working_directory: None,
+            repository: None,
+            base_ref: None,
+            existing_handle: None,
+            mcp_bridge,
+            timeout: self.turn_timeout,
+            approval_bridge: None,
+            approval_timeout: None,
+        };
+
+        // Arm `cancel_notify` BEFORE checking `interrupt_flag` so no Pause/Close notification
+        // can be missed, and race `provider.run_turn` against `cancel_notify` via `select!`.
+        let run_result = {
+            let cancelled = cancel_notify.notified();
+            tokio::pin!(cancelled);
+            cancelled.as_mut().enable();
+            if interrupt_flag.load(Ordering::SeqCst) {
+                drop(ev_tx);
+                None
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => {
+                        let reason = interrupt_reason
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                            .unwrap_or_else(|| "Interrupted".to_string());
+                        let _ = provider.interrupt_turn(&chat_sid, &chat_tid, &reason).await;
+                        None
+                    }
+                    res = provider.run_turn(provider_req, ev_tx) => Some(res),
+                }
+            }
+        };
+
+        let _ = consumer.await;
+        {
+            let mut slot = token_id_slot.lock().unwrap_or_else(|e| e.into_inner());
+            slot.take();
+        }
+        if let Some(mut guard) = token_guard {
+            guard.revoke_now().await;
+        }
+
+        if interrupt_flag.load(Ordering::SeqCst) || run_result.is_none() {
+            let reason = interrupt_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| "Interrupted".to_string());
+            self.finish_turn(
+                backend.as_ref(),
+                org_id,
+                room_id,
+                &turn,
+                CommsTurnStatus::Interrupted,
+                Some(reason),
+                "turn_interrupted",
+            )
+            .await;
+            return;
+        }
+
+        match run_result.expect("checked is_some above") {
+            Ok(output) => {
+                if output.interrupted {
+                    self.finish_turn(
+                        backend.as_ref(),
+                        org_id,
+                        room_id,
+                        &turn,
+                        CommsTurnStatus::Interrupted,
+                        Some("Turn interrupted".to_string()),
+                        "turn_interrupted",
+                    )
+                    .await;
+                    return;
+                }
+
+                // Check strictly whether THIS specific turn already posted a room message via
+                // `post_room_message` so concurrent messages from other turns never suppress it.
+                let latest_messages = backend
+                    .list_comms_messages(org_id, room_id)
+                    .await
+                    .unwrap_or_default();
+                let already_posted = latest_messages
+                    .iter()
+                    .any(|m| m.turn_id.as_ref() == Some(&turn.id));
+                let mut posted_this_turn = already_posted;
+
+                if !posted_this_turn {
+                    let buffered = partial_acc
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let raw_text = output
+                        .final_text
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(buffered);
+                    let trimmed = raw_text.trim();
+                    if !trimmed.is_empty()
+                        && backend
+                            .get_comms_room(org_id, room_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|r| r.status == CommsRoomStatus::Active)
+                    {
+                        let (safe_text, _) = ai_service.redact_text(trimmed);
+                        let bounded = truncate_utf8(
+                            safe_text.trim(),
+                            dispatch_core::MAX_COMMS_MESSAGE_CONTENT_LEN,
+                        );
+                        if !bounded.trim().is_empty() {
+                            let tools_vec = tool_calls_acc
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            let tool_summary_json = if tools_vec.is_empty() {
+                                None
+                            } else {
+                                Some(json!({ "tools": tools_vec }))
+                            };
+                            let latest_participants = backend
+                                .list_comms_participants(org_id, room_id)
+                                .await
+                                .unwrap_or_else(|_| participants.clone());
+                            let latest_agents = backend
+                                .list_agents_for_org(org_id)
+                                .await
+                                .unwrap_or_else(|_| agents.clone());
+                            let fallback_mentions = extract_fallback_mentioned_agent_ids(
+                                &bounded,
+                                agent.id(),
+                                &latest_participants,
+                                &latest_agents,
+                            );
+                            if let Ok(msg_id) = generate_hex_id("rmsg_").and_then(|s| {
+                                RoomMessageId::new(s).map_err(|_| OwnerError::Internal)
+                            }) && let Ok(turn_inputs) = build_comms_turn_inputs(
+                                org_id,
+                                room_id,
+                                &msg_id,
+                                &fallback_mentions,
+                            ) && let Ok(append_res) = backend
+                                .append_comms_message_and_enqueue_turns(
+                                    &AppendCommsMessageInput {
+                                        id: msg_id,
+                                        org_id: org_id.clone(),
+                                        room_id: room_id.clone(),
+                                        sender_kind: CommsMessageSenderKind::Agent,
+                                        sender_agent_id: Some(agent.id().clone()),
+                                        turn_id: Some(turn.id.clone()),
+                                        content: bounded,
+                                        mentioned_agent_ids: fallback_mentions.clone(),
+                                        model: output.model.clone(),
+                                        tool_summary_json,
+                                        resume_from_owner_input: false,
+                                        expected_escalation_card_id: None,
+                                        allow_non_active_for_close: false,
+                                    },
+                                    &turn_inputs,
+                                )
+                                .await
+                            {
+                                posted_this_turn = true;
+                                let msg_item =
+                                    format_message_item(&append_res.message, &latest_agents);
+                                let _ = self
+                                    .record_and_publish_event(
+                                        backend.as_ref(),
+                                        org_id,
+                                        room_id,
+                                        Some(turn.id.clone()),
+                                        "message_posted",
+                                        json!({ "message": msg_item }),
+                                    )
+                                    .await;
+                                // Mirror `post_message_internal`: ensure a room worker drains
+                                // newly queued mention turns (which atomically enforces
+                                // `turn_limit` and auto-pauses with `TurnLimitReached` when
+                                // the limit is reached).
+                                if !fallback_mentions.is_empty()
+                                    && append_res.room.status == CommsRoomStatus::Active
+                                {
+                                    self.ensure_room_worker(
+                                        owner.clone(),
+                                        auth.clone(),
+                                        ai_service.clone(),
+                                        chat_runtime.clone(),
+                                        hosts.clone(),
+                                        org_id.clone(),
+                                        room_id.clone(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !posted_this_turn {
+                    let recorded_room_action = performed_room_action.load(Ordering::SeqCst);
+                    let room_no_longer_active = if recorded_room_action {
+                        false
+                    } else {
+                        match backend.get_comms_room(org_id, room_id).await {
+                            Ok(Some(r)) => r.status != CommsRoomStatus::Active,
+                            Ok(None) => true,
+                            Err(err) => {
+                                tracing::warn!(
+                                    org_id = %org_id,
+                                    room_id = %room_id,
+                                    turn_id = %turn.id,
+                                    error = ?err,
+                                    "failed to check room status after turn ended without posting a message"
+                                );
+                                false
+                            }
+                        }
+                    };
+
+                    // Multi-replica fallback: if a worker MCP room action (such as inviting a
+                    // participant) landed on a different server replica, the in-process
+                    // `performed_room_action` AtomicBool will remain false; run a targeted
+                    // existence check for this turn's room-action events before failing closed.
+                    let persisted_room_action = if recorded_room_action || room_no_longer_active {
+                        false
+                    } else {
+                        match backend
+                            .has_comms_turn_room_action_event(org_id, room_id, &turn.id)
+                            .await
+                        {
+                            Ok(found) => found,
+                            Err(err) => {
+                                tracing::warn!(
+                                    org_id = %org_id,
+                                    room_id = %room_id,
+                                    turn_id = %turn.id,
+                                    error = ?err,
+                                    "failed to check persisted room action events after turn ended without posting a message"
+                                );
+                                false
+                            }
+                        }
+                    };
+
+                    if !recorded_room_action && !room_no_longer_active && !persisted_room_action {
+                        let tools_snapshot = tool_calls_acc
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let declined_snapshot = declined_approvals_acc
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let err_msg = build_silent_empty_turn_error_message(
+                            ai_service,
+                            &tools_snapshot,
+                            &declined_snapshot,
+                        );
+                        self.finish_turn(
+                            backend.as_ref(),
+                            org_id,
+                            room_id,
+                            &turn,
+                            CommsTurnStatus::Failed,
+                            Some(err_msg),
+                            "turn_failed",
+                        )
+                        .await;
+                        return;
+                    }
+                }
+
+                self.finish_turn(
+                    backend.as_ref(),
+                    org_id,
+                    room_id,
+                    &turn,
+                    CommsTurnStatus::Completed,
+                    None,
+                    "turn_completed",
+                )
+                .await;
+            }
+            Err(err) => {
+                let (safe_err, _) = ai_service.redact_text(&err.to_string());
+                let bounded_err = truncate_utf8(&safe_err, 512);
+                self.finish_turn(
+                    backend.as_ref(),
+                    org_id,
+                    room_id,
+                    &turn,
+                    CommsTurnStatus::Failed,
+                    Some(bounded_err),
+                    "turn_failed",
+                )
+                .await;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_turn(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn: &CommsTurnRecord,
+        status: CommsTurnStatus,
+        error_message: Option<String>,
+        event_type: &str,
+    ) {
+        let primary = CompleteCommsTurnInput {
+            org_id: org_id.clone(),
+            room_id: room_id.clone(),
+            turn_id: turn.id.clone(),
+            status,
+            error_message: error_message.clone(),
+        };
+        let mut final_status = status;
+        let mut final_error = error_message;
+        let mut final_event = event_type;
+
+        if let Err(err) = backend.complete_comms_turn(&primary).await {
+            tracing::error!(
+                org_id = %org_id,
+                room_id = %room_id,
+                turn_id = %turn.id,
+                error = ?err,
+                "primary complete_comms_turn failed; retrying minimal terminal finalization"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if let Err(retry_err) = backend.complete_comms_turn(&primary).await {
+                tracing::error!(
+                    org_id = %org_id,
+                    room_id = %room_id,
+                    turn_id = %turn.id,
+                    error = ?retry_err,
+                    "retry complete_comms_turn failed; falling back to minimal Failed state"
+                );
+                let fallback_msg = Some("Turn finalization failed".to_string());
+                let fallback = CompleteCommsTurnInput {
+                    org_id: org_id.clone(),
+                    room_id: room_id.clone(),
+                    turn_id: turn.id.clone(),
+                    status: CommsTurnStatus::Failed,
+                    error_message: fallback_msg.clone(),
+                };
+                match backend.complete_comms_turn(&fallback).await {
+                    Ok(_) => {
+                        final_status = CommsTurnStatus::Failed;
+                        final_error = fallback_msg;
+                        final_event = "turn_failed";
+                    }
+                    Err(fallback_err) => {
+                        tracing::error!(
+                            org_id = %org_id,
+                            room_id = %room_id,
+                            turn_id = %turn.id,
+                            error = ?fallback_err,
+                            "fallback complete_comms_turn also failed"
+                        );
+                    }
+                }
+            }
+        }
+        match self
+            .record_and_publish_event(
+                backend,
+                org_id,
+                room_id,
+                Some(turn.id.clone()),
+                final_event,
+                json!({
+                    "turn_id": turn.id,
+                    "target_agent_id": turn.target_agent_id,
+                    "status": final_status,
+                    "error_message": final_error,
+                }),
+            )
+            .await
+        {
+            Ok(_) => {
+                // Prune persisted `delta_text` rows ONLY AFTER the terminal lifecycle event
+                // succeeds so `MAX(seq)` stays strictly monotonic and can never regress.
+                let _ = backend
+                    .prune_comms_turn_deltas(org_id, room_id, &turn.id)
+                    .await;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    org_id = %org_id,
+                    room_id = %room_id,
+                    turn_id = %turn.id,
+                    error = ?err,
+                    "skipping delta_text pruning because terminal lifecycle event insert failed"
+                );
+            }
+        }
+    }
+
+    /// Releases `slot_guard` and performs a single race-free recheck to verify whether the room
+    /// became `Active` with queued turns while the worker was exiting:
+    /// - If no `Running` turn exists, reacquires the slot and returns `RecheckOutcome::Resume`.
+    /// - If a remote replica holds a `Running` turn while queued turns remain, returns
+    ///   `RecheckOutcome::ScheduleLeaseWake(delay)` so a single bounded delayed wake recovers
+    ///   the room automatically if the peer replica crashes before completing its turn.
+    /// - If a transient backend error occurs during the recheck, returns
+    ///   `RecheckOutcome::ScheduleRetryWake` so a bounded retry wake prevents dropping queued
+    ///   turns.
+    async fn release_slot_and_recheck_queued(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        slot_guard: &mut RoomSlotGuard,
+    ) -> RecheckOutcome {
+        slot_guard.release();
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return RecheckOutcome::Exit;
+        }
+        let key = (org_id.clone(), room_id.clone());
+        let outcome = match self
+            .load_comms_room_for_wake(backend, org_id, room_id)
+            .await
+        {
+            Ok(Some(room)) if room.status == CommsRoomStatus::Active => {
+                match self
+                    .list_comms_turns_for_wake(backend, org_id, room_id)
+                    .await
+                {
+                    Ok(turns) => {
+                        let has_queued = turns.iter().any(|t| t.status == CommsTurnStatus::Queued);
+                        if !has_queued {
+                            RecheckOutcome::Exit
+                        } else if let Some(running) =
+                            turns.iter().find(|t| t.status == CommsTurnStatus::Running)
+                        {
+                            if let Some(delay) =
+                                self.remaining_remote_turn_lease(&key, running, Utc::now())
+                            {
+                                RecheckOutcome::ScheduleLeaseWake(delay)
+                            } else {
+                                RecheckOutcome::Exit
+                            }
+                        } else {
+                            RecheckOutcome::Resume
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            room_id = %room_id,
+                            error = ?err,
+                            "comms room recheck failed listing turns; scheduling bounded retry wake"
+                        );
+                        RecheckOutcome::ScheduleRetryWake
+                    }
+                }
+            }
+            Ok(_) => RecheckOutcome::Exit,
+            Err(err) => {
+                tracing::warn!(
+                    org_id = %org_id,
+                    room_id = %room_id,
+                    error = ?err,
+                    "comms room recheck failed loading room; scheduling bounded retry wake"
+                );
+                RecheckOutcome::ScheduleRetryWake
+            }
+        };
+        if !matches!(outcome, RecheckOutcome::Resume) {
+            return outcome;
+        }
+        let reacquired = {
+            let mut slots = self.room_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.insert(key)
+        };
+        if reacquired {
+            slot_guard.released = false;
+            RecheckOutcome::Resume
+        } else {
+            RecheckOutcome::Exit
+        }
+    }
+
+    async fn record_and_publish_event(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: Option<RoomTurnId>,
+        event_type: &str,
+        payload_json: Value,
+    ) -> Result<CommsEventRecord, OwnerError> {
+        // Serialize durable event append + broadcast per room so SSE observers always receive
+        // events for a given room in strictly monotonic `seq` order, while storing Weak handles
+        // with RAII pruning so idle/closed rooms never leak entries in `room_event_locks`.
+        // Declare `_lock_prune_guard` BEFORE `room_lock` so LIFO drop releases `_guard`, then
+        // `room_lock` (strong count -> 0), and finally prunes the map entry.
+        let lock_key = (org_id.clone(), room_id.clone());
+        let _lock_prune_guard = RoomEventLockGuard {
+            locks: Arc::clone(&self.room_event_locks),
+            key: lock_key.clone(),
+        };
+        let room_lock = {
+            let mut locks = self
+                .room_event_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = locks.get(&lock_key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let created = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(lock_key, Arc::downgrade(&created));
+                created
+            }
+        };
+        let _guard = room_lock.lock().await;
+        let rec = backend
+            .append_comms_event(&AppendCommsEventInput {
+                org_id: org_id.clone(),
+                room_id: room_id.clone(),
+                turn_id,
+                event_type: event_type.to_string(),
+                payload_json,
+            })
+            .await?;
+        self.publish_event(CommsStreamEvent {
+            org_id: rec.org_id.clone(),
+            room_id: rec.room_id.clone(),
+            seq: Some(rec.seq),
+            turn_id: rec.turn_id.clone(),
+            event_type: rec.event_type.clone(),
+            payload_json: rec.payload_json.clone(),
+            created_at: rec.created_at,
+        });
+        Ok(rec)
+    }
+
+    // -----------------------------------------------------------------------
+    // Read / Projection Helpers
+    // -----------------------------------------------------------------------
+
+    async fn load_room_detail(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        room_id: &RoomId,
+    ) -> Result<CommsRoomDetailResponse, OwnerError> {
+        let Some(room) = backend.get_comms_room(org_id, room_id).await? else {
+            return Err(OwnerError::NotFound("comms room not found"));
+        };
+        let agents = backend.list_agents_for_org(org_id).await?;
+        let teams = backend.list_teams_for_org(org_id).await?;
+        let participants_raw = backend.list_comms_participants(org_id, room_id).await?;
+        let messages_raw = backend.list_comms_messages(org_id, room_id).await?;
+        let turns_raw = backend.list_comms_turns(org_id, room_id).await?;
+        let events_raw = backend
+            .list_comms_events_filtered(org_id, room_id, 0, true, MAX_ROOM_DETAIL_EVENTS)
+            .await?;
+
+        let active_turn_count = turns_raw.iter().filter(|t| t.status.is_active()).count() as u64;
+        let latest = messages_raw.last();
+        let summary = assemble_room_summary(
+            &room,
+            &participants_raw,
+            &agents,
+            &teams,
+            latest,
+            messages_raw.len() as u64,
+            active_turn_count,
+        );
+
+        let participants = participants_raw
+            .iter()
+            .map(|p| format_participant_item(p, &agents, &teams))
+            .collect();
+        let messages = messages_raw
+            .iter()
+            .map(|m| format_message_item(m, &agents))
+            .collect();
+        let turns = turns_raw
+            .iter()
+            .map(|t| format_turn_item(t, &agents))
+            .collect();
+        let events = events_raw
+            .into_iter()
+            .map(|e| CommsEventItem {
+                org_id: e.org_id,
+                room_id: e.room_id,
+                seq: e.seq,
+                turn_id: e.turn_id,
+                event_type: e.event_type,
+                payload_json: e.payload_json,
+                created_at: e.created_at,
+            })
+            .collect();
+
+        Ok(CommsRoomDetailResponse {
+            room: summary,
+            participants,
+            messages,
+            turns,
+            events,
+        })
+    }
+
+    async fn build_single_room_summary(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        room: &CommsRoomRecord,
+    ) -> Result<CommsRoomSummary, OwnerError> {
+        let agents = backend.list_agents_for_org(org_id).await?;
+        let teams = backend.list_teams_for_org(org_id).await?;
+        let participants = backend.list_comms_participants(org_id, &room.id).await?;
+        let messages = backend.list_comms_messages(org_id, &room.id).await?;
+        let turns = backend.list_comms_turns(org_id, &room.id).await?;
+        let active_turn_count = turns.iter().filter(|t| t.status.is_active()).count() as u64;
+        Ok(assemble_room_summary(
+            room,
+            &participants,
+            &agents,
+            &teams,
+            messages.last(),
+            messages.len() as u64,
+            active_turn_count,
+        ))
+    }
+
+    pub async fn build_room_summaries(
+        &self,
+        backend: &dyn OwnerBackend,
+        org_id: &OrgId,
+        rooms: &[CommsRoomRecord],
+    ) -> Result<Vec<CommsRoomSummary>, OwnerError> {
+        if rooms.is_empty() {
+            return Ok(Vec::new());
+        }
+        let agents = backend.list_agents_for_org(org_id).await?;
+        let teams = backend.list_teams_for_org(org_id).await?;
+        let all_participants = backend.list_comms_participants_for_org(org_id).await?;
+        let latest_by_room = backend.list_latest_comms_messages_for_org(org_id).await?;
+        let active_turns = backend.list_active_comms_turns().await?;
+
+        let mut participants_by_room: HashMap<&RoomId, Vec<&CommsParticipantRecord>> =
+            HashMap::new();
+        for p in &all_participants {
+            participants_by_room.entry(&p.room_id).or_default().push(p);
+        }
+        let mut active_turns_by_room: HashMap<&RoomId, u64> = HashMap::new();
+        for t in &active_turns {
+            if &t.org_id == org_id && t.status.is_active() {
+                *active_turns_by_room.entry(&t.room_id).or_default() += 1;
+            }
+        }
+
+        let mut out = Vec::with_capacity(rooms.len());
+        for room in rooms {
+            let parts: Vec<CommsParticipantRecord> = participants_by_room
+                .get(&room.id)
+                .map(|v| v.iter().copied().cloned().collect())
+                .unwrap_or_default();
+            let (latest_msg, msg_count) = match latest_by_room.get(&room.id) {
+                Some((m, count)) => (Some(m), *count),
+                None => (None, 0),
+            };
+            let active_count = active_turns_by_room.get(&room.id).copied().unwrap_or(0);
+            out.push(assemble_room_summary(
+                room,
+                &parts,
+                &agents,
+                &teams,
+                latest_msg,
+                msg_count,
+                active_count,
+            ));
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formatting, Prompt Construction & Roster Helpers
+// ---------------------------------------------------------------------------
+
+fn build_room_turn_prompt(
+    ai_service: &WorkspaceAiService,
+    room: &CommsRoomRecord,
+    target_agent: &Agent,
+    participants: &[CommsParticipantRecord],
+    agents: &[Agent],
+    teams: &[Team],
+    messages: &[CommsMessageRecord],
+) -> (String, String, Vec<(String, String)>) {
+    let team_by_id: HashMap<&TeamId, &Team> = teams.iter().map(|t| (t.id(), t)).collect();
+    let agent_by_id: HashMap<&AgentId, &Agent> = agents.iter().map(|a| (a.id(), a)).collect();
+
+    let mut ctx = Vec::new();
+    ctx.push(format!(
+        "MULTI-AGENT ROOM: '{}' (room_id={}, kind={}, turn={}/{})",
+        room.title,
+        room.id,
+        room.kind.as_str(),
+        room.turn_count,
+        room.turn_limit
+    ));
+    if !room.topic.is_empty() {
+        let (safe_topic, _) = ai_service.redact_text(&room.topic);
+        ctx.push(format!("Room Topic: {safe_topic}"));
+    }
+    ctx.push(format!(
+        "You are: {} (agent_id={}, role='{}')",
+        target_agent.name(),
+        target_agent.id(),
+        target_agent.role()
+    ));
+
+    ctx.push("Room Participants:".to_string());
+    for p in participants {
+        if let Some(a) = agent_by_id.get(&p.agent_id) {
+            let team_label = team_by_id
+                .get(a.team_id())
+                .map(|t| {
+                    if t.lead_agent_id() == Some(a.id()) {
+                        format!("{} [Team Lead]", t.name())
+                    } else {
+                        t.name().to_string()
+                    }
+                })
+                .unwrap_or_else(|| a.team_id().as_str().to_string());
+            ctx.push(format!(
+                "- {} (agent_id={}, role='{}', team='{}')",
+                a.name(),
+                a.id(),
+                a.role(),
+                team_label
+            ));
+        }
+    }
+
+    ctx.push(format!(
+        "ROOM RULES (STRICT): \
+         1. Agent-to-agent rooms are strictly READ-ONLY discussion and coordination running under `PlanReadOnly`. \
+         DO NOT run shell/terminal commands (such as bash, `ls`, `git`) or attempt file writes, edits, or branch/infrastructure mutations—they are automatically declined in read-only mode and may abort your turn. \
+         Rely strictly on the conversation transcript and the 5 Dispatch room MCP tools, summarize recommended follow-up ticket work or escalate to the owner when implementation action is needed, and always post your reply using `post_room_message`. \
+         2. When replying to another agent who asked you a question, proposed a design, or opened a discussion with you, ALWAYS include their `agent_id` in `mentioned_agent_ids` (and address them with `@Name`) when calling `post_room_message` so they receive your response and can confirm alignment, follow up, or close the loop (at most {MAX_COMMS_MENTIONS_PER_MESSAGE} participants per message). \
+         Only omit `mentioned_agent_ids` when you are explicitly closing out an already-agreed final conclusion with no further agent input needed, or when answering a direct one-off question from the human Owner (the Owner does not need an agent `@mention`). \
+         Keep your posted room message clean and direct—do not include narration of tool lookups in the posted room message. \
+         3. If blocked on a human decision, call `escalate_to_owner` with a clear reason and question. \
+         4. If you are a Team Lead or Executive and need a specialist from your own team or reporting subtree, you may call `invite_to_room`."
+    ));
+
+    let recent: Vec<&CommsMessageRecord> = messages
+        .iter()
+        .rev()
+        .take(MAX_ROOM_HISTORY_MESSAGES)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    let mut history = Vec::with_capacity(recent.len());
+    let mut transcript_lines = Vec::with_capacity(recent.len());
+    for m in &recent {
+        let sender_label = match m.sender_kind {
+            CommsMessageSenderKind::Owner => "Owner".to_string(),
+            CommsMessageSenderKind::System => "System".to_string(),
+            CommsMessageSenderKind::Agent => m
+                .sender_agent_id
+                .as_ref()
+                .and_then(|aid| agent_by_id.get(aid))
+                .map(|a| format!("{} ({})", a.name(), a.id()))
+                .or_else(|| m.sender_agent_id.as_ref().map(|id| id.as_str().to_string()))
+                .unwrap_or_else(|| "Agent".to_string()),
+        };
+        let (safe_body, _) = ai_service.redact_text(&m.content);
+        let bounded = truncate_utf8(&safe_body, MAX_ROOM_HISTORY_MSG_BYTES);
+        let mentions_suffix = if m.mentioned_agent_ids.is_empty() {
+            String::new()
+        } else {
+            let list: Vec<&str> = m.mentioned_agent_ids.iter().map(AgentId::as_str).collect();
+            format!(" [mentions: {}]", list.join(", "))
+        };
+        transcript_lines.push(format!(
+            "[#{}] {}{}: {}",
+            m.seq, sender_label, mentions_suffix, bounded
+        ));
+        history.push((sender_label, bounded));
+    }
+
+    let prompt = format!(
+        "You were @mentioned in multi-agent room '{}' (room_id={}).\n\nRecent transcript:\n{}\n\n\
+         Respond concisely and directly to the latest message using `post_room_message` (without narrating tool lookups). \
+         When replying to another agent who asked a question, proposed a design, or opened a discussion, include their `agent_id` in `mentioned_agent_ids` and address them with `@Name` so they receive your response and can confirm or follow up; \
+         omit `mentioned_agent_ids` only when closing out an already-agreed final conclusion or answering a direct one-off question from the Owner.",
+        room.title,
+        room.id,
+        transcript_lines.join("\n")
+    );
+
+    (ctx.join("\n"), prompt, history)
+}
+
+fn build_comms_turn_inputs(
+    org_id: &OrgId,
+    room_id: &RoomId,
+    msg_id: &RoomMessageId,
+    mentions: &[AgentId],
+) -> Result<Vec<EnqueueCommsTurnInput>, OwnerError> {
+    let mut turn_inputs = Vec::with_capacity(mentions.len());
+    for target_id in mentions {
+        let tid = RoomTurnId::new(generate_hex_id("rturn_")?).map_err(|_| OwnerError::Internal)?;
+        turn_inputs.push(EnqueueCommsTurnInput {
+            id: tid,
+            org_id: org_id.clone(),
+            room_id: room_id.clone(),
+            target_agent_id: target_id.clone(),
+            triggered_by_message_id: msg_id.clone(),
+        });
+    }
+    Ok(turn_inputs)
+}
+
+fn is_valid_mention_prefix(prefix: &str) -> bool {
+    let mut rev = prefix.chars().rev();
+    let Some(prev) = rev.next() else {
+        return true;
+    };
+    if prev.is_whitespace() {
+        return true;
+    }
+    if prev == '_' {
+        // Allow Markdown emphasis openers (`_@Name_`, `__@Name__`), while rejecting
+        // identifier/email prefixes like `user_@example.com`.
+        return match rev.find(|&c| c != '_') {
+            None => true,
+            Some(before) => !before.is_alphanumeric(),
+        };
+    }
+    matches!(prev, '(' | '[' | '{' | '"' | '\'' | '*' | ',' | ';' | ':')
+}
+
+fn strip_prefix_case_insensitive<'a>(haystack: &'a str, needle: &str) -> Option<&'a str> {
+    let mut h_chars = haystack.char_indices().peekable();
+    for nc in needle.chars() {
+        let (_, hc) = h_chars.next()?;
+        if !nc.to_lowercase().eq(hc.to_lowercase()) {
+            return None;
+        }
+    }
+    let next_byte = h_chars
+        .peek()
+        .map(|(idx, _)| *idx)
+        .unwrap_or(haystack.len());
+    Some(&haystack[next_byte..])
+}
+
+/// Extracts mentioned active participant `AgentId`s from a fallback plain-text agent reply
+/// (when the harness replied directly in text rather than calling `post_room_message`).
+///
+/// Supports both qualified `@Name (agent_id)` and bare `@Name` mentions (longest name first,
+/// case-insensitive), ignores email addresses and sender self-mentions, skips ambiguous bare
+/// names shared by multiple active participants, deduplicates in first-appearance order, and
+/// caps the result at [`dispatch_core::MAX_COMMS_MENTIONS_PER_MESSAGE`].
+fn extract_fallback_mentioned_agent_ids(
+    content: &str,
+    sender_agent_id: &AgentId,
+    participants: &[CommsParticipantRecord],
+    agents: &[Agent],
+) -> Vec<AgentId> {
+    if content.is_empty() || !content.contains('@') {
+        return Vec::new();
+    }
+
+    let participant_ids: HashSet<&AgentId> = participants.iter().map(|p| &p.agent_id).collect();
+    let all_agent_ids: HashSet<&str> = agents.iter().map(|a| a.id().as_str()).collect();
+
+    struct NameGroup<'a> {
+        lower_name: String,
+        sample_name: &'a str,
+        char_len: usize,
+        byte_len: usize,
+        eligible_agent_ids: Vec<&'a AgentId>,
+        has_excluded_agent: bool,
+    }
+
+    // Populate display names from ALL org agents so longer excluded names (sender, paused,
+    // inactive, or non-participant) shadow shorter active participant prefixes, while tracking
+    // eligible active non-sender room participants separately.
+    let mut groups_map: HashMap<String, NameGroup<'_>> = HashMap::new();
+    let mut has_any_eligible = false;
+    for agent in agents {
+        let trimmed_name = agent.name().trim();
+        if trimmed_name.is_empty() {
+            continue;
+        }
+        let is_eligible = agent.id() != sender_agent_id
+            && agent.status() == AgentStatus::Active
+            && participant_ids.contains(agent.id());
+        let lower_name = trimmed_name.to_lowercase();
+        let entry = groups_map
+            .entry(lower_name.clone())
+            .or_insert_with(|| NameGroup {
+                lower_name,
+                sample_name: trimmed_name,
+                char_len: trimmed_name.chars().count(),
+                byte_len: trimmed_name.len(),
+                eligible_agent_ids: Vec::new(),
+                has_excluded_agent: false,
+            });
+        if is_eligible {
+            has_any_eligible = true;
+            if !entry.eligible_agent_ids.contains(&agent.id()) {
+                entry.eligible_agent_ids.push(agent.id());
+            }
+        } else {
+            entry.has_excluded_agent = true;
+        }
+    }
+
+    if !has_any_eligible {
+        return Vec::new();
+    }
+
+    let mut groups: Vec<NameGroup<'_>> = groups_map.into_values().collect();
+    groups.sort_by(|a, b| {
+        b.char_len
+            .cmp(&a.char_len)
+            .then_with(|| b.byte_len.cmp(&a.byte_len))
+            .then_with(|| a.lower_name.cmp(&b.lower_name))
+    });
+
+    let mut mentions: Vec<AgentId> = Vec::new();
+    let mut next_allowed_byte: usize = 0;
+
+    for (at_idx, ch) in content.char_indices() {
+        if at_idx < next_allowed_byte || ch != '@' {
+            continue;
+        }
+        if !is_valid_mention_prefix(&content[..at_idx]) {
+            continue;
+        }
+        let preceded_by_emphasis_underscore = content[..at_idx].ends_with('_');
+
+        let rest = &content[at_idx + 1..];
+        for group in &groups {
+            let Some(after_name) = strip_prefix_case_insensitive(rest, group.sample_name) else {
+                continue;
+            };
+            let name_matched_bytes = rest.len() - after_name.len();
+
+            // 1. Check qualified `@Name (agent_id)` first so disambiguated mentions succeed even
+            //    when multiple agents share the same display name.
+            let trimmed_space = after_name.trim_start_matches([' ', '\t']);
+            let mut mismatched_qualified_consumed: Option<usize> = None;
+            if let Some(inside) = trimmed_space.strip_prefix('(')
+                && let Some(close_idx) = inside.find(')')
+            {
+                let raw_id = inside[..close_idx].trim();
+                let consumed_after_name =
+                    (after_name.len() - trimmed_space.len()) + 1 + close_idx + 1;
+                if let Some(&matched_id) = group
+                    .eligible_agent_ids
+                    .iter()
+                    .find(|aid| aid.as_str() == raw_id)
+                {
+                    if !mentions.iter().any(|existing| existing == matched_id) {
+                        mentions.push(matched_id.clone());
+                    }
+                    next_allowed_byte = at_idx + 1 + name_matched_bytes + consumed_after_name;
+                    break;
+                }
+                if all_agent_ids.contains(raw_id) {
+                    mismatched_qualified_consumed = Some(consumed_after_name);
+                }
+            }
+            if let Some(consumed_after_name) = mismatched_qualified_consumed {
+                next_allowed_byte = at_idx + 1 + name_matched_bytes + consumed_after_name;
+                break;
+            }
+
+            // 2. Otherwise check bare `@Name` with a non-alphanumeric/non-underscore boundary
+            //    (allowing closing Markdown `_`/`__` when the mention opened with `_`).
+            let valid_boundary = match after_name.chars().next() {
+                None => true,
+                Some('_') if preceded_by_emphasis_underscore => after_name
+                    .trim_start_matches('_')
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_alphanumeric()),
+                Some(c) => !c.is_alphanumeric() && c != '_',
+            };
+            if !valid_boundary {
+                continue;
+            }
+            if group.eligible_agent_ids.len() == 1 && !group.has_excluded_agent {
+                let matched_id = group.eligible_agent_ids[0];
+                if !mentions.iter().any(|existing| existing == matched_id) {
+                    mentions.push(matched_id.clone());
+                }
+            }
+            next_allowed_byte = at_idx + 1 + name_matched_bytes;
+            break;
+        }
+
+        if mentions.len() >= dispatch_core::MAX_COMMS_MENTIONS_PER_MESSAGE {
+            break;
+        }
+    }
+
+    mentions
+}
+
+pub(crate) async fn load_org_roster_snapshot(
+    backend: &dyn OwnerBackend,
+    org_id: &OrgId,
+) -> Result<(OrgRoster, Vec<Team>, Vec<Agent>), OwnerError> {
+    let org = backend
+        .get_organization(org_id)
+        .await?
+        .ok_or(OwnerError::NotFound("organization not found"))?;
+    let teams = backend.list_teams_for_org(org_id).await?;
+    let agents = backend.list_agents_for_org(org_id).await?;
+    let roster = build_org_roster_from_parts(&org, &teams, &agents)?;
+    Ok((roster, teams, agents))
+}
+
+pub(crate) fn build_org_roster_from_parts(
+    org: &Organization,
+    teams: &[Team],
+    agents: &[Agent],
+) -> Result<OrgRoster, OwnerError> {
+    let mut roster = OrgRoster::new();
+    roster
+        .register_organization(org.clone())
+        .map_err(|_| OwnerError::Internal)?;
+
+    let mut pending_leads = Vec::new();
+    for team in teams {
+        let base = Team::new(
+            team.id().clone(),
+            team.org_id().clone(),
+            team.name(),
+            team.key(),
+        )
+        .map_err(|_| OwnerError::Internal)?;
+        roster
+            .register_team(base)
+            .map_err(|_| OwnerError::Internal)?;
+        if let Some(lead) = team.lead_agent_id() {
+            pending_leads.push((team.id().clone(), lead.clone()));
+        }
+    }
+
+    let mut pending_managers = Vec::new();
+    for agent in agents {
+        let base = match agent.host_id() {
+            Some(h) => Agent::new_with_host(
+                agent.id().clone(),
+                agent.org_id().clone(),
+                agent.team_id().clone(),
+                agent.name(),
+                agent.role(),
+                agent.runtime(),
+                h.clone(),
+            ),
+            None => Agent::new(
+                agent.id().clone(),
+                agent.org_id().clone(),
+                agent.team_id().clone(),
+                agent.name(),
+                agent.role(),
+                agent.runtime(),
+            ),
+        }
+        .map_err(|_| OwnerError::Internal)?
+        .with_credentials(agent.credential_grants().iter().cloned())
+        .with_permissions(agent.execution_permissions().iter().copied())
+        .with_status(agent.status())
+        .with_chat_autonomy_mode(agent.chat_autonomy_mode());
+        roster
+            .register_agent(base)
+            .map_err(|_| OwnerError::Internal)?;
+        if let Some(mgr) = agent.reports_to() {
+            pending_managers.push((agent.id().clone(), mgr.clone()));
+        }
+    }
+    for (aid, mgr) in pending_managers {
+        roster
+            .set_manager(&aid, Some(mgr))
+            .map_err(|_| OwnerError::Internal)?;
+    }
+    for (tid, lead) in pending_leads {
+        roster
+            .set_team_lead_hydrated(&tid, Some(lead))
+            .map_err(|_| OwnerError::Internal)?;
+    }
+    Ok(roster)
+}
+
+fn assemble_room_summary(
+    room: &CommsRoomRecord,
+    participants: &[CommsParticipantRecord],
+    agents: &[Agent],
+    teams: &[Team],
+    latest_message: Option<&CommsMessageRecord>,
+    message_count: u64,
+    active_turn_count: u64,
+) -> CommsRoomSummary {
+    let agent_by_id: HashMap<&AgentId, &Agent> = agents.iter().map(|a| (a.id(), a)).collect();
+    let team_by_id: HashMap<&TeamId, &Team> = teams.iter().map(|t| (t.id(), t)).collect();
+
+    let participant_summaries = participants
+        .iter()
+        .filter_map(|p| {
+            let a = agent_by_id.get(&p.agent_id)?;
+            let team = team_by_id.get(a.team_id());
+            let team_name = team
+                .map(|t| t.name().to_string())
+                .unwrap_or_else(|| a.team_id().as_str().to_string());
+            let is_team_lead = team.is_some_and(|t| t.lead_agent_id() == Some(a.id()));
+            Some(CommsParticipantSummary {
+                agent_id: a.id().clone(),
+                agent_name: a.name().to_string(),
+                agent_role: a.role().to_string(),
+                team_id: a.team_id().clone(),
+                team_name,
+                is_team_lead,
+                status: a.status().into(),
+            })
+        })
+        .collect();
+
+    let (latest_preview, latest_sender, latest_at) = match latest_message {
+        Some(m) => {
+            let sender = match m.sender_kind {
+                CommsMessageSenderKind::Owner => Some("Owner".to_string()),
+                CommsMessageSenderKind::System => Some("System".to_string()),
+                CommsMessageSenderKind::Agent => m
+                    .sender_agent_id
+                    .as_ref()
+                    .and_then(|aid| agent_by_id.get(aid))
+                    .map(|a| a.name().to_string())
+                    .or_else(|| m.sender_agent_id.as_ref().map(|id| id.as_str().to_string())),
+            };
+            (
+                format_chat_message_preview(&m.content),
+                sender,
+                Some(m.created_at),
+            )
+        }
+        None => (None, None, None),
+    };
+
+    CommsRoomSummary {
+        id: room.id.clone(),
+        org_id: room.org_id.clone(),
+        title: room.title.clone(),
+        topic: room.topic.clone(),
+        kind: room.kind,
+        status: room.status,
+        pause_reason: room.pause_reason.clone(),
+        created_by_agent_id: room.created_by_agent_id.clone(),
+        created_by_owner: room.created_by_owner,
+        parent_chat_session_id: room.parent_chat_session_id.clone(),
+        product_id: room.product_id.clone(),
+        project_id: room.project_id.clone(),
+        ticket_id: room.ticket_id.clone(),
+        turn_count: room.turn_count,
+        turn_limit: room.turn_limit,
+        escalation_card_id: room.escalation_card_id.clone(),
+        participants: participant_summaries,
+        latest_message_preview: latest_preview,
+        latest_message_sender: latest_sender,
+        latest_message_at: latest_at,
+        message_count,
+        active_turn_count,
+        created_at: room.created_at,
+        updated_at: room.updated_at,
+        closed_at: room.closed_at,
+    }
+}
+
+fn format_participant_item(
+    p: &CommsParticipantRecord,
+    agents: &[Agent],
+    teams: &[Team],
+) -> CommsParticipantItem {
+    let agent = agents.iter().find(|a| a.id() == &p.agent_id);
+    let team = agent.and_then(|a| teams.iter().find(|t| t.id() == a.team_id()));
+    let invited_by_name = p.invited_by_agent_id.as_ref().and_then(|inv_id| {
+        agents
+            .iter()
+            .find(|a| a.id() == inv_id)
+            .map(|a| a.name().to_string())
+    });
+    let team_id = agent
+        .map(|a| a.team_id().clone())
+        .unwrap_or_else(|| TeamId::new("team_unknown").expect("static id"));
+    CommsParticipantItem {
+        room_id: p.room_id.clone(),
+        agent_id: p.agent_id.clone(),
+        agent_name: agent
+            .map(|a| a.name().to_string())
+            .unwrap_or_else(|| p.agent_id.as_str().to_string()),
+        agent_role: agent
+            .map(|a| a.role().to_string())
+            .unwrap_or_else(|| "agent".to_string()),
+        team_id: team_id.clone(),
+        team_name: team
+            .map(|t| t.name().to_string())
+            .unwrap_or_else(|| team_id.as_str().to_string()),
+        is_team_lead: team.is_some_and(|t| t.lead_agent_id() == Some(&p.agent_id)),
+        status: agent
+            .map(|a| a.status().into())
+            .unwrap_or(super::types::OwnerAgentStatus::Disabled),
+        invited_by_agent_id: p.invited_by_agent_id.clone(),
+        invited_by_agent_name: invited_by_name,
+        invited_by_owner: p.invited_by_owner,
+        joined_at: p.joined_at,
+    }
+}
+
+fn format_message_item(m: &CommsMessageRecord, agents: &[Agent]) -> CommsMessageItem {
+    let sender_name = match m.sender_kind {
+        CommsMessageSenderKind::Owner => Some("Owner".to_string()),
+        CommsMessageSenderKind::System => Some("System".to_string()),
+        CommsMessageSenderKind::Agent => m.sender_agent_id.as_ref().map(|aid| {
+            agents
+                .iter()
+                .find(|a| a.id() == aid)
+                .map(|a| a.name().to_string())
+                .unwrap_or_else(|| aid.as_str().to_string())
+        }),
+    };
+    CommsMessageItem {
+        id: m.id.clone(),
+        room_id: m.room_id.clone(),
+        seq: m.seq,
+        sender_kind: m.sender_kind,
+        sender_agent_id: m.sender_agent_id.clone(),
+        sender_name,
+        content: m.content.clone(),
+        mentioned_agent_ids: m.mentioned_agent_ids.clone(),
+        model: m.model.clone(),
+        tool_summary_json: m.tool_summary_json.clone(),
+        created_at: m.created_at,
+    }
+}
+
+fn format_turn_item(t: &CommsTurnRecord, agents: &[Agent]) -> CommsTurnItem {
+    let target_name = agents
+        .iter()
+        .find(|a| a.id() == &t.target_agent_id)
+        .map(|a| a.name().to_string())
+        .unwrap_or_else(|| t.target_agent_id.as_str().to_string());
+    CommsTurnItem {
+        id: t.id.clone(),
+        room_id: t.room_id.clone(),
+        target_agent_id: t.target_agent_id.clone(),
+        target_agent_name: target_name,
+        triggered_by_message_id: t.triggered_by_message_id.clone(),
+        status: t.status,
+        error_message: t.error_message.clone(),
+        created_at: t.created_at,
+        started_at: t.started_at,
+        completed_at: t.completed_at,
+    }
+}
+
+fn map_comms_err(err: CommsError) -> OwnerError {
+    match err {
+        CommsError::EmptyField { .. } => OwnerError::BadRequest("required room field is empty"),
+        CommsError::TooLong { .. } => OwnerError::BadRequest("room field exceeds maximum length"),
+        CommsError::InvalidCharacters { .. } => {
+            OwnerError::BadRequest("room field contains invalid control characters")
+        }
+        CommsError::TooManyMentions { .. } => {
+            OwnerError::BadRequest("a room message may mention at most 3 agents")
+        }
+        CommsError::InvalidTurnLimit { .. } => {
+            OwnerError::BadRequest("room turn_limit must be between 1 and 200")
+        }
+        _ => OwnerError::BadRequest("invalid agent comms room parameter"),
+    }
+}
+
+fn map_comms_roster_err(err: RosterError) -> OwnerError {
+    match err {
+        RosterError::EmptyRoomParticipants => {
+            OwnerError::BadRequest("room must include at least one other active participant")
+        }
+        RosterError::AgentNotFound(_) => OwnerError::NotFound("agent not found in organization"),
+        RosterError::AgentNotActive { .. } => {
+            OwnerError::Forbidden("agent is not active in the organization roster")
+        }
+        RosterError::CrossOrgCommunication { .. } => {
+            OwnerError::Forbidden("cross-organization communication is forbidden")
+        }
+        RosterError::UnauthorizedRoomParticipant { .. } => OwnerError::Forbidden(
+            "participant is not reachable under the organization communication topology",
+        ),
+        RosterError::CrossTeamRoomUnauthorized { .. } => {
+            OwnerError::Forbidden("only a team lead or executive may open a cross-team room")
+        }
+        RosterError::NotRoomParticipant { .. } => {
+            OwnerError::Forbidden("agent is not a participant in this room")
+        }
+        RosterError::InviteUnauthorized { .. } => {
+            OwnerError::Forbidden("only a team lead or executive may invite participants to a room")
+        }
+        RosterError::AlreadyRoomParticipant { .. } => {
+            OwnerError::Conflict("agent is already a participant in this room")
+        }
+        RosterError::InviteeOutOfSubtree { .. } => OwnerError::Forbidden(
+            "inviter may only invite active agents from their own team or reporting subtree",
+        ),
+        _ => OwnerError::Forbidden("communication topology authorization failed"),
+    }
+}
+
+fn generate_hex_id(prefix: &str) -> Result<String, OwnerError> {
+    let mut bytes = [0u8; 12];
+    OsRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|_| OwnerError::Internal)?;
+    let mut out = String::with_capacity(prefix.len() + 24);
+    out.push_str(prefix);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+fn redact_and_validate_title(
+    ai_service: &WorkspaceAiService,
+    raw: &str,
+) -> Result<String, OwnerError> {
+    let valid_raw = validate_comms_room_title(raw).map_err(map_comms_err)?;
+    let (redacted, _) = ai_service.redact_text(&valid_raw);
+    validate_comms_room_title(&redacted).map_err(map_comms_err)
+}
+
+fn redact_and_validate_topic(
+    ai_service: &WorkspaceAiService,
+    raw: &str,
+) -> Result<String, OwnerError> {
+    let valid_raw = validate_comms_room_topic(raw).map_err(map_comms_err)?;
+    if valid_raw.is_empty() {
+        return Ok(String::new());
+    }
+    let (redacted, _) = ai_service.redact_text(&valid_raw);
+    validate_comms_room_topic(&redacted).map_err(map_comms_err)
+}
+
+fn redact_and_validate_message_content(
+    ai_service: &WorkspaceAiService,
+    raw: &str,
+) -> Result<String, OwnerError> {
+    let valid_raw = validate_comms_message_content(raw).map_err(map_comms_err)?;
+    let (redacted, _) = ai_service.redact_text(&valid_raw);
+    validate_comms_message_content(&redacted).map_err(map_comms_err)
+}
+
+fn build_silent_empty_turn_error_message(
+    ai_service: &WorkspaceAiService,
+    tool_calls: &[Value],
+    declined_approvals: &[String],
+) -> String {
+    let mut failed_tools: Vec<String> = Vec::new();
+    for entry in tool_calls {
+        let succeeded = entry
+            .get("succeeded")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !succeeded {
+            let name = entry
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown_tool");
+            let summary = entry
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let label = match summary {
+                Some(s) => format!("{name}: {}", truncate_utf8(s, 80)),
+                None => name.to_string(),
+            };
+            if failed_tools.len() < 4 && !failed_tools.contains(&label) {
+                failed_tools.push(label);
+            }
+        }
+    }
+
+    let raw_msg = if !failed_tools.is_empty() {
+        let failed_tools_summary = truncate_utf8(&failed_tools.join("; "), 240);
+        format!(
+            "Agent turn ended without posting a response after a tool call was blocked or failed ({failed_tools_summary}). Agent comms rooms run in read-only mode; shell commands and file edits are disabled."
+        )
+    } else if !declined_approvals.is_empty() {
+        let mut unique_declines: Vec<&str> = Vec::new();
+        for d in declined_approvals {
+            if unique_declines.len() < 3 && !unique_declines.contains(&d.as_str()) {
+                unique_declines.push(d.as_str());
+            }
+        }
+        let declined_summary = truncate_utf8(&unique_declines.join("; "), 240);
+        format!(
+            "Agent turn ended without posting a response after a read-only permission request was declined ({declined_summary}). Agent comms rooms run in read-only mode; shell commands and file edits are disabled."
+        )
+    } else {
+        "Agent turn ended without posting a response.".to_string()
+    };
+
+    let (safe_msg, _) = ai_service.redact_text(&raw_msg);
+    truncate_utf8(safe_msg.trim(), 512)
+}
+
+fn format_decision_card_resolution_owner_message(record: &DecisionCardRecord) -> Option<String> {
+    let resolution_rec = record.card.resolution()?;
+    let resolution_action = record
+        .inbox_metadata
+        .get("resolution_action")
+        .and_then(Value::as_str);
+    let selected_option = record
+        .inbox_metadata
+        .get("resolution_selected_option")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let resolution_note = record
+        .inbox_metadata
+        .get("resolution_note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let formatted = match &resolution_rec.resolution {
+        DecisionResolution::Answered { answer } => {
+            let trimmed_answer = answer.trim();
+            if resolution_action == Some("request_changes") {
+                let body = resolution_note.unwrap_or(trimmed_answer);
+                format!("Owner requested changes on Decision Card:\n\n{body}")
+            } else if let Some(opt) = selected_option {
+                if let Some(note) = resolution_note {
+                    format!("Owner responded to Decision Card (selected: {opt}):\n\n{note}")
+                } else if !trimmed_answer.is_empty() && trimmed_answer != opt {
+                    format!(
+                        "Owner responded to Decision Card (selected: {opt}):\n\n{trimmed_answer}"
+                    )
+                } else {
+                    format!("Owner responded to Decision Card:\n\nSelected option: {opt}")
+                }
+            } else {
+                format!("Owner responded to Decision Card:\n\n{trimmed_answer}")
+            }
+        }
+        DecisionResolution::Approved { note } => {
+            let trimmed_note = note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(resolution_note);
+            match (selected_option, trimmed_note) {
+                (Some(opt), Some(n)) if n != opt => {
+                    format!("Owner approved Decision Card (selected: {opt}):\n\n{n}")
+                }
+                (Some(opt), _) => {
+                    format!("Owner approved Decision Card:\n\nSelected option: {opt}")
+                }
+                (None, Some(n)) => format!("Owner approved Decision Card:\n\n{n}"),
+                (None, None) => "Owner approved Decision Card.".to_string(),
+            }
+        }
+        DecisionResolution::ExactPlanApproved {
+            approved_plan_sha256,
+            note,
+        } => {
+            let trimmed_note = note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(resolution_note);
+            match trimmed_note {
+                Some(n) => format!(
+                    "Owner approved exact plan ({}):\n\n{n}",
+                    approved_plan_sha256.as_str()
+                ),
+                None => format!(
+                    "Owner approved exact plan ({}).",
+                    approved_plan_sha256.as_str()
+                ),
+            }
+        }
+        DecisionResolution::EscalationResolved { note } => {
+            let trimmed_note = note.trim();
+            let effective_note = if !trimmed_note.is_empty() {
+                Some(trimmed_note)
+            } else {
+                resolution_note
+            };
+            match (selected_option, effective_note) {
+                (Some(opt), Some(n)) if n != opt => {
+                    format!("Owner resolved Decision Card escalation (selected: {opt}):\n\n{n}")
+                }
+                (Some(opt), _) => {
+                    format!("Owner resolved Decision Card escalation:\n\nSelected option: {opt}")
+                }
+                (None, Some(n)) => {
+                    format!("Owner resolved Decision Card escalation:\n\n{n}")
+                }
+                (None, None) => "Owner resolved Decision Card escalation.".to_string(),
+            }
+        }
+        DecisionResolution::HoldReconciled { outcome, note } => {
+            let outcome_label = terminal_outcome_str(*outcome);
+            let trimmed_note = note.trim();
+            if trimmed_note.is_empty() {
+                format!("Owner reconciled Decision Card hold ({outcome_label}).")
+            } else {
+                format!("Owner reconciled Decision Card hold ({outcome_label}):\n\n{trimmed_note}")
+            }
+        }
+        DecisionResolution::Rejected { reason } => {
+            let trimmed_reason = reason.trim();
+            if trimmed_reason.is_empty() {
+                "Owner rejected Decision Card.".to_string()
+            } else {
+                format!("Owner rejected Decision Card:\n\n{trimmed_reason}")
+            }
+        }
+        DecisionResolution::Superseded { .. } | DecisionResolution::Expired => return None,
+    };
+
+    Some(formatted)
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ServerConfig;
+    use crate::owner::NoopChatWorktreeManager;
+    use crate::owner::backend::ClaimNextCommsTurnResult;
+    use crate::owner::memory::InMemoryOwnerBackend;
+    use crate::owner::providers::ProviderSetupService;
+    use crate::runtime::HarnessProviderRegistry;
+    use dispatch_core::RuntimeKind;
+
+    struct WakeTestFixture {
+        backend: Arc<InMemoryOwnerBackend>,
+        owner: OwnerService,
+        auth: AuthService,
+        ai_service: WorkspaceAiService,
+        chat_runtime: ChatRuntimeEngine,
+        hosts: HostService,
+        org_id: OrgId,
+        room_id: RoomId,
+        remote_turn_id: RoomTurnId,
+        queued_turn_id: RoomTurnId,
+    }
+
+    async fn setup_wake_test_fixture(claim_first_turn_as_remote: bool) -> WakeTestFixture {
+        let backend = Arc::new(InMemoryOwnerBackend::new());
+        let org_id = OrgId::new("org_wake_retry").unwrap();
+        let team_id = TeamId::new("team_wake_retry").unwrap();
+        let agent_a = AgentId::new("agent_wake_a").unwrap();
+        let agent_b = AgentId::new("agent_wake_b").unwrap();
+
+        backend
+            .seed_organization(
+                Organization::new(org_id.clone(), "Wake Retry Org", "wake-retry-org").unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Core", "CORE").unwrap())
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_a.clone(),
+                    org_id.clone(),
+                    team_id.clone(),
+                    "Agent A",
+                    "Lead",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_b.clone(),
+                    org_id.clone(),
+                    team_id.clone(),
+                    "Agent B",
+                    "Engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let room_id = RoomId::new("room_wake_retry_1").unwrap();
+        let now = Utc::now();
+        backend
+            .create_comms_room(&NewCommsRoomInput {
+                room: CommsRoomRecord {
+                    id: room_id.clone(),
+                    org_id: org_id.clone(),
+                    title: "Wake Retry Room".to_string(),
+                    topic: String::new(),
+                    kind: CommsRoomKind::IntraTeam,
+                    status: CommsRoomStatus::Active,
+                    pause_reason: None,
+                    created_by_agent_id: None,
+                    created_by_owner: true,
+                    parent_chat_session_id: None,
+                    product_id: None,
+                    project_id: None,
+                    ticket_id: None,
+                    turn_count: 0,
+                    turn_limit: DEFAULT_COMMS_ROOM_TURN_LIMIT,
+                    escalation_card_id: None,
+                    created_at: now,
+                    updated_at: now,
+                    closed_at: None,
+                },
+                participants: vec![
+                    CommsParticipantRecord {
+                        room_id: room_id.clone(),
+                        agent_id: agent_a.clone(),
+                        org_id: org_id.clone(),
+                        invited_by_agent_id: None,
+                        invited_by_owner: true,
+                        joined_at: now,
+                    },
+                    CommsParticipantRecord {
+                        room_id: room_id.clone(),
+                        agent_id: agent_b.clone(),
+                        org_id: org_id.clone(),
+                        invited_by_agent_id: None,
+                        invited_by_owner: true,
+                        joined_at: now,
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+
+        let msg_id = RoomMessageId::new("rmsg_wake_retry_1").unwrap();
+        let remote_turn_id = RoomTurnId::new("rturn_wake_remote").unwrap();
+        let queued_turn_id = RoomTurnId::new("rturn_wake_queued").unwrap();
+        backend
+            .append_comms_message_and_enqueue_turns(
+                &AppendCommsMessageInput {
+                    id: msg_id.clone(),
+                    org_id: org_id.clone(),
+                    room_id: room_id.clone(),
+                    sender_kind: CommsMessageSenderKind::Owner,
+                    sender_agent_id: None,
+                    turn_id: None,
+                    content: "Check transient wake retry".to_string(),
+                    mentioned_agent_ids: vec![agent_a.clone(), agent_b.clone()],
+                    model: None,
+                    tool_summary_json: None,
+                    resume_from_owner_input: false,
+                    expected_escalation_card_id: None,
+                    allow_non_active_for_close: false,
+                },
+                &[
+                    EnqueueCommsTurnInput {
+                        id: remote_turn_id.clone(),
+                        org_id: org_id.clone(),
+                        room_id: room_id.clone(),
+                        target_agent_id: agent_a,
+                        triggered_by_message_id: msg_id.clone(),
+                    },
+                    EnqueueCommsTurnInput {
+                        id: queued_turn_id.clone(),
+                        org_id: org_id.clone(),
+                        room_id: room_id.clone(),
+                        target_agent_id: agent_b,
+                        triggered_by_message_id: msg_id,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        if claim_first_turn_as_remote {
+            let claimed = backend
+                .claim_next_queued_comms_turn(&org_id, &room_id)
+                .await
+                .unwrap();
+            assert!(matches!(claimed, ClaimNextCommsTurnResult::Claimed { .. }));
+        }
+
+        let cfg = Arc::new(ServerConfig::from_map(&HashMap::new()).unwrap());
+        let owner = OwnerService::new(backend.clone(), Arc::clone(&cfg));
+        let auth = AuthService::in_memory(cfg);
+        let ai_service = WorkspaceAiService::unconfigured();
+        let providers = ProviderSetupService::in_memory_default();
+        let hosts = providers.build_host_service();
+        let chat_runtime = ChatRuntimeEngine::new(
+            HarnessProviderRegistry::default_unconfigured(),
+            Arc::new(NoopChatWorktreeManager),
+        )
+        .with_host_service(hosts.clone());
+
+        WakeTestFixture {
+            backend,
+            owner,
+            auth,
+            ai_service,
+            chat_runtime,
+            hosts,
+            org_id,
+            room_id,
+            remote_turn_id,
+            queued_turn_id,
+        }
+    }
+
+    #[tokio::test]
+    async fn lease_expiry_wake_retries_transient_backend_errors_and_recovers_queued_turn() {
+        let f = setup_wake_test_fixture(true).await;
+        let engine = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_millis(80))
+            .with_orphan_running_grace(Duration::ZERO)
+            .with_lease_wake_retry_base_delay(Duration::from_millis(15));
+
+        // Inject 1 transient `get_comms_room` failure followed by 1 transient `list_comms_turns`
+        // failure during wake verification.
+        *engine
+            .test_fail_wake_get_comms_room_remaining
+            .lock()
+            .unwrap() = 1;
+        *engine
+            .test_fail_wake_list_comms_turns_remaining
+            .lock()
+            .unwrap() = 1;
+
+        assert!(engine.schedule_lease_expiry_wake(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+            Duration::from_millis(90),
+        ));
+
+        let turns = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let turns = f
+                    .backend
+                    .list_comms_turns(&f.org_id, &f.room_id)
+                    .await
+                    .unwrap();
+                let remote = turns.iter().find(|t| t.id == f.remote_turn_id).unwrap();
+                let queued = turns.iter().find(|t| t.id == f.queued_turn_id).unwrap();
+                if remote.status == CommsTurnStatus::Interrupted
+                    && !queued.status.is_active()
+                    && engine.active_room_slot_count() == 0
+                    && engine.pending_lease_wake_count() == 0
+                {
+                    break turns;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("transient backend errors during lease-expiry wake must reschedule and recover");
+
+        assert_eq!(
+            *engine
+                .test_fail_wake_get_comms_room_remaining
+                .lock()
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            *engine
+                .test_fail_wake_list_comms_turns_remaining
+                .lock()
+                .unwrap(),
+            0
+        );
+        let remote = turns.iter().find(|t| t.id == f.remote_turn_id).unwrap();
+        assert_eq!(remote.status, CommsTurnStatus::Interrupted);
+        assert_eq!(
+            remote.error_message.as_deref(),
+            Some("Recovered stale running turn")
+        );
+        let queued = turns.iter().find(|t| t.id == f.queued_turn_id).unwrap();
+        assert!(!queued.status.is_active());
+        assert_eq!(engine.pending_lease_wake_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn lease_expiry_wake_stops_cleanly_at_retry_bound_on_persistent_backend_error() {
+        let expected_calls = 1 + usize::from(MAX_LEASE_WAKE_RETRIES);
+
+        // 1. Persistent `get_comms_room` failure stops after MAX_LEASE_WAKE_RETRIES retries.
+        let f1 = setup_wake_test_fixture(true).await;
+        let engine1 = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_millis(60))
+            .with_orphan_running_grace(Duration::ZERO)
+            .with_lease_wake_retry_base_delay(Duration::from_millis(10));
+        *engine1
+            .test_fail_wake_get_comms_room_remaining
+            .lock()
+            .unwrap() = 100;
+
+        assert!(engine1.schedule_lease_expiry_wake(
+            f1.owner.clone(),
+            f1.auth.clone(),
+            f1.ai_service.clone(),
+            f1.chat_runtime.clone(),
+            f1.hosts.clone(),
+            f1.org_id.clone(),
+            f1.room_id.clone(),
+            Duration::from_millis(50),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if engine1
+                    .test_wake_get_comms_room_calls
+                    .load(Ordering::SeqCst)
+                    == expected_calls
+                    && engine1.pending_lease_wake_count() == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("persistent get_comms_room failure must stop after MAX_LEASE_WAKE_RETRIES");
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            engine1
+                .test_wake_get_comms_room_calls
+                .load(Ordering::SeqCst),
+            expected_calls,
+            "exhausted retries must not schedule additional wake attempts"
+        );
+        assert_eq!(engine1.pending_lease_wake_count(), 0);
+
+        // 2. Persistent `list_comms_turns` failure stops after MAX_LEASE_WAKE_RETRIES retries.
+        let f2 = setup_wake_test_fixture(true).await;
+        let engine2 = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_millis(60))
+            .with_orphan_running_grace(Duration::ZERO)
+            .with_lease_wake_retry_base_delay(Duration::from_millis(10));
+        *engine2
+            .test_fail_wake_list_comms_turns_remaining
+            .lock()
+            .unwrap() = 100;
+
+        assert!(engine2.schedule_lease_expiry_wake(
+            f2.owner.clone(),
+            f2.auth.clone(),
+            f2.ai_service.clone(),
+            f2.chat_runtime.clone(),
+            f2.hosts.clone(),
+            f2.org_id.clone(),
+            f2.room_id.clone(),
+            Duration::from_millis(50),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if engine2
+                    .test_wake_list_comms_turns_calls
+                    .load(Ordering::SeqCst)
+                    == expected_calls
+                    && engine2.pending_lease_wake_count() == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("persistent list_comms_turns failure must stop after MAX_LEASE_WAKE_RETRIES");
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            engine2
+                .test_wake_list_comms_turns_calls
+                .load(Ordering::SeqCst),
+            expected_calls
+        );
+        assert_eq!(engine2.pending_lease_wake_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn release_slot_and_recheck_queued_schedules_retry_wake_on_transient_backend_error() {
+        let f = setup_wake_test_fixture(true).await;
+        let engine = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_millis(100))
+            .with_orphan_running_grace(Duration::ZERO)
+            .with_lease_wake_retry_base_delay(Duration::from_millis(20));
+
+        // Direct unit check: both `get_comms_room` and `list_comms_turns` errors return
+        // `RecheckOutcome::ScheduleRetryWake` instead of `RecheckOutcome::Exit`.
+        let key = (f.org_id.clone(), f.room_id.clone());
+        {
+            engine.room_slots.lock().unwrap().insert(key.clone());
+            let mut guard = RoomSlotGuard {
+                slots: Arc::clone(&engine.room_slots),
+                key: key.clone(),
+                released: false,
+            };
+            *engine
+                .test_fail_wake_get_comms_room_remaining
+                .lock()
+                .unwrap() = 1;
+            let outcome = engine
+                .release_slot_and_recheck_queued(
+                    f.backend.as_ref(),
+                    &f.org_id,
+                    &f.room_id,
+                    &mut guard,
+                )
+                .await;
+            assert!(matches!(outcome, RecheckOutcome::ScheduleRetryWake));
+            assert_eq!(engine.active_room_slot_count(), 0);
+        }
+        {
+            engine.room_slots.lock().unwrap().insert(key.clone());
+            let mut guard = RoomSlotGuard {
+                slots: Arc::clone(&engine.room_slots),
+                key,
+                released: false,
+            };
+            *engine
+                .test_fail_wake_list_comms_turns_remaining
+                .lock()
+                .unwrap() = 1;
+            let outcome = engine
+                .release_slot_and_recheck_queued(
+                    f.backend.as_ref(),
+                    &f.org_id,
+                    &f.room_id,
+                    &mut guard,
+                )
+                .await;
+            assert!(matches!(outcome, RecheckOutcome::ScheduleRetryWake));
+            assert_eq!(engine.active_room_slot_count(), 0);
+        }
+
+        // End-to-end check: a transient backend error during `drain_room_turns`'s
+        // `release_slot_and_recheck_queued` schedules a bounded retry wake rather than dropping
+        // the queued turn, and recovers once the transient error clears and the lease expires.
+        *engine
+            .test_fail_wake_get_comms_room_remaining
+            .lock()
+            .unwrap() = 1;
+        engine.ensure_room_worker(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+        );
+
+        let turns = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let turns = f
+                    .backend
+                    .list_comms_turns(&f.org_id, &f.room_id)
+                    .await
+                    .unwrap();
+                let remote = turns.iter().find(|t| t.id == f.remote_turn_id).unwrap();
+                let queued = turns.iter().find(|t| t.id == f.queued_turn_id).unwrap();
+                if remote.status == CommsTurnStatus::Interrupted
+                    && !queued.status.is_active()
+                    && engine.active_room_slot_count() == 0
+                    && engine.pending_lease_wake_count() == 0
+                {
+                    break turns;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("transient backend error in release_slot_and_recheck_queued must reschedule and recover queued turns");
+
+        assert_eq!(
+            turns
+                .iter()
+                .find(|t| t.id == f.remote_turn_id)
+                .unwrap()
+                .status,
+            CommsTurnStatus::Interrupted
+        );
+        assert!(
+            !turns
+                .iter()
+                .find(|t| t.id == f.queued_turn_id)
+                .unwrap()
+                .status
+                .is_active()
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_room_turns_retries_transient_claim_error_and_recovers_queued_turn() {
+        let f = setup_wake_test_fixture(false).await;
+        let engine = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_millis(120))
+            .with_orphan_running_grace(Duration::ZERO)
+            .with_lease_wake_retry_base_delay(Duration::from_millis(15));
+
+        // Simulate 2 transient `claim_next_queued_comms_turn` conflicts (e.g. Postgres row-lock
+        // contention) before succeeding.
+        *engine.test_fail_claim_next_turn_remaining.lock().unwrap() = 2;
+
+        engine.ensure_room_worker(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+        );
+
+        let turns = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let turns = f
+                    .backend
+                    .list_comms_turns(&f.org_id, &f.room_id)
+                    .await
+                    .unwrap();
+                let all_terminal = turns.iter().all(|t| !t.status.is_active());
+                if all_terminal
+                    && engine.active_room_slot_count() == 0
+                    && engine.pending_lease_wake_count() == 0
+                {
+                    break turns;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect(
+            "transient claim_next_queued_comms_turn errors must reschedule and drain queued turns",
+        );
+
+        assert_eq!(
+            *engine.test_fail_claim_next_turn_remaining.lock().unwrap(),
+            0
+        );
+        assert!(
+            engine.test_claim_next_turn_calls.load(Ordering::SeqCst) >= 4,
+            "expected 2 failed claims plus successful claims for both turns"
+        );
+        assert!(turns.iter().all(|t| !t.status.is_active()));
+        assert_eq!(engine.active_room_slot_count(), 0);
+        assert_eq!(engine.pending_lease_wake_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn drain_room_turns_stops_cleanly_at_retry_bound_on_persistent_claim_error() {
+        let expected_calls = 1 + usize::from(MAX_LEASE_WAKE_RETRIES);
+        let f = setup_wake_test_fixture(false).await;
+        let engine = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_millis(100))
+            .with_orphan_running_grace(Duration::ZERO)
+            .with_lease_wake_retry_base_delay(Duration::from_millis(10));
+
+        // Read checks (`get_comms_room` / `list_comms_turns`) succeed, while every claim write
+        // fails persistently. Retries must still terminate cleanly at MAX_LEASE_WAKE_RETRIES.
+        *engine.test_fail_claim_next_turn_remaining.lock().unwrap() = 100;
+
+        engine.ensure_room_worker(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if engine.test_claim_next_turn_calls.load(Ordering::SeqCst) == expected_calls
+                    && engine.active_room_slot_count() == 0
+                    && engine.pending_lease_wake_count() == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("persistent claim_next_queued_comms_turn failure must stop after MAX_LEASE_WAKE_RETRIES");
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            engine.test_claim_next_turn_calls.load(Ordering::SeqCst),
+            expected_calls,
+            "exhausted claim retries must not ping-pong when wake read checks succeed"
+        );
+        assert_eq!(engine.active_room_slot_count(), 0);
+        assert_eq!(engine.pending_lease_wake_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn earlier_retry_wake_supersedes_later_pending_lease_wake() {
+        let f = setup_wake_test_fixture(false).await;
+        let engine = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_secs(60))
+            .with_orphan_running_grace(Duration::ZERO)
+            .with_lease_wake_retry_base_delay(Duration::from_millis(50));
+
+        // 1. Register a 60s lease-expiry wake for the room.
+        assert!(engine.schedule_lease_expiry_wake(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+            Duration::from_secs(60),
+        ));
+        assert_eq!(engine.pending_lease_wake_count(), 1);
+
+        // 2. Schedule a strictly earlier 200ms retry wake for the same room; it must cancel and
+        //    supersede the 60s wake while preserving at-most-one pending wake entry.
+        let started = std::time::Instant::now();
+        assert!(engine.schedule_lease_expiry_wake_attempt(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+            Duration::from_millis(200),
+            1,
+            0,
+        ));
+        assert_eq!(engine.pending_lease_wake_count(), 1);
+
+        // 3. A subsequent later wake must NOT supersede the active 200ms wake.
+        assert!(!engine.schedule_lease_expiry_wake(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+            Duration::from_secs(30),
+        ));
+        assert_eq!(engine.pending_lease_wake_count(), 1);
+
+        // 4. Yield briefly so the cancelled 60s task drops its RAII guard, and confirm it does
+        //    NOT evict the newer 200ms replacement entry.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(
+            engine.pending_lease_wake_count(),
+            1,
+            "cancelled superseded wake guard must never evict the replacement wake"
+        );
+
+        // 5. Wait for the 200ms wake to fire and drain the queued turns well before 60s.
+        let turns = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let turns = f
+                    .backend
+                    .list_comms_turns(&f.org_id, &f.room_id)
+                    .await
+                    .unwrap();
+                if turns.iter().all(|t| !t.status.is_active())
+                    && engine.active_room_slot_count() == 0
+                    && engine.pending_lease_wake_count() == 0
+                {
+                    break turns;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("200ms retry wake must supersede existing 60s lease wake and run promptly");
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "superseded wake took unexpectedly long: {elapsed:?}"
+        );
+        assert!(turns.iter().all(|t| !t.status.is_active()));
+        // 1 call from the superseding 200ms wake check + 1 call from `release_slot_and_recheck_queued`
+        // when the woken worker finishes draining.
+        assert_eq!(
+            engine.test_wake_get_comms_room_calls.load(Ordering::SeqCst),
+            2,
+            "expected exactly one wake check plus one worker-exit recheck"
+        );
+        assert_eq!(engine.pending_lease_wake_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn superseding_wake_preserves_monotonic_claim_retry_attempt() {
+        let f = setup_wake_test_fixture(false).await;
+        let engine = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_secs(60))
+            .with_orphan_running_grace(Duration::ZERO)
+            .with_lease_wake_retry_base_delay(Duration::from_millis(50));
+
+        // 1. Register a later wake carrying an exhausted claim_retry_attempt.
+        assert!(engine.schedule_lease_expiry_wake_attempt(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+            Duration::from_secs(60),
+            0,
+            MAX_LEASE_WAKE_RETRIES,
+        ));
+
+        // 2. Supersede it with an earlier wake carrying claim_retry_attempt == 0.
+        //    The stored claim_retry_attempt must remain monotonic (MAX_LEASE_WAKE_RETRIES).
+        *engine.test_fail_claim_next_turn_remaining.lock().unwrap() = 10;
+        assert!(engine.schedule_lease_expiry_wake_attempt(
+            f.owner.clone(),
+            f.auth.clone(),
+            f.ai_service.clone(),
+            f.chat_runtime.clone(),
+            f.hosts.clone(),
+            f.org_id.clone(),
+            f.room_id.clone(),
+            Duration::from_millis(200),
+            1,
+            0,
+        ));
+        {
+            let wakes = engine.pending_lease_wakes.lock().unwrap();
+            let entry = wakes
+                .get(&(f.org_id.clone(), f.room_id.clone()))
+                .expect("replacement wake must be registered");
+            assert_eq!(entry.claim_retry_attempt, MAX_LEASE_WAKE_RETRIES);
+        }
+
+        // 3. When the superseding wake fires and fails to claim, it must stop after 1 claim
+        //    attempt because claim_retry_attempt was already at MAX_LEASE_WAKE_RETRIES.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if engine.test_claim_next_turn_calls.load(Ordering::SeqCst) == 1
+                    && engine.active_room_slot_count() == 0
+                    && engine.pending_lease_wake_count() == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("superseding wake must fire and stop at preserved claim retry bound");
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            engine.test_claim_next_turn_calls.load(Ordering::SeqCst),
+            1,
+            "superseding wake must not reset claim_retry_attempt below the superseded entry"
+        );
+        assert_eq!(engine.pending_lease_wake_count(), 0);
+    }
+
+    #[test]
+    fn build_room_turn_prompt_warns_against_shell_commands_in_plan_read_only() {
+        let ai_service = WorkspaceAiService::unconfigured();
+        let org_id = OrgId::new("org_prompt_test").unwrap();
+        let team_id = TeamId::new("team_prompt_test").unwrap();
+        let agent_id = AgentId::new("agent_prompt_1").unwrap();
+        let room_id = RoomId::new("room_prompt_1").unwrap();
+        let now = Utc::now();
+
+        let team = Team::new(team_id.clone(), org_id.clone(), "Core", "CORE").unwrap();
+        let agent = Agent::new(
+            agent_id.clone(),
+            org_id.clone(),
+            team_id,
+            "Architect",
+            "architect",
+            RuntimeKind::Codex,
+        )
+        .unwrap();
+        let room = CommsRoomRecord {
+            id: room_id.clone(),
+            org_id: org_id.clone(),
+            title: "Design Sync".to_string(),
+            topic: "API review".to_string(),
+            kind: CommsRoomKind::IntraTeam,
+            status: CommsRoomStatus::Active,
+            pause_reason: None,
+            created_by_agent_id: None,
+            created_by_owner: true,
+            parent_chat_session_id: None,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            turn_count: 1,
+            turn_limit: DEFAULT_COMMS_ROOM_TURN_LIMIT,
+            escalation_card_id: None,
+            created_at: now,
+            updated_at: now,
+            closed_at: None,
+        };
+        let participants = vec![CommsParticipantRecord {
+            room_id,
+            agent_id,
+            org_id,
+            invited_by_agent_id: None,
+            invited_by_owner: true,
+            joined_at: now,
+        }];
+
+        let (workspace_context, _prompt, _history) = build_room_turn_prompt(
+            &ai_service,
+            &room,
+            &agent,
+            &participants,
+            std::slice::from_ref(&agent),
+            &[team],
+            &[],
+        );
+
+        assert!(
+            workspace_context.contains("strictly READ-ONLY discussion"),
+            "workspace context must retain read-only discussion directive: {workspace_context}"
+        );
+        assert!(
+            workspace_context.contains("PlanReadOnly"),
+            "workspace context must explicitly state rooms run under PlanReadOnly: {workspace_context}"
+        );
+        assert!(
+            workspace_context.contains("shell/terminal commands"),
+            "workspace context must explicitly warn against running shell/terminal commands: {workspace_context}"
+        );
+        assert!(
+            workspace_context.contains("post_room_message"),
+            "workspace context must instruct agents to reply with post_room_message: {workspace_context}"
+        );
+        assert!(
+            !workspace_context.contains("read-only file reads"),
+            "workspace context must not contradict PlanReadOnly by suggesting file reads: {workspace_context}"
+        );
+        assert!(
+            workspace_context.contains("5 Dispatch room MCP tools"),
+            "workspace context must direct agents to rely on the transcript and 5 Dispatch room MCP tools: {workspace_context}"
+        );
+    }
+
+    #[test]
+    fn build_silent_empty_turn_error_message_formats_redacts_and_bounds_diagnostics() {
+        let ai_service = WorkspaceAiService::unconfigured();
+
+        // 1. Failed tool call diagnostic names tool + read-only mode and redacts secrets.
+        let tool_msg = build_silent_empty_turn_error_message(
+            &ai_service,
+            &[json!({
+                "tool_name": "run_command",
+                "succeeded": false,
+                "summary": "ls -la with token ghp_123456789012345678901234567890123456",
+            })],
+            &["declined_read_only: permission request blocked".to_string()],
+        );
+        assert!(tool_msg.contains("run_command"));
+        assert!(tool_msg.contains("read-only mode"));
+        assert!(!tool_msg.contains("ghp_123456789012345678901234567890123456"));
+        assert!(tool_msg.len() <= 512);
+
+        // 2. Declined approval alone (no failed tool entry) names declined reason + read-only mode.
+        let declined_msg = build_silent_empty_turn_error_message(
+            &ai_service,
+            &[],
+            &[
+                "declined_read_only: permission request blocked under plan_read_only autonomy"
+                    .to_string(),
+            ],
+        );
+        assert!(declined_msg.contains("declined_read_only"));
+        assert!(declined_msg.contains("read-only mode"));
+        assert!(declined_msg.len() <= 512);
+
+        // 3. No failed tools and no declined approvals uses concise fallback message.
+        let empty_msg = build_silent_empty_turn_error_message(&ai_service, &[], &[]);
+        assert_eq!(empty_msg, "Agent turn ended without posting a response.");
+    }
+
+    #[test]
+    fn build_room_turn_prompt_encourages_mentioning_peer_on_reply_and_clean_messages() {
+        let ai_service = WorkspaceAiService::unconfigured();
+        let org_id = OrgId::new("org_prompt_mention").unwrap();
+        let team_id = TeamId::new("team_prompt_mention").unwrap();
+        let arch_id = AgentId::new("agent_arch").unwrap();
+        let lead_id = AgentId::new("agent_lead").unwrap();
+        let room_id = RoomId::new("room_prompt_mention").unwrap();
+        let now = Utc::now();
+
+        let team = Team::new(team_id.clone(), org_id.clone(), "Core", "CORE").unwrap();
+        let arch = Agent::new(
+            arch_id.clone(),
+            org_id.clone(),
+            team_id.clone(),
+            "Architect",
+            "architect",
+            RuntimeKind::Codex,
+        )
+        .unwrap();
+        let lead = Agent::new(
+            lead_id.clone(),
+            org_id.clone(),
+            team_id,
+            "Lead Engineer",
+            "lead",
+            RuntimeKind::Codex,
+        )
+        .unwrap();
+        let room = CommsRoomRecord {
+            id: room_id.clone(),
+            org_id: org_id.clone(),
+            title: "Design Decision".to_string(),
+            topic: "Architecture sign-off".to_string(),
+            kind: CommsRoomKind::IntraTeam,
+            status: CommsRoomStatus::Active,
+            pause_reason: None,
+            created_by_agent_id: Some(lead_id.clone()),
+            created_by_owner: false,
+            parent_chat_session_id: None,
+            product_id: None,
+            project_id: None,
+            ticket_id: None,
+            turn_count: 1,
+            turn_limit: DEFAULT_COMMS_ROOM_TURN_LIMIT,
+            escalation_card_id: None,
+            created_at: now,
+            updated_at: now,
+            closed_at: None,
+        };
+        let participants = vec![
+            CommsParticipantRecord {
+                room_id: room_id.clone(),
+                agent_id: lead_id.clone(),
+                org_id: org_id.clone(),
+                invited_by_agent_id: None,
+                invited_by_owner: false,
+                joined_at: now,
+            },
+            CommsParticipantRecord {
+                room_id,
+                agent_id: arch_id,
+                org_id,
+                invited_by_agent_id: Some(lead_id),
+                invited_by_owner: false,
+                joined_at: now,
+            },
+        ];
+
+        let (workspace_context, prompt, _history) = build_room_turn_prompt(
+            &ai_service,
+            &room,
+            &arch,
+            &participants,
+            &[lead, arch.clone()],
+            &[team],
+            &[],
+        );
+
+        assert!(
+            workspace_context.contains("ALWAYS include their `agent_id` in `mentioned_agent_ids`"),
+            "Rule 2 must instruct agents to mention the peer they are replying to: {workspace_context}"
+        );
+        assert!(
+            workspace_context.contains("address them with `@Name`"),
+            "Rule 2 must instruct agents to address peers with @Name: {workspace_context}"
+        );
+        assert!(
+            workspace_context.contains("narration of tool lookups"),
+            "Rule 2 must instruct agents not to narrate tool lookups in room messages: {workspace_context}"
+        );
+        assert!(
+            !workspace_context.contains("so the room does not loop"),
+            "Rule 2 must not scare agents away from tagging peers back: {workspace_context}"
+        );
+        assert!(
+            prompt.contains("include their `agent_id` in `mentioned_agent_ids`"),
+            "Turn prompt must reinforce mentioning the replying peer: {prompt}"
+        );
+    }
+
+    #[test]
+    fn extract_fallback_mentioned_agent_ids_handles_all_routing_and_edge_cases() {
+        let org_id = OrgId::new("org_fallback_mentions").unwrap();
+        let team_id = TeamId::new("team_fallback_mentions").unwrap();
+        let room_id = RoomId::new("room_fallback_mentions").unwrap();
+        let now = Utc::now();
+
+        let sender_id = AgentId::new("agent_sender").unwrap();
+        let lead_eng_id = AgentId::new("agent_lead_eng").unwrap();
+        let lead_id = AgentId::new("agent_lead").unwrap();
+        let dup_1_id = AgentId::new("agent_dup_1").unwrap();
+        let dup_2_id = AgentId::new("agent_dup_2").unwrap();
+        let paused_id = AgentId::new("agent_paused").unwrap();
+        let outsider_id = AgentId::new("agent_outsider").unwrap();
+        let reviewer_id = AgentId::new("agent_reviewer").unwrap();
+
+        let mk_agent = |id: &AgentId, name: &str, status: AgentStatus| {
+            Agent::new(
+                id.clone(),
+                org_id.clone(),
+                team_id.clone(),
+                name,
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap()
+            .with_status(status)
+        };
+
+        let agents = vec![
+            mk_agent(&sender_id, "Architect", AgentStatus::Active),
+            mk_agent(&lead_eng_id, "Lead Engineer", AgentStatus::Active),
+            mk_agent(&lead_id, "Lead", AgentStatus::Active),
+            mk_agent(&dup_1_id, "Specialist", AgentStatus::Active),
+            mk_agent(&dup_2_id, "specialist", AgentStatus::Active),
+            mk_agent(&paused_id, "Paused Agent", AgentStatus::Paused),
+            mk_agent(&outsider_id, "Outsider", AgentStatus::Active),
+            mk_agent(&reviewer_id, "Reviewer", AgentStatus::Active),
+        ];
+
+        let participant_ids = [
+            &sender_id,
+            &lead_eng_id,
+            &lead_id,
+            &dup_1_id,
+            &dup_2_id,
+            &paused_id,
+            &reviewer_id,
+        ];
+        let participants: Vec<CommsParticipantRecord> = participant_ids
+            .iter()
+            .map(|aid| CommsParticipantRecord {
+                room_id: room_id.clone(),
+                agent_id: (*aid).clone(),
+                org_id: org_id.clone(),
+                invited_by_agent_id: None,
+                invited_by_owner: true,
+                joined_at: now,
+            })
+            .collect();
+
+        // 1. Bare `@Lead Engineer` matches longest name first (does NOT also match `@Lead`).
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "@Lead Engineer, ready for sign-off.",
+                &sender_id,
+                &participants,
+                &agents,
+            ),
+            vec![lead_eng_id.clone()]
+        );
+
+        // 2. Longest-match alongside shorter prefix in first-appearance order.
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "Looping in @Lead and @Lead Engineer for review.",
+                &sender_id,
+                &participants,
+                &agents,
+            ),
+            vec![lead_id.clone(), lead_eng_id.clone()]
+        );
+
+        // 3. Case-insensitive bare match & Markdown/opening-punctuation prefixes.
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "Thanks (**@lead engineer**), also cc _@reviewer_.",
+                &sender_id,
+                &participants,
+                &agents,
+            ),
+            vec![lead_eng_id.clone(), reviewer_id.clone()]
+        );
+
+        // 4. Qualified `@Name (agent_id)` disambiguates duplicate names; bare duplicate is skipped.
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "Ping @Specialist for context, and @Specialist (agent_dup_2) please confirm.",
+                &sender_id,
+                &participants,
+                &agents,
+            ),
+            vec![dup_2_id.clone()]
+        );
+
+        // 5. Qualified mention with mismatched agent_id is ignored rather than misrouted.
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "Checking @Lead (agent_reviewer) here.",
+                &sender_id,
+                &participants,
+                &agents,
+            ),
+            Vec::<AgentId>::new()
+        );
+
+        // 6. Emails and identifier-prefixed `@` are ignored, as are non-boundary suffixes.
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "Contact foo@lead.com, bar_@lead.com, user1@reviewer.io, or @Leader / @Lead_2 / @Lead_.",
+                &sender_id,
+                &participants,
+                &agents,
+            ),
+            Vec::<AgentId>::new()
+        );
+
+        // 7. Excludes sender self-mentions, paused agents, and non-participants.
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "@Architect @Paused Agent @Outsider please check @Lead.",
+                &sender_id,
+                &participants,
+                &agents,
+            ),
+            vec![lead_id.clone()]
+        );
+
+        // 8. Deduplicates preserving first-appearance order and caps at MAX_COMMS_MENTIONS_PER_MESSAGE (3).
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "@Reviewer thanks! Also @Reviewer, @Lead Engineer, @Lead, and @Specialist (agent_dup_2).",
+                &sender_id,
+                &participants,
+                &agents,
+            ),
+            vec![reviewer_id.clone(), lead_eng_id.clone(), lead_id.clone()]
+        );
+
+        // 9. Longer excluded names (sender, paused, non-participant) shadow shorter active
+        //    participant prefixes (`Lead`), and exact-name collisions with an excluded agent
+        //    suppress ambiguous bare mentions while still allowing qualified mentions.
+        let sender_lead_eng = AgentId::new("agent_sender_lead_eng").unwrap();
+        let paused_lead_ops = AgentId::new("agent_paused_lead_ops").unwrap();
+        let outsider_lead_qa = AgentId::new("agent_outsider_lead_qa").unwrap();
+        let active_shared = AgentId::new("agent_shared_active").unwrap();
+        let paused_shared = AgentId::new("agent_shared_paused").unwrap();
+        let overlap_agents = vec![
+            mk_agent(&sender_lead_eng, "Lead Engineer", AgentStatus::Active),
+            mk_agent(&lead_id, "Lead", AgentStatus::Active),
+            mk_agent(&paused_lead_ops, "Lead Ops", AgentStatus::Paused),
+            mk_agent(&outsider_lead_qa, "Lead QA", AgentStatus::Active),
+            mk_agent(&active_shared, "Shared Name", AgentStatus::Active),
+            mk_agent(&paused_shared, "Shared Name", AgentStatus::Paused),
+            mk_agent(&reviewer_id, "Reviewer", AgentStatus::Active),
+        ];
+        let overlap_participants: Vec<CommsParticipantRecord> = [
+            &sender_lead_eng,
+            &lead_id,
+            &paused_lead_ops,
+            &active_shared,
+            &paused_shared,
+            &reviewer_id,
+        ]
+        .iter()
+        .map(|aid| CommsParticipantRecord {
+            room_id: room_id.clone(),
+            agent_id: (*aid).clone(),
+            org_id: org_id.clone(),
+            invited_by_agent_id: None,
+            invited_by_owner: true,
+            joined_at: now,
+        })
+        .collect();
+
+        // Bare and qualified mentions of longer excluded names must NOT fall through to `@Lead`.
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "@Lead Engineer (agent_sender_lead_eng), @Lead Engineer, @Lead Ops, @Lead QA, please sync with @Reviewer.",
+                &sender_lead_eng,
+                &overlap_participants,
+                &overlap_agents,
+            ),
+            vec![reviewer_id.clone()]
+        );
+
+        // Exact-name overlap with a paused agent skips bare `@Shared Name` and qualified paused ID,
+        // while still routing qualified `@Shared Name (agent_shared_active)` and distinct `@Lead`.
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "Ping @Shared Name and @Shared Name (agent_shared_paused), then @Shared Name (agent_shared_active) and @Lead.",
+                &sender_lead_eng,
+                &overlap_participants,
+                &overlap_agents,
+            ),
+            vec![active_shared, lead_id]
+        );
+    }
+
+    #[test]
+    fn comms_engine_defaults_match_updated_limits_and_timeout() {
+        let engine = CommsRuntimeEngine::new();
+        assert_eq!(engine.turn_timeout, Duration::from_secs(300));
+        assert_eq!(DEFAULT_ROOM_TURN_TIMEOUT, Duration::from_secs(300));
+        assert_eq!(DEFAULT_COMMS_ROOM_TURN_LIMIT, 60);
+        assert_eq!(COMMS_ROOM_CONTINUE_TURN_INCREMENT, 20);
+        assert_eq!(MAX_COMMS_MENTIONS_PER_MESSAGE, 3);
+    }
+
+    #[test]
+    fn decision_card_resolution_formatter_handles_all_variants() {
+        use dispatch_core::{
+            ActionType, DecisionActor, RepoIdentifier, Sha256Digest, TerminalOutcome,
+        };
+
+        let org_id = OrgId::new("org_fmt").unwrap();
+        let prod_id = ProductId::new("prod_fmt").unwrap();
+
+        let make_record = |card: DecisionCard, meta: Value| DecisionCardRecord {
+            card,
+            inbox_metadata: meta,
+            created_at: Utc::now(),
+            resolved_at: Some(Utc::now()),
+        };
+
+        // 1. ClarificationQuestion Answered (plain answer)
+        let mut c1 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_1").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Question",
+            DecisionCardKind::ClarificationQuestion {
+                question: "Which DB?".into(),
+                options: Vec::new(),
+            },
+        )
+        .unwrap();
+        c1.answer_clarification("Use Postgres 16", "owner-1")
+            .unwrap();
+        let msg1 = format_decision_card_resolution_owner_message(&make_record(c1, json!({})))
+            .expect("answered message");
+        assert_eq!(msg1, "Owner responded to Decision Card:\n\nUse Postgres 16");
+
+        // 2. ClarificationQuestion Answered with selected option + note
+        let mut c2 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_2").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Option Question",
+            DecisionCardKind::ClarificationQuestion {
+                question: "Choose rollout".into(),
+                options: vec!["Canary".into(), "Blue-green".into()],
+            },
+        )
+        .unwrap();
+        c2.answer_clarification("Blue-green — keep rollback scripts", "owner-1")
+            .unwrap();
+        let msg2 = format_decision_card_resolution_owner_message(&make_record(
+            c2,
+            json!({
+                "resolution_action": "choose_alternative",
+                "resolution_selected_option": "Blue-green",
+                "resolution_note": "keep rollback scripts"
+            }),
+        ))
+        .expect("option message");
+        assert_eq!(
+            msg2,
+            "Owner responded to Decision Card (selected: Blue-green):\n\nkeep rollback scripts"
+        );
+
+        // 3. PlanActionApproval Approved + note
+        let mut c3 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_3").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Approve plan",
+            DecisionCardKind::PlanActionApproval {
+                summary: "Open PR".into(),
+                action: ActionType::OpenPullRequest,
+                target_environment: None,
+                repository: Some(RepoIdentifier::parse("example-org/core").unwrap()),
+            },
+        )
+        .unwrap();
+        c3.approve_plan_action(Some("Looks good to proceed".into()), "owner-1")
+            .unwrap();
+        let msg3 = format_decision_card_resolution_owner_message(&make_record(c3, json!({})))
+            .expect("approved message");
+        assert_eq!(
+            msg3,
+            "Owner approved Decision Card:\n\nLooks good to proceed"
+        );
+
+        // 4. InfraExactPlanApproval ExactPlanApproved
+        let sha = Sha256Digest::parse("a".repeat(64)).unwrap();
+        let mut c4 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_4").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Approve infra",
+            DecisionCardKind::InfraExactPlanApproval {
+                summary: "Apply change".into(),
+                target_environment: dispatch_core::TargetEnvironment::staging(),
+                plan_sha256: sha.clone(),
+                artifact_ref: None,
+            },
+        )
+        .unwrap();
+        c4.approve_infra_exact_plan(sha.clone(), Some("Approved for staging".into()), "owner-1")
+            .unwrap();
+        let msg4 = format_decision_card_resolution_owner_message(&make_record(c4, json!({})))
+            .expect("exact plan message");
+        assert!(msg4.contains(sha.as_str()));
+        assert!(msg4.contains("Approved for staging"));
+
+        // 5. EscalationHoldResolution EscalationResolved
+        let mut c5 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_5").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Escalation",
+            DecisionCardKind::EscalationHoldResolution {
+                execution_id: None,
+                reason: "Needs approval".into(),
+                is_unknown_outcome_hold: false,
+            },
+        )
+        .unwrap();
+        c5.resolve_escalation("Continue with guardrails", "owner-1")
+            .unwrap();
+        let msg5 = format_decision_card_resolution_owner_message(&make_record(c5, json!({})))
+            .expect("escalation resolved message");
+        assert_eq!(
+            msg5,
+            "Owner resolved Decision Card escalation:\n\nContinue with guardrails"
+        );
+
+        // 6. EscalationHoldResolution HoldReconciled
+        let mut c6 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_6").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Hold",
+            DecisionCardKind::EscalationHoldResolution {
+                execution_id: Some(dispatch_core::ExecutionId::new("exec_fmt_1").unwrap()),
+                reason: "Unknown state".into(),
+                is_unknown_outcome_hold: true,
+            },
+        )
+        .unwrap();
+        c6.reconcile_unknown_hold(
+            TerminalOutcome::Completed,
+            "Verified applied cleanly",
+            "owner-1",
+        )
+        .unwrap();
+        let msg6 = format_decision_card_resolution_owner_message(&make_record(c6, json!({})))
+            .expect("hold reconciled message");
+        assert_eq!(
+            msg6,
+            "Owner reconciled Decision Card hold (completed):\n\nVerified applied cleanly"
+        );
+
+        // 7. Rejected
+        let mut c7 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_7").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Reject me",
+            DecisionCardKind::EscalationHoldResolution {
+                execution_id: None,
+                reason: "Risky change".into(),
+                is_unknown_outcome_hold: false,
+            },
+        )
+        .unwrap();
+        c7.reject("Defer until next milestone", "owner-1").unwrap();
+        let msg7 = format_decision_card_resolution_owner_message(&make_record(c7, json!({})))
+            .expect("rejected message");
+        assert_eq!(
+            msg7,
+            "Owner rejected Decision Card:\n\nDefer until next milestone"
+        );
+
+        // 8. Superseded and Expired return None (do not auto-resume as owner input)
+        let mut c8 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_8").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Superseded",
+            DecisionCardKind::ClarificationQuestion {
+                question: "Old?".into(),
+                options: Vec::new(),
+            },
+        )
+        .unwrap();
+        c8.supersede("Replaced", DecisionActor::operator("owner-1").unwrap())
+            .unwrap();
+        assert!(
+            format_decision_card_resolution_owner_message(&make_record(c8, json!({}))).is_none()
+        );
+
+        let mut c9 = DecisionCard::new(
+            DecisionCardId::new("card_fmt_9").unwrap(),
+            org_id,
+            prod_id,
+            "Expired",
+            DecisionCardKind::ClarificationQuestion {
+                question: "Old?".into(),
+                options: Vec::new(),
+            },
+        )
+        .unwrap();
+        c9.expire().unwrap();
+        assert!(
+            format_decision_card_resolution_owner_message(&make_record(c9, json!({}))).is_none()
+        );
+    }
+
+    #[test]
+    fn classify_delivery_error_distinguishes_clean_skips_from_blocking_conflicts() {
+        use super::super::backend::{COMMS_ERR_MAX_TURN_LIMIT_REACHED, COMMS_ERR_ROOM_NOT_ACTIVE};
+
+        assert!(matches!(
+            classify_delivery_error(OwnerError::NotFound("comms room not found")),
+            DeliveryAttemptOutcome::CleanSkip(_)
+        ));
+        assert!(matches!(
+            classify_delivery_error(OwnerError::Conflict(COMMS_ERR_ROOM_CLOSED)),
+            DeliveryAttemptOutcome::CleanSkip(_)
+        ));
+        assert!(matches!(
+            classify_delivery_error(OwnerError::Conflict(COMMS_ERR_ESCALATION_CARD_MISMATCH)),
+            DeliveryAttemptOutcome::CleanSkip(_)
+        ));
+        assert!(matches!(
+            classify_delivery_error(OwnerError::Conflict(COMMS_ERR_MAX_TURN_LIMIT_REACHED)),
+            DeliveryAttemptOutcome::DeliveryBlocked(_)
+        ));
+        assert!(matches!(
+            classify_delivery_error(OwnerError::Conflict(COMMS_ERR_ROOM_NOT_ACTIVE)),
+            DeliveryAttemptOutcome::DeliveryBlocked(_)
+        ));
+        assert!(matches!(
+            classify_delivery_error(OwnerError::Conflict(OWNER_ERR_TRANSIENT_DB_CONFLICT)),
+            DeliveryAttemptOutcome::RetryableError(OwnerError::Conflict(msg))
+                if msg == OWNER_ERR_TRANSIENT_DB_CONFLICT
+        ));
+        assert!(matches!(
+            classify_delivery_error(OwnerError::Conflict("unexpected conflict")),
+            DeliveryAttemptOutcome::DeliveryBlocked(_)
+        ));
+        assert!(matches!(
+            classify_delivery_error(OwnerError::Internal),
+            DeliveryAttemptOutcome::RetryableError(OwnerError::Internal)
+        ));
+        assert!(matches!(
+            classify_delivery_error(OwnerError::ServiceUnavailable("busy")),
+            DeliveryAttemptOutcome::RetryableError(OwnerError::ServiceUnavailable(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn idempotent_retry_reconciles_missing_delivery_events_without_duplicating() {
+        let fixture = setup_wake_test_fixture(false).await;
+        let engine = CommsRuntimeEngine::new();
+        let prod_id = ProductId::new("prod_reconcile_events").unwrap();
+        fixture
+            .backend
+            .seed_product(
+                dispatch_core::Product::new(
+                    prod_id.clone(),
+                    fixture.org_id.clone(),
+                    "Reconcile Product",
+                    "reconcile-product",
+                    "Test product",
+                    dispatch_core::ProductStatus::Active,
+                )
+                .unwrap(),
+            )
+            .await;
+        let card_id = DecisionCardId::new("card_reconcile_01").unwrap();
+
+        let mut card = DecisionCard::new(
+            card_id.clone(),
+            fixture.org_id.clone(),
+            prod_id,
+            "Need confirmation",
+            DecisionCardKind::ClarificationQuestion {
+                question: "Proceed?".into(),
+                options: Vec::new(),
+            },
+        )
+        .unwrap();
+        card.answer_clarification("Yes, proceed.", "owner-1")
+            .unwrap();
+
+        // Escalate the room and emit its `room_escalated` event.
+        fixture
+            .backend
+            .escalate_comms_room(&EscalateCommsRoomInput {
+                org_id: fixture.org_id.clone(),
+                room_id: fixture.room_id.clone(),
+                pause_reason: "Waiting on owner".to_string(),
+                decision_card: Some(card.clone()),
+                inbox_metadata: json!({
+                    "source": "agent_comms_room",
+                    "comms_room_id": fixture.room_id,
+                }),
+            })
+            .await
+            .unwrap();
+        fixture
+            .backend
+            .append_comms_event(&AppendCommsEventInput {
+                org_id: fixture.org_id.clone(),
+                room_id: fixture.room_id.clone(),
+                turn_id: None,
+                event_type: "room_escalated".to_string(),
+                payload_json: json!({
+                    "room_id": fixture.room_id,
+                    "escalation_card_id": card_id,
+                }),
+            })
+            .await
+            .unwrap();
+
+        // Simulate attempt 1 committing the message and resuming the room in persistence, then
+        // dropping the commit-ack BEFORE `room_resumed` or `message_posted` events were emitted.
+        let msg_id = RoomMessageId::new("rmsg_reconcile_ack_drop").unwrap();
+        let persisted = fixture
+            .backend
+            .append_comms_message_and_enqueue_turns(
+                &AppendCommsMessageInput {
+                    id: msg_id.clone(),
+                    org_id: fixture.org_id.clone(),
+                    room_id: fixture.room_id.clone(),
+                    sender_kind: CommsMessageSenderKind::Owner,
+                    sender_agent_id: None,
+                    turn_id: None,
+                    content: "Owner responded: Yes, proceed.".to_string(),
+                    mentioned_agent_ids: Vec::new(),
+                    model: None,
+                    tool_summary_json: None,
+                    resume_from_owner_input: true,
+                    expected_escalation_card_id: Some(card_id.clone()),
+                    allow_non_active_for_close: false,
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(!persisted.already_existed);
+        assert!(persisted.resumed_from_owner_input);
+
+        let record = DecisionCardRecord {
+            card,
+            inbox_metadata: json!({
+                "source": "agent_comms_room",
+                "comms_room_id": fixture.room_id,
+            }),
+            created_at: Utc::now(),
+            resolved_at: Some(Utc::now()),
+        };
+
+        // Retry 1: hits `already_existed == true` and reconciles missing `room_resumed` and
+        // `message_posted` events.
+        let outcome_1 = engine
+            .try_deliver_decision_card_resolution(
+                &fixture.owner,
+                &fixture.auth,
+                &fixture.ai_service,
+                &fixture.chat_runtime,
+                &fixture.hosts,
+                &record,
+                &fixture.org_id,
+                &fixture.room_id,
+                &msg_id,
+                "Owner responded: Yes, proceed.",
+            )
+            .await;
+        assert!(matches!(outcome_1, DeliveryAttemptOutcome::Delivered));
+
+        let events_after_1 = fixture
+            .backend
+            .list_comms_events(&fixture.org_id, &fixture.room_id, 0)
+            .await
+            .unwrap();
+        let resumed_count_1 = events_after_1
+            .iter()
+            .filter(|ev| ev.event_type == "room_resumed")
+            .count();
+        let posted_count_1 = events_after_1
+            .iter()
+            .filter(|ev| {
+                ev.event_type == "message_posted"
+                    && ev
+                        .payload_json
+                        .get("message")
+                        .and_then(|m| m.get("id"))
+                        .and_then(Value::as_str)
+                        == Some(msg_id.as_str())
+            })
+            .count();
+        assert_eq!(
+            resumed_count_1, 1,
+            "missing room_resumed event must be reconciled once"
+        );
+        assert_eq!(
+            posted_count_1, 1,
+            "missing message_posted event must be reconciled once"
+        );
+
+        // Retry 2: both events already exist, so no duplicates are emitted.
+        let outcome_2 = engine
+            .try_deliver_decision_card_resolution(
+                &fixture.owner,
+                &fixture.auth,
+                &fixture.ai_service,
+                &fixture.chat_runtime,
+                &fixture.hosts,
+                &record,
+                &fixture.org_id,
+                &fixture.room_id,
+                &msg_id,
+                "Owner responded: Yes, proceed.",
+            )
+            .await;
+        assert!(matches!(outcome_2, DeliveryAttemptOutcome::Delivered));
+
+        let events_after_2 = fixture
+            .backend
+            .list_comms_events(&fixture.org_id, &fixture.room_id, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            events_after_2
+                .iter()
+                .filter(|ev| ev.event_type == "room_resumed")
+                .count(),
+            1,
+            "subsequent retry must not duplicate room_resumed"
+        );
+        assert_eq!(
+            events_after_2
+                .iter()
+                .filter(|ev| {
+                    ev.event_type == "message_posted"
+                        && ev
+                            .payload_json
+                            .get("message")
+                            .and_then(|m| m.get("id"))
+                            .and_then(Value::as_str)
+                            == Some(msg_id.as_str())
+                })
+                .count(),
+            1,
+            "subsequent retry must not duplicate message_posted"
+        );
+    }
+}

@@ -29,13 +29,13 @@ use crate::owner::types::ChatSkillsCatalogResponse;
 use crate::runtime::cursor_cloud::DEFAULT_CURSOR_CLOUD_API_URL;
 use crate::runtime::{
     AcpChatProvider, AntigravityChatProvider, CodexAdapterConfig, CodexChatProvider,
-    CursorCloudAdapterConfig, CursorCloudChatProvider, DEFAULT_CURSOR_ACP_ARGS, HarnessProvider,
-    ManagedCodexChatProvider, ManagedCodexConfig, ManagedCodexSupervisor, ManagedCodexTransport,
-    OnScopedAuthCompletedCallback, ProviderAuthError, ProviderAuthManager,
-    ProviderAuthSessionSnapshot, ProviderAuthSessionState, ProviderCliTransport, RuntimeSecret,
-    StdManagedCodexTransport, build_official_login_spec, build_official_logout_spec,
-    build_official_status_spec, ensure_persistent_restricted_dir_under, extract_account_hint,
-    is_cli_authenticated, is_cli_explicitly_signed_out,
+    CursorCloudAdapterConfig, CursorCloudChatProvider, DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT,
+    DEFAULT_CURSOR_ACP_ARGS, HarnessProvider, ManagedCodexChatProvider, ManagedCodexConfig,
+    ManagedCodexSupervisor, ManagedCodexTransport, OnScopedAuthCompletedCallback,
+    ProviderAuthError, ProviderAuthManager, ProviderAuthSessionSnapshot, ProviderAuthSessionState,
+    ProviderCliTransport, RuntimeSecret, StdManagedCodexTransport, build_official_login_spec,
+    build_official_logout_spec, build_official_status_spec, ensure_persistent_restricted_dir_under,
+    extract_account_hint, is_cli_authenticated, is_cli_explicitly_signed_out,
 };
 use crate::storage::Redactor;
 use crate::writing::config::{AcpHarnessConfig, DEFAULT_ACP_ARGS};
@@ -2584,6 +2584,7 @@ impl HostService {
                     args: DEFAULT_ACP_ARGS.iter().map(|s| (*s).to_string()).collect(),
                     inherit_user_home: false,
                     isolated_home_dir: Some(isolated_home),
+                    handshake_timeout: DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT,
                     ..AcpHarnessConfig::default()
                 };
                 match AntigravityChatProvider::new(acp_cfg) {
@@ -2608,6 +2609,7 @@ impl HostService {
                         .collect(),
                     inherit_user_home: false,
                     isolated_home_dir: Some(isolated_home),
+                    handshake_timeout: DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT,
                     ..AcpHarnessConfig::default()
                 };
                 match AcpChatProvider::cursor_local(acp_cfg) {

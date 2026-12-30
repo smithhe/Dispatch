@@ -295,7 +295,7 @@ async fn stdio_mcp_end_to_end_exercises_all_eight_tools_and_schema_rejection() {
     assert_eq!(init["result"]["serverInfo"]["name"], "dispatch-mcp");
     assert!(init["result"]["capabilities"]["tools"].is_object());
 
-    // 2. tools/list verifies all 8 tools with strict additionalProperties: false.
+    // 2. tools/list verifies all 14 tools with strict additionalProperties: false.
     write_frame(
         &mut client_to_srv,
         &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
@@ -303,7 +303,7 @@ async fn stdio_mcp_end_to_end_exercises_all_eight_tools_and_schema_rejection() {
     .await;
     let list_resp = read_frame(&mut reader).await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 14);
     for tool in tools {
         assert_eq!(
             tool["inputSchema"]["additionalProperties"],
@@ -598,7 +598,7 @@ async fn stdio_mcp_end_to_end_exercises_all_eight_tools_and_schema_rejection() {
     for _ in 0..2 {
         let frame = read_frame(&mut reader).await;
         if frame.get("id") == Some(&json!(14)) {
-            assert_eq!(frame["result"]["tools"].as_array().unwrap().len(), 8);
+            assert_eq!(frame["result"]["tools"].as_array().unwrap().len(), 14);
             saw_id_14 = true;
             break;
         }
@@ -750,4 +750,281 @@ async fn broken_pipe_and_immediate_eof_exit_cleanly_without_panicking() {
         .await
         .expect("server must not panic on BrokenPipe")
         .expect("BrokenPipe must exit cleanly with Ok(())");
+}
+
+#[tokio::test]
+async fn stdio_mcp_end_to_end_exercises_all_six_comms_room_tools() {
+    let mut env = HashMap::new();
+    env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    let config = ServerConfig::from_map(&env).expect("valid config");
+    let owner_backend = Arc::new(dispatch_server::owner::InMemoryOwnerBackend::new());
+
+    let org_id = OrgId::new("org_mcp_comms").unwrap();
+    let team_a = TeamId::new("team_alpha").unwrap();
+    let team_b = TeamId::new("team_beta").unwrap();
+    let product_id = ProductId::new("prod_comms").unwrap();
+    let lead_a = AgentId::new("agent_lead_a").unwrap();
+    let ic_a = AgentId::new("agent_ic_a").unwrap();
+    let lead_b = AgentId::new("agent_lead_b").unwrap();
+
+    owner_backend
+        .seed_organization(Organization::new(org_id.clone(), "Comms MCP Org", "comms-mcp").unwrap())
+        .await
+        .unwrap();
+    owner_backend
+        .seed_team(Team::new(team_a.clone(), org_id.clone(), "Alpha", "ALP").unwrap())
+        .await
+        .unwrap();
+    owner_backend
+        .seed_team(Team::new(team_b.clone(), org_id.clone(), "Beta", "BET").unwrap())
+        .await
+        .unwrap();
+
+    let scope = PolicyScope::new(
+        [RepoIdentifier::parse("example-org/comms").unwrap()],
+        [TargetEnvironment::development()],
+        [ActionType::ReadRepo],
+    )
+    .unwrap();
+    owner_backend
+        .seed_product_policy(ProductPolicy::new(org_id.clone(), product_id, scope))
+        .await;
+
+    owner_backend
+        .seed_agent(
+            Agent::new(
+                lead_a.clone(),
+                org_id.clone(),
+                team_a.clone(),
+                "Lead Alpha",
+                "lead",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    owner_backend
+        .seed_agent(
+            Agent::new(
+                ic_a.clone(),
+                org_id.clone(),
+                team_a.clone(),
+                "IC Alpha",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap()
+            .with_manager(lead_a.clone())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    owner_backend
+        .seed_agent(
+            Agent::new(
+                lead_b.clone(),
+                org_id.clone(),
+                team_b.clone(),
+                "Lead Beta",
+                "lead",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Assign leads via OwnerBackend::mutate_team.
+    use dispatch_server::owner::OwnerBackend as _;
+    owner_backend
+        .mutate_team(
+            &org_id,
+            &team_a,
+            &dispatch_server::owner::backend::TeamMutation {
+                name: None,
+                lead_agent_id: Some(Some(lead_a.clone())),
+            },
+        )
+        .await
+        .unwrap();
+    owner_backend
+        .mutate_team(
+            &org_id,
+            &team_b,
+            &dispatch_server::owner::backend::TeamMutation {
+                name: None,
+                lead_agent_id: Some(Some(lead_b.clone())),
+            },
+        )
+        .await
+        .unwrap();
+
+    let state = AppState::new(config).with_owner_backend(owner_backend);
+    let lead_a_token = state
+        .auth
+        .issue_worker_token(
+            org_id.clone(),
+            lead_a.clone(),
+            Some("mcp-comms".into()),
+            None,
+        )
+        .await
+        .unwrap()
+        .bearer_token
+        .expose()
+        .to_string();
+
+    let router = build_router(state).expect("router");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _http_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let cfg = McpConfig::new(format!("http://{addr}"), lead_a_token).unwrap();
+    let mcp = DispatchMcpServer::from_config(&cfg).unwrap();
+
+    let (mut client_to_srv, srv_read) = tokio::io::duplex(256 * 1024);
+    let (srv_write, client_from_srv) = tokio::io::duplex(256 * 1024);
+    let mut reader = BufReader::new(client_from_srv);
+    let server_task = tokio::spawn(serve_async_rw(
+        mcp,
+        srv_read,
+        srv_write,
+        cfg.max_frame_bytes(),
+    ));
+
+    initialize_session(&mut client_to_srv, &mut reader).await;
+
+    // 1. list_reachable_agents
+    write_frame(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "list_reachable_agents", "arguments": {} }
+        }),
+    )
+    .await;
+    let reachable = parse_tool_text_json(&read_frame(&mut reader).await);
+    assert_eq!(reachable["is_team_lead"], true);
+    assert_eq!(reachable["can_open_cross_team_room"], true);
+    let contact_ids: Vec<&str> = reachable["contacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["agent_id"].as_str().unwrap())
+        .collect();
+    assert!(contact_ids.contains(&ic_a.as_str()));
+    assert!(contact_ids.contains(&lead_b.as_str()));
+
+    // 2. open_agent_room (cross-team Lead A + Lead B)
+    write_frame(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "open_agent_room",
+                "arguments": {
+                    "title": "MCP Cross-Team Sync",
+                    "topic": "Coordinate release milestones",
+                    "participant_agent_ids": [lead_b],
+                    "initial_message": "Opening sync room."
+                }
+            }
+        }),
+    )
+    .await;
+    let opened = parse_tool_text_json(&read_frame(&mut reader).await);
+    let room_id = opened["room"]["id"].as_str().unwrap().to_string();
+    assert_eq!(opened["room"]["kind"], "cross_team");
+
+    // 3. invite_to_room (Lead A invites own team IC A)
+    write_frame(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "invite_to_room",
+                "arguments": {
+                    "room_id": room_id,
+                    "agent_id": ic_a
+                }
+            }
+        }),
+    )
+    .await;
+    let invited = parse_tool_text_json(&read_frame(&mut reader).await);
+    assert_eq!(invited["agent_id"], ic_a.as_str());
+
+    // 4. post_room_message
+    write_frame(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "post_room_message",
+                "arguments": {
+                    "room_id": room_id,
+                    "content": "Sharing read-only notes with the group."
+                }
+            }
+        }),
+    )
+    .await;
+    let posted = parse_tool_text_json(&read_frame(&mut reader).await);
+    assert_eq!(posted["message"]["seq"], 2);
+
+    // 5. escalate_to_owner
+    write_frame(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "escalate_to_owner",
+                "arguments": {
+                    "room_id": room_id,
+                    "reason": "Need release date sign-off",
+                    "question": "Approve Friday cutover?",
+                    "options": ["Approve", "Defer"]
+                }
+            }
+        }),
+    )
+    .await;
+    let escalated = parse_tool_text_json(&read_frame(&mut reader).await);
+    assert_eq!(escalated["room"]["status"], "needs_owner_input");
+    assert!(escalated["escalation_card_id"].as_str().is_some());
+
+    // 6. close_agent_room
+    write_frame(
+        &mut client_to_srv,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "close_agent_room",
+                "arguments": {
+                    "room_id": room_id
+                }
+            }
+        }),
+    )
+    .await;
+    let closed = parse_tool_text_json(&read_frame(&mut reader).await);
+    assert_eq!(closed["room"]["status"], "closed");
+
+    drop(client_to_srv);
+    server_task.await.unwrap().unwrap();
 }
