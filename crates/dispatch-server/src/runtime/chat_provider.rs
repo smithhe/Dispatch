@@ -5483,6 +5483,7 @@ fn parse_posix_tokens_inner(command: &str, allow_quoted_chain_ops: bool) -> Opti
 /// Rejects empty input, control characters, shell metacharacters (`;`, `|`, `&`, `` ` ``,
 /// `$(`, `${`, `<`, `>`, `\`), unclosed quotes, unquoted `$`/`(`/`)`/`*`/`?`/`[`/`]`/`{`/`}`/`~`/`!`/`#`,
 /// and `$`/`` ` ``/`\` inside double quotes.
+#[cfg(test)]
 fn parse_simple_posix_tokens(command: &str) -> Option<Vec<String>> {
     parse_posix_tokens_inner(command, false)
 }
@@ -5590,17 +5591,13 @@ fn split_read_only_shell_segments(command: &str) -> Option<Vec<(Vec<String>, boo
         return None;
     }
 
-    // Permit quoted `;`/`|`/`&` ONLY when splitting a single unsplit segment (so top-level
-    // single-level shell wrappers such as `/bin/bash -lc 'ls -la | head -n 5'` can be unwrapped);
-    // every multi-segment or non-wrapper segment is tokenized with `parse_simple_posix_tokens`.
-    let allow_quoted_chain_ops = raw_segments.len() == 1;
+    // Tokenize each already-split segment allowing literal `;`/`|`/`&` ONLY inside single or
+    // double quotes (still strictly rejecting unquoted `;`/`|`/`&` and all always-forbidden raw
+    // shell characters). Downstream command verification restricts quoted `;`/`|`/`&` solely to
+    // top-level shell wrappers and explicit literal pattern/delimiter/character-set operands.
     let mut segments = Vec::with_capacity(raw_segments.len());
     for (raw_seg, receives_stdin_pipe) in raw_segments {
-        let tokens = if allow_quoted_chain_ops {
-            parse_posix_tokens_inner(raw_seg, true)?
-        } else {
-            parse_simple_posix_tokens(raw_seg)?
-        };
+        let tokens = parse_posix_tokens_inner(raw_seg, true)?;
         if tokens.is_empty() {
             return None;
         }
@@ -5799,6 +5796,7 @@ fn is_confined_read_only_path_in_cwd(
         || candidate != candidate.trim()
         || candidate.starts_with('=')
         || contains_path_glob_or_brace_chars(candidate)
+        || contains_forbidden_raw_shell_chars(candidate)
     {
         return false;
     }
@@ -7355,34 +7353,74 @@ fn is_safe_find_numeric_arg(val: &str) -> bool {
     is_ascii_uint(digits)
 }
 
+fn is_positive_ascii_uint(s: &str) -> bool {
+    is_ascii_uint(s) && s.parse::<u64>().is_ok_and(|n| n >= 1)
+}
+
+fn is_safe_sort_key_pos(pos: &str) -> bool {
+    if pos.is_empty() {
+        return false;
+    }
+    let bytes = pos.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if !is_positive_ascii_uint(&pos[..i]) {
+        return false;
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let char_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if !is_positive_ascii_uint(&pos[char_start..i]) {
+            return false;
+        }
+    }
+    bytes[i..].iter().all(|b| {
+        matches!(
+            b,
+            b'b' | b'd' | b'f' | b'g' | b'h' | b'i' | b'M' | b'n' | b'R' | b'r' | b'V'
+        )
+    })
+}
+
 fn is_safe_sort_keydef(s: &str) -> bool {
-    !s.is_empty()
-        && s.as_bytes()[0].is_ascii_digit()
-        && s.bytes().all(|b| {
-            b.is_ascii_digit()
-                || matches!(
-                    b,
-                    b'.' | b','
-                        | b'b'
-                        | b'd'
-                        | b'f'
-                        | b'g'
-                        | b'h'
-                        | b'i'
-                        | b'M'
-                        | b'n'
-                        | b'R'
-                        | b'r'
-                        | b'V'
-                )
-        })
+    if let Some((pos1, pos2)) = s.split_once(',') {
+        !pos2.contains(',') && is_safe_sort_key_pos(pos1) && is_safe_sort_key_pos(pos2)
+    } else {
+        is_safe_sort_key_pos(s)
+    }
 }
 
 fn is_safe_cut_list(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b',' | b'-'))
-        && s.bytes().any(|b| b.is_ascii_digit())
+    if s.is_empty() {
+        return false;
+    }
+    s.split(',').all(|item| {
+        if item.is_empty() {
+            return false;
+        }
+        if let Some((start, end)) = item.split_once('-') {
+            if end.contains('-') {
+                return false;
+            }
+            match (start.is_empty(), end.is_empty()) {
+                (true, true) => false,
+                (true, false) => is_positive_ascii_uint(end),
+                (false, true) => is_positive_ascii_uint(start),
+                (false, false) => {
+                    is_positive_ascii_uint(start)
+                        && is_positive_ascii_uint(end)
+                        && start.parse::<u64>().ok() <= end.parse::<u64>().ok()
+                }
+            }
+        } else {
+            is_positive_ascii_uint(item)
+        }
+    })
 }
 
 /// Fail-closed verifier for pre-tokenized shell argv slices (`Vec<String>` / `&[String]`)
@@ -7407,7 +7445,7 @@ fn is_safe_read_only_shell_argv_in_cwd(
     }
 
     for tok in argv {
-        if tok.is_empty() || contains_forbidden_raw_shell_chars(tok) {
+        if tok.is_empty() || contains_always_forbidden_raw_shell_chars(tok) {
             return false;
         }
     }
@@ -7427,6 +7465,15 @@ fn is_safe_read_only_shell_argv_in_cwd(
         if token_arg_has_sensitive_value(arg, Some(ws_str)) {
             return false;
         }
+    }
+
+    // Reject `;`, `|`, `&` across all arguments of every command except the explicit
+    // pattern/delimiter/character-set commands, which enforce `contains_forbidden_raw_shell_chars`
+    // on all paths and non-pattern/non-delimiter tokens below.
+    if !matches!(program, "grep" | "egrep" | "fgrep" | "rg" | "cut" | "tr")
+        && args.iter().any(|a| contains_forbidden_raw_shell_chars(a))
+    {
+        return false;
     }
 
     match program {
@@ -8120,6 +8167,10 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     i += 1;
                     continue;
                 }
+                // Reject legacy `+POS` key syntax before `--` so it cannot masquerade as a file.
+                if a.starts_with('+') {
+                    return false;
+                }
                 if matches!(a, "-k" | "--key") {
                     let Some(val) = args.get(i + 1) else {
                         return false;
@@ -8242,7 +8293,7 @@ fn is_safe_read_only_shell_argv_in_cwd(
         }
         "cut" => {
             let mut after_sep = false;
-            let mut saw_mode = false;
+            let mut saw_selector = false;
             let mut paths = 0usize;
             let mut i = 0usize;
             while i < args.len() {
@@ -8264,13 +8315,16 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     a,
                     "-b" | "--bytes" | "-c" | "--characters" | "-f" | "--fields"
                 ) {
+                    if saw_selector {
+                        return false;
+                    }
                     let Some(val) = args.get(i + 1) else {
                         return false;
                     };
                     if !is_safe_cut_list(val) {
                         return false;
                     }
-                    saw_mode = true;
+                    saw_selector = true;
                     i += 2;
                     continue;
                 }
@@ -8295,15 +8349,18 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     continue;
                 }
                 if a.starts_with('-') {
-                    if a.strip_prefix("-b").is_some_and(is_safe_cut_list)
-                        || a.strip_prefix("-c").is_some_and(is_safe_cut_list)
-                        || a.strip_prefix("-f").is_some_and(is_safe_cut_list)
-                        || a.strip_prefix("--bytes=").is_some_and(is_safe_cut_list)
-                        || a.strip_prefix("--characters=")
-                            .is_some_and(is_safe_cut_list)
-                        || a.strip_prefix("--fields=").is_some_and(is_safe_cut_list)
+                    if let Some(val) = a
+                        .strip_prefix("-b")
+                        .or_else(|| a.strip_prefix("-c"))
+                        .or_else(|| a.strip_prefix("-f"))
+                        .or_else(|| a.strip_prefix("--bytes="))
+                        .or_else(|| a.strip_prefix("--characters="))
+                        .or_else(|| a.strip_prefix("--fields="))
                     {
-                        saw_mode = true;
+                        if saw_selector || !is_safe_cut_list(val) {
+                            return false;
+                        }
+                        saw_selector = true;
                         i += 1;
                         continue;
                     }
@@ -8325,13 +8382,15 @@ fn is_safe_read_only_shell_argv_in_cwd(
                 }
                 i += 1;
             }
-            saw_mode && (paths >= 1 || receives_stdin_pipe)
+            saw_selector && (paths >= 1 || receives_stdin_pipe)
         }
         "tr" => {
             if !receives_stdin_pipe {
                 return false;
             }
             let mut after_sep = false;
+            let mut delete_mode = false;
+            let mut squeeze_mode = false;
             let mut operands = 0usize;
             for arg in args {
                 let a = arg.as_str();
@@ -8347,11 +8406,20 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     continue;
                 }
                 if a.starts_with('-') {
-                    let ok = matches!(
-                        a,
-                        "--complement" | "--delete" | "--squeeze-repeats" | "--truncate-set1"
-                    ) || is_short_flag_cluster(a, &['c', 'C', 'd', 's', 't']);
-                    if !ok {
+                    if a == "--delete" {
+                        delete_mode = true;
+                    } else if a == "--squeeze-repeats" {
+                        squeeze_mode = true;
+                    } else if matches!(a, "--complement" | "--truncate-set1") {
+                        // Allowed standalone long flags.
+                    } else if is_short_flag_cluster(a, &['c', 'C', 'd', 's', 't']) {
+                        if a.contains('d') {
+                            delete_mode = true;
+                        }
+                        if a.contains('s') {
+                            squeeze_mode = true;
+                        }
+                    } else {
                         return false;
                     }
                 } else {
@@ -8361,7 +8429,12 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     operands += 1;
                 }
             }
-            matches!(operands, 1 | 2)
+            match (delete_mode, squeeze_mode) {
+                (false, false) => operands == 2,
+                (true, false) => operands == 1,
+                (true, true) => operands == 2,
+                (false, true) => matches!(operands, 1 | 2),
+            }
         }
         "find" => {
             let mut i = 0usize;
@@ -9128,7 +9201,7 @@ fn is_safe_codex_command_action_command(
         return false;
     }
     let parsed_single_argv: Option<Vec<String>> = match cmd_val {
-        Value::String(s) => parse_simple_posix_tokens(s),
+        Value::String(s) => parse_posix_tokens_inner(s, true),
         Value::Array(arr) if !arr.is_empty() => arr
             .iter()
             .map(|item| item.as_str().map(str::to_string))
@@ -9824,7 +9897,7 @@ fn is_safe_read_only_codex_command_approval_for_turn(
     };
 
     let mut found_command = false;
-    let mut verified_piped_segment_argvs: Vec<Vec<String>> = Vec::new();
+    let mut verified_piped_segment_argvs: Option<Vec<Vec<String>>> = None;
     for container in &containers {
         let Some(c_map) = container.as_object() else {
             continue;
@@ -9842,9 +9915,16 @@ fn is_safe_read_only_codex_command_approval_for_turn(
                 ) else {
                     return false;
                 };
-                for (seg_argv, receives_stdin_pipe) in segments {
-                    if receives_stdin_pipe {
-                        verified_piped_segment_argvs.push(seg_argv);
+                let current_piped: Vec<Vec<String>> = segments
+                    .into_iter()
+                    .filter_map(|(seg_argv, receives_stdin_pipe)| {
+                        receives_stdin_pipe.then_some(seg_argv)
+                    })
+                    .collect();
+                match &mut verified_piped_segment_argvs {
+                    None => verified_piped_segment_argvs = Some(current_piped),
+                    Some(existing) => {
+                        existing.retain(|seg| current_piped.contains(seg));
                     }
                 }
                 found_command = true;
@@ -9854,6 +9934,7 @@ fn is_safe_read_only_codex_command_approval_for_turn(
     if !found_command {
         return false;
     }
+    let verified_piped_segment_argvs = verified_piped_segment_argvs.unwrap_or_default();
 
     if !validate_codex_top_level_metadata(
         map,
@@ -36643,6 +36724,252 @@ done
             server.await.unwrap();
             assert_eq!(bridge_reqs.lock().unwrap().len(), 1);
             assert_eq!(*decisions.lock().unwrap(), vec!["decline".to_string()]);
+        }
+    }
+
+    #[test]
+    fn read_only_pipeline_container_intersection_quoted_ops_and_strict_filter_grammars() {
+        let ws_dir = tempfile::tempdir().expect("pipeline audit regression workspace");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(
+            ws_dir.path().join("README.md"),
+            "hello|world;1\nfoo|bar;2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws_dir.path().join("src/lib.rs"),
+            "pub fn a() {}\npub fn b() {}\n",
+        )
+        .unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // 1. Codex container piped-segment intersection: never pool piped segments across
+        // mismatched `command` and `rawInput.command` containers.
+        for action_type in ["unknown", "read", "search", "listFiles"] {
+            let mismatch_top_non_piped = json!({
+                "kind": "command",
+                "command": "pwd",
+                "rawInput": {
+                    "command": "ls | head -n 5"
+                },
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": action_type, "command": "head -n 5" }
+                ],
+                "availableDecisions": ["accept", "cancel"]
+            });
+            assert!(
+                !is_safe_read_only_codex_command_approval(&mismatch_top_non_piped, Some(ws_str)),
+                "mismatched containers (pwd vs ls | head -n 5) MUST fail closed for action type `{action_type}`"
+            );
+
+            let mismatch_raw_non_piped = json!({
+                "kind": "command",
+                "command": "ls | head -n 5",
+                "rawInput": {
+                    "command": "pwd"
+                },
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": action_type, "command": "head -n 5" }
+                ],
+                "availableDecisions": ["accept", "cancel"]
+            });
+            assert!(
+                !is_safe_read_only_codex_command_approval(&mismatch_raw_non_piped, Some(ws_str)),
+                "mismatched containers (ls | head -n 5 vs pwd) MUST fail closed for action type `{action_type}`"
+            );
+
+            let mismatch_different_pipes = json!({
+                "kind": "command",
+                "command": "ls | head -n 5",
+                "rawInput": {
+                    "command": "ls | tail -n 5"
+                },
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": action_type, "command": "head -n 5" }
+                ],
+                "availableDecisions": ["accept", "cancel"]
+            });
+            assert!(
+                !is_safe_read_only_codex_command_approval(&mismatch_different_pipes, Some(ws_str)),
+                "mismatched piped containers MUST fail closed for action type `{action_type}`"
+            );
+        }
+
+        // Matching containers retain shared piped segments and succeed.
+        let matching_containers = json!({
+            "kind": "command",
+            "command": "/bin/bash -lc 'ls -la | head -n 5'",
+            "rawInput": {
+                "command": "ls -la | head -n 5"
+            },
+            "cwd": ws_str,
+            "commandActions": [
+                { "type": "listFiles", "command": "ls -la", "path": null },
+                { "type": "unknown", "command": "head -n 5" }
+            ],
+            "availableDecisions": ["accept", "cancel"]
+        });
+        assert!(is_safe_read_only_codex_command_approval(
+            &matching_containers,
+            Some(ws_str)
+        ));
+
+        // 2. Quoted literal `;`, `|`, `&` permitted ONLY in grep/rg patterns, cut delimiters,
+        // and tr character sets, plus valid sort/cut/tr grammar cases.
+        let allowed_commands = [
+            "ls -la | grep -E 'foo|bar'",
+            "grep -E 'a|b' src/lib.rs",
+            "grep -e 'foo|bar' src/lib.rs",
+            "grep --regexp='foo|bar' src/lib.rs",
+            "rg 'foo|bar' src",
+            "ls -la | cut -d'|' -f1",
+            "ls -la | cut -d '|' -f1",
+            "ls -la | cut --delimiter=';' --output-delimiter='|' -f1",
+            "ls -la | tr ';' ','",
+            "ls -la | tr -d ';'",
+            "ls -la | tr -s ';'",
+            "ls -la | tr -s 'a-z' 'A-Z'",
+            "ls -la | tr -ds ';' ','",
+            "ls -la | sort -k1,2",
+            "ls -la | sort -k1.2,3.4nr",
+            "ls -la | sort --key=2nr",
+            "ls -la | cut -f1,3-5,7-",
+            "ls -la | cut -c-5",
+        ];
+        for cmd in allowed_commands {
+            assert!(
+                is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected read-only command to be ALLOWED: `{cmd}`"
+            );
+            let acp_payload = json!({
+                "sessionId": "acp_quoted_ops_ok",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "Cwd": ws_str
+                    }
+                }
+            });
+            assert!(
+                is_safe_read_only_acp_permission_request(
+                    &acp_payload,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                ),
+                "ACP must allow read-only command: `{cmd}`"
+            );
+        }
+
+        // Codex wrapper with quoted alternation inside piped grep and matching commandActions.
+        let codex_quoted_pipe = json!({
+            "kind": "command",
+            "command": "/bin/bash -lc \"ls -la | grep -E 'foo|bar'\"",
+            "cwd": ws_str,
+            "commandActions": [
+                { "type": "listFiles", "command": "ls -la", "path": null },
+                { "type": "search", "command": "grep -E 'foo|bar'", "query": "foo|bar" }
+            ],
+            "availableDecisions": ["accept", "cancel"]
+        });
+        assert!(is_safe_read_only_codex_command_approval(
+            &codex_quoted_pipe,
+            Some(ws_str)
+        ));
+
+        // 3. Reject legacy `sort +POS`, unquoted metacharacters, quoted metacharacters in
+        // paths/git/find/other commands, malformed `sort -k`, malformed/conflicting `cut`, and
+        // invalid `tr` operand arities.
+        let rejected_commands = [
+            // Legacy sort +POS
+            "sort +1",
+            "sort +1 -2",
+            "ls | sort +1",
+            // Unquoted alternation splits into disallowed command
+            "ls | grep -E foo|bar",
+            // Quoted `;`/`|`/`&` MUST still fail closed on paths and non-exempt commands
+            "cat 'a|b'",
+            "cat 'a;b'",
+            "cat 'a&b'",
+            "grep -E 'foo|bar' 'a|b'",
+            "rg 'foo|bar' 'a|b'",
+            "cut -d'|' -f1 'a|b'",
+            "git log --grep='foo|bar'",
+            "find src -name 'a|b'",
+            "sort -t '|' README.md",
+            "stat -c 'a;b' README.md",
+            // Always-forbidden characters remain rejected even inside quotes
+            "ls -la | grep -E \"$(id)\"",
+            "ls -la | grep -E '`id`'",
+            "grep -E \"foo$bar\" src/lib.rs",
+            // Strict sort -k grammar
+            "ls | sort -k1,,2",
+            "ls | sort -k 1,,2",
+            "ls | sort --key=1,,2",
+            "ls | sort -k0",
+            "ls | sort -k1.0",
+            "ls | sort -k1.",
+            "ls | sort -k1,2,3",
+            "ls | sort -k1,",
+            "ls | sort -k,2",
+            // Strict cut range-list and single-selector enforcement
+            "ls | cut -f1--2",
+            "ls | cut -f 1--2",
+            "ls | cut -f0",
+            "ls | cut -f1,",
+            "ls | cut -f,1",
+            "ls | cut -f-",
+            "ls | cut -f5-2",
+            "ls | cut -f1 -b2",
+            "ls | cut -b1 -c2",
+            "ls | cut -f1 --bytes=2",
+            "ls | cut -f1 -f2",
+            // Strict POSIX tr operand arity
+            "ls | tr a",
+            "ls | tr -d a b",
+            "ls | tr --delete a b",
+            "ls | tr -cd a b",
+            "ls | tr -ds a",
+            "ls | tr -d -s a",
+        ];
+        for cmd in rejected_commands {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected command to FAIL CLOSED: `{cmd}`"
+            );
+            let acp_bad = json!({
+                "sessionId": "acp_audit_bad",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "Cwd": ws_str
+                    }
+                }
+            });
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &acp_bad,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                ),
+                "ACP MUST reject command: `{cmd}`"
+            );
         }
     }
 }
