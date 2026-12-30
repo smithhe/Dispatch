@@ -3211,6 +3211,7 @@ async fn comms_delta_pruning_per_org_bus_isolation_room_lock_eviction_and_multi_
                 model: None,
                 tool_summary_json: None,
                 resume_from_owner_input: false,
+                expected_escalation_card_id: None,
                 allow_non_active_for_close: false,
             },
             &[
@@ -3267,6 +3268,7 @@ async fn comms_delta_pruning_per_org_bus_isolation_room_lock_eviction_and_multi_
                 model: None,
                 tool_summary_json: None,
                 resume_from_owner_input: false,
+                expected_escalation_card_id: None,
                 allow_non_active_for_close: false,
             },
             &[EnqueueCommsTurnInput {
@@ -3527,6 +3529,7 @@ async fn remote_running_turn_schedules_deduplicated_lease_expiry_wake_and_auto_d
                 model: None,
                 tool_summary_json: None,
                 resume_from_owner_input: false,
+                expected_escalation_card_id: None,
                 allow_non_active_for_close: false,
             },
             &[
@@ -4729,6 +4732,11 @@ async fn decision_card_resolution_auto_resumes_room_cancels_stale_turns_and_deli
     )
     .await;
     assert_eq!(st, StatusCode::OK, "resolve failed: {resolved_1}");
+    assert_eq!(
+        resolved_1["comms_room_delivered"],
+        json!(true),
+        "comms escalation card resolution must report comms_room_delivered = true"
+    );
 
     // Wait for the auto-enqueued escalating agent turn to execute and settle.
     let settled_1 = wait_until_turns_settled(&h, &room_id).await;
@@ -4817,6 +4825,11 @@ async fn decision_card_resolution_auto_resumes_room_cancels_stale_turns_and_deli
     )
     .await;
     assert_eq!(st, StatusCode::OK, "resolve 2 failed: {resolved_2}");
+    assert_eq!(
+        resolved_2["comms_room_delivered"],
+        json!(true),
+        "second comms escalation card resolution must report comms_room_delivered = true"
+    );
 
     let settled_2 = wait_until_turns_settled(&h, &room_id).await;
     assert_eq!(settled_2["room"]["status"], "active");
@@ -4847,6 +4860,198 @@ async fn decision_card_resolution_auto_resumes_room_cancels_stale_turns_and_deli
         assert!(recorded[1].prompt.contains("Blue-green cutover"));
         assert!(recorded[1].prompt.contains(owner_note_2));
     }
+}
+
+#[tokio::test]
+async fn stale_decision_card_resolution_does_not_clobber_newer_active_escalation() {
+    use dispatch_core::{CommsMessageSenderKind, DecisionCardId, RoomMessageId};
+    use dispatch_server::owner::backend::AppendCommsMessageInput;
+
+    let h = setup_comms_harness().await;
+
+    // 1. Create a room with Lead A + IC A1.
+    let (st, created) = json_request(
+        &h.app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &h.owner_bearer,
+        Some(json!({
+            "title": "Stale Escalation Guard Room",
+            "participant_agent_ids": [h.lead_a_id, h.ic_a1_id],
+            "initial_message": "Start discussion."
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+
+    // 2. Lead A escalates -> card A created, room is `needs_owner_input` with `escalation_card_id = card_a`.
+    let (st, esc_a) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_id}/escalate"),
+        &h.tokens[&h.lead_a_id],
+        Some(json!({
+            "reason": "First escalation question",
+            "question": "Question A?"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let card_a_id_str = esc_a["escalation_card_id"]
+        .as_str()
+        .expect("card A must be created")
+        .to_string();
+    let card_a_id = DecisionCardId::new(card_a_id_str.clone()).unwrap();
+
+    // 3. Owner resumes the room directly via `/continue` without resolving card A, then IC A1
+    //    re-escalates to a newer card B.
+    let (st, continued) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/continue"),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "continue failed: {continued}");
+    assert_eq!(continued["room"]["status"], "active");
+
+    let (st, esc_b) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/worker/comms/rooms/{room_id}/escalate"),
+        &h.tokens[&h.ic_a1_id],
+        Some(json!({
+            "reason": "Second active escalation question",
+            "question": "Question B?"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let card_b_id_str = esc_b["escalation_card_id"]
+        .as_str()
+        .expect("card B must be created")
+        .to_string();
+    assert_ne!(card_a_id_str, card_b_id_str);
+
+    // 4. Atomic backend guard: attempting `append_comms_message_and_enqueue_turns` with
+    //    `resume_from_owner_input: true` and `expected_escalation_card_id: Some(card_a_id)` MUST
+    //    fail with Conflict and preserve card B.
+    let atomic_res = h
+        .state
+        .owner
+        .backend()
+        .append_comms_message_and_enqueue_turns(
+            &AppendCommsMessageInput {
+                id: RoomMessageId::new("rmsg_stale_race_check").unwrap(),
+                org_id: h.org_id.clone(),
+                room_id: room_id.clone(),
+                sender_kind: CommsMessageSenderKind::Owner,
+                sender_agent_id: None,
+                turn_id: None,
+                content: "Stale answer A".to_string(),
+                mentioned_agent_ids: Vec::new(),
+                model: None,
+                tool_summary_json: None,
+                resume_from_owner_input: true,
+                expected_escalation_card_id: Some(card_a_id),
+                allow_non_active_for_close: false,
+            },
+            &[],
+        )
+        .await;
+    assert!(
+        matches!(
+            atomic_res,
+            Err(dispatch_server::owner::OwnerError::Conflict(_))
+        ),
+        "mismatched expected_escalation_card_id must return Conflict atomically: {atomic_res:?}"
+    );
+
+    // 5. Resolving stale card A via HTTP succeeds on the inbox card, reports
+    //    `comms_room_delivered: true` (cleanly skipped), and MUST NOT overwrite card B, resume
+    //    the room, or inject card A's answer into the room.
+    let (st, resolved_a) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card_a_id_str}/resolve"),
+        &h.owner_bearer,
+        Some(json!({
+            "action": "accept",
+            "note": "Stale answer to card A"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "resolve stale card A failed: {resolved_a}"
+    );
+    assert_eq!(resolved_a["comms_room_delivered"], json!(true));
+
+    let (st, detail_after_a) = json_request(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/comms/rooms/{room_id}"),
+        &h.owner_bearer,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        detail_after_a["room"]["status"], "needs_owner_input",
+        "resolving stale card A must NOT resume a room escalated to card B"
+    );
+    assert_eq!(
+        detail_after_a["room"]["escalation_card_id"].as_str(),
+        Some(card_b_id_str.as_str()),
+        "resolving stale card A must NOT overwrite newer active escalation card B"
+    );
+    assert!(
+        !detail_after_a["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Stale answer to card A"))),
+        "stale card A resolution must not be posted into room while escalated to card B"
+    );
+    assert_eq!(
+        h.recorded_turns.lock().unwrap().len(),
+        0,
+        "stale card A resolution must not enqueue or run any turn"
+    );
+
+    // 6. Resolving the actual active card B DOES resume the room and deliver card B's answer.
+    let (st, resolved_b) = json_request(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/inbox/{card_b_id_str}/resolve"),
+        &h.owner_bearer,
+        Some(json!({
+            "action": "accept",
+            "note": "Fresh answer to card B"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "resolve card B failed: {resolved_b}");
+    assert_eq!(resolved_b["comms_room_delivered"], json!(true));
+
+    let settled = wait_until_turns_settled(&h, &room_id).await;
+    assert_eq!(settled["room"]["status"], "active");
+    assert!(settled["room"]["escalation_card_id"].is_null());
+    assert!(
+        settled["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Fresh answer to card B"))),
+        "active card B answer must be delivered to the room"
+    );
 }
 
 #[tokio::test]

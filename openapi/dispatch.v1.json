@@ -5243,6 +5243,10 @@
           "card": {
             "$ref": "#/components/schemas/InboxCardItem"
           },
+          "comms_room_delivered": {
+            "description": "Present for comms-room escalation cards: `true` when the resolution was delivered to the\nlinked comms room (or cleanly skipped because the room was already closed or moved on to\na newer escalation), or `false` if a transient backend error prevented delivery after\nbounded retries. Omitted when the card is not linked to a comms room or the resolution is\nsuperseded/expired.",
+            "type": "boolean"
+          },
           "ticket_unblocked": {
             "type": "boolean"
           }
@@ -12465,7 +12469,7 @@
                 }
               }
             },
-            "description": "Invalid room attributes, participants, or >2 mentions"
+            "description": "Invalid room attributes, participants, or >3 mentions"
           },
           "401": {
             "content": {
@@ -12507,7 +12511,7 @@
             "owner_bearer": []
           }
         ],
-        "summary": "`POST /api/v1/comms/rooms` — creates a new multi-agent communication room directly as the\norganization owner, optionally posting an initial message with up to 2 `@mentions`.",
+        "summary": "`POST /api/v1/comms/rooms` — creates a new multi-agent communication room directly as the\norganization owner, optionally posting an initial message with up to 3 `@mentions`.",
         "tags": [
           "owner"
         ]
@@ -12773,7 +12777,7 @@
             "owner_bearer": []
           }
         ],
-        "summary": "`POST /api/v1/comms/rooms/{room_id}/continue` — extends `turn_limit` by `+10` if at limit,\nsets status to `active`, and resumes queued turns.",
+        "summary": "`POST /api/v1/comms/rooms/{room_id}/continue` — extends `turn_limit` by `+20` if at limit,\nsets status to `active`, and resumes queued turns.",
         "tags": [
           "owner"
         ]
@@ -12830,7 +12834,7 @@
                 }
               }
             },
-            "description": "Invalid message body, >2 mentions, or non-participant mention"
+            "description": "Invalid message body, >3 mentions, or non-participant mention"
           },
           "401": {
             "content": {
@@ -12882,7 +12886,7 @@
             "owner_bearer": []
           }
         ],
-        "summary": "`POST /api/v1/comms/rooms/{room_id}/messages` — posts an owner chime-in message with up to\n2 `@mentions`, automatically resuming a `needs_owner_input` room and triggering async turns.",
+        "summary": "`POST /api/v1/comms/rooms/{room_id}/messages` — posts an owner chime-in message with up to\n3 `@mentions`, automatically resuming a `needs_owner_input` room and triggering async turns.",
         "tags": [
           "owner"
         ]
@@ -17133,7 +17137,7 @@
                 }
               }
             },
-            "description": "Invalid room attributes, empty participants, or >2 mentions"
+            "description": "Invalid room attributes, empty participants, or >3 mentions"
           },
           "401": {
             "content": {
@@ -17508,7 +17512,7 @@
                 }
               }
             },
-            "description": "Invalid message body, >2 mentions, or non-participant mention"
+            "description": "Invalid message body, >3 mentions, or non-participant mention"
           },
           "401": {
             "content": {
@@ -17556,7 +17560,7 @@
             "worker_bearer": []
           }
         ],
-        "summary": "`POST /api/v1/worker/comms/rooms/{room_id}/messages` — posts an agent message to an active\nroom with up to 2 `@mentions`, triggering async turns or auto-pausing at the turn limit.",
+        "summary": "`POST /api/v1/worker/comms/rooms/{room_id}/messages` — posts an agent message to an active\nroom with up to 3 `@mentions`, triggering async turns or auto-pausing at the turn limit.",
         "tags": [
           "worker"
         ]

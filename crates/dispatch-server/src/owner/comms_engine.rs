@@ -89,6 +89,7 @@ struct ActiveRoomTurnControl {
     wait_notify: Arc<Notify>,
     cancel_notify: Arc<Notify>,
     token_id: Arc<StdMutex<Option<CredentialId>>>,
+    performed_room_action: Arc<AtomicBool>,
     auth: AuthService,
 }
 
@@ -1417,6 +1418,8 @@ impl CommsRuntimeEngine {
             )
             .await?;
 
+        self.mark_active_turn_room_action(&worker.org_id, room_id, worker.comms_turn_id.as_ref());
+
         let _ = self
             .record_and_publish_event(
                 backend.as_ref(),
@@ -1552,6 +1555,11 @@ impl CommsRuntimeEngine {
                 return Err(OwnerError::Conflict("cannot escalate a paused room"));
             }
             CommsRoomStatus::NeedsOwnerInput => {
+                self.mark_active_turn_room_action(
+                    &worker.org_id,
+                    room_id,
+                    worker.comms_turn_id.as_ref(),
+                );
                 let summary = self
                     .build_single_room_summary(backend.as_ref(), &worker.org_id, &room)
                     .await?;
@@ -1667,6 +1675,8 @@ impl CommsRuntimeEngine {
             })
             .await?;
 
+        self.mark_active_turn_room_action(&worker.org_id, room_id, worker.comms_turn_id.as_ref());
+
         if !escalated.already_escalated {
             let interrupt_msg = escalated
                 .room
@@ -1708,9 +1718,33 @@ impl CommsRuntimeEngine {
         })
     }
 
+    fn mark_active_turn_room_action(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: Option<&RoomTurnId>,
+    ) {
+        let Some(turn_id) = turn_id else {
+            return;
+        };
+        let active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ctrl) = active.get(&(org_id.clone(), room_id.clone()))
+            && &ctrl.turn_id == turn_id
+        {
+            ctrl.performed_room_action.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Hook invoked after an owner resolves a Decision Inbox card so any comms-room escalation
     /// card automatically resumes the room, delivers the owner's resolution as an Owner message,
     /// and enqueues + wakes a follow-up turn for the escalating agent.
+    ///
+    /// Returns:
+    /// - `None` when the card is not linked to a comms room or the resolution is
+    ///   `Superseded`/`Expired`.
+    /// - `Some(true)` when the resolution was delivered or cleanly skipped because the room is
+    ///   already closed, deleted, or moved on to a newer escalation card.
+    /// - `Some(false)` when a transient backend error prevented delivery after bounded retries.
     #[allow(clippy::too_many_arguments)]
     pub async fn on_decision_card_resolved(
         &self,
@@ -1720,104 +1754,122 @@ impl CommsRuntimeEngine {
         chat_runtime: &ChatRuntimeEngine,
         hosts: &HostService,
         record: &DecisionCardRecord,
-    ) {
+    ) -> Option<bool> {
         if record.inbox_metadata.get("source").and_then(Value::as_str) != Some("agent_comms_room") {
-            return;
+            return None;
         }
-        let Some(room_id) = record
+        let room_id = record
             .inbox_metadata
             .get("comms_room_id")
             .and_then(Value::as_str)
-            .and_then(|raw| RoomId::new(raw).ok())
-        else {
-            return;
-        };
+            .and_then(|raw| RoomId::new(raw).ok())?;
 
-        let Some(raw_owner_message) = format_decision_card_resolution_owner_message(record) else {
-            return;
-        };
+        let raw_owner_message = format_decision_card_resolution_owner_message(record)?;
 
         let (redacted, _) = ai_service.redact_text(&raw_owner_message);
         let cleaned = redacted.replace('\0', "");
         let bounded = truncate_utf8(cleaned.trim(), MAX_COMMS_MESSAGE_CONTENT_LEN);
         let Ok(safe_content) = validate_comms_message_content(&bounded) else {
-            return;
+            return Some(false);
         };
 
         let org_id = record.card.org_id().clone();
-        let backend = owner.backend();
-        let room = match backend.get_comms_room(&org_id, &room_id).await {
-            Ok(Some(room)) => room,
-            Ok(None) => return,
-            Err(err) => {
-                tracing::warn!(
-                    org_id = %org_id,
-                    room_id = %room_id,
-                    card_id = %record.card.id(),
-                    error = ?err,
-                    "failed to load comms room on decision card resolution"
-                );
-                return;
-            }
-        };
-
-        if room.status.is_closed() {
-            return;
-        }
-
-        let mut resumed_from_paused_card = false;
-        if room.status == CommsRoomStatus::Paused {
-            // Do not override a manual or turn-limit pause unrelated to this escalation card.
-            if room.escalation_card_id.as_ref() != Some(record.card.id()) {
-                return;
-            }
-            match backend
-                .continue_comms_room(&org_id, &room_id, COMMS_ROOM_CONTINUE_TURN_INCREMENT)
+        const RETRY_BACKOFFS_MS: [Option<u64>; 3] = [Some(50), Some(150), None];
+        for (attempt, backoff_ms) in RETRY_BACKOFFS_MS.into_iter().enumerate() {
+            match self
+                .try_deliver_decision_card_resolution(
+                    owner,
+                    auth,
+                    ai_service,
+                    chat_runtime,
+                    hosts,
+                    record,
+                    &org_id,
+                    &room_id,
+                    &safe_content,
+                )
                 .await
             {
-                Ok(Some(_)) => {
-                    resumed_from_paused_card = true;
-                }
-                Ok(None) => return,
-                Err(err) => {
-                    tracing::warn!(
+                Ok(()) => return Some(true),
+                Err(err) if matches!(err, OwnerError::Conflict(_) | OwnerError::NotFound(_)) => {
+                    tracing::debug!(
                         org_id = %org_id,
                         room_id = %room_id,
                         card_id = %record.card.id(),
                         error = ?err,
-                        "failed to resume paused comms room on decision card resolution"
+                        "skipping stale or closed comms room delivery on decision card resolution"
                     );
-                    return;
+                    return Some(true);
+                }
+                Err(err) => {
+                    let is_transient = matches!(
+                        err,
+                        OwnerError::Internal | OwnerError::ServiceUnavailable(_)
+                    );
+                    tracing::warn!(
+                        org_id = %org_id,
+                        room_id = %room_id,
+                        card_id = %record.card.id(),
+                        attempt = attempt + 1,
+                        error = ?err,
+                        "failed to deliver decision card resolution to comms room"
+                    );
+                    let Some(delay_ms) = backoff_ms.filter(|_| is_transient) else {
+                        return Some(false);
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
             }
         }
+        Some(false)
+    }
 
-        let participants = match backend.list_comms_participants(&org_id, &room_id).await {
-            Ok(list) => list,
-            Err(err) => {
-                tracing::warn!(
-                    org_id = %org_id,
-                    room_id = %room_id,
-                    card_id = %record.card.id(),
-                    error = ?err,
-                    "failed to load comms room participants on decision card resolution"
-                );
-                return;
-            }
+    #[allow(clippy::too_many_arguments)]
+    async fn try_deliver_decision_card_resolution(
+        &self,
+        owner: &OwnerService,
+        auth: &AuthService,
+        ai_service: &WorkspaceAiService,
+        chat_runtime: &ChatRuntimeEngine,
+        hosts: &HostService,
+        record: &DecisionCardRecord,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        safe_content: &str,
+    ) -> Result<(), OwnerError> {
+        let backend = owner.backend();
+        let Some(room) = backend.get_comms_room(org_id, room_id).await? else {
+            return Ok(());
         };
-        let agents = match backend.list_agents_for_org(&org_id).await {
-            Ok(list) => list,
-            Err(err) => {
-                tracing::warn!(
-                    org_id = %org_id,
-                    room_id = %room_id,
-                    card_id = %record.card.id(),
-                    error = ?err,
-                    "failed to load org agents on decision card resolution"
-                );
-                return;
-            }
-        };
+
+        if room.status.is_closed() {
+            return Ok(());
+        }
+
+        // Guard BOTH `NeedsOwnerInput` and `Paused` against stale/mismatched escalation cards so
+        // resolving an older card can never overwrite a newer active escalation or override an
+        // unrelated manual/turn-limit pause.
+        if matches!(
+            room.status,
+            CommsRoomStatus::NeedsOwnerInput | CommsRoomStatus::Paused
+        ) && room.escalation_card_id.as_ref() != Some(record.card.id())
+        {
+            return Ok(());
+        }
+
+        let mut resumed_from_paused_card = false;
+        if room.status == CommsRoomStatus::Paused {
+            let Some(_) = backend
+                .continue_comms_room(org_id, room_id, COMMS_ROOM_CONTINUE_TURN_INCREMENT)
+                .await?
+            else {
+                return Ok(());
+            };
+            resumed_from_paused_card = true;
+        }
+
+        let participants = backend.list_comms_participants(org_id, room_id).await?;
+        let agents = backend.list_agents_for_org(org_id).await?;
 
         let is_active_participant = |aid: &AgentId| {
             participants.iter().any(|p| &p.agent_id == aid)
@@ -1848,18 +1900,11 @@ impl CommsRuntimeEngine {
             });
 
         let target_vec: Vec<AgentId> = target_agent_id.into_iter().collect();
-        let Ok(msg_id_raw) = generate_hex_id("rmsg_") else {
-            return;
-        };
-        let Ok(msg_id) = RoomMessageId::new(msg_id_raw) else {
-            return;
-        };
-        let Ok(turn_inputs) = build_comms_turn_inputs(&org_id, &room_id, &msg_id, &target_vec)
-        else {
-            return;
-        };
+        let msg_id_raw = generate_hex_id("rmsg_")?;
+        let msg_id = RoomMessageId::new(msg_id_raw).map_err(|_| OwnerError::Internal)?;
+        let turn_inputs = build_comms_turn_inputs(org_id, room_id, &msg_id, &target_vec)?;
 
-        let append_res = match backend
+        let append_res = backend
             .append_comms_message_and_enqueue_turns(
                 &AppendCommsMessageInput {
                     id: msg_id,
@@ -1868,37 +1913,25 @@ impl CommsRuntimeEngine {
                     sender_kind: CommsMessageSenderKind::Owner,
                     sender_agent_id: None,
                     turn_id: None,
-                    content: safe_content,
+                    content: safe_content.to_string(),
                     mentioned_agent_ids: target_vec.clone(),
                     model: None,
                     tool_summary_json: None,
                     resume_from_owner_input: true,
+                    expected_escalation_card_id: Some(record.card.id().clone()),
                     allow_non_active_for_close: false,
                 },
                 &turn_inputs,
             )
-            .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                tracing::warn!(
-                    org_id = %org_id,
-                    room_id = %room_id,
-                    card_id = %record.card.id(),
-                    error = ?err,
-                    "failed to deliver decision card resolution to comms room"
-                );
-                return;
-            }
-        };
+            .await?;
 
         let resumed = append_res.resumed_from_owner_input || resumed_from_paused_card;
         if resumed {
             let _ = self
                 .record_and_publish_event(
                     backend.as_ref(),
-                    &org_id,
-                    &room_id,
+                    org_id,
+                    room_id,
                     None,
                     "room_resumed",
                     json!({
@@ -1915,8 +1948,8 @@ impl CommsRuntimeEngine {
         let _ = self
             .record_and_publish_event(
                 backend.as_ref(),
-                &org_id,
-                &room_id,
+                org_id,
+                room_id,
                 None,
                 "message_posted",
                 json!({
@@ -1934,10 +1967,11 @@ impl CommsRuntimeEngine {
                 ai_service.clone(),
                 chat_runtime.clone(),
                 hosts.clone(),
-                org_id,
-                room_id,
+                org_id.clone(),
+                room_id.clone(),
             );
         }
+        Ok(())
     }
 
     pub async fn close_room_as_worker(
@@ -1994,6 +2028,7 @@ impl CommsRuntimeEngine {
                     model: None,
                     tool_summary_json: None,
                     resume_from_owner_input: false,
+                    expected_escalation_card_id: None,
                     allow_non_active_for_close: true,
                 })
                 .await?;
@@ -2011,14 +2046,17 @@ impl CommsRuntimeEngine {
                 .await;
         }
 
-        self.close_room_internal(
-            backend.as_ref(),
-            &worker.org_id,
-            room_id,
-            &format!("Closed by {}", worker.agent_id),
-            worker.comms_turn_id.as_ref(),
-        )
-        .await
+        let res = self
+            .close_room_internal(
+                backend.as_ref(),
+                &worker.org_id,
+                room_id,
+                &format!("Closed by {}", worker.agent_id),
+                worker.comms_turn_id.as_ref(),
+            )
+            .await?;
+        self.mark_active_turn_room_action(&worker.org_id, room_id, worker.comms_turn_id.as_ref());
+        Ok(res)
     }
 
     // -----------------------------------------------------------------------
@@ -2093,6 +2131,7 @@ impl CommsRuntimeEngine {
                     model: None,
                     tool_summary_json: None,
                     resume_from_owner_input,
+                    expected_escalation_card_id: None,
                     allow_non_active_for_close: false,
                 },
                 &turn_inputs,
@@ -2853,6 +2892,7 @@ impl CommsRuntimeEngine {
         let wait_notify = Arc::new(Notify::new());
         let cancel_notify = Arc::new(Notify::new());
         let token_id_slot: Arc<StdMutex<Option<CredentialId>>> = Arc::new(StdMutex::new(None));
+        let performed_room_action = Arc::new(AtomicBool::new(false));
         let key = (org_id.clone(), room_id.clone());
         {
             let mut active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
@@ -2866,6 +2906,7 @@ impl CommsRuntimeEngine {
                     wait_notify: Arc::clone(&wait_notify),
                     cancel_notify: Arc::clone(&cancel_notify),
                     token_id: Arc::clone(&token_id_slot),
+                    performed_room_action: Arc::clone(&performed_room_action),
                     auth: auth.clone(),
                 },
             );
@@ -3220,7 +3261,7 @@ impl CommsRuntimeEngine {
             return;
         }
 
-        let turn_started_seq = self
+        let _ = self
             .record_and_publish_event(
                 backend.as_ref(),
                 org_id,
@@ -3236,10 +3277,7 @@ impl CommsRuntimeEngine {
                     "turn_limit": room.turn_limit,
                 }),
             )
-            .await
-            .ok()
-            .map(|rec| rec.seq)
-            .unwrap_or(0);
+            .await;
 
         let Some(provider) = live_provider else {
             self.finish_turn(
@@ -3821,6 +3859,7 @@ impl CommsRuntimeEngine {
                                         model: output.model.clone(),
                                         tool_summary_json,
                                         resume_from_owner_input: false,
+                                        expected_escalation_card_id: None,
                                         allow_non_active_for_close: false,
                                     },
                                     &turn_inputs,
@@ -3863,37 +3902,27 @@ impl CommsRuntimeEngine {
                 }
 
                 if !posted_this_turn {
-                    let room_still_active = backend
-                        .get_comms_room(org_id, room_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some_and(|r| r.status == CommsRoomStatus::Active);
-
-                    let performed_room_action = if !room_still_active {
-                        true
+                    let recorded_room_action = performed_room_action.load(Ordering::SeqCst);
+                    let room_no_longer_active = if recorded_room_action {
+                        false
                     } else {
-                        let recent_events = if turn_started_seq > 0 {
-                            backend
-                                .list_comms_events(org_id, room_id, turn_started_seq)
-                                .await
-                                .unwrap_or_default()
-                        } else {
-                            backend
-                                .list_comms_events_filtered(org_id, room_id, 0, true, 256)
-                                .await
-                                .unwrap_or_default()
-                        };
-                        recent_events.iter().any(|ev| {
-                            ev.turn_id.as_ref() == Some(&turn.id)
-                                && matches!(
-                                    ev.event_type.as_str(),
-                                    "participant_invited" | "room_escalated" | "room_closed"
-                                )
-                        })
+                        match backend.get_comms_room(org_id, room_id).await {
+                            Ok(Some(r)) => r.status != CommsRoomStatus::Active,
+                            Ok(None) => true,
+                            Err(err) => {
+                                tracing::warn!(
+                                    org_id = %org_id,
+                                    room_id = %room_id,
+                                    turn_id = %turn.id,
+                                    error = ?err,
+                                    "failed to check room status after turn ended without posting a message"
+                                );
+                                false
+                            }
+                        }
                     };
 
-                    if !performed_room_action {
+                    if !recorded_room_action && !room_no_longer_active {
                         let tools_snapshot = tool_calls_acc
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -4394,7 +4423,7 @@ fn build_room_turn_prompt(
         "ROOM RULES (STRICT): \
          1. Agent-to-agent rooms are strictly READ-ONLY discussion and coordination running under `PlanReadOnly`. \
          DO NOT run shell/terminal commands (such as bash, `ls`, `git`) or attempt file writes, edits, or branch/infrastructure mutations—they are automatically declined in read-only mode and may abort your turn. \
-         Rely on the conversation transcript (or read-only file reads only if strictly needed), summarize recommended follow-up ticket work or escalate to the owner when implementation action is needed, and always post your reply using `post_room_message`. \
+         Rely strictly on the conversation transcript and the 5 Dispatch room MCP tools, summarize recommended follow-up ticket work or escalate to the owner when implementation action is needed, and always post your reply using `post_room_message`. \
          2. When replying to another agent who asked you a question, proposed a design, or opened a discussion with you, ALWAYS include their `agent_id` in `mentioned_agent_ids` (and address them with `@Name`) when calling `post_room_message` so they receive your response and can confirm alignment, follow up, or close the loop (at most {MAX_COMMS_MENTIONS_PER_MESSAGE} participants per message). \
          Only omit `mentioned_agent_ids` when you are explicitly closing out an already-agreed final conclusion with no further agent input needed, or when answering a direct one-off question from the human Owner (the Owner does not need an agent `@mention`). \
          Keep your posted room message clean and direct—do not include narration of tool lookups in the posted room message. \
@@ -4532,21 +4561,23 @@ fn extract_fallback_mentioned_agent_ids(
         sample_name: &'a str,
         char_len: usize,
         byte_len: usize,
-        agent_ids: Vec<&'a AgentId>,
+        eligible_agent_ids: Vec<&'a AgentId>,
+        has_excluded_agent: bool,
     }
 
+    // Populate display names from ALL org agents so longer excluded names (sender, paused,
+    // inactive, or non-participant) shadow shorter active participant prefixes, while tracking
+    // eligible active non-sender room participants separately.
     let mut groups_map: HashMap<String, NameGroup<'_>> = HashMap::new();
+    let mut has_any_eligible = false;
     for agent in agents {
-        if agent.id() == sender_agent_id
-            || agent.status() != AgentStatus::Active
-            || !participant_ids.contains(agent.id())
-        {
-            continue;
-        }
         let trimmed_name = agent.name().trim();
         if trimmed_name.is_empty() {
             continue;
         }
+        let is_eligible = agent.id() != sender_agent_id
+            && agent.status() == AgentStatus::Active
+            && participant_ids.contains(agent.id());
         let lower_name = trimmed_name.to_lowercase();
         let entry = groups_map
             .entry(lower_name.clone())
@@ -4555,14 +4586,20 @@ fn extract_fallback_mentioned_agent_ids(
                 sample_name: trimmed_name,
                 char_len: trimmed_name.chars().count(),
                 byte_len: trimmed_name.len(),
-                agent_ids: Vec::new(),
+                eligible_agent_ids: Vec::new(),
+                has_excluded_agent: false,
             });
-        if !entry.agent_ids.contains(&agent.id()) {
-            entry.agent_ids.push(agent.id());
+        if is_eligible {
+            has_any_eligible = true;
+            if !entry.eligible_agent_ids.contains(&agent.id()) {
+                entry.eligible_agent_ids.push(agent.id());
+            }
+        } else {
+            entry.has_excluded_agent = true;
         }
     }
 
-    if groups_map.is_empty() {
+    if !has_any_eligible {
         return Vec::new();
     }
 
@@ -4594,26 +4631,33 @@ fn extract_fallback_mentioned_agent_ids(
             let name_matched_bytes = rest.len() - after_name.len();
 
             // 1. Check qualified `@Name (agent_id)` first so disambiguated mentions succeed even
-            //    when multiple active participants share the same display name.
+            //    when multiple agents share the same display name.
             let trimmed_space = after_name.trim_start_matches([' ', '\t']);
-            let mut mismatched_qualified = false;
+            let mut mismatched_qualified_consumed: Option<usize> = None;
             if let Some(inside) = trimmed_space.strip_prefix('(')
                 && let Some(close_idx) = inside.find(')')
             {
                 let raw_id = inside[..close_idx].trim();
-                if let Some(&matched_id) = group.agent_ids.iter().find(|aid| aid.as_str() == raw_id)
+                let consumed_after_name =
+                    (after_name.len() - trimmed_space.len()) + 1 + close_idx + 1;
+                if let Some(&matched_id) = group
+                    .eligible_agent_ids
+                    .iter()
+                    .find(|aid| aid.as_str() == raw_id)
                 {
                     if !mentions.iter().any(|existing| existing == matched_id) {
                         mentions.push(matched_id.clone());
                     }
-                    let consumed_after_name =
-                        (after_name.len() - trimmed_space.len()) + 1 + close_idx + 1;
                     next_allowed_byte = at_idx + 1 + name_matched_bytes + consumed_after_name;
                     break;
                 }
                 if all_agent_ids.contains(raw_id) {
-                    mismatched_qualified = true;
+                    mismatched_qualified_consumed = Some(consumed_after_name);
                 }
+            }
+            if let Some(consumed_after_name) = mismatched_qualified_consumed {
+                next_allowed_byte = at_idx + 1 + name_matched_bytes + consumed_after_name;
+                break;
             }
 
             // 2. Otherwise check bare `@Name` with a non-alphanumeric/non-underscore boundary
@@ -4630,8 +4674,8 @@ fn extract_fallback_mentioned_agent_ids(
             if !valid_boundary {
                 continue;
             }
-            if !mismatched_qualified && group.agent_ids.len() == 1 {
-                let matched_id = group.agent_ids[0];
+            if group.eligible_agent_ids.len() == 1 && !group.has_excluded_agent {
+                let matched_id = group.eligible_agent_ids[0];
                 if !mentions.iter().any(|existing| existing == matched_id) {
                     mentions.push(matched_id.clone());
                 }
@@ -5321,6 +5365,7 @@ mod tests {
                     model: None,
                     tool_summary_json: None,
                     resume_from_owner_input: false,
+                    expected_escalation_card_id: None,
                     allow_non_active_for_close: false,
                 },
                 &[
@@ -6012,6 +6057,14 @@ mod tests {
             workspace_context.contains("post_room_message"),
             "workspace context must instruct agents to reply with post_room_message: {workspace_context}"
         );
+        assert!(
+            !workspace_context.contains("read-only file reads"),
+            "workspace context must not contradict PlanReadOnly by suggesting file reads: {workspace_context}"
+        );
+        assert!(
+            workspace_context.contains("5 Dispatch room MCP tools"),
+            "workspace context must direct agents to rely on the transcript and 5 Dispatch room MCP tools: {workspace_context}"
+        );
     }
 
     #[test]
@@ -6299,6 +6352,65 @@ mod tests {
                 &agents,
             ),
             vec![reviewer_id.clone(), lead_eng_id.clone(), lead_id.clone()]
+        );
+
+        // 9. Longer excluded names (sender, paused, non-participant) shadow shorter active
+        //    participant prefixes (`Lead`), and exact-name collisions with an excluded agent
+        //    suppress ambiguous bare mentions while still allowing qualified mentions.
+        let sender_lead_eng = AgentId::new("agent_sender_lead_eng").unwrap();
+        let paused_lead_ops = AgentId::new("agent_paused_lead_ops").unwrap();
+        let outsider_lead_qa = AgentId::new("agent_outsider_lead_qa").unwrap();
+        let active_shared = AgentId::new("agent_shared_active").unwrap();
+        let paused_shared = AgentId::new("agent_shared_paused").unwrap();
+        let overlap_agents = vec![
+            mk_agent(&sender_lead_eng, "Lead Engineer", AgentStatus::Active),
+            mk_agent(&lead_id, "Lead", AgentStatus::Active),
+            mk_agent(&paused_lead_ops, "Lead Ops", AgentStatus::Paused),
+            mk_agent(&outsider_lead_qa, "Lead QA", AgentStatus::Active),
+            mk_agent(&active_shared, "Shared Name", AgentStatus::Active),
+            mk_agent(&paused_shared, "Shared Name", AgentStatus::Paused),
+            mk_agent(&reviewer_id, "Reviewer", AgentStatus::Active),
+        ];
+        let overlap_participants: Vec<CommsParticipantRecord> = [
+            &sender_lead_eng,
+            &lead_id,
+            &paused_lead_ops,
+            &active_shared,
+            &paused_shared,
+            &reviewer_id,
+        ]
+        .iter()
+        .map(|aid| CommsParticipantRecord {
+            room_id: room_id.clone(),
+            agent_id: (*aid).clone(),
+            org_id: org_id.clone(),
+            invited_by_agent_id: None,
+            invited_by_owner: true,
+            joined_at: now,
+        })
+        .collect();
+
+        // Bare and qualified mentions of longer excluded names must NOT fall through to `@Lead`.
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "@Lead Engineer (agent_sender_lead_eng), @Lead Engineer, @Lead Ops, @Lead QA, please sync with @Reviewer.",
+                &sender_lead_eng,
+                &overlap_participants,
+                &overlap_agents,
+            ),
+            vec![reviewer_id.clone()]
+        );
+
+        // Exact-name overlap with a paused agent skips bare `@Shared Name` and qualified paused ID,
+        // while still routing qualified `@Shared Name (agent_shared_active)` and distinct `@Lead`.
+        assert_eq!(
+            extract_fallback_mentioned_agent_ids(
+                "Ping @Shared Name and @Shared Name (agent_shared_paused), then @Shared Name (agent_shared_active) and @Lead.",
+                &sender_lead_eng,
+                &overlap_participants,
+                &overlap_agents,
+            ),
+            vec![active_shared, lead_id]
         );
     }
 

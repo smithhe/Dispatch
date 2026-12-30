@@ -1160,6 +1160,10 @@ pub struct AppendCommsMessageInput {
     pub model: Option<String>,
     pub tool_summary_json: Option<Value>,
     pub resume_from_owner_input: bool,
+    /// Optional expected `escalation_card_id` verified atomically under the room lock when
+    /// `resume_from_owner_input` is `true` so a stale Decision Card resolution racing with a
+    /// newer escalation cannot clobber the newer `escalation_card_id`.
+    pub expected_escalation_card_id: Option<DecisionCardId>,
     pub allow_non_active_for_close: bool,
 }
 

@@ -293,6 +293,7 @@ impl OwnerService {
             card,
             answered_questions: outcome.answered_questions,
             ticket_unblocked: outcome.ticket_unblocked,
+            comms_room_delivered: None,
         })
     }
 

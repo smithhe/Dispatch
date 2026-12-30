@@ -7808,12 +7808,17 @@ fn build_codex_mcp_config(
     dispatch_server.insert("args".to_string(), json!([]));
     dispatch_server.insert("env".to_string(), Value::Object(env_obj));
     dispatch_server.insert("enabled_tools".to_string(), json!(enabled_tools));
-    if auto_approve_tools {
-        dispatch_server.insert(
-            "default_tools_approval_mode".to_string(),
-            Value::String("approve".to_string()),
-        );
-    }
+    dispatch_server.insert(
+        "default_tools_approval_mode".to_string(),
+        Value::String(
+            if auto_approve_tools {
+                "approve"
+            } else {
+                "prompt"
+            }
+            .to_string(),
+        ),
+    );
 
     json!({
         "mcp_servers": {
@@ -7864,13 +7869,16 @@ fn codex_autonomy_params(
 /// Codex (`feature.tool_call_mcp_elicitation = true`) sends an empty-schema form elicitation
 /// before executing MCP tool calls under `on-request` / `untrusted` approval policies. Dispatch
 /// ONLY auto-accepts empty-schema form elicitations targeting its own attached `"dispatch"` MCP
-/// bridge on the active Codex thread, and under `PlanReadOnly` restricts acceptance strictly to
-/// room-scoped comms turns (`comms_room_scoped == true` with non-empty `DISPATCH_COMMS_ROOM_ID`).
+/// bridge on the active Codex thread (and matching `turnId` once known). Whenever the bridge is
+/// room-scoped (`comms_room_scoped == true`) or `effective_autonomy == PlanReadOnly`, Dispatch
+/// enforces a valid non-empty `DISPATCH_COMMS_ROOM_ID` plus room-scoped `_meta` tool and `room_id`
+/// checks across all autonomy modes.
 fn should_accept_codex_mcp_elicitation(
     params: &Value,
     effective_autonomy: ChatAutonomyMode,
     mcp_bridge: Option<&McpBridgeConfig>,
     active_thread_id: &str,
+    active_turn_id: Option<&str>,
 ) -> bool {
     let Some(bridge) = mcp_bridge else {
         return false;
@@ -7884,7 +7892,8 @@ fn should_accept_codex_mcp_elicitation(
         return false;
     }
 
-    // If `threadId` is present, it must be a string matching the active Codex thread.
+    // If `threadId` is present and non-null, it must be a non-blank string matching the active
+    // Codex thread.
     if let Some(tid_val) = params.get("threadId")
         && !tid_val.is_null()
     {
@@ -7892,7 +7901,26 @@ fn should_accept_codex_mcp_elicitation(
             return false;
         };
         let trimmed_tid = tid_str.trim();
-        if !trimmed_tid.is_empty() && trimmed_tid != active_thread_id {
+        if trimmed_tid.is_empty() || trimmed_tid != active_thread_id {
+            return false;
+        }
+    }
+
+    // If `turnId` is present and non-null, it must be a non-blank string and match `active_turn_id`
+    // once known.
+    if let Some(turn_val) = params.get("turnId")
+        && !turn_val.is_null()
+    {
+        let Some(turn_str) = turn_val.as_str() else {
+            return false;
+        };
+        let trimmed_turn = turn_str.trim();
+        if trimmed_turn.is_empty() {
+            return false;
+        }
+        if let Some(expected_turn_id) = active_turn_id
+            && trimmed_turn != expected_turn_id
+        {
             return false;
         }
     }
@@ -7953,57 +7981,66 @@ fn should_accept_codex_mcp_elicitation(
         return false;
     }
 
-    match effective_autonomy {
-        ChatAutonomyMode::PlanReadOnly => {
-            let Some(expected_room_id) = comms_room_scoped_bridge_room_id(bridge) else {
-                return false;
-            };
-            if let Some(meta) = meta_obj {
-                for key in ["tool_name", "toolName", "name", "tool"] {
-                    if let Some(val) = meta.get(key)
-                        && !val.is_null()
-                    {
-                        let tool_str = val.as_str().or_else(|| {
-                            val.as_object()
-                                .and_then(|obj| {
-                                    obj.get("name")
-                                        .or_else(|| obj.get("tool_name"))
-                                        .or_else(|| obj.get("toolName"))
-                                })
-                                .and_then(Value::as_str)
-                        });
-                        let Some(raw_tool) = tool_str else {
-                            return false;
-                        };
-                        if parse_verified_comms_room_mcp_tool_name(raw_tool).is_none() {
-                            return false;
-                        }
+    if bridge.comms_room_scoped || effective_autonomy == ChatAutonomyMode::PlanReadOnly {
+        let Some(expected_room_id) = comms_room_scoped_bridge_room_id(bridge) else {
+            return false;
+        };
+        if let Some(meta) = meta_obj {
+            for key in ["tool_name", "toolName", "name", "tool"] {
+                if let Some(val) = meta.get(key)
+                    && !val.is_null()
+                {
+                    let tool_str = val.as_str().or_else(|| {
+                        val.as_object()
+                            .and_then(|obj| {
+                                obj.get("name")
+                                    .or_else(|| obj.get("tool_name"))
+                                    .or_else(|| obj.get("toolName"))
+                            })
+                            .and_then(Value::as_str)
+                    });
+                    let Some(raw_tool) = tool_str else {
+                        return false;
+                    };
+                    if parse_verified_comms_room_mcp_tool_name(raw_tool).is_none() {
+                        return false;
                     }
                 }
-                for args_key in ["tool_params", "toolParams", "arguments", "input"] {
-                    if let Some(args_obj) = meta.get(args_key).and_then(Value::as_object) {
-                        for rid_key in ["room_id", "roomId"] {
-                            if let Some(rid_val) = args_obj.get(rid_key)
-                                && !rid_val.is_null()
-                            {
-                                let Some(rid) = rid_val.as_str().map(str::trim) else {
-                                    return false;
-                                };
-                                if rid != expected_room_id {
-                                    return false;
-                                }
+            }
+            for args_key in ["tool_params", "toolParams", "arguments", "input"] {
+                if let Some(args_val) = meta.get(args_key)
+                    && !args_val.is_null()
+                {
+                    let parsed_owned: Option<serde_json::Map<String, Value>> = match args_val {
+                        Value::Object(_) => None,
+                        Value::String(raw) => match serde_json::from_str::<Value>(raw) {
+                            Ok(Value::Object(obj)) => Some(obj),
+                            _ => return false,
+                        },
+                        _ => return false,
+                    };
+                    let args_obj = match (args_val, parsed_owned.as_ref()) {
+                        (Value::Object(obj), _) => obj,
+                        (_, Some(obj)) => obj,
+                        _ => return false,
+                    };
+                    for rid_key in ["room_id", "roomId"] {
+                        if let Some(rid_val) = args_obj.get(rid_key)
+                            && !rid_val.is_null()
+                        {
+                            let Some(rid) = rid_val.as_str().map(str::trim) else {
+                                return false;
+                            };
+                            if rid != expected_room_id {
+                                return false;
                             }
                         }
                     }
                 }
             }
-            true
         }
-        ChatAutonomyMode::ApprovalRequired
-        | ChatAutonomyMode::AutoEdit
-        | ChatAutonomyMode::AutoApprove
-        | ChatAutonomyMode::FullAccess => true,
     }
+    true
 }
 
 /// First-class Codex `app-server` v2 WebSocket chat provider supporting streaming, session resume
@@ -8248,28 +8285,38 @@ impl HarnessProvider for CodexChatProvider {
         .await?;
 
         // 2. Resume existing thread (refreshing ephemeral MCP credentials) or start a new thread
-        //    whenever `working_directory` or MCP attachment changed (e.g. across PlanReadOnly <->
-        //    ApprovalRequired/AutoEdit transitions).
+        //    whenever `working_directory`, MCP attachment, `effective_autonomy`, or
+        //    `comms_room_scoped` changed so a resumed thread never inherits an earlier turn's
+        //    approval mode. Under `PlanReadOnly`, strip any non-room-scoped (or malformed
+        //    room-scoped) MCP bridge fail-closed to match `AcpChatProvider`.
         let (sandbox_mode, approval_policy) =
             codex_autonomy_params(req.effective_autonomy, req.working_directory.is_some());
-        let desired_has_mcp = req.mcp_bridge.is_some();
+        let effective_mcp_bridge = match req.effective_autonomy {
+            ChatAutonomyMode::PlanReadOnly => req
+                .mcp_bridge
+                .as_ref()
+                .filter(|b| comms_room_scoped_bridge_room_id(b).is_some()),
+            _ => req.mcp_bridge.as_ref(),
+        };
+        let desired_has_mcp = effective_mcp_bridge.is_some();
+        let desired_comms_room_scoped = effective_mcp_bridge.is_some_and(|b| b.comms_room_scoped);
         let existing_thread_id = req.existing_handle.as_ref().and_then(|v| {
             let tid = v.get("thread_id").and_then(Value::as_str)?;
             let handle_cwd = v.get("cwd").and_then(Value::as_str);
             let cwd_matches = handle_cwd == req.working_directory.as_deref();
-            let mcp_matches = match v.get("has_mcp").and_then(Value::as_bool) {
-                Some(prev_has_mcp) => prev_has_mcp == desired_has_mcp,
-                None => desired_has_mcp,
-            };
-            (cwd_matches && mcp_matches).then(|| tid.to_string())
+            let mcp_matches = v.get("has_mcp").and_then(Value::as_bool) == Some(desired_has_mcp);
+            let autonomy_matches =
+                v.get("autonomy").and_then(Value::as_str) == Some(req.effective_autonomy.as_str());
+            let comms_scoped_matches = v.get("comms_room_scoped").and_then(Value::as_bool)
+                == Some(desired_comms_room_scoped);
+            (cwd_matches && mcp_matches && autonomy_matches && comms_scoped_matches)
+                .then(|| tid.to_string())
         });
 
         let parsed_codex = parse_codex_model_request(req.model.as_deref());
         let executed_model = parsed_codex.configured_model.map(str::to_string);
 
-        let mcp_config = req
-            .mcp_bridge
-            .as_ref()
+        let mcp_config = effective_mcp_bridge
             .map(|bridge| build_codex_mcp_config(&cfg, bridge, req.effective_autonomy));
         let thread_config = {
             let mut merged = match mcp_config {
@@ -8673,18 +8720,19 @@ impl HarnessProvider for CodexChatProvider {
                         let accepted = should_accept_codex_mcp_elicitation(
                             &params,
                             req.effective_autonomy,
-                            req.mcp_bridge.as_ref(),
+                            effective_mcp_bridge,
                             &thread_id,
+                            remote_turn_id.as_deref(),
                         );
-                        let (action, resolution, reason) = if accepted {
+                        let (result_payload, resolution, reason) = if accepted {
                             (
-                                "accept",
+                                json!({ "action": "accept", "content": {} }),
                                 "auto_approved_dispatch_mcp",
                                 "permitted Dispatch MCP tool-call elicitation",
                             )
                         } else {
                             (
-                                "decline",
+                                json!({ "action": "decline" }),
                                 "declined_mcp_elicitation",
                                 "declined non-allowlisted or unsupported MCP elicitation request",
                             )
@@ -8700,7 +8748,7 @@ impl HarnessProvider for CodexChatProvider {
                         let reply = json!({
                             "jsonrpc": "2.0",
                             "id": rpc_req_id,
-                            "result": { "action": action }
+                            "result": result_payload
                         });
                         if let Err(err) =
                             send_codex_json(&mut ws, &reply, cfg.request_timeout, &secret_refs)
@@ -9284,6 +9332,8 @@ impl HarnessProvider for CodexChatProvider {
                                 "thread_id": thread_id,
                                 "cwd": req.working_directory,
                                 "has_mcp": desired_has_mcp,
+                                "autonomy": req.effective_autonomy.as_str(),
+                                "comms_room_scoped": desired_comms_room_scoped,
                                 "service_tier": (parsed_codex.service_tier
                                     == CodexServiceTierPreference::Priority)
                                     .then_some("priority"),
@@ -11576,6 +11626,11 @@ mod tests {
         let mut bridge1 = McpBridgeConfig::new(
             "https://dispatch.example.test",
             RuntimeSecret::new("dsp_wrk_fresh_1"),
+        )
+        .with_comms_room_scoped(true);
+        bridge1.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_codex_1".to_string(),
         );
         bridge1.extra_env.insert(
             "DISPATCH_MCP_URL".to_string(),
@@ -11638,10 +11693,16 @@ mod tests {
         req2.turn_id = ChatTurnId::new("turn_2").unwrap();
         req2.turn_seq = 2;
         req2.existing_handle = out1.new_handle;
-        req2.mcp_bridge = Some(McpBridgeConfig::new(
+        let mut bridge2 = McpBridgeConfig::new(
             "https://dispatch.example.test",
             RuntimeSecret::new("dsp_wrk_fresh_2"),
-        ));
+        )
+        .with_comms_room_scoped(true);
+        bridge2.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_codex_1".to_string(),
+        );
+        req2.mcp_bridge = Some(bridge2);
         let (tx2, _rx2) = mpsc::channel(16);
         let err2 = provider
             .run_turn(req2, tx2)
@@ -20996,14 +21057,15 @@ done
             );
         }
 
-        // 2. Non-comms /chat under PlanReadOnly omits default_tools_approval_mode (fail-closed)
-        //    while still scoping enabled_tools to ALLOWED_DISPATCH_CHAT_MCP_TOOLS.
+        // 2. Non-comms /chat under PlanReadOnly explicitly sets default_tools_approval_mode = "prompt"
+        //    (fail-closed) while still scoping enabled_tools to ALLOWED_DISPATCH_CHAT_MCP_TOOLS.
         let plan_unrestricted =
             build_codex_mcp_config(&cfg, &unrestricted, ChatAutonomyMode::PlanReadOnly);
         let plan_dispatch = &plan_unrestricted["mcp_servers"]["dispatch"];
-        assert!(
-            plan_dispatch.get("default_tools_approval_mode").is_none(),
-            "non-comms PlanReadOnly must not set default_tools_approval_mode"
+        assert_eq!(
+            plan_dispatch.get("default_tools_approval_mode"),
+            Some(&json!("prompt")),
+            "non-comms PlanReadOnly must explicitly set default_tools_approval_mode = \"prompt\""
         );
         assert_eq!(
             plan_dispatch.get("enabled_tools"),
@@ -21024,7 +21086,7 @@ done
         );
 
         // 4. Room-scoped comms turn missing or blank DISPATCH_COMMS_ROOM_ID stays fail-closed
-        //    across both PlanReadOnly and non-PlanReadOnly modes.
+        //    with explicit "prompt" across both PlanReadOnly and non-PlanReadOnly modes.
         for bad_bridge in [&room_scoped_no_id, &room_scoped_blank_id] {
             for autonomy in [
                 ChatAutonomyMode::PlanReadOnly,
@@ -21033,9 +21095,10 @@ done
             ] {
                 let built = build_codex_mcp_config(&cfg, bad_bridge, autonomy);
                 let dispatch = &built["mcp_servers"]["dispatch"];
-                assert!(
-                    dispatch.get("default_tools_approval_mode").is_none(),
-                    "comms_room_scoped without valid DISPATCH_COMMS_ROOM_ID must stay fail-closed under {autonomy:?}"
+                assert_eq!(
+                    dispatch.get("default_tools_approval_mode"),
+                    Some(&json!("prompt")),
+                    "comms_room_scoped without valid DISPATCH_COMMS_ROOM_ID must stay fail-closed with \"prompt\" under {autonomy:?}"
                 );
                 assert_eq!(
                     dispatch.get("enabled_tools"),
@@ -21095,7 +21158,8 @@ done
                     &base_params,
                     autonomy,
                     Some(&unrestricted),
-                    "thr_1"
+                    "thr_1",
+                    Some("turn_1"),
                 ),
                 "expected accept for autonomy {autonomy:?}"
             );
@@ -21108,12 +21172,13 @@ done
                     &p,
                     ChatAutonomyMode::ApprovalRequired,
                     Some(&unrestricted),
-                    "thr_1"
+                    "thr_1",
+                    Some("turn_1"),
                 ),
                 "expected accept for mode {mode}"
             );
         }
-        // Empty / omitted requestedSchema and omitted _meta / threadId are accepted.
+        // Empty / omitted requestedSchema and omitted _meta / threadId / turnId are accepted.
         let minimal_params = json!({
             "serverName": "dispatch",
             "mode": "form",
@@ -21123,7 +21188,8 @@ done
             &minimal_params,
             ChatAutonomyMode::ApprovalRequired,
             Some(&unrestricted),
-            "thr_1"
+            "thr_1",
+            None,
         ));
 
         // 2. Missing MCP bridge -> declined.
@@ -21131,7 +21197,8 @@ done
             &base_params,
             ChatAutonomyMode::ApprovalRequired,
             None,
-            "thr_1"
+            "thr_1",
+            Some("turn_1"),
         ));
 
         // 3. Non-dispatch serverName -> declined.
@@ -21143,7 +21210,8 @@ done
                     &p,
                     ChatAutonomyMode::ApprovalRequired,
                     Some(&unrestricted),
-                    "thr_1"
+                    "thr_1",
+                    Some("turn_1"),
                 ),
                 "serverName {bad_server:?} must be declined"
             );
@@ -21158,7 +21226,8 @@ done
                     &p,
                     ChatAutonomyMode::ApprovalRequired,
                     Some(&unrestricted),
-                    "thr_1"
+                    "thr_1",
+                    Some("turn_1"),
                 ),
                 "mode {bad_mode:?} must be declined"
             );
@@ -21169,7 +21238,8 @@ done
             &with_url,
             ChatAutonomyMode::ApprovalRequired,
             Some(&unrestricted),
-            "thr_1"
+            "thr_1",
+            Some("turn_1"),
         ));
 
         // 5. Non-empty requestedSchema properties or required -> declined.
@@ -21182,7 +21252,8 @@ done
             &with_props,
             ChatAutonomyMode::ApprovalRequired,
             Some(&unrestricted),
-            "thr_1"
+            "thr_1",
+            Some("turn_1"),
         ));
         let mut with_required = base_params.clone();
         with_required["requestedSchema"] = json!({
@@ -21194,7 +21265,8 @@ done
             &with_required,
             ChatAutonomyMode::ApprovalRequired,
             Some(&unrestricted),
-            "thr_1"
+            "thr_1",
+            Some("turn_1"),
         ));
         let mut bad_schema = base_params.clone();
         bad_schema["requestedSchema"] = json!("invalid");
@@ -21202,7 +21274,8 @@ done
             &bad_schema,
             ChatAutonomyMode::ApprovalRequired,
             Some(&unrestricted),
-            "thr_1"
+            "thr_1",
+            Some("turn_1"),
         ));
 
         // 6. Wrong `_meta.codex_approval_kind` -> declined.
@@ -21212,17 +21285,28 @@ done
             &bad_kind,
             ChatAutonomyMode::ApprovalRequired,
             Some(&unrestricted),
-            "thr_1"
+            "thr_1",
+            Some("turn_1"),
         ));
 
-        // 7. Wrong or non-string `threadId` -> declined.
+        // 7. Wrong, blank, or non-string `threadId` / `turnId` -> declined.
         let mut wrong_tid = base_params.clone();
         wrong_tid["threadId"] = json!("thr_other");
         assert!(!should_accept_codex_mcp_elicitation(
             &wrong_tid,
             ChatAutonomyMode::ApprovalRequired,
             Some(&unrestricted),
-            "thr_1"
+            "thr_1",
+            Some("turn_1"),
+        ));
+        let mut blank_tid = base_params.clone();
+        blank_tid["threadId"] = json!("   ");
+        assert!(!should_accept_codex_mcp_elicitation(
+            &blank_tid,
+            ChatAutonomyMode::ApprovalRequired,
+            Some(&unrestricted),
+            "thr_1",
+            Some("turn_1"),
         ));
         let mut non_str_tid = base_params.clone();
         non_str_tid["threadId"] = json!(12345);
@@ -21230,37 +21314,83 @@ done
             &non_str_tid,
             ChatAutonomyMode::ApprovalRequired,
             Some(&unrestricted),
-            "thr_1"
+            "thr_1",
+            Some("turn_1"),
+        ));
+        let mut wrong_turn = base_params.clone();
+        wrong_turn["turnId"] = json!("turn_other");
+        assert!(!should_accept_codex_mcp_elicitation(
+            &wrong_turn,
+            ChatAutonomyMode::ApprovalRequired,
+            Some(&unrestricted),
+            "thr_1",
+            Some("turn_1"),
+        ));
+        let mut blank_turn = base_params.clone();
+        blank_turn["turnId"] = json!("  ");
+        assert!(!should_accept_codex_mcp_elicitation(
+            &blank_turn,
+            ChatAutonomyMode::ApprovalRequired,
+            Some(&unrestricted),
+            "thr_1",
+            None,
+        ));
+        let mut non_str_turn = base_params.clone();
+        non_str_turn["turnId"] = json!(99);
+        assert!(!should_accept_codex_mcp_elicitation(
+            &non_str_turn,
+            ChatAutonomyMode::ApprovalRequired,
+            Some(&unrestricted),
+            "thr_1",
+            Some("turn_1"),
         ));
 
-        // 8. PlanReadOnly gating:
-        //    - Unrestricted bridge -> declined.
+        // 8. PlanReadOnly & `comms_room_scoped` gating:
+        //    - Unrestricted bridge under PlanReadOnly -> declined.
         assert!(!should_accept_codex_mcp_elicitation(
             &base_params,
             ChatAutonomyMode::PlanReadOnly,
             Some(&unrestricted),
-            "thr_1"
+            "thr_1",
+            Some("turn_1"),
         ));
-        //    - comms_room_scoped without / with blank DISPATCH_COMMS_ROOM_ID -> declined.
-        assert!(!should_accept_codex_mcp_elicitation(
-            &base_params,
+        //    - comms_room_scoped without / with blank DISPATCH_COMMS_ROOM_ID -> declined across
+        //      BOTH PlanReadOnly and non-PlanReadOnly modes.
+        for autonomy in [
             ChatAutonomyMode::PlanReadOnly,
-            Some(&room_scoped_no_id),
-            "thr_1"
-        ));
-        assert!(!should_accept_codex_mcp_elicitation(
-            &base_params,
-            ChatAutonomyMode::PlanReadOnly,
-            Some(&room_scoped_blank_id),
-            "thr_1"
-        ));
+            ChatAutonomyMode::ApprovalRequired,
+            ChatAutonomyMode::AutoApprove,
+            ChatAutonomyMode::FullAccess,
+        ] {
+            assert!(
+                !should_accept_codex_mcp_elicitation(
+                    &base_params,
+                    autonomy,
+                    Some(&room_scoped_no_id),
+                    "thr_1",
+                    Some("turn_1"),
+                ),
+                "malformed comms_room_scoped bridge without room_id must be declined under {autonomy:?}"
+            );
+            assert!(
+                !should_accept_codex_mcp_elicitation(
+                    &base_params,
+                    autonomy,
+                    Some(&room_scoped_blank_id),
+                    "thr_1",
+                    Some("turn_1"),
+                ),
+                "malformed comms_room_scoped bridge with blank room_id must be declined under {autonomy:?}"
+            );
+        }
         //    - comms_room_scoped + DISPATCH_COMMS_ROOM_ID -> accepted without _meta tool name,
-        //      and accepted for all 5 allowed room tools with matching room_id.
+        //      and accepted for all 5 allowed room tools with matching room_id (object or JSON string).
         assert!(should_accept_codex_mcp_elicitation(
             &base_params,
             ChatAutonomyMode::PlanReadOnly,
             Some(&room_scoped),
-            "thr_1"
+            "thr_1",
+            Some("turn_1"),
         ));
         let mut allowed_room_tool = base_params.clone();
         allowed_room_tool["_meta"]["tool_name"] = json!("post_room_message");
@@ -21270,31 +21400,86 @@ done
             &allowed_room_tool,
             ChatAutonomyMode::PlanReadOnly,
             Some(&room_scoped),
-            "thr_1"
+            "thr_1",
+            Some("turn_1"),
         ));
-        //    - Non-room tool in `_meta` under PlanReadOnly -> declined.
+        let mut allowed_json_str_args = base_params.clone();
+        allowed_json_str_args["_meta"]["tool_name"] = json!("post_room_message");
+        allowed_json_str_args["_meta"]["arguments"] =
+            json!(r#"{"room_id":"room_42","content":"hi"}"#);
+        assert!(should_accept_codex_mcp_elicitation(
+            &allowed_json_str_args,
+            ChatAutonomyMode::PlanReadOnly,
+            Some(&room_scoped),
+            "thr_1",
+            Some("turn_1"),
+        ));
+        //    - Stringified JSON args with mismatched room_id, invalid JSON, or non-object args -> declined.
+        let mut wrong_room_str_args = base_params.clone();
+        wrong_room_str_args["_meta"]["arguments"] = json!(r#"{"roomId":"room_other"}"#);
+        assert!(!should_accept_codex_mcp_elicitation(
+            &wrong_room_str_args,
+            ChatAutonomyMode::PlanReadOnly,
+            Some(&room_scoped),
+            "thr_1",
+            Some("turn_1"),
+        ));
+        for bad_args in [
+            json!("not-valid-json"),
+            json!("[1, 2, 3]"),
+            json!(42),
+            json!(true),
+        ] {
+            let mut bad_args_params = base_params.clone();
+            bad_args_params["_meta"]["tool_params"] = bad_args.clone();
+            assert!(
+                !should_accept_codex_mcp_elicitation(
+                    &bad_args_params,
+                    ChatAutonomyMode::PlanReadOnly,
+                    Some(&room_scoped),
+                    "thr_1",
+                    Some("turn_1"),
+                ),
+                "non-object/unparseable tool_params {bad_args} must fail closed"
+            );
+        }
+        //    - Non-room tool in `_meta` under comms_room_scoped -> declined in BOTH PlanReadOnly
+        //      and non-PlanReadOnly modes.
         for key in ["tool_name", "toolName", "name", "tool"] {
             let mut disallowed_tool = base_params.clone();
             disallowed_tool["_meta"][key] = json!("open_agent_room");
-            assert!(
-                !should_accept_codex_mcp_elicitation(
-                    &disallowed_tool,
-                    ChatAutonomyMode::PlanReadOnly,
-                    Some(&room_scoped),
-                    "thr_1"
-                ),
-                "non-room tool in _meta.{key} must be declined under PlanReadOnly"
-            );
+            for autonomy in [
+                ChatAutonomyMode::PlanReadOnly,
+                ChatAutonomyMode::AutoApprove,
+            ] {
+                assert!(
+                    !should_accept_codex_mcp_elicitation(
+                        &disallowed_tool,
+                        autonomy,
+                        Some(&room_scoped),
+                        "thr_1",
+                        Some("turn_1"),
+                    ),
+                    "non-room tool in _meta.{key} must be declined under comms_room_scoped + {autonomy:?}"
+                );
+            }
         }
-        //    - Mismatched room_id in `_meta.tool_params` under PlanReadOnly -> declined.
+        //    - Mismatched room_id in `_meta.tool_params` under comms_room_scoped -> declined in
+        //      BOTH PlanReadOnly and non-PlanReadOnly modes.
         let mut wrong_room = allowed_room_tool;
         wrong_room["_meta"]["tool_params"]["room_id"] = json!("room_other");
-        assert!(!should_accept_codex_mcp_elicitation(
-            &wrong_room,
-            ChatAutonomyMode::PlanReadOnly,
-            Some(&room_scoped),
-            "thr_1"
-        ));
+        for autonomy in [ChatAutonomyMode::PlanReadOnly, ChatAutonomyMode::FullAccess] {
+            assert!(
+                !should_accept_codex_mcp_elicitation(
+                    &wrong_room,
+                    autonomy,
+                    Some(&room_scoped),
+                    "thr_1",
+                    Some("turn_1"),
+                ),
+                "mismatched room_id must be declined under comms_room_scoped + {autonomy:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -21315,7 +21500,7 @@ done
                             json!({
                                 "serverName": "dispatch",
                                 "threadId": "thr_chat_1",
-                                "turnId": "rt_1",
+                                "turnId": "rt_thr_chat_1",
                                 "mode": "form",
                                 "message": "Allow dispatch MCP server to run open_agent_room?",
                                 "requestedSchema": { "type": "object", "properties": {} },
@@ -21648,7 +21833,7 @@ done
         assert_eq!(
             all_replies[0],
             vec![
-                (json!(101), json!({ "action": "accept" })),
+                (json!(101), json!({ "action": "accept", "content": {} })),
                 (json!(102), json!({ "action": "decline" })),
                 (json!(103), json!({ "action": "decline" })),
                 (json!(104), json!({ "action": "decline" })),
@@ -21658,7 +21843,7 @@ done
         assert_eq!(
             all_replies[1],
             vec![
-                (json!(201), json!({ "action": "accept" })),
+                (json!(201), json!({ "action": "accept", "content": {} })),
                 (json!(202), json!({ "action": "decline" })),
                 (json!(203), json!({ "action": "decline" })),
             ]
@@ -21670,6 +21855,166 @@ done
         assert_eq!(
             all_replies[3],
             vec![(json!(401), json!({ "action": "decline" }))]
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_plan_read_only_strips_unrestricted_mcp_and_restarts_on_autonomy_or_scope_change()
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(StdMutex::new(Vec::<(String, Value)>::new()));
+        let cap_c = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            for idx in 1..=4 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let val: Value = serde_json::from_str(&txt).unwrap();
+                    match val.get("method").and_then(Value::as_str) {
+                        Some("initialize") => {
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": val["id"], "result": {} })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        Some(m @ ("thread/start" | "thread/resume")) => {
+                            cap_c
+                                .lock()
+                                .unwrap()
+                                .push((m.to_string(), val["params"].clone()));
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": val["id"],
+                                    "result": { "thread": { "id": format!("thr_scope_{idx}") } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        Some("turn/start") => {
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": val["id"],
+                                    "result": { "turn": { "id": format!("rt_scope_{idx}") } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "turn/completed",
+                                    "params": {
+                                        "turn": { "id": format!("rt_scope_{idx}"), "status": "completed" },
+                                        "text": "ok"
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let codex = CodexChatProvider::new(
+            CodexAdapterConfig::new(format!("ws://127.0.0.1:{}", addr.port()))
+                .with_enforce_public_ws_ip(false),
+        )
+        .unwrap();
+
+        // Turn 1: PlanReadOnly with unrestricted bridge -> MCP bridge MUST be stripped.
+        let mut req1 = sample_turn_request("t_scope_1", 1, ChatAutonomyMode::PlanReadOnly);
+        req1.mcp_bridge = Some(McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_unrestricted_ro"),
+        ));
+        let (tx1, _rx1) = mpsc::channel(16);
+        let out1 = codex.run_turn(req1, tx1).await.expect("turn 1 ok");
+        let h1 = out1.new_handle.expect("handle 1");
+        assert_eq!(h1["has_mcp"], false);
+        assert_eq!(h1["autonomy"], "plan_read_only");
+        assert_eq!(h1["comms_room_scoped"], false);
+
+        // Turn 2: ApprovalRequired with unrestricted bridge -> fresh thread/start with MCP attached.
+        let mut req2 = sample_turn_request("t_scope_2", 2, ChatAutonomyMode::ApprovalRequired);
+        req2.existing_handle = Some(h1);
+        req2.mcp_bridge = Some(McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_chat_ar"),
+        ));
+        let (tx2, _rx2) = mpsc::channel(16);
+        let out2 = codex.run_turn(req2, tx2).await.expect("turn 2 ok");
+        let h2 = out2.new_handle.expect("handle 2");
+        assert_eq!(h2["has_mcp"], true);
+        assert_eq!(h2["autonomy"], "approval_required");
+        assert_eq!(h2["comms_room_scoped"], false);
+
+        // Turn 3: AutoEdit with same unrestricted bridge (autonomy changed) -> MUST call thread/start.
+        let mut req3 = sample_turn_request("t_scope_3", 3, ChatAutonomyMode::AutoEdit);
+        req3.existing_handle = Some(h2.clone());
+        req3.mcp_bridge = Some(McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_chat_ae"),
+        ));
+        let (tx3, _rx3) = mpsc::channel(16);
+        let out3 = codex.run_turn(req3, tx3).await.expect("turn 3 ok");
+        let h3 = out3.new_handle.expect("handle 3");
+        assert_eq!(h3["autonomy"], "auto_edit");
+
+        // Turn 4: Same AutoEdit autonomy but switching to comms_room_scoped=true -> MUST call thread/start.
+        let mut req4 = sample_turn_request("t_scope_4", 4, ChatAutonomyMode::AutoEdit);
+        req4.existing_handle = Some(h3);
+        let mut room_bridge =
+            McpBridgeConfig::new("http://127.0.0.1:8080", RuntimeSecret::new("tok_room_ae"))
+                .with_comms_room_scoped(true);
+        room_bridge
+            .extra_env
+            .insert("DISPATCH_COMMS_ROOM_ID".to_string(), "room_77".to_string());
+        req4.mcp_bridge = Some(room_bridge);
+        let (tx4, _rx4) = mpsc::channel(16);
+        let out4 = codex.run_turn(req4, tx4).await.expect("turn 4 ok");
+        let h4 = out4.new_handle.expect("handle 4");
+        assert_eq!(h4["comms_room_scoped"], true);
+
+        server.await.unwrap();
+
+        let frames = captured.lock().unwrap();
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0].0, "thread/start");
+        assert!(
+            frames[0].1.get("config").is_none(),
+            "PlanReadOnly with unrestricted MCP bridge must omit config.mcp_servers: {:?}",
+            frames[0].1
+        );
+        assert_eq!(frames[1].0, "thread/start");
+        assert_eq!(
+            frames[1].1["config"]["mcp_servers"]["dispatch"]["default_tools_approval_mode"],
+            "approve"
+        );
+        assert_eq!(
+            frames[2].0, "thread/start",
+            "changing effective_autonomy must start a fresh Codex thread instead of thread/resume"
+        );
+        assert_eq!(
+            frames[3].0, "thread/start",
+            "changing comms_room_scoped must start a fresh Codex thread instead of thread/resume"
         );
     }
 

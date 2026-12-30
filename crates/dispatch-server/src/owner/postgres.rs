@@ -6265,6 +6265,13 @@ impl OwnerBackend for PostgresOwnerBackend {
         let now = Utc::now();
         let mut resumed_from_owner_input = false;
         if room.status == CommsRoomStatus::NeedsOwnerInput && input.resume_from_owner_input {
+            if let Some(ref expected_card_id) = input.expected_escalation_card_id
+                && room.escalation_card_id.as_ref() != Some(expected_card_id)
+            {
+                return Err(OwnerError::Conflict(
+                    "comms room escalation card no longer matches the resolved decision card",
+                ));
+            }
             room.status = CommsRoomStatus::Active;
             room.pause_reason = None;
             room.escalation_card_id = None;

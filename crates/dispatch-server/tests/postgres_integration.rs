@@ -9130,6 +9130,7 @@ async fn migration_0015_agent_comms_rooms_and_team_leads_postgres_parity() {
             model: None,
             tool_summary_json: None,
             resume_from_owner_input: false,
+            expected_escalation_card_id: None,
             allow_non_active_for_close: false,
         })
         .await
@@ -9344,6 +9345,7 @@ async fn migration_0015_agent_comms_rooms_and_team_leads_postgres_parity() {
                 model: None,
                 tool_summary_json: None,
                 resume_from_owner_input: true,
+                expected_escalation_card_id: None,
                 allow_non_active_for_close: false,
             },
             &[],

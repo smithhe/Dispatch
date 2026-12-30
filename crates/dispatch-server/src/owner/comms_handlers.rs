@@ -174,7 +174,7 @@ pub async fn list_comms_rooms(
 }
 
 /// `POST /api/v1/comms/rooms` — creates a new multi-agent communication room directly as the
-/// organization owner, optionally posting an initial message with up to 2 `@mentions`.
+/// organization owner, optionally posting an initial message with up to 3 `@mentions`.
 #[utoipa::path(
     post,
     path = "/api/v1/comms/rooms",
@@ -186,7 +186,7 @@ pub async fn list_comms_rooms(
     request_body = CreateCommsRoomRequest,
     responses(
         (status = 201, description = "Created multi-agent communication room", body = CommsRoomDetailResponse),
-        (status = 400, description = "Invalid room attributes, participants, or >2 mentions", body = ErrorResponse),
+        (status = 400, description = "Invalid room attributes, participants, or >3 mentions", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
         (status = 404, description = "Organization or participant agent not found", body = ErrorResponse)
@@ -386,7 +386,7 @@ pub async fn stream_comms_events(
 }
 
 /// `POST /api/v1/comms/rooms/{room_id}/messages` — posts an owner chime-in message with up to
-/// 2 `@mentions`, automatically resuming a `needs_owner_input` room and triggering async turns.
+/// 3 `@mentions`, automatically resuming a `needs_owner_input` room and triggering async turns.
 #[utoipa::path(
     post,
     path = "/api/v1/comms/rooms/{room_id}/messages",
@@ -402,7 +402,7 @@ pub async fn stream_comms_events(
     request_body = PostCommsMessageRequest,
     responses(
         (status = 201, description = "Owner message persisted and mentioned turns enqueued", body = PostCommsMessageResponse),
-        (status = 400, description = "Invalid message body, >2 mentions, or non-participant mention", body = ErrorResponse),
+        (status = 400, description = "Invalid message body, >3 mentions, or non-participant mention", body = ErrorResponse),
         (status = 401, description = "Owner authentication required", body = ErrorResponse),
         (status = 403, description = "CSRF verification failed", body = ErrorResponse),
         (status = 404, description = "Room not found", body = ErrorResponse),
@@ -481,7 +481,7 @@ pub async fn pause_comms_room(
     Ok(no_store_json(StatusCode::OK, response))
 }
 
-/// `POST /api/v1/comms/rooms/{room_id}/continue` — extends `turn_limit` by `+10` if at limit,
+/// `POST /api/v1/comms/rooms/{room_id}/continue` — extends `turn_limit` by `+20` if at limit,
 /// sets status to `active`, and resumes queued turns.
 #[utoipa::path(
     post,
@@ -648,7 +648,7 @@ pub async fn worker_list_reachable_agents(
     request_body = WorkerOpenCommsRoomRequest,
     responses(
         (status = 201, description = "Multi-agent room created and initial message posted", body = WorkerOpenCommsRoomResponse),
-        (status = 400, description = "Invalid room attributes, empty participants, or >2 mentions", body = ErrorResponse),
+        (status = 400, description = "Invalid room attributes, empty participants, or >3 mentions", body = ErrorResponse),
         (status = 401, description = "Worker bearer authentication required", body = ErrorResponse),
         (status = 403, description = "Participants violate communication topology or cross-team rules", body = ErrorResponse),
         (status = 404, description = "Referenced agent or parent chat session not found", body = ErrorResponse)
@@ -676,7 +676,7 @@ pub async fn worker_open_comms_room(
 }
 
 /// `POST /api/v1/worker/comms/rooms/{room_id}/messages` — posts an agent message to an active
-/// room with up to 2 `@mentions`, triggering async turns or auto-pausing at the turn limit.
+/// room with up to 3 `@mentions`, triggering async turns or auto-pausing at the turn limit.
 #[utoipa::path(
     post,
     path = "/api/v1/worker/comms/rooms/{room_id}/messages",
@@ -690,7 +690,7 @@ pub async fn worker_open_comms_room(
     request_body = PostCommsMessageRequest,
     responses(
         (status = 201, description = "Agent room message persisted and mentioned turns enqueued", body = PostCommsMessageResponse),
-        (status = 400, description = "Invalid message body, >2 mentions, or non-participant mention", body = ErrorResponse),
+        (status = 400, description = "Invalid message body, >3 mentions, or non-participant mention", body = ErrorResponse),
         (status = 401, description = "Worker bearer authentication required", body = ErrorResponse),
         (status = 403, description = "Agent is inactive or not a participant in this room", body = ErrorResponse),
         (status = 404, description = "Room not found", body = ErrorResponse),

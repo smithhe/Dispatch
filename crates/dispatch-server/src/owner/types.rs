@@ -876,6 +876,14 @@ pub struct ResolveInboxCardResponse {
     pub card: InboxCardItem,
     pub answered_questions: u64,
     pub ticket_unblocked: bool,
+    /// Present for comms-room escalation cards: `true` when the resolution was delivered to the
+    /// linked comms room (or cleanly skipped because the room was already closed or moved on to
+    /// a newer escalation), or `false` if a transient backend error prevented delivery after
+    /// bounded retries. Omitted when the card is not linked to a comms room or the resolution is
+    /// superseded/expired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub comms_room_delivered: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------

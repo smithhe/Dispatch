@@ -726,31 +726,39 @@ pub async fn resolve_inbox_card(
     let card_id = parse_card_id(path)?;
     let query = parse_query(query)?;
     let body = parse_json(payload)?;
-    let response = state
+    let mut response = state
         .owner
         .resolve_inbox_card(&owner, query.org_id.as_deref(), &card_id, body)
         .await?;
-    if let Ok(Some(resolved_record)) = state
+    match state
         .owner
         .backend()
         .get_decision_card_record(&response.card.org_id, &card_id)
         .await
     {
-        state
-            .chat_runtime
-            .on_decision_card_resolved(&state.owner, &resolved_record)
-            .await;
-        state
-            .comms_runtime
-            .on_decision_card_resolved(
-                &state.owner,
-                &state.auth,
-                &state.ai_chat,
-                &state.chat_runtime,
-                &state.hosts,
-                &resolved_record,
-            )
-            .await;
+        Ok(Some(resolved_record)) => {
+            state
+                .chat_runtime
+                .on_decision_card_resolved(&state.owner, &resolved_record)
+                .await;
+            let delivered = state
+                .comms_runtime
+                .on_decision_card_resolved(
+                    &state.owner,
+                    &state.auth,
+                    &state.ai_chat,
+                    &state.chat_runtime,
+                    &state.hosts,
+                    &resolved_record,
+                )
+                .await;
+            response.comms_room_delivered = delivered;
+        }
+        Ok(None) | Err(_) => {
+            if response.card.comms_room_id.is_some() {
+                response.comms_room_delivered = Some(false);
+            }
+        }
     }
     Ok(no_store_json(StatusCode::OK, response))
 }
