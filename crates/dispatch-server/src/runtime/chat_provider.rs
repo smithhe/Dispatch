@@ -5729,11 +5729,16 @@ fn is_confined_read_only_path(candidate: &str, workspace_root: Option<&str>) -> 
     is_confined_read_only_path_in_cwd(candidate, ws_path, ws_path)
 }
 
-/// Verifies an explicit non-root path operand for search commands (`rg`, `grep`/`egrep`/`fgrep`):
-/// must be confined inside `workspace_root`, not `-`, not `.`/`./`, and not resolve to
-/// `workspace_root` itself (preventing root-wide scans over dotfiles/secrets).
+/// Verifies an explicit non-root path operand for search commands (`rg`, `grep`/`egrep`/`fgrep`,
+/// `git grep`): must be confined inside `workspace_root`, not `-`, not a `:`-prefixed git magic
+/// pathspec (e.g. `:(top)`, `:!foo`), not `.`/`./`, and not resolve to `workspace_root` itself
+/// (preventing root-wide scans over dotfiles/secrets).
 fn is_explicit_non_root_search_path(candidate: &str, ws_path: &Path, effective_cwd: &Path) -> bool {
-    if candidate.is_empty() || candidate != candidate.trim() || candidate == "-" {
+    if candidate.is_empty()
+        || candidate != candidate.trim()
+        || candidate == "-"
+        || candidate.starts_with(':')
+    {
         return false;
     }
     let p = Path::new(candidate);
@@ -5760,6 +5765,52 @@ fn is_explicit_non_root_search_path(candidate: &str, ws_path: &Path, effective_c
         return false;
     };
     norm_target != norm_root
+}
+
+/// Verifies a `git grep` path operand strictly:
+/// - Rejects `:`-prefixed git magic pathspecs (`:(top)`, `:!foo`, etc.) and any root/escaping path.
+/// - Before `--`, rejects git revision syntax (`HEAD`, `..`, `~`, `^`, `@`, `:`, etc.) so `<tree>`
+///   revisions can never masquerade as path operands and trigger whole-repo tree scans.
+/// - Requires the resolved target to exist on disk under `git_cwd` / `ws_path` so nonexistent
+///   branch/tag/commit names (e.g. `main`, `v1.0`) never count as path operands.
+fn is_existing_non_root_git_grep_path(
+    candidate: &str,
+    ws_path: &Path,
+    git_cwd: &Path,
+    before_sep: bool,
+) -> bool {
+    if candidate.starts_with(':') || !is_explicit_non_root_search_path(candidate, ws_path, git_cwd)
+    {
+        return false;
+    }
+    if before_sep
+        && (candidate.eq_ignore_ascii_case("HEAD")
+            || candidate.eq_ignore_ascii_case("FETCH_HEAD")
+            || candidate.eq_ignore_ascii_case("ORIG_HEAD")
+            || candidate.eq_ignore_ascii_case("MERGE_HEAD")
+            || candidate.eq_ignore_ascii_case("CHERRY_PICK_HEAD")
+            || candidate.eq_ignore_ascii_case("REVERT_HEAD")
+            || candidate.contains("..")
+            || candidate.contains('~')
+            || candidate.contains('^')
+            || candidate.contains('@')
+            || candidate.contains(':'))
+    {
+        return false;
+    }
+    let Some(norm_cwd) = normalize_absolute_lexical_path(git_cwd) else {
+        return false;
+    };
+    let p = Path::new(candidate);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        norm_cwd.join(p)
+    };
+    let Some(norm_target) = normalize_absolute_lexical_path(&joined) else {
+        return false;
+    };
+    std::fs::symlink_metadata(&norm_target).is_ok()
 }
 
 /// Positive allowlist for ripgrep `--glob` / `--iglob` / `-g` values.
@@ -5847,6 +5898,7 @@ fn is_safe_rg_glob(raw: &str) -> bool {
 /// rejecting `.git` symlinks or `.git` files pointing outside).
 fn is_workspace_git_config_safe_for_read_only(workspace_root: &Path, git_cwd: &Path) -> bool {
     const FORBIDDEN_GIT_CONFIG_SECTIONS: &[&str] = &[
+        "blame",
         "extensions",
         "pager",
         "gpg",
@@ -5863,6 +5915,8 @@ fn is_workspace_git_config_safe_for_read_only(workspace_root: &Path, git_cwd: &P
         "http",
     ];
     const FORBIDDEN_GIT_CONFIG_KEYS: &[&str] = &[
+        "ignorerevsfile",
+        "ignore_revs_file",
         "program",
         "showsignature",
         "worktree",
@@ -5942,6 +5996,14 @@ fn is_workspace_git_config_safe_for_read_only(workspace_root: &Path, git_cwd: &P
     // Fail closed if `<git_dir>/config.worktree` exists, is a symlink, or cannot be inspected.
     let worktree_config_path = git_dir.join("config.worktree");
     match std::fs::symlink_metadata(&worktree_config_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+
+    // Fail closed if `<git_dir>/commondir` exists, is a symlink, or cannot be inspected, since
+    // Git resolves shared config/objects/hooks via `commondir` outside `<git_dir>`.
+    let commondir_path = git_dir.join("commondir");
+    match std::fs::symlink_metadata(&commondir_path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         _ => return false,
     }
@@ -6759,7 +6821,7 @@ fn is_safe_git_read_only_argv_in_cwd(
             while i < sub_args.len() {
                 let a = sub_args[i].as_str();
                 if after_sep {
-                    if !is_explicit_non_root_search_path(a, ws_path, &git_cwd) {
+                    if !is_existing_non_root_git_grep_path(a, ws_path, &git_cwd, false) {
                         return false;
                     }
                     path_count += 1;
@@ -6828,7 +6890,7 @@ fn is_safe_git_read_only_argv_in_cwd(
                 } else if !saw_explicit_pattern && !saw_positional_pattern {
                     saw_positional_pattern = true;
                 } else {
-                    if !is_explicit_non_root_search_path(a, ws_path, &git_cwd) {
+                    if !is_existing_non_root_git_grep_path(a, ws_path, &git_cwd, true) {
                         return false;
                     }
                     path_count += 1;
@@ -8486,11 +8548,41 @@ fn is_safe_read_only_acp_permission_request(
         };
 
         // BOTH native `read` and `search` MUST declare at least one explicit confined path
-        // (never auto-approve pathless `search` / `codebase_search`).
+        // (never auto-approve pathless `search` / `codebase_search`). Enforce `is_search` rules
+        // whenever `kind == "search"` OR a search tool name / search input key appears under
+        // `kind == "read"`.
         if extracted_paths.is_empty() {
             return false;
         }
-        let is_search = lower_kind == "search";
+        const SEARCH_TOOL_NAMES: &[&str] = &[
+            "grep",
+            "grep_search",
+            "rg",
+            "ripgrep",
+            "find",
+            "find_files",
+            "find_by_name",
+            "glob",
+            "search",
+            "search_files",
+            "codebase_search",
+            "file_search",
+            "text_search",
+        ];
+        const SEARCH_INPUT_KEYS: &[&str] =
+            &["query", "pattern", "regex", "glob", "include", "exclude"];
+        let has_search_tool_name = declared_tool_names
+            .iter()
+            .any(|n| SEARCH_TOOL_NAMES.contains(&n.as_str()));
+        let has_search_key = containers.iter().any(|container| {
+            container.as_object().is_some_and(|map| {
+                map.iter().any(|(k, v)| {
+                    !v.is_null()
+                        && SEARCH_INPUT_KEYS.contains(&k.trim().to_ascii_lowercase().as_str())
+                })
+            })
+        });
+        let is_search = lower_kind == "search" || has_search_tool_name || has_search_key;
         for (p, p_cwd) in &extracted_paths {
             if is_search {
                 if !is_explicit_non_root_search_path(p, ws_path, p_cwd) {
@@ -30553,5 +30645,159 @@ done
             replies[0]["result"]["outcome"]["optionId"], "reject_once",
             "ACP provider must decline the permission request when lease was lost on resume"
         );
+    }
+
+    #[test]
+    fn round3_blocks_git_grep_tree_revisions_and_magic_pathspecs() {
+        let ws_dir = tempfile::tempdir().expect("git grep r3 tempdir");
+        let git_dir = ws_dir.path().join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(
+            git_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Legitimate existing non-root paths before and after `--` continue to work.
+        assert!(is_safe_read_only_shell_command(
+            "git grep ok src/lib.rs",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git grep -e ok src",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git grep -e ok -- src/lib.rs",
+            Some(ws_str)
+        ));
+
+        // Tree revisions, nonexistent refs, and `:`-prefixed magic pathspecs MUST fail closed.
+        let bypasses = [
+            "git grep -e KEY HEAD",
+            "git grep KEY main",
+            "git grep -e KEY ':(top)'",
+            "git grep -e KEY -- ':(top)'",
+            "git grep -e KEY -- ':!src'",
+            "git grep -e KEY HEAD -- src/lib.rs",
+            "git grep -e KEY main~1",
+            "git grep -e KEY origin/main",
+        ];
+        for cmd in bypasses {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "git grep must reject tree-revision / magic-pathspec bypass: `{cmd}`"
+            );
+        }
+    }
+
+    #[test]
+    fn round3_blocks_git_commondir_and_blame_ignore_revs_file() {
+        let ws_dir = tempfile::tempdir().expect("git config r3 tempdir");
+        let git_dir = ws_dir.path().join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let cfg_path = git_dir.join("config");
+        let safe_cfg = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n";
+        std::fs::write(&cfg_path, safe_cfg).unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        assert!(is_safe_read_only_shell_command("git status", Some(ws_str)));
+
+        // `[blame]` section and `ignoreRevsFile` / `ignore_revs_file` keys must fail closed.
+        let blame_configs = [
+            "[blame]\n\tignoreRevsFile = /etc/passwd\n",
+            "[blame]\n\tmarkIgnoredLines = true\n",
+            "[core]\n\tignoreRevsFile = /etc/passwd\n",
+            "[core]\n\tignore_revs_file = /etc/passwd\n",
+        ];
+        for cfg in blame_configs {
+            std::fs::write(&cfg_path, cfg).unwrap();
+            assert!(
+                !is_safe_read_only_shell_command("git status", Some(ws_str)),
+                "git status must fail closed for blame / ignoreRevsFile config: {cfg}"
+            );
+        }
+
+        // Restore safe config, then verify `<git_dir>/commondir` fails closed.
+        std::fs::write(&cfg_path, safe_cfg).unwrap();
+        assert!(is_safe_read_only_shell_command("git status", Some(ws_str)));
+        let commondir_path = git_dir.join("commondir");
+        std::fs::write(&commondir_path, "../..\n").unwrap();
+        assert!(
+            !is_safe_read_only_shell_command("git status", Some(ws_str)),
+            "git status must fail closed when .git/commondir exists"
+        );
+        std::fs::remove_file(&commondir_path).unwrap();
+        assert!(is_safe_read_only_shell_command("git status", Some(ws_str)));
+    }
+
+    #[test]
+    fn round3_enforces_search_rules_when_search_tool_or_keys_appear_under_acp_read() {
+        let ws_dir = tempfile::tempdir().expect("acp read-as-search r3 tempdir");
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        let rejected_cases = [
+            // Search tool name + search key under `kind: "read"` targeting root `.`
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "toolName": "grep_search",
+                    "rawInput": { "path": ".", "query": "KEY" }
+                }
+            }),
+            // Search tool name alone under `kind: "read"` targeting root `.`
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "toolName": "grep_search",
+                    "rawInput": { "path": "." }
+                }
+            }),
+            // Search key alone under `kind: "read"` targeting root `.`
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "rawInput": { "path": ".", "pattern": "KEY" }
+                }
+            }),
+            // Magic pathspec under `kind: "read"` search request
+            json!({
+                "toolCall": {
+                    "kind": "read",
+                    "toolName": "grep_search",
+                    "rawInput": { "path": ":(top)", "query": "KEY" }
+                }
+            }),
+        ];
+        for payload in rejected_cases {
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &payload,
+                    "read",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str)
+                ),
+                "ACP read verifier must enforce non-root search rules for: {payload}"
+            );
+        }
+
+        // Valid `kind: "read"` search targeting explicit non-root subdir with safe glob passes.
+        assert!(is_safe_read_only_acp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "read",
+                    "toolName": "grep_search",
+                    "rawInput": { "path": "src", "glob": "*.rs", "query": "ok" }
+                }
+            }),
+            "read",
+            RuntimeKind::Antigravity,
+            Some(ws_str)
+        ));
     }
 }
