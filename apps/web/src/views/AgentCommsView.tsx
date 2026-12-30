@@ -561,7 +561,16 @@ function unpersistedApprovalEvents(
   persistedEvents: readonly CommsEventItem[],
 ): CommsStreamEvent[] {
   const persistedSeqs = new Set(persistedEvents.map((event) => event.seq));
-  const resolvedCardIds = persistedResolvedCardIds(persistedEvents);
+  const maxPersistedResolvedSeqByCard = new Map<string, number>();
+  for (const event of persistedEvents) {
+    if (event.event_type !== "approval_resolved") continue;
+    const cardId = asString(asRecord(event.payload_json).decision_card_id);
+    if (!cardId) continue;
+    maxPersistedResolvedSeqByCard.set(
+      cardId,
+      Math.max(maxPersistedResolvedSeqByCard.get(cardId) ?? -1, event.seq),
+    );
+  }
   const requestedCardIds = new Set(
     persistedEvents.flatMap((event) => {
       if (event.event_type !== "approval_requested") return [];
@@ -574,10 +583,16 @@ function unpersistedApprovalEvents(
     }
     const cardId = asString(asRecord(event.payload_json).decision_card_id);
     if (!cardId) return true;
-    // A persisted resolution settles the request too; keeping it could revive the card.
-    if (resolvedCardIds.has(cardId)) return false;
+    const maxResolvedSeq = maxPersistedResolvedSeqByCard.get(cardId);
+    if (event.event_type === "approval_requested") {
+      // A persisted resolution settles the request too; keeping it could revive the card.
+      return maxResolvedSeq === undefined && !requestedCardIds.has(cardId);
+    }
+    // A newer resolution overrides the persisted one until a refetch catches up.
     return !(
-      event.event_type === "approval_requested" && requestedCardIds.has(cardId)
+      maxResolvedSeq !== undefined &&
+      typeof event.seq === "number" &&
+      event.seq <= maxResolvedSeq
     );
   });
 }

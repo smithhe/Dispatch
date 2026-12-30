@@ -1764,16 +1764,28 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         />,
       );
       await screen.findByText(/^Schema migration passed locally\. Can QA/);
+      const emit = (ev: ReturnType<typeof event>) =>
+        act(() => harness.emitCommsEvent(ev));
       return {
         harness,
         setRoom,
+        /** Reloads the running room with these persisted events. */
+        refetch: async (nextEvents: ReturnType<typeof event>[]) => {
+          setRoom(nextEvents, "running");
+          const getDetail = vi.mocked(harness.client.getCommsRoomDetail);
+          const calls = getDetail.mock.calls.length;
+          emit(event({ seq: 30, event_type: "turn_queued", payload: {} }));
+          await waitFor(() =>
+            expect(getDetail.mock.calls.length).toBeGreaterThan(calls),
+          );
+          await act(async () => {});
+        },
         /** How often Inbox queries were invalidated; none are mounted on /comms. */
         inboxRefreshes: () =>
           invalidate.mock.calls.filter(
             ([filters]) => filters?.queryKey?.[0] === "inbox",
           ).length,
-        emit: (ev: ReturnType<typeof event>) =>
-          act(() => harness.emitCommsEvent(ev)),
+        emit,
       };
     }
     const queryCard = () =>
@@ -2094,7 +2106,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     );
 
     it("drops buffered approval state once the persisted room reflects it", async () => {
-      const { harness, emit, setRoom } = await openWith([]);
+      const { emit, refetch } = await openWith([]);
       emit(requested());
       emit(
         resolved(12, {
@@ -2104,16 +2116,6 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         }),
       );
       expect(inCard().getByText("Approved")).toBeInTheDocument();
-      const refetch = async (events: ReturnType<typeof event>[]) => {
-        setRoom(events, "running");
-        const getDetail = vi.mocked(harness.client.getCommsRoomDetail);
-        const calls = getDetail.mock.calls.length;
-        emit(event({ seq: 30, event_type: "turn_queued", payload: {} }));
-        await waitFor(() =>
-          expect(getDetail.mock.calls.length).toBeGreaterThan(calls),
-        );
-        await act(async () => {});
-      };
       // Not persisted yet, so the buffered events still show the card.
       await refetch([]);
       expect(inCard().getByText("Approved")).toBeInTheDocument();
@@ -2130,6 +2132,35 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       // With nothing buffered, the card follows the persisted events alone.
       await refetch([]);
       await waitFor(() => expect(queryCard()).not.toBeInTheDocument());
+    });
+
+    it("keeps a live resolution newer than the persisted one until the room catches up", async () => {
+      const { emit, refetch } = await openWith([]);
+      const request = { ...requested(), seq: 9 };
+      const approved = resolved(10, {
+        decision_card_id: "card_ap",
+        approved: true,
+        resolution: "approved",
+      });
+      const cancelled = resolved(11, {
+        decision_card_id: "card_ap",
+        approved: false,
+        resolution: "cancelled",
+      });
+      emit(request);
+      emit(cancelled);
+      expect(inCard().getByText("Cancelled")).toBeInTheDocument();
+
+      // The refetched room only has the earlier, overridden resolution.
+      await refetch([request, approved]);
+      expect(inCard().getByText("Cancelled")).toBeInTheDocument();
+      expect(inCard().queryByText("Approved")).not.toBeInTheDocument();
+
+      await refetch([request, approved, cancelled]);
+      expect(inCard().getByText("Cancelled")).toBeInTheDocument();
+      // With seq 11 no longer buffered, the card follows the persisted events alone.
+      await refetch([request, approved]);
+      expect(await inCard().findByText("Approved")).toBeInTheDocument();
     });
 
     it("keeps every live request of the open room but bounds other rooms", async () => {
