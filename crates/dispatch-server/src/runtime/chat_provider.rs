@@ -8868,11 +8868,14 @@ fn title_looks_like_mcp(raw: &str) -> bool {
 ///
 /// Mutually exclusive with MCP-shaped requests: any request that looks like an MCP tool call is
 /// unconditionally rejected here so unverified MCP requests always escalate to `approval_bridge`.
-fn is_safe_read_only_acp_permission_request(
+/// Read-only `git` inspection commands are permitted ONLY when `allow_git_read_only` is `true`
+/// (i.e. when the ACP harness was launched with isolated Git configuration).
+fn is_safe_read_only_acp_permission_request_with_git_policy(
     params: &Value,
     tool_kind: &str,
     _runtime_kind: RuntimeKind,
     workspace_root: Option<&str>,
+    allow_git_read_only: bool,
 ) -> bool {
     let Some(ws_str) = workspace_root else {
         return false;
@@ -9160,7 +9163,7 @@ fn is_safe_read_only_acp_permission_request(
                     ws_path,
                     &effective_cwd,
                     false,
-                    true,
+                    allow_git_read_only,
                 ) {
                     return false;
                 }
@@ -9185,6 +9188,22 @@ fn is_safe_read_only_acp_permission_request(
         }
     }
     true
+}
+
+#[cfg(test)]
+fn is_safe_read_only_acp_permission_request(
+    params: &Value,
+    tool_kind: &str,
+    runtime_kind: RuntimeKind,
+    workspace_root: Option<&str>,
+) -> bool {
+    is_safe_read_only_acp_permission_request_with_git_policy(
+        params,
+        tool_kind,
+        runtime_kind,
+        workspace_root,
+        true,
+    )
 }
 
 /// Fail-closed verifier for Codex `item/commandExecution/requestApproval` payloads permitting ONLY
@@ -11117,15 +11136,12 @@ impl HarnessProvider for AcpChatProvider {
                             if is_comms_room_scoped_mcp
                                 && !looks_like_mcp
                                 && !is_privileged_or_deploy_action(action)
-                                && is_safe_read_only_acp_permission_request(
+                                && is_safe_read_only_acp_permission_request_with_git_policy(
                                     &params,
                                     &tool_kind,
                                     self.runtime_kind,
-                                    Some(
-                                        effective_handle_cwd
-                                            .as_deref()
-                                            .unwrap_or(live.resolved_cwd.as_str()),
-                                    ),
+                                    Some(live.resolved_cwd.as_str()),
+                                    is_comms_room_scoped_mcp,
                                 )
                                 && select_acp_allow_once_option(&params).is_some() =>
                         {
@@ -11164,7 +11180,9 @@ impl HarnessProvider for AcpChatProvider {
                             ) && acp_permission_paths_confined(
                                 &tool_kind,
                                 &params,
-                                effective_handle_cwd.as_deref(),
+                                effective_handle_cwd
+                                    .as_ref()
+                                    .map(|_| live.resolved_cwd.as_str()),
                             ) =>
                         {
                             let _ = event_tx
@@ -34685,5 +34703,481 @@ done
                 "decline reason must clearly mention allow_always: {declined_missing_once_reasons:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_bound_symlinked_workspace_uses_canonical_resolved_cwd_for_read_only_and_auto_edit()
+    {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_bound_symlink_cwd").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let base_dir = tempfile::tempdir().expect("bound symlink workspace tempdir");
+        let real_parent = base_dir.path().join("real_parent");
+        let real_work = real_parent.join("work");
+        std::fs::create_dir_all(real_work.join("src")).unwrap();
+        std::fs::write(real_work.join("README.md"), "# bound symlink workspace\n").unwrap();
+        std::fs::write(real_work.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let link_parent = base_dir.path().join("link_parent");
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+        let symlinked_work = link_parent.join("work");
+        let symlinked_work_str = symlinked_work.to_str().unwrap().to_string();
+        let canon_work = std::fs::canonicalize(&real_work).unwrap();
+        let canon_work_str = canon_work.to_str().unwrap().to_string();
+        let canon_lib_str = canon_work.join("src/lib.rs").to_str().unwrap().to_string();
+        let canon_readme_str = canon_work.join("README.md").to_str().unwrap().to_string();
+
+        // Part A: Bound symlinked workspace under `ApprovalRequired` (room-scoped comms bridge)
+        // must auto-approve safe read-only inspection reporting the canonicalized `cwd` and path.
+        {
+            let observed_cwd = Arc::new(StdMutex::new(None::<String>));
+            let observed_cwd_c = Arc::clone(&observed_cwd);
+            let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            let canon_cwd_perm = canon_work_str.clone();
+            let canon_readme_perm = canon_readme_str.clone();
+
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let observed_cwd_c = Arc::clone(&observed_cwd_c);
+                let outcomes_c = Arc::clone(&outcomes_c);
+                let canon_cwd_perm = canon_cwd_perm.clone();
+                let canon_readme_perm = canon_readme_perm.clone();
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    *observed_cwd_c.lock().unwrap() = snew
+                        .pointer("/params/cwd")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_bound_ro_sess" } }))
+                        .await
+                        .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+
+                    // 1) Read-only shell command under canonical `Cwd`
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 4401,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "acp_bound_ro_sess",
+                            "toolCall": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "call_bound_cat",
+                                "name": "run_command",
+                                "kind": "execute",
+                                "rawInput": {
+                                    "CommandLine": "cat README.md",
+                                    "Cwd": canon_cwd_perm
+                                }
+                            },
+                            "options": [
+                                { "optionId": "allow_cmd", "name": "Allow", "kind": "allow_once" },
+                                { "optionId": "deny_cmd", "name": "Deny", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let r1 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(r1["result"]["outcome"].clone());
+
+                    // 2) Native `read` targeting canonical absolute path
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 4402,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "acp_bound_ro_sess",
+                            "toolCall": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "call_bound_read",
+                                "name": "read_file",
+                                "kind": "read",
+                                "rawInput": {
+                                    "path": canon_readme_perm
+                                }
+                            },
+                            "options": [
+                                { "optionId": "allow_read", "name": "Allow", "kind": "allow_once" },
+                                { "optionId": "deny_read", "name": "Deny", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let r2 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(r2["result"]["outcome"].clone());
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "ok" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::with_transport(
+                RuntimeKind::Antigravity,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let mut req = sample_turn_request(
+                "t_acp_bound_symlink_ro",
+                1,
+                ChatAutonomyMode::ApprovalRequired,
+            );
+            req.working_directory = Some(symlinked_work_str.clone());
+            let mut bridge_cfg = McpBridgeConfig::new(
+                "http://127.0.0.1:8080",
+                RuntimeSecret::new("tok_acp_bound_symlink"),
+            )
+            .with_comms_room_scoped(true);
+            bridge_cfg.extra_env.insert(
+                "DISPATCH_COMMS_ROOM_ID".to_string(),
+                "room_bound_symlink_1".to_string(),
+            );
+            req.mcp_bridge = Some(bridge_cfg);
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            provider
+                .run_turn(req, ev_tx)
+                .await
+                .expect("bound symlink ApprovalRequired ACP turn succeeds");
+
+            assert_eq!(
+                observed_cwd.lock().unwrap().as_deref(),
+                Some(canon_work_str.as_str()),
+                "session/new must receive the canonicalized bound workspace cwd"
+            );
+            assert_eq!(
+                bridge_reqs.lock().unwrap().len(),
+                0,
+                "read-only inspection under canonicalized bound workspace must not hit approval_bridge"
+            );
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec![
+                    json!({ "outcome": "selected", "optionId": "allow_cmd" }),
+                    json!({ "outcome": "selected", "optionId": "allow_read" }),
+                ]
+            );
+        }
+
+        // Part B: Bound symlinked workspace under `AutoEdit` must auto-approve edits targeting the
+        // canonicalized workspace path and `cwd`.
+        {
+            let observed_cwd = Arc::new(StdMutex::new(None::<String>));
+            let observed_cwd_c = Arc::clone(&observed_cwd);
+            let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            let canon_cwd_perm = canon_work_str.clone();
+            let canon_lib_perm = canon_lib_str.clone();
+
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let observed_cwd_c = Arc::clone(&observed_cwd_c);
+                let outcomes_c = Arc::clone(&outcomes_c);
+                let canon_cwd_perm = canon_cwd_perm.clone();
+                let canon_lib_perm = canon_lib_perm.clone();
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    *observed_cwd_c.lock().unwrap() = snew
+                        .pointer("/params/cwd")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_bound_ae_sess" } }))
+                        .await
+                        .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 4403,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "acp_bound_ae_sess",
+                            "toolCall": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "call_bound_edit",
+                                "kind": "edit",
+                                "title": "Edit src/lib.rs",
+                                "rawInput": {
+                                    "path": canon_lib_perm,
+                                    "cwd": canon_cwd_perm
+                                }
+                            },
+                            "options": [
+                                { "optionId": "allow_edit", "name": "Allow", "kind": "allow_once" },
+                                { "optionId": "deny_edit", "name": "Deny", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let r1 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(r1["result"]["outcome"].clone());
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "ok" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::with_transport(
+                RuntimeKind::Antigravity,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let mut req =
+                sample_turn_request("t_acp_bound_symlink_ae", 1, ChatAutonomyMode::AutoEdit);
+            req.working_directory = Some(symlinked_work_str);
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            provider
+                .run_turn(req, ev_tx)
+                .await
+                .expect("bound symlink AutoEdit ACP turn succeeds");
+
+            assert_eq!(
+                observed_cwd.lock().unwrap().as_deref(),
+                Some(canon_work_str.as_str()),
+                "AutoEdit session/new must receive the canonicalized bound workspace cwd"
+            );
+            assert_eq!(
+                bridge_reqs.lock().unwrap().len(),
+                0,
+                "AutoEdit edit inside canonicalized bound workspace must not hit approval_bridge"
+            );
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec![json!({ "outcome": "selected", "optionId": "allow_edit" })]
+            );
+        }
+
+        // Part C: Unbound `AutoEdit` session MUST still fail closed and escalate edits to
+        // `approval_bridge` even when `live.resolved_cwd` is populated.
+        {
+            let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            let canon_cwd_perm = canon_work_str.clone();
+            let canon_lib_perm = canon_lib_str;
+
+            let transport =
+                Arc::new(ScriptedAcpTransport::new().with_default_resolved_cwd(symlinked_work));
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                let canon_cwd_perm = canon_cwd_perm.clone();
+                let canon_lib_perm = canon_lib_perm.clone();
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_unbound_ae_sess" } }))
+                        .await
+                        .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 4404,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "acp_unbound_ae_sess",
+                            "toolCall": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "call_unbound_edit",
+                                "kind": "edit",
+                                "title": "Edit src/lib.rs",
+                                "rawInput": {
+                                    "path": canon_lib_perm,
+                                    "cwd": canon_cwd_perm
+                                }
+                            },
+                            "options": [
+                                { "optionId": "allow_edit", "name": "Allow", "kind": "allow_once" },
+                                { "optionId": "deny_edit", "name": "Deny", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let r1 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(r1["result"]["outcome"].clone());
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "ok" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::with_transport(
+                RuntimeKind::Antigravity,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let mut req = sample_turn_request(
+                "t_acp_unbound_ae_fail_closed",
+                1,
+                ChatAutonomyMode::AutoEdit,
+            );
+            req.working_directory = None;
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            provider
+                .run_turn(req, ev_tx)
+                .await
+                .expect("unbound AutoEdit ACP turn succeeds");
+
+            assert_eq!(
+                bridge_reqs.lock().unwrap().len(),
+                1,
+                "unbound AutoEdit edit must fail closed and escalate to approval_bridge"
+            );
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec![json!({ "outcome": "selected", "optionId": "deny_edit" })]
+            );
+        }
+    }
+
+    #[test]
+    fn acp_git_read_only_auto_approval_requires_isolated_git_config() {
+        let ws_dir = tempfile::tempdir().expect("acp git isolation ws tempdir");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        let git_payloads = [
+            json!({
+                "sessionId": "acp_git_policy",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_git_direct",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {
+                        "CommandLine": "git status",
+                        "Cwd": ws_str
+                    }
+                }
+            }),
+            json!({
+                "sessionId": "acp_git_policy",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_git_shell",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {
+                        "CommandLine": "/bin/bash -c 'git status'",
+                        "Cwd": ws_str
+                    }
+                }
+            }),
+        ];
+
+        for payload in git_payloads {
+            assert!(
+                !is_safe_read_only_acp_permission_request_with_git_policy(
+                    &payload,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                    false,
+                ),
+                "ACP git command must fail closed when allow_git_read_only == false: {payload}"
+            );
+            assert!(
+                is_safe_read_only_acp_permission_request_with_git_policy(
+                    &payload,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                    true,
+                ),
+                "ACP git status must be accepted when allow_git_read_only == true: {payload}"
+            );
+        }
+
+        // Non-git read-only commands remain permitted even when allow_git_read_only == false.
+        let ls_payload = json!({
+            "sessionId": "acp_git_policy",
+            "toolCall": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_ls",
+                "name": "run_command",
+                "kind": "execute",
+                "rawInput": {
+                    "CommandLine": "ls -la",
+                    "Cwd": ws_str
+                }
+            }
+        });
+        assert!(is_safe_read_only_acp_permission_request_with_git_policy(
+            &ls_payload,
+            "execute",
+            RuntimeKind::Antigravity,
+            Some(ws_str),
+            false,
+        ));
     }
 }
