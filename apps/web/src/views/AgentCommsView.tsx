@@ -505,6 +505,10 @@ export function AgentCommsView({
   const isPinnedToBottomRef = useRef(true);
   const lastScrollTopRef = useRef(0);
   const lastScrolledRoomRef = useRef<string | null>(null);
+  /** Turn each header notice pill last jumped to, so repeat clicks step back from it. */
+  const lastJumpedNoticeRef = useRef<{ failed?: string; cancelled?: string }>(
+    {},
+  );
   const prevInitialRoomRef = useRef<string | undefined>(initialSearch.room);
   const prevInitialStatusRef = useRef<CommsRoomBucket | undefined>(
     initialSearch.status,
@@ -798,6 +802,7 @@ export function AgentCommsView({
     setSlashActiveIndex(0);
     setComposerCaret(null);
     setMentionDismissal(null);
+    lastJumpedNoticeRef.current = {};
   }, [effectiveRoomId]);
 
   // Prune any buffered SSE live turn events once detail confirms those turns reached a terminal status
@@ -1399,6 +1404,17 @@ export function AgentCommsView({
     [detail, terminalNoticeTurns],
   );
 
+  // Taken from the timeline so the header pills step through notices in transcript order.
+  const { failedNoticeTurns, cancelledNoticeTurns } = useMemo(() => {
+    const sorted = transcriptTimeline.flatMap((entry) =>
+      entry.kind === "notice" ? [entry.turn] : [],
+    );
+    return {
+      failedNoticeTurns: sorted.filter((t) => t.status === "failed"),
+      cancelledNoticeTurns: sorted.filter((t) => t.status === "cancelled"),
+    };
+  }, [transcriptTimeline]);
+
   const queuedTurns = useMemo(
     () =>
       (detail?.room.id === effectiveRoomId ? (detail.turns ?? []) : []).filter(
@@ -1434,6 +1450,26 @@ export function AgentCommsView({
       isPinnedToBottomRef.current = true;
     }
     lastScrollTopRef.current = el.scrollTop;
+  }
+
+  /** Jumps to the most recent notice of a kind, then one older per click, wrapping around. */
+  function jumpToNotice(
+    kind: "failed" | "cancelled",
+    noticeTurns: CommsTurnItem[],
+  ) {
+    const lastIndex = noticeTurns.findIndex(
+      (t) => t.id === lastJumpedNoticeRef.current[kind],
+    );
+    const turn =
+      noticeTurns[lastIndex > 0 ? lastIndex - 1 : noticeTurns.length - 1];
+    const el = turn ? document.getElementById(`turn-${turn.id}`) : null;
+    if (!turn || !el) return;
+    lastJumpedNoticeRef.current[kind] = turn.id;
+    // Otherwise new content would pull the reader straight back to the bottom.
+    isPinnedToBottomRef.current = false;
+    if (typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
   }
 
   // Snap to the bottom when a room's detail first shows, then follow new content while pinned.
@@ -2386,6 +2422,32 @@ export function AgentCommsView({
                         Limit Hit
                       </span>
                     ) : null}
+                    {failedNoticeTurns.length > 0 ? (
+                      <button
+                        type="button"
+                        className="pill pill-stopped comms-turn-notice-pill"
+                        title={`Jump to failed turn (${failedNoticeTurns.length} failed)`}
+                        aria-label={`Jump to failed turn (${failedNoticeTurns.length} failed)`}
+                        onClick={() => jumpToNotice("failed", failedNoticeTurns)}
+                      >
+                        {failedNoticeTurns.length === 1
+                          ? "1 Error"
+                          : `${failedNoticeTurns.length} Errors`}
+                      </button>
+                    ) : null}
+                    {cancelledNoticeTurns.length > 0 ? (
+                      <button
+                        type="button"
+                        className="pill comms-turn-notice-pill is-cancelled"
+                        title={`Jump to cancelled turn (${cancelledNoticeTurns.length} cancelled)`}
+                        aria-label={`Jump to cancelled turn (${cancelledNoticeTurns.length} cancelled)`}
+                        onClick={() =>
+                          jumpToNotice("cancelled", cancelledNoticeTurns)
+                        }
+                      >
+                        {cancelledNoticeTurns.length} Cancelled
+                      </button>
+                    ) : null}
                   </div>
                   {activeRoom.topic ? (
                     <p
@@ -2535,6 +2597,7 @@ export function AgentCommsView({
                         return (
                           <article
                             key={`turn-${turn.id}`}
+                            id={`turn-${turn.id}`}
                             className={`comms-msg-card is-turn-notice ${
                               isFailed ? "is-turn-failed" : "is-turn-cancelled"
                             }${speakerClass(turn.target_agent_id)}`}

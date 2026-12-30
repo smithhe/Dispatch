@@ -1414,6 +1414,89 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       expect(log.scrollTop).toBe(800);
     });
 
+    it("shows header pills for failed and cancelled turns that jump to and cycle through them", async () => {
+      const { harness, log, layout, emit, postMessage } = await openRoom();
+      const errorPill = () =>
+        screen.queryByRole("button", { name: /^Jump to failed turn/ });
+      const cancelledPill = () =>
+        screen.queryByRole("button", { name: /^Jump to cancelled turn/ });
+      expect(errorPill()).not.toBeInTheDocument();
+      expect(cancelledPill()).not.toBeInTheDocument();
+
+      const turn = (
+        id: string,
+        status: "failed" | "cancelled",
+        completedSecond: number,
+      ) => ({
+        id,
+        room_id: "room_active_1",
+        triggered_by_message_id: "rmsg_1",
+        target_agent_id: "agent_ceo",
+        target_agent_name: "Chief Executive",
+        status,
+        created_at: "2026-12-27T18:00:00Z",
+        completed_at: `2026-12-27T18:00:${completedSecond}Z`,
+      });
+      const setTurns = (turns: ReturnType<typeof turn>[]) => {
+        harness.setRoomDetail("room_active_1", {
+          ...harness.getRoomDetail("room_active_1")!,
+          turns,
+        });
+        emit("turn_cancelled", {});
+      };
+
+      setTurns([turn("rturn_f_old", "failed", 10)]);
+      await waitFor(() => expect(errorPill()).toHaveTextContent(/^1 Error$/));
+      expect(cancelledPill()).not.toBeInTheDocument();
+
+      // Listed out of order: the pills follow completion time, not response order.
+      setTurns([
+        turn("rturn_f_new", "failed", 30),
+        turn("rturn_c_new", "cancelled", 40),
+        turn("rturn_f_old", "failed", 10),
+        turn("rturn_c_old", "cancelled", 20),
+      ]);
+      await waitFor(() => expect(errorPill()).toHaveTextContent(/^2 Errors$/));
+      expect(cancelledPill()).toHaveTextContent(/^2 Cancelled$/);
+      expect(errorPill()!.closest(".comms-room-title-row")).not.toBeNull();
+      expect(errorPill()).toHaveAccessibleName("Jump to failed turn (2 failed)");
+      expect(cancelledPill()).toHaveAccessibleName(
+        "Jump to cancelled turn (2 cancelled)",
+      );
+
+      // jsdom has no scrollIntoView, so record the calls per card.
+      const jumps: string[] = [];
+      const scrollIntoView = vi.fn(function (this: Element) {
+        jumps.push(this.id);
+      });
+      for (const card of within(log).getAllByRole("article")) {
+        Object.defineProperty(card, "scrollIntoView", { value: scrollIntoView });
+      }
+      fireEvent.click(errorPill()!);
+      fireEvent.click(errorPill()!);
+      fireEvent.click(cancelledPill()!);
+      fireEvent.click(errorPill()!);
+      fireEvent.click(cancelledPill()!);
+      expect(jumps).toEqual([
+        "turn-rturn_f_new",
+        "turn-rturn_f_old",
+        "turn-rturn_c_new",
+        "turn-rturn_f_new",
+        "turn-rturn_c_old",
+      ]);
+      expect(scrollIntoView).toHaveBeenCalledWith({
+        behavior: "smooth",
+        block: "center",
+      });
+
+      // The jump unpins, so new content no longer drags the reader to the bottom.
+      const before = log.scrollTop;
+      layout.scrollHeight = 1500;
+      postMessage("Later message");
+      await within(log).findByText("Later message");
+      expect(log.scrollTop).toBe(before);
+    });
+
     it("starts at the bottom again after switching rooms", async () => {
       const { scrollTo } = await openRoom();
       const user = userEvent.setup();

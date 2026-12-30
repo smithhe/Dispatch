@@ -10386,6 +10386,30 @@ a {
   letter-spacing: 0.01em;
 }
 
+/* A button, so it must opt back in to the text metrics its sibling pills inherit. */
+.comms-turn-notice-pill {
+  margin: 0;
+  font-family: inherit;
+  line-height: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.comms-turn-notice-pill:hover {
+  border-color: currentColor;
+}
+
+.comms-turn-notice-pill.is-cancelled:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.comms-turn-notice-pill:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
 .chat-hub-row-status.is-limit-hit {
   color: #fbbf24;
   font-weight: 650;
