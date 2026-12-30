@@ -2547,7 +2547,7 @@ impl CommsRuntimeEngine {
         let Some((org_id, _)) = owner.resolve_org(requested_org_id).await? else {
             return Err(OwnerError::NotFound("comms room not found"));
         };
-        let Some(_room) = owner.backend().get_comms_room(&org_id, room_id).await? else {
+        let Some(room) = owner.backend().get_comms_room(&org_id, room_id).await? else {
             return Err(OwnerError::NotFound("comms room not found"));
         };
 
@@ -2639,6 +2639,31 @@ impl CommsRuntimeEngine {
                 target_agent_id,
                 guard,
             } => {
+                if req.approve && room.status != CommsRoomStatus::Active {
+                    drop(guard);
+                    let _ = self
+                        .interrupt_room_turn_if_active_turn_matches(
+                            &org_id,
+                            room_id,
+                            &turn_id,
+                            "Comms room is no longer active before approval resolution",
+                        )
+                        .await;
+                    let _ = self
+                        .cancel_single_comms_approval(
+                            owner.backend().as_ref(),
+                            ai_service,
+                            &org_id,
+                            room_id,
+                            Some(&turn_id),
+                            Some(&target_agent_id),
+                            decision_card_id,
+                            "cancelled",
+                            "comms room is not active",
+                        )
+                        .await;
+                    return Err(OwnerError::Conflict("comms room is not active"));
+                }
                 let safe_note = req.note.as_deref().and_then(|raw| {
                     let (redacted, _) = ai_service.redact_text(raw);
                     let clean = truncate_utf8(redacted.replace('\0', "").trim(), 256);
@@ -2802,6 +2827,23 @@ impl CommsRuntimeEngine {
                         .and_then(Value::as_str)
                         .and_then(|raw| AgentId::new(raw).ok())
                         .or_else(|| card_rec.card.requested_by().cloned());
+
+                    if room.status != CommsRoomStatus::Active {
+                        let _ = self
+                            .cancel_single_comms_approval(
+                                owner.backend().as_ref(),
+                                ai_service,
+                                &org_id,
+                                room_id,
+                                linked_turn_id.as_ref(),
+                                linked_agent_id.as_ref(),
+                                decision_card_id,
+                                "cancelled",
+                                "comms room is not active",
+                            )
+                            .await;
+                        return Err(OwnerError::Conflict("comms room is not active"));
+                    }
 
                     let turn_still_running = match linked_turn_id.as_ref() {
                         Some(tid) => {
@@ -3592,8 +3634,8 @@ impl CommsRuntimeEngine {
         else {
             return CommsApprovalDeliveryOutcome::Delivered;
         };
-        match owner.backend().get_comms_room(&org_id, &room_id).await {
-            Ok(Some(_room)) => {}
+        let room = match owner.backend().get_comms_room(&org_id, &room_id).await {
+            Ok(Some(room)) => room,
             Ok(None) => return CommsApprovalDeliveryOutcome::Delivered,
             Err(err) => {
                 tracing::warn!(
@@ -3605,7 +3647,7 @@ impl CommsRuntimeEngine {
                 );
                 return CommsApprovalDeliveryOutcome::DeferredTransient;
             }
-        }
+        };
         match self
             .latest_approval_resolved_event_for_card(
                 owner.backend().as_ref(),
@@ -3641,6 +3683,25 @@ impl CommsRuntimeEngine {
             .and_then(Value::as_str)
             .and_then(|raw| AgentId::new(raw).ok())
             .or_else(|| record.card.requested_by().cloned());
+
+        if room.status != CommsRoomStatus::Active {
+            self.record_cancelled_approval_resolved_if_missing(
+                owner.backend().as_ref(),
+                &org_id,
+                &room_id,
+                turn_id,
+                target_agent_id,
+                record.card.id(),
+                "comms room is not active",
+                false,
+            )
+            .await;
+            return if approved {
+                CommsApprovalDeliveryOutcome::TurnInactive
+            } else {
+                CommsApprovalDeliveryOutcome::Delivered
+            };
+        }
 
         let linked_turn_status = match turn_id.as_ref() {
             Some(tid) => match self
@@ -13358,5 +13419,200 @@ mod tests {
                 .and_then(Value::as_str),
             Some("cancelled")
         );
+    }
+
+    #[tokio::test]
+    async fn cross_replica_resolve_room_approval_rejects_paused_or_closed_room_and_never_accepts_card()
+     {
+        for target_status in [CommsRoomStatus::Paused, CommsRoomStatus::Closed] {
+            let f = setup_wake_test_fixture(true).await;
+            let engine = CommsRuntimeEngine::new();
+            let agent_a = AgentId::new("agent_wake_a").unwrap();
+
+            let prod_id = ProductId::new("prod_xrep_inactive_room").unwrap();
+            let product = dispatch_core::Product::new(
+                prod_id.clone(),
+                f.org_id.clone(),
+                "Core Product",
+                "core-product",
+                "Core product for cross-replica room status approval tests",
+                dispatch_core::ProductStatus::Active,
+            )
+            .unwrap();
+            let policy = dispatch_core::ProductPolicy {
+                org_id: f.org_id.clone(),
+                product_id: prod_id.clone(),
+                scope: dispatch_core::PolicyScope::new(vec![], vec![], vec![]).unwrap(),
+                execution_guardrails: dispatch_core::ExecutionGuardrails::default(),
+                project_guardrails: dispatch_core::ProjectGuardrails::default(),
+            };
+            f.backend
+                .create_product_with_policy(&product, &policy, &[])
+                .await
+                .unwrap();
+
+            let card_id = DecisionCardId::new("card_xrep_room_non_active").unwrap();
+            let card = DecisionCard::new(
+                card_id.clone(),
+                f.org_id.clone(),
+                prod_id.clone(),
+                "Approve guarded command",
+                DecisionCardKind::PlanActionApproval {
+                    summary: "Run guarded command".to_string(),
+                    action: ActionType::RunTests,
+                    target_environment: None,
+                    repository: Some(RepoIdentifier::parse("acme/core").unwrap()),
+                },
+            )
+            .unwrap();
+            f.backend
+                .create_decision_card_with_metadata(
+                    &card,
+                    &json!({
+                        "comms_approval": true,
+                        "comms_room_id": f.room_id.as_str(),
+                        "comms_turn_id": f.remote_turn_id.as_str(),
+                        "comms_agent_id": agent_a.as_str(),
+                    }),
+                )
+                .await
+                .unwrap();
+
+            // Leave `f.remote_turn_id` in `Running` status with NO local waiter on this replica,
+            // and transition the parent room to `Paused` or `Closed`.
+            f.backend
+                .pause_comms_room(
+                    &f.org_id,
+                    &f.room_id,
+                    target_status,
+                    "room paused or closed on another replica",
+                    None,
+                )
+                .await
+                .unwrap()
+                .expect("room exists");
+
+            let principal = OwnerPrincipal {
+                session_id: "sess_owner_xrep_room".to_string(),
+                subject: "owner-xrep-room".to_string(),
+                email: Some("owner@example.com".to_string()),
+                name: Some("Owner".to_string()),
+                kind: crate::auth::SessionKind::WebCookie,
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            };
+
+            let resolve_res = engine
+                .resolve_room_approval(
+                    &f.owner,
+                    &f.auth,
+                    &f.ai_service,
+                    &f.chat_runtime,
+                    &f.hosts,
+                    &principal,
+                    Some(f.org_id.as_str()),
+                    &f.room_id,
+                    &card_id,
+                    ResolveCommsApprovalRequest {
+                        approve: true,
+                        note: None,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(resolve_res, Err(OwnerError::Conflict(_))),
+                "cross-replica resolve_room_approval(approve: true) must return Conflict when room is {target_status:?}, got: {resolve_res:?}"
+            );
+
+            // The Inbox card must never be marked Accepted and must be cleanly cancelled.
+            let stored_card = f
+                .backend
+                .get_decision_card_record(&f.org_id, &card_id)
+                .await
+                .unwrap()
+                .expect("card exists");
+            assert!(
+                !stored_card.card.is_pending(),
+                "pending inbox card should be cancelled when room is {target_status:?}"
+            );
+            assert!(
+                !matches!(
+                    stored_card.card.resolution().map(|r| &r.resolution),
+                    Some(DecisionResolution::Approved { .. })
+                        | Some(DecisionResolution::ExactPlanApproved { .. })
+                ),
+                "inbox card must NOT be marked Approved when room is {target_status:?}: {:?}",
+                stored_card.card.resolution()
+            );
+
+            // Also verify `handle_comms_approval_card_resolved` on the cross-replica path treats
+            // a non-active room as `TurnInactive` (recording `cancelled` instead of
+            // `PendingOwnerReconcile`) even if the linked turn is still `Running`.
+            let card2_id = DecisionCardId::new("card_xrep_room_non_active_direct").unwrap();
+            let card2 = DecisionCard::new(
+                card2_id.clone(),
+                f.org_id.clone(),
+                prod_id,
+                "Approve guarded command direct",
+                DecisionCardKind::PlanActionApproval {
+                    summary: "Run guarded command direct".to_string(),
+                    action: ActionType::RunTests,
+                    target_environment: None,
+                    repository: Some(RepoIdentifier::parse("acme/core").unwrap()),
+                },
+            )
+            .unwrap();
+            f.backend
+                .create_decision_card_with_metadata(
+                    &card2,
+                    &json!({
+                        "comms_approval": true,
+                        "comms_room_id": f.room_id.as_str(),
+                        "comms_turn_id": f.remote_turn_id.as_str(),
+                        "comms_agent_id": agent_a.as_str(),
+                    }),
+                )
+                .await
+                .unwrap();
+            f.owner
+                .resolve_inbox_card(
+                    &principal,
+                    Some(f.org_id.as_str()),
+                    &card2_id,
+                    ResolveInboxCardRequest {
+                        action: InboxResolutionAction::Accept,
+                        selected_option: None,
+                        note: None,
+                        terminal_outcome: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let accepted_rec = f
+                .backend
+                .get_decision_card_record(&f.org_id, &card2_id)
+                .await
+                .unwrap()
+                .expect("accepted card2 exists");
+            let outcome = engine
+                .handle_comms_approval_card_resolved(&f.owner, &accepted_rec)
+                .await;
+            assert_eq!(
+                outcome,
+                CommsApprovalDeliveryOutcome::TurnInactive,
+                "cross-replica handle_comms_approval_card_resolved must return TurnInactive when room is {target_status:?}"
+            );
+            let latest_ev = engine
+                .latest_approval_resolved_event_for_card(
+                    f.backend.as_ref(),
+                    &f.org_id,
+                    &f.room_id,
+                    &card2_id,
+                )
+                .await
+                .unwrap()
+                .expect("cancelled approval_resolved event must be recorded");
+            assert!(!latest_ev.approved);
+            assert_eq!(latest_ev.resolution, "cancelled");
+        }
     }
 }

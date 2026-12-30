@@ -457,10 +457,13 @@ impl ManagedCodexTransport for StdManagedCodexTransport {
                     if isolated_home.is_some() {
                         // Prevent host `/etc/gitconfig` and `~/.gitconfig` from injecting external
                         // helpers (`fsmonitor`, `pager`, `diff.external`, `textconv`, `gpg.program`)
-                        // into read-only git commands executed by isolated managed harnesses.
+                        // into read-only git commands executed by isolated managed harnesses, and
+                        // neutralize `BASH_ENV` so non-interactive `bash -c` cannot source
+                        // arbitrary scripts.
                         cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
                         cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
                         cmd.env("GIT_PAGER", "cat");
+                        cmd.env("BASH_ENV", "/dev/null");
                     }
 
                     #[cfg(unix)]

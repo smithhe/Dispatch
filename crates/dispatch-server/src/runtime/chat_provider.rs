@@ -2777,10 +2777,12 @@ impl AcpChatTransport for StdAcpChatTransport {
                     // Prevent host `/etc/gitconfig` and `~/.gitconfig` from injecting external
                     // helpers (`fsmonitor`, `pager`, `diff.external`, `textconv`, `gpg.program`)
                     // into read-only git commands executed by the ACP harness during `/comms`
-                    // turns, while keeping personal `/chat` git config intact.
+                    // turns, and neutralize `BASH_ENV` so non-interactive `bash -c` cannot source
+                    // arbitrary scripts, while keeping personal `/chat` git config intact.
                     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
                     cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
                     cmd.env("GIT_PAGER", "cat");
+                    cmd.env("BASH_ENV", "/dev/null");
                 }
 
                 #[cfg(unix)]
@@ -4991,6 +4993,15 @@ fn is_verified_dispatch_mcp_permission_request_inner(
                 return false;
             }
             input_objs.extend(objs);
+        }
+    }
+
+    for input_obj in &input_objs {
+        if collect_acp_target_paths_and_cwds("", input_obj, &mut paths, &mut cwds).is_err() {
+            return false;
+        }
+        if !paths.is_empty() || !cwds.is_empty() {
+            return false;
         }
     }
 
@@ -8619,6 +8630,8 @@ fn validate_codex_top_level_metadata(
         {
             return false;
         }
+    } else if expected_thread_id.is_some() {
+        return false;
     }
     if let Some(val) = map.get("turnId")
         && !val.is_null()
@@ -8634,6 +8647,8 @@ fn validate_codex_top_level_metadata(
         {
             return false;
         }
+    } else if expected_turn_id.is_some() {
+        return false;
     }
     if let Some(val) = map.get("startedAtMs")
         && !val.is_null()
@@ -11026,6 +11041,7 @@ impl HarnessProvider for AcpChatProvider {
                         classify_acp_permission_request(&params, &secret_refs);
                     let looks_like_mcp = acp_permission_looks_like_mcp(&params, &tool_kind);
                     let mut waited_on_approval_bridge = false;
+                    let mut approval_bridge_card_id: Option<DecisionCardId> = None;
                     let mut suspended_turn_budget: Option<Duration> = None;
                     let mut forced_allow_option_id: Option<String> = None;
                     let allow = match req.effective_autonomy {
@@ -11034,8 +11050,10 @@ impl HarnessProvider for AcpChatProvider {
                                 &params,
                                 expected_comms_room_id,
                                 self.runtime_kind,
-                            ) =>
+                            )
+                            && select_acp_allow_once_option(&params).is_some() =>
                         {
+                            forced_allow_option_id = select_acp_allow_once_option(&params);
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
                                     decision_card_id: None,
@@ -11079,8 +11097,10 @@ impl HarnessProvider for AcpChatProvider {
                             && is_verified_dispatch_chat_mcp_permission_request_for_runtime(
                                 &params,
                                 self.runtime_kind,
-                            ) =>
+                            )
+                            && select_acp_allow_once_option(&params).is_some() =>
                         {
+                            forced_allow_option_id = select_acp_allow_once_option(&params);
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
                                     decision_card_id: None,
@@ -11187,6 +11207,7 @@ impl HarnessProvider for AcpChatProvider {
                                     Some(mut pending) => {
                                         waited_on_approval_bridge = true;
                                         let card_id = pending.decision_card_id().clone();
+                                        approval_bridge_card_id = Some(card_id.clone());
                                         let appr_deadline = if is_comms_room_scoped_mcp {
                                             let remaining_turn_budget = deadline
                                                 .saturating_duration_since(
@@ -11514,7 +11535,28 @@ impl HarnessProvider for AcpChatProvider {
                     {
                         lease_lost_on_resume = true;
                     }
-                    let effective_allow = allow && !lease_lost_on_resume;
+                    let mut effective_allow = allow && !lease_lost_on_resume;
+                    if effective_allow
+                        && waited_on_approval_bridge
+                        && req.effective_autonomy == ChatAutonomyMode::ApprovalRequired
+                    {
+                        if let Some(opt_id) = select_acp_allow_once_option(&params) {
+                            forced_allow_option_id = Some(opt_id);
+                        } else {
+                            effective_allow = false;
+                            let _ = event_tx
+                                .send(ChatTurnEvent::ApprovalResolved {
+                                    decision_card_id: approval_bridge_card_id,
+                                    approved: false,
+                                    resolution: "declined_missing_allow_once".to_string(),
+                                    reason: Some(
+                                        "persistent allow_always grants are not permitted for single-action approvals under approval_required autonomy"
+                                            .to_string(),
+                                    ),
+                                })
+                                .await;
+                        }
+                    }
                     let reply =
                         if effective_allow && let Some(ref option_id) = forced_allow_option_id {
                             build_acp_chat_permission_selected_response(req_id, option_id)
@@ -13010,6 +13052,7 @@ impl HarnessProvider for CodexChatProvider {
                                 if is_comms_room_scoped_mcp
                                     && !has_grant_root
                                     && !is_privileged_or_deploy_action(action)
+                                    && remote_turn_id.is_some()
                                     && matches!(
                                         lower_method.as_str(),
                                         "item/commandexecution/requestapproval"
@@ -17589,7 +17632,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"real_stdio_sess"}}\n'
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"real_stdio_sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stdio-ok pkg=%s dir=%s git=%s:%s:%s cwd=%s"}}}}\n' "${CARGO_PKG_NAME:-clean}" "${CARGO_MANIFEST_DIR:-clean}" "${GIT_CONFIG_GLOBAL:-unset}" "${GIT_CONFIG_SYSTEM:-unset}" "${GIT_PAGER:-unset}" "$(pwd)"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"real_stdio_sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stdio-ok pkg=%s dir=%s git=%s:%s:%s bash_env=%s cwd=%s"}}}}\n' "${CARGO_PKG_NAME:-clean}" "${CARGO_MANIFEST_DIR:-clean}" "${GIT_CONFIG_GLOBAL:-unset}" "${GIT_CONFIG_SYSTEM:-unset}" "${GIT_PAGER:-unset}" "${BASH_ENV:-unset}" "$(pwd)"
       printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
       ;;
   esac
@@ -17614,7 +17657,9 @@ done
             .expect("real stdio ACP subprocess turn must succeed");
         let reply = out.final_text.as_deref().expect("final_text");
         assert!(
-            reply.starts_with("stdio-ok pkg=clean dir=clean git=unset:unset:unset cwd="),
+            reply.starts_with(
+                "stdio-ok pkg=clean dir=clean git=unset:unset:unset bash_env=unset cwd="
+            ),
             "ordinary /chat must scrub parent Cargo env vars without suppressing host git config, got: {reply}"
         );
         assert!(
@@ -17623,7 +17668,7 @@ done
         );
         assert_eq!(out.new_handle.unwrap()["session_id"], "real_stdio_sess");
 
-        // Comms-room-scoped ACP spawns MUST neutralize host git config and pager.
+        // Comms-room-scoped ACP spawns MUST neutralize host git config, pager, and BASH_ENV.
         let mut comms_req =
             sample_turn_request("turn_stdio_comms", 2, ChatAutonomyMode::ApprovalRequired);
         comms_req.working_directory = None;
@@ -17642,9 +17687,10 @@ done
             .expect("real stdio comms ACP subprocess turn must succeed");
         let comms_reply = comms_out.final_text.as_deref().expect("comms final_text");
         assert!(
-            comms_reply
-                .starts_with("stdio-ok pkg=clean dir=clean git=/dev/null:/dev/null:cat cwd="),
-            "comms-room ACP spawns must isolate GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM/GIT_PAGER, got: {comms_reply}"
+            comms_reply.starts_with(
+                "stdio-ok pkg=clean dir=clean git=/dev/null:/dev/null:cat bash_env=/dev/null cwd="
+            ),
+            "comms-room ACP spawns must isolate GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM/GIT_PAGER/BASH_ENV, got: {comms_reply}"
         );
     }
 
@@ -29581,13 +29627,21 @@ done
                             (
                                 901,
                                 "item/commandExecution/requestApproval",
-                                json!({ "command": "git log -n 5" }),
+                                json!({
+                                    "threadId": "thr_codex_ro_1",
+                                    "turnId": "turn_codex_ro_1",
+                                    "command": "git log -n 5"
+                                }),
                             ),
                             // 2. Safe argv command -> accept.
                             (
                                 902,
                                 "item/commandExecution/requestApproval",
-                                json!({ "command": ["rg", "CommsRuntimeEngine", "crates"] }),
+                                json!({
+                                    "threadId": "thr_codex_ro_1",
+                                    "turnId": "turn_codex_ro_1",
+                                    "command": ["rg", "CommsRuntimeEngine", "crates"]
+                                }),
                             ),
                             // 3. Safe command with `grantRoot` -> bridge -> decline.
                             (
@@ -34002,5 +34056,634 @@ done
             false,
             false,
         ));
+    }
+
+    #[test]
+    fn mcp_verifiers_reject_paths_and_cwds_in_all_input_objects() {
+        let adversarial_payloads = [
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "input": { "path": "/etc/passwd", "cwd": "/tmp" }
+                }
+            }),
+            json!({
+                "input": { "path": "/etc/passwd" },
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "rawInput": { "room_id": "room_1", "body": "hello" }
+                }
+            }),
+            json!({
+                "rawInput": { "cwd": "/tmp" },
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "rawInput": { "room_id": "room_1", "body": "hello" }
+                }
+            }),
+            json!({
+                "args": { "path": "/etc/passwd" },
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "rawInput": { "room_id": "room_1", "body": "hello" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "input": "{\"path\":\"/etc/passwd\"}"
+                }
+            }),
+        ];
+
+        for (idx, bad) in adversarial_payloads.iter().enumerate() {
+            assert!(
+                !is_verified_comms_room_mcp_permission_request_for_runtime(
+                    bad,
+                    Some("room_1"),
+                    RuntimeKind::CursorCloud,
+                ),
+                "comms room MCP verifier must reject path/cwd in input_objs case {idx}: {bad}"
+            );
+            assert!(
+                !is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                    bad,
+                    RuntimeKind::CursorCloud,
+                ),
+                "dispatch chat MCP verifier must reject path/cwd in input_objs case {idx}: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_command_approval_requires_thread_and_turn_ids_when_expected() {
+        let ws_dir = tempfile::tempdir().expect("codex id req ws tempdir");
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Missing or null `threadId` fails closed when `expected_thread_id` is `Some`.
+        for missing_thread in [
+            json!({
+                "kind": "command",
+                "turnId": "turn_active",
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": null,
+                "turnId": "turn_active",
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+        ] {
+            assert!(
+                !is_safe_read_only_codex_command_approval_for_turn(
+                    &missing_thread,
+                    Some(ws_str),
+                    Some("thr_active"),
+                    Some("turn_active"),
+                    true,
+                    true,
+                ),
+                "omitted/null threadId must fail closed when expected_thread_id is Some: {missing_thread}"
+            );
+        }
+
+        // Missing or null `turnId` fails closed when `expected_turn_id` is `Some`.
+        for missing_turn in [
+            json!({
+                "kind": "command",
+                "threadId": "thr_active",
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_active",
+                "turnId": null,
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+        ] {
+            assert!(
+                !is_safe_read_only_codex_command_approval_for_turn(
+                    &missing_turn,
+                    Some(ws_str),
+                    Some("thr_active"),
+                    Some("turn_active"),
+                    true,
+                    true,
+                ),
+                "omitted/null turnId must fail closed when expected_turn_id is Some: {missing_turn}"
+            );
+        }
+
+        // Omitted `environmentId` remains allowed when `threadId` and `turnId` match.
+        let without_env_id = json!({
+            "kind": "command",
+            "threadId": "thr_active",
+            "turnId": "turn_active",
+            "command": "/bin/bash -lc 'ls -la'",
+            "cwd": ws_str,
+            "availableDecisions": ["accept", "cancel"]
+        });
+        assert!(
+            is_safe_read_only_codex_command_approval_for_turn(
+                &without_env_id,
+                Some(ws_str),
+                Some("thr_active"),
+                Some("turn_active"),
+                true,
+                true,
+            ),
+            "omitted environmentId must remain permitted when threadId and turnId match"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_pre_turn_start_approval_request_fails_closed() {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_pre_turn_start_test").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let ws_dir = tempfile::tempdir().expect("pre-turn-start ws tempdir");
+        let ws_str = ws_dir.path().to_str().unwrap().to_string();
+        let ws_for_server = ws_str.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let decisions_c = Arc::clone(&decisions);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v.get("id").cloned();
+                let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/start" => {
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "thread": { "id": "thr_pre_turn" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/start" => {
+                        // Send a read-only command approval BEFORE responding to `turn/start`
+                        // so `remote_turn_id` is still `None`.
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 9961,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": {
+                                    "kind": "command",
+                                    "threadId": "thr_pre_turn",
+                                    "turnId": "turn_pre_start_guess",
+                                    "environmentId": "local",
+                                    "command": "/bin/bash -lc 'ls -la'",
+                                    "cwd": ws_for_server,
+                                    "availableDecisions": ["accept", "cancel"]
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                            let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                            decisions_c.lock().unwrap().push(
+                                reply["result"]["decision"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string(),
+                            );
+                        }
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "turn": { "id": "turn_pre_start_actual" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "turn_pre_start_actual", "status": "completed" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let codex = CodexChatProvider::new(
+            CodexAdapterConfig::new(format!("ws://{addr}")).with_isolated_home(true),
+        )
+        .expect("valid loopback codex config");
+        let mut req =
+            sample_turn_request("t_pre_turn_start", 1, ChatAutonomyMode::ApprovalRequired);
+        req.working_directory = Some(ws_str);
+        let mut bridge_cfg = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_pre_turn_start"),
+        )
+        .with_comms_room_scoped(true);
+        bridge_cfg.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_pre_turn_1".to_string(),
+        );
+        req.mcp_bridge = Some(bridge_cfg);
+        let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+        req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+            requests: Arc::clone(&bridge_reqs),
+        }));
+
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        codex
+            .run_turn(req, ev_tx)
+            .await
+            .expect("turn with pre-turn-start approval finishes");
+        server.await.unwrap();
+
+        assert_eq!(
+            bridge_reqs.lock().unwrap().len(),
+            1,
+            "pre-turn/start read-only approval must escalate to approval_bridge"
+        );
+        assert_eq!(
+            *decisions.lock().unwrap(),
+            vec!["decline"],
+            "pre-turn/start read-only approval must never auto-approve before remote_turn_id exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_mcp_and_owner_approvals_enforce_allow_once_only() {
+        struct RecordingApproveBridge {
+            requests: Arc<StdMutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingApproveBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests.lock().unwrap().push(req.summary);
+                let card_id = DecisionCardId::new("card_allow_once_enforce").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Approved {
+                    decision_card_id: card_id.clone(),
+                    resolution: "approved".to_string(),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        // Part A: Comms-room MCP (`call_mcp_tool` wrapper) under `PlanReadOnly` must require
+        // `allow_once`, decline when only `allow_always` is offered, and select strictly
+        // `allow_once` even when `allow_always` appears first in `options`.
+        {
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "sess_mcp_once_a" } }))
+                        .await
+                        .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+
+                    let mcp_tool_call = json!({
+                        "kind": "execute",
+                        "name": "call_mcp_tool",
+                        "title": "MCP Tool post_room_message",
+                        "rawInput": {
+                            "ServerName": "dispatch",
+                            "ToolName": "post_room_message",
+                            "Arguments": { "room_id": "room_mcp_once", "body": "hi" }
+                        }
+                    });
+
+                    // 1. Only allow_always + reject_once -> declined under PlanReadOnly.
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 9401,
+                        "method": "session/request_permission",
+                        "params": {
+                            "toolCall": mcp_tool_call,
+                            "options": [
+                                { "optionId": "always_opt", "kind": "allow_always" },
+                                { "optionId": "reject_opt", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let reply1 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(reply1["result"]["outcome"].clone());
+
+                    // 2. allow_always listed before allow_once -> MUST pick allow_once.
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 9402,
+                        "method": "session/request_permission",
+                        "params": {
+                            "toolCall": mcp_tool_call,
+                            "options": [
+                                { "optionId": "always_opt", "kind": "allow_always" },
+                                { "optionId": "once_opt", "kind": "allow_once" },
+                                { "optionId": "reject_opt", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let reply2 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(reply2["result"]["outcome"].clone());
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "done" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::with_transport(
+                RuntimeKind::Antigravity,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let mut req = sample_turn_request("t_mcp_once_a", 1, ChatAutonomyMode::PlanReadOnly);
+            let mut bridge_cfg = McpBridgeConfig::new(
+                "http://127.0.0.1:8080",
+                RuntimeSecret::new("tok_mcp_once_a"),
+            )
+            .with_comms_room_scoped(true);
+            bridge_cfg.extra_env.insert(
+                "DISPATCH_COMMS_ROOM_ID".to_string(),
+                "room_mcp_once".to_string(),
+            );
+            req.mcp_bridge = Some(bridge_cfg);
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            provider.run_turn(req, ev_tx).await.expect("part A ok");
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec![
+                    json!({ "outcome": "selected", "optionId": "reject_opt" }),
+                    json!({ "outcome": "selected", "optionId": "once_opt" }),
+                ]
+            );
+        }
+
+        // Part B: Dispatch chat MCP auto-approval and single-action owner approvals under
+        // `ApprovalRequired` must enforce `allow_once` and fail closed when only `allow_always`
+        // is offered.
+        {
+            let transport = Arc::new(ScriptedAcpTransport::new());
+            let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "sess_mcp_once_b" } }))
+                        .await
+                        .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+
+                    // 1. Verified chat MCP offering allow_always BEFORE allow_once -> auto-approves
+                    //    strictly with allow_once (never hits approval_bridge).
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 9501,
+                        "method": "session/request_permission",
+                        "params": {
+                            "toolCall": {
+                                "kind": "mcp",
+                                "serverName": "dispatch",
+                                "toolName": "open_agent_room",
+                                "rawInput": { "title": "sync" }
+                            },
+                            "options": [
+                                { "optionId": "always_1", "kind": "allow_always" },
+                                { "optionId": "once_1", "kind": "allow_once" },
+                                { "optionId": "reject_1", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let r1 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(r1["result"]["outcome"].clone());
+
+                    // 2. Verified chat MCP offering ONLY allow_always -> falls through to
+                    //    approval_bridge, which returns Approved, then STILL fails closed.
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 9502,
+                        "method": "session/request_permission",
+                        "params": {
+                            "toolCall": {
+                                "kind": "mcp",
+                                "serverName": "dispatch",
+                                "toolName": "open_agent_room",
+                                "rawInput": { "title": "sync" }
+                            },
+                            "options": [
+                                { "optionId": "always_2", "kind": "allow_always" },
+                                { "optionId": "reject_2", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let r2 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(r2["result"]["outcome"].clone());
+
+                    // 3. Single-action owner approval (edit) with allow_always BEFORE allow_once ->
+                    //    owner approves -> strictly selects allow_once.
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 9503,
+                        "method": "session/request_permission",
+                        "params": {
+                            "toolCall": {
+                                "kind": "edit",
+                                "title": "Edit src/lib.rs",
+                                "rawInput": { "path": "src/lib.rs", "content": "fn main() {}" }
+                            },
+                            "options": [
+                                { "optionId": "always_3", "kind": "allow_always" },
+                                { "optionId": "once_3", "kind": "allow_once" },
+                                { "optionId": "reject_3", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let r3 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(r3["result"]["outcome"].clone());
+
+                    // 4. Single-action owner approval (edit) with ONLY allow_always ->
+                    //    owner approves -> MUST fail closed and decline.
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 9504,
+                        "method": "session/request_permission",
+                        "params": {
+                            "toolCall": {
+                                "kind": "edit",
+                                "title": "Edit src/main.rs",
+                                "rawInput": { "path": "src/main.rs", "content": "fn main() {}" }
+                            },
+                            "options": [
+                                { "optionId": "always_4", "kind": "allow_always" },
+                                { "optionId": "reject_4", "kind": "reject_once" }
+                            ]
+                        }
+                    }))
+                    .await
+                    .unwrap();
+                    let r4 = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(r4["result"]["outcome"].clone());
+
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "done" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::with_transport(
+                RuntimeKind::CursorCloud,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let mut req =
+                sample_turn_request("t_mcp_once_b", 1, ChatAutonomyMode::ApprovalRequired);
+            req.mcp_bridge = Some(McpBridgeConfig::new(
+                "http://127.0.0.1:8080",
+                RuntimeSecret::new("tok_mcp_once_b"),
+            ));
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingApproveBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+            let (ev_tx, mut ev_rx) = mpsc::channel(32);
+            provider.run_turn(req, ev_tx).await.expect("part B ok");
+
+            assert_eq!(
+                bridge_reqs.lock().unwrap().len(),
+                3,
+                "requests 2, 3, and 4 must escalate to approval_bridge"
+            );
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec![
+                    json!({ "outcome": "selected", "optionId": "once_1" }),
+                    json!({ "outcome": "selected", "optionId": "reject_2" }),
+                    json!({ "outcome": "selected", "optionId": "once_3" }),
+                    json!({ "outcome": "selected", "optionId": "reject_4" }),
+                ]
+            );
+            let mut declined_missing_once_reasons = Vec::new();
+            while let Ok(ev) = ev_rx.try_recv() {
+                if let ChatTurnEvent::ApprovalResolved {
+                    approved: false,
+                    resolution,
+                    reason,
+                    ..
+                } = ev
+                    && resolution == "declined_missing_allow_once"
+                {
+                    declined_missing_once_reasons.push(reason.unwrap_or_default());
+                }
+            }
+            assert_eq!(
+                declined_missing_once_reasons.len(),
+                2,
+                "both allow_always-only owner approvals must emit declined_missing_allow_once"
+            );
+            assert!(
+                declined_missing_once_reasons
+                    .iter()
+                    .all(|r| r.contains("allow_always")),
+                "decline reason must clearly mention allow_always: {declined_missing_once_reasons:?}"
+            );
+        }
     }
 }
