@@ -38,6 +38,8 @@ describe("formatDecisionPacket", () => {
     "See ![Plan: 1. Scope. 2. Budget](https://example.com/a_(b).png).",
     "See [`]` list: 1. Scope. 2. [Budget]](https://example.com) first.",
     '[Plan](https://example.com "Steps :) 1. Scope. 2. Budget.")',
+    '[Plan](https://example.com "A \\"quoted :) 1. Scope. 2. Budget.\\" title")',
+    "[Plan](https://example.com 'It\\'s :) 1. Scope. 2. Budget.')",
     "[Checklist: 1. Scope. 2. Budget][plan]",
     "[Checklist: 1. Scope. 2. Budget]\n\n[Checklist: 1. Scope. 2. Budget]: https://example.com",
     "[Checklist: 1. Scope. 2. Budget][]",

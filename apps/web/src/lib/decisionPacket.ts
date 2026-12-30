@@ -20,6 +20,15 @@ function backtickRun(text: string, start: number): number {
   return end - start;
 }
 
+/** Index just past the quoted link title opening at `start`, or -1. */
+function quotedTitleEnd(text: string, start: number): number {
+  for (let i = start + 1; i < text.length; i += 1) {
+    if (text[i] === "\\") i += 1;
+    else if (text[i] === text[start]) return i + 1;
+  }
+  return -1;
+}
+
 /** Index just past the bracket matching the one at `start`, or -1. */
 function bracketEnd(text: string, start: number): number {
   const open = text[start]!;
@@ -39,8 +48,8 @@ function bracketEnd(text: string, start: number): number {
     }
     // A quoted link title may hold unbalanced parentheses.
     if (open === "(" && /["']/.test(char) && /\s/.test(text[i - 1]!)) {
-      const end = text.indexOf(char, i + 1);
-      i = end === -1 ? i + 1 : end + 1;
+      const end = quotedTitleEnd(text, i);
+      i = end === -1 ? i + 1 : end;
       continue;
     }
     if (char === open) depth += 1;

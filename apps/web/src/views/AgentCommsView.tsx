@@ -51,6 +51,10 @@ import type {
 /** Distance from the bottom that still counts as reading the latest message. */
 const TRANSCRIPT_PIN_THRESHOLD_PX = 64;
 
+/** How long a notice jump may take to start scrolling, and to go quiet once it has. */
+const NOTICE_JUMP_START_MS = 1000;
+const NOTICE_JUMP_IDLE_MS = 200;
+
 export type CommsRoomBucket = "all" | "needs_input" | "active" | "closed";
 
 export interface AgentCommsSearchParams {
@@ -245,42 +249,69 @@ function parsePersistedTools(
 }
 
 type TranscriptEntry =
-  | { kind: "message"; at: number; message: CommsMessageItem }
-  | { kind: "notice"; at: number; turn: CommsTurnItem };
+  | { kind: "message"; message: CommsMessageItem }
+  | { kind: "notice"; turn: CommsTurnItem };
 
-function parseTimestamp(value: string): number {
-  return Date.parse(value) || 0;
+function parseTimestamp(value: string | null | undefined): number | null {
+  const t = value ? Date.parse(value) : Number.NaN;
+  return Number.isNaN(t) ? null : t;
 }
 
-/** Messages and failed/cancelled turn notices, oldest first. */
+/**
+ * Messages in `seq` order, with each failed/cancelled turn notice placed by time
+ * but never ahead of the message that triggered it.
+ */
 function buildTranscriptTimeline(
   messages: CommsMessageItem[],
   noticeTurns: CommsTurnItem[],
 ): TranscriptEntry[] {
-  const entries: TranscriptEntry[] = [
-    ...messages.map((message) => ({
-      kind: "message" as const,
-      at: parseTimestamp(message.created_at),
-      message,
-    })),
-    ...noticeTurns.map((turn) => ({
-      kind: "notice" as const,
-      at: parseTimestamp(turn.completed_at ?? turn.created_at),
-      turn,
-    })),
-  ];
-  return entries.sort((a, b) => {
-    if (a.at !== b.at) return a.at - b.at;
-    if (a.kind === "message") {
-      // On a tie, a notice never jumps ahead of the message that caused it.
-      return b.kind === "message" ? a.message.seq - b.message.seq : -1;
-    }
-    if (b.kind === "message") return 1;
-    return (
-      parseTimestamp(a.turn.created_at) - parseTimestamp(b.turn.created_at) ||
-      a.turn.id.localeCompare(b.turn.id)
+  const positioned: {
+    entry: TranscriptEntry;
+    at: number;
+    /** Breaks ties on `at`; a notice takes its triggering message's `seq`. */
+    seq: number;
+    createdAt: number;
+  }[] = [];
+  const messageById = new Map<string, { at: number; seq: number }>();
+  // Clamped to never run backwards, so clock skew cannot reorder messages.
+  let runningAt = 0;
+  for (const message of [...messages].sort((a, b) => a.seq - b.seq)) {
+    runningAt = Math.max(
+      runningAt,
+      parseTimestamp(message.created_at) ?? runningAt,
     );
-  });
+    messageById.set(message.id, { at: runningAt, seq: message.seq });
+    positioned.push({
+      entry: { kind: "message", message },
+      at: runningAt,
+      seq: message.seq,
+      createdAt: runningAt,
+    });
+  }
+  for (const turn of noticeTurns) {
+    const trigger = messageById.get(turn.triggered_by_message_id);
+    const createdAt = parseTimestamp(turn.created_at);
+    const rawAt = parseTimestamp(turn.completed_at) ?? createdAt ?? 0;
+    positioned.push({
+      entry: { kind: "notice", turn },
+      at: Math.max(rawAt, trigger?.at ?? 0),
+      // Without a loaded trigger, follow every message of the same instant.
+      seq: trigger?.seq ?? Number.MAX_SAFE_INTEGER,
+      createdAt: createdAt ?? 0,
+    });
+  }
+  return positioned
+    .sort((a, b) => {
+      if (a.at !== b.at) return a.at - b.at;
+      if (a.seq !== b.seq) return a.seq - b.seq;
+      if (a.entry.kind === "message") return b.entry.kind === "message" ? 0 : -1;
+      if (b.entry.kind === "message") return 1;
+      return (
+        a.createdAt - b.createdAt ||
+        a.entry.turn.id.localeCompare(b.entry.turn.id)
+      );
+    })
+    .map(({ entry }) => entry);
 }
 
 function isTerminalTurnStatus(status: CommsTurnItem["status"]): boolean {
@@ -505,10 +536,17 @@ export function AgentCommsView({
   const isPinnedToBottomRef = useRef(true);
   const lastScrollTopRef = useRef(0);
   const lastScrolledRoomRef = useRef<string | null>(null);
-  /** Turn each header notice pill last jumped to, so repeat clicks step back from it. */
-  const lastJumpedNoticeRef = useRef<{ failed?: string; cancelled?: string }>(
-    {},
-  );
+  /** `performance.now()` until which scroll events belong to a notice jump, not the reader. */
+  const noticeJumpUntilRef = useRef(0);
+  /**
+   * Turn each header notice pill last jumped to, so repeat clicks step back from
+   * it, and the newest turn at that time, so a newer one restarts the cycle.
+   */
+  const lastJumpedNoticeRef = useRef<
+    Partial<
+      Record<"failed" | "cancelled", { turnId: string; newestId: string }>
+    >
+  >({});
   const prevInitialRoomRef = useRef<string | undefined>(initialSearch.room);
   const prevInitialStatusRef = useRef<CommsRoomBucket | undefined>(
     initialSearch.status,
@@ -1429,6 +1467,7 @@ export function AgentCommsView({
   function scrollTranscriptToBottom() {
     const el = transcriptRef.current;
     if (!el) return;
+    noticeJumpUntilRef.current = 0;
     isPinnedToBottomRef.current = true;
     el.scrollTop = el.scrollHeight;
     lastScrollTopRef.current = el.scrollTop;
@@ -1437,6 +1476,17 @@ export function AgentCommsView({
   function handleTranscriptScroll() {
     const el = transcriptRef.current;
     if (!el) return;
+    const now = performance.now();
+    if (now < noticeJumpUntilRef.current) {
+      noticeJumpUntilRef.current = Math.max(
+        noticeJumpUntilRef.current,
+        now + NOTICE_JUMP_IDLE_MS,
+      );
+      lastScrollTopRef.current = el.scrollTop;
+      return;
+    }
+    // A late event from a scroll already accounted for says nothing about the reader.
+    if (el.scrollTop === lastScrollTopRef.current) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (el.scrollTop < lastScrollTopRef.current && distanceFromBottom > 2) {
       // Only moving up unpins (including small trackpad ticks inside the pin zone):
@@ -1452,23 +1502,53 @@ export function AgentCommsView({
     lastScrollTopRef.current = el.scrollTop;
   }
 
+  /** The reader took over, so scroll events are theirs again. */
+  function endNoticeJump() {
+    noticeJumpUntilRef.current = 0;
+  }
+
   /** Jumps to the most recent notice of a kind, then one older per click, wrapping around. */
   function jumpToNotice(
     kind: "failed" | "cancelled",
     noticeTurns: CommsTurnItem[],
   ) {
-    const lastIndex = noticeTurns.findIndex(
-      (t) => t.id === lastJumpedNoticeRef.current[kind],
+    const container = transcriptRef.current;
+    const newest = noticeTurns[noticeTurns.length - 1];
+    if (!container || !newest) return;
+    const last = lastJumpedNoticeRef.current[kind];
+    const lastIndex =
+      last?.newestId === newest.id
+        ? noticeTurns.findIndex((t) => t.id === last.turnId)
+        : -1;
+    const turn = lastIndex > 0 ? noticeTurns[lastIndex - 1]! : newest;
+    const el = document.getElementById(`turn-${turn.id}`);
+    if (!el) return;
+    lastJumpedNoticeRef.current[kind] = {
+      turnId: turn.id,
+      newestId: newest.id,
+    };
+
+    // Scroll only the transcript: scrollIntoView would move its ancestors too.
+    const elRect = el.getBoundingClientRect();
+    const centered =
+      container.scrollTop +
+      (elRect.top - container.getBoundingClientRect().top) -
+      (container.clientHeight - elRect.height) / 2;
+    const top = Math.min(
+      Math.max(0, centered),
+      Math.max(0, container.scrollHeight - container.clientHeight),
     );
-    const turn =
-      noticeTurns[lastIndex > 0 ? lastIndex - 1 : noticeTurns.length - 1];
-    const el = turn ? document.getElementById(`turn-${turn.id}`) : null;
-    if (!turn || !el) return;
-    lastJumpedNoticeRef.current[kind] = turn.id;
     // Otherwise new content would pull the reader straight back to the bottom.
     isPinnedToBottomRef.current = false;
-    if (typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    noticeJumpUntilRef.current = performance.now() + NOTICE_JUMP_START_MS;
+    lastScrollTopRef.current = top;
+    if (typeof container.scrollTo === "function") {
+      const reduceMotion = window.matchMedia?.(
+        "(prefers-reduced-motion: reduce)",
+      ).matches;
+      container.scrollTo({ top, behavior: reduceMotion ? "auto" : "smooth" });
+    } else {
+      container.scrollTop = top;
     }
   }
 
@@ -2572,6 +2652,9 @@ export function AgentCommsView({
                   aria-live="polite"
                   aria-label="Multi-agent transcript"
                   onScroll={handleTranscriptScroll}
+                  onWheel={endNoticeJump}
+                  onPointerDown={endNoticeJump}
+                  onKeyDown={endNoticeJump}
                 >
                   <div
                     ref={transcriptContentRef}
@@ -2634,7 +2717,10 @@ export function AgentCommsView({
                               </div>
                               <span className="comms-msg-time">
                                 {formatRelativeTime(
-                                  turn.completed_at ?? turn.created_at,
+                                  turn.completed_at &&
+                                    parseTimestamp(turn.completed_at) !== null
+                                    ? turn.completed_at
+                                    : turn.created_at,
                                 )}
                               </span>
                             </div>

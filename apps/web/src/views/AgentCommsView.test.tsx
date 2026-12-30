@@ -8,7 +8,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   ApiError,
   type CommsEventsStreamOptions,
@@ -1312,6 +1312,29 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       return { harness, log, layout, scrollTo, emit, postMessage };
     }
 
+    /** Places each notice card (40px tall) at an offset within the transcript content. */
+    function stubJumpLayout(log: HTMLElement, offsetOf: (id: string) => number) {
+      const scrollTo = vi.fn<(options: ScrollToOptions) => void>();
+      const scrollIntoView = vi.fn();
+      Object.defineProperty(log, "scrollTo", { value: scrollTo });
+      const rect = vi
+        .spyOn(Element.prototype, "getBoundingClientRect")
+        .mockImplementation(function (this: Element) {
+          return this.id.startsWith("turn-")
+            ? new DOMRect(0, 50 + offsetOf(this.id) - log.scrollTop, 300, 40)
+            : new DOMRect(0, 50, 300, CLIENT_HEIGHT);
+        });
+      Object.defineProperty(Element.prototype, "scrollIntoView", {
+        configurable: true,
+        value: scrollIntoView,
+      });
+      onTestFinished(() => {
+        rect.mockRestore();
+        Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+      });
+      return { scrollTo, scrollIntoView };
+    }
+
     it("follows live turns, tool cards and new messages while at the bottom", async () => {
       const { log, layout, emit, postMessage } = await openRoom();
 
@@ -1415,7 +1438,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     });
 
     it("shows header pills for failed and cancelled turns that jump to and cycle through them", async () => {
-      const { harness, log, layout, emit, postMessage } = await openRoom();
+      const { harness, log, emit } = await openRoom();
       const errorPill = () =>
         screen.queryByRole("button", { name: /^Jump to failed turn/ });
       const cancelledPill = () =>
@@ -1464,37 +1487,114 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         "Jump to cancelled turn (2 cancelled)",
       );
 
-      // jsdom has no scrollIntoView, so record the calls per card.
-      const jumps: string[] = [];
-      const scrollIntoView = vi.fn(function (this: Element) {
-        jumps.push(this.id);
-      });
-      for (const card of within(log).getAllByRole("article")) {
-        Object.defineProperty(card, "scrollIntoView", { value: scrollIntoView });
-      }
+      const offsets: Record<string, number> = {
+        "turn-rturn_f_old": 100,
+        "turn-rturn_c_old": 300,
+        "turn-rturn_f_new": 500,
+        "turn-rturn_c_new": 600,
+        "turn-rturn_f_newest": 700,
+        "turn-rturn_f_latest": 750,
+      };
+      const jumps = stubJumpLayout(log, (id) => offsets[id]!);
+      const targets = () => jumps.scrollTo.mock.calls.map(([o]) => o.top);
       fireEvent.click(errorPill()!);
       fireEvent.click(errorPill()!);
       fireEvent.click(cancelledPill()!);
       fireEvent.click(errorPill()!);
       fireEvent.click(cancelledPill()!);
-      expect(jumps).toEqual([
-        "turn-rturn_f_new",
-        "turn-rturn_f_old",
-        "turn-rturn_c_new",
-        "turn-rturn_f_new",
-        "turn-rturn_c_old",
-      ]);
-      expect(scrollIntoView).toHaveBeenCalledWith({
+      // Centred: offset - (400 - 40) / 2, clamped to the scrollable range.
+      expect(targets()).toEqual([320, 0, 420, 320, 120]);
+      expect(jumps.scrollTo).toHaveBeenCalledWith({
+        top: 320,
         behavior: "smooth",
-        block: "center",
       });
+      expect(jumps.scrollIntoView).not.toHaveBeenCalled();
 
-      // The jump unpins, so new content no longer drags the reader to the bottom.
-      const before = log.scrollTop;
-      layout.scrollHeight = 1500;
-      postMessage("Later message");
-      await within(log).findByText("Later message");
-      expect(log.scrollTop).toBe(before);
+      // Both failed turns were visited; a newer one is still the next stop.
+      fireEvent.click(errorPill()!);
+      expect(targets().at(-1)).toBe(0);
+      setTurns([
+        turn("rturn_f_old", "failed", 10),
+        turn("rturn_f_new", "failed", 30),
+        turn("rturn_f_newest", "failed", 50),
+      ]);
+      await waitFor(() => expect(errorPill()).toHaveTextContent(/^3 Errors$/));
+      fireEvent.click(errorPill()!);
+      expect(targets().at(-1)).toBe(520);
+      fireEvent.click(errorPill()!);
+      expect(targets().at(-1)).toBe(320);
+      // Stopped on the middle one: a new arrival must not step back to the oldest.
+      setTurns([
+        turn("rturn_f_old", "failed", 10),
+        turn("rturn_f_new", "failed", 30),
+        turn("rturn_f_newest", "failed", 50),
+        turn("rturn_f_latest", "failed", 55),
+      ]);
+      await waitFor(() => expect(errorPill()).toHaveTextContent(/^4 Errors$/));
+      fireEvent.click(errorPill()!);
+      expect(targets().at(-1)).toBe(570);
+    });
+
+    it("stays unpinned through a notice jump that lands near the bottom, until the reader scrolls", async () => {
+      const { harness, log, layout, scrollTo, emit, postMessage } =
+        await openRoom();
+      harness.setRoomDetail("room_active_1", {
+        ...harness.getRoomDetail("room_active_1")!,
+        turns: [
+          {
+            id: "rturn_low",
+            room_id: "room_active_1",
+            triggered_by_message_id: "rmsg_1",
+            target_agent_id: "agent_ceo",
+            target_agent_name: "Chief Executive",
+            status: "failed",
+            created_at: "2026-12-27T18:00:00Z",
+            completed_at: "2026-12-27T18:00:10Z",
+          },
+        ],
+      });
+      emit("turn_cancelled", {});
+      const pill = await screen.findByRole("button", {
+        name: /^Jump to failed turn/,
+      });
+      const jumps = stubJumpLayout(log, () => 950);
+      const now = vi.spyOn(performance, "now").mockReturnValue(10_000);
+      try {
+        scrollTo(200);
+        fireEvent.click(pill);
+        expect(jumps.scrollTo).toHaveBeenLastCalledWith({
+          top: 600,
+          behavior: "smooth",
+        });
+        expect(jumps.scrollIntoView).not.toHaveBeenCalled();
+
+        // Smooth-scroll frames, through the pin zone down to the very bottom.
+        for (const top of [210, 560, 599, 600]) scrollTo(top);
+        layout.scrollHeight = 1200;
+        postMessage("During the jump");
+        await within(log).findByText("During the jump");
+        expect(log.scrollTop).toBe(600);
+
+        // A stray event after the jump has settled is not the reader either.
+        layout.scrollHeight = 1000;
+        now.mockReturnValue(20_000);
+        fireEvent.scroll(log);
+        layout.scrollHeight = 1300;
+        postMessage("After the jump");
+        await within(log).findByText("After the jump");
+        expect(log.scrollTop).toBe(600);
+
+        // Once the reader takes over mid-jump, reaching the bottom pins again.
+        fireEvent.click(pill);
+        fireEvent.wheel(log);
+        scrollTo(900);
+        layout.scrollHeight = 1500;
+        postMessage("Reader is back");
+        await within(log).findByText("Reader is back");
+        expect(log.scrollTop).toBe(1100);
+      } finally {
+        now.mockRestore();
+      }
     });
 
     it("starts at the bottom again after switching rooms", async () => {
@@ -2359,6 +2459,91 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     expect(cards[2]).toHaveTextContent("Turn Cancelled");
     expect(cards[3]).toHaveTextContent("Owner Decision Card Response: Approved");
   });
+
+  it.each([
+    {
+      name: "same-millisecond messages, with an invalid completion time",
+      messageTimes: ["2026-12-27T18:00:00.000Z", "2026-12-27T18:00:00.000Z"],
+      created_at: "2026-12-27T18:00:00.000Z",
+      completed_at: "not-a-date",
+    },
+    {
+      name: "a creation time between messages when completion time is empty",
+      messageTimes: ["2026-12-27T18:00:00Z", "2026-12-27T18:00:30Z"],
+      created_at: "2026-12-27T18:00:10Z",
+      completed_at: "",
+    },
+    {
+      name: "a turn clock running behind its triggering message",
+      messageTimes: ["2026-12-27T18:00:00Z", "2026-12-27T18:00:30Z"],
+      created_at: "2026-12-27T17:59:00Z",
+      completed_at: "2026-12-27T17:59:10Z",
+    },
+    {
+      name: "message timestamps running backwards",
+      messageTimes: ["2026-12-27T18:00:30Z", "2026-12-27T18:00:00Z"],
+      created_at: "2026-12-27T18:00:10Z",
+      completed_at: "2026-12-27T18:00:20Z",
+    },
+    {
+      name: "no usable timestamps at all",
+      messageTimes: ["", "not-a-date"],
+      created_at: "",
+      completed_at: "",
+    },
+  ])(
+    "keeps a notice between its trigger and the next message given $name",
+    async ({ messageTimes, created_at, completed_at }) => {
+      const harness = createCommsMockHarness();
+      const base = harness.getRoomDetail("room_active_1")!;
+      const messages = messageTimes.map(
+        (time, index): CommsMessageItem => ({
+          id: `rmsg_causal_${index + 1}`,
+          room_id: "room_active_1",
+          seq: index + 1,
+          sender_kind: "owner",
+          content: `Causal message ${index + 1}`,
+          mentioned_agent_ids: [],
+          created_at: time,
+        }),
+      );
+      harness.setRoomDetail("room_active_1", {
+        ...base,
+        room: { ...base.room, active_turn_count: 0 },
+        messages: messages.reverse(),
+        turns: [
+          {
+            id: "rturn_causal",
+            room_id: "room_active_1",
+            triggered_by_message_id: "rmsg_causal_1",
+            target_agent_id: "agent_ceo",
+            target_agent_name: "Chief Executive",
+            status: "failed",
+            created_at,
+            completed_at,
+          },
+        ],
+        events: [],
+      });
+      render(
+        <App
+          apiClient={harness.client}
+          history={createMemoryHistory({
+            initialEntries: ["/comms?room=room_active_1"],
+          })}
+        />,
+      );
+      const transcript = await screen.findByRole("log", {
+        name: "Multi-agent transcript",
+      });
+      await within(transcript).findByText("Turn Failed");
+      const cards = within(transcript).getAllByRole("article");
+      expect(cards).toHaveLength(3);
+      expect(cards[0]).toHaveTextContent("Causal message 1");
+      expect(cards[1]).toHaveTextContent("Turn Failed");
+      expect(cards[2]).toHaveTextContent("Causal message 2");
+    },
+  );
 
   it("queries status buckets independently so 100 newer closed rooms never hide an older escalation from nav badge or sidebar", async () => {
     const harness = createCommsMockHarness();
