@@ -795,7 +795,7 @@ export interface paths {
         put?: never;
         /**
          * `POST /api/v1/comms/rooms` — creates a new multi-agent communication room directly as the
-         *     organization owner, optionally posting an initial message with up to 2 `@mentions`.
+         *     organization owner, optionally posting an initial message with up to 3 `@mentions`.
          */
         post: operations["create_comms_room"];
         delete?: never;
@@ -854,7 +854,7 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * `POST /api/v1/comms/rooms/{room_id}/continue` — extends `turn_limit` by `+10` if at limit,
+         * `POST /api/v1/comms/rooms/{room_id}/continue` — extends `turn_limit` by `+20` if at limit,
          *     sets status to `active`, and resumes queued turns.
          */
         post: operations["continue_comms_room"];
@@ -875,7 +875,7 @@ export interface paths {
         put?: never;
         /**
          * `POST /api/v1/comms/rooms/{room_id}/messages` — posts an owner chime-in message with up to
-         *     2 `@mentions`, automatically resuming a `needs_owner_input` room and triggering async turns.
+         *     3 `@mentions`, automatically resuming a `needs_owner_input` room and triggering async turns.
          */
         post: operations["post_owner_comms_message"];
         delete?: never;
@@ -1718,7 +1718,7 @@ export interface paths {
         put?: never;
         /**
          * `POST /api/v1/worker/comms/rooms/{room_id}/messages` — posts an agent message to an active
-         *     room with up to 2 `@mentions`, triggering async turns or auto-pausing at the turn limit.
+         *     room with up to 3 `@mentions`, triggering async turns or auto-pausing at the turn limit.
          */
         post: operations["worker_post_comms_message"];
         delete?: never;
@@ -3537,6 +3537,14 @@ export interface components {
             /** Format: int64 */
             answered_questions: number;
             card: components["schemas"]["InboxCardItem"];
+            /**
+             * @description Present for comms-room escalation cards: `true` when the resolution was delivered to the
+             *     linked comms room (or cleanly skipped because the room was already closed or moved on to
+             *     a newer escalation), or `false` if a transient backend error prevented delivery after
+             *     bounded retries. Omitted when the card is not linked to a comms room or the resolution is
+             *     superseded/expired.
+             */
+            comms_room_delivered?: boolean;
             ticket_unblocked: boolean;
         };
         /** @description Response returned by `DELETE /api/v1/projects/{project_id}/stop`. */
@@ -7215,7 +7223,7 @@ export interface operations {
                     "application/json": components["schemas"]["CommsRoomDetailResponse"];
                 };
             };
-            /** @description Invalid room attributes, participants, or >2 mentions */
+            /** @description Invalid room attributes, participants, or >3 mentions */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -7463,7 +7471,7 @@ export interface operations {
                     "application/json": components["schemas"]["PostCommsMessageResponse"];
                 };
             };
-            /** @description Invalid message body, >2 mentions, or non-participant mention */
+            /** @description Invalid message body, >3 mentions, or non-participant mention */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -10426,7 +10434,7 @@ export interface operations {
                     "application/json": components["schemas"]["WorkerOpenCommsRoomResponse"];
                 };
             };
-            /** @description Invalid room attributes, empty participants, or >2 mentions */
+            /** @description Invalid room attributes, empty participants, or >3 mentions */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -10697,7 +10705,7 @@ export interface operations {
                     "application/json": components["schemas"]["PostCommsMessageResponse"];
                 };
             };
-            /** @description Invalid message body, >2 mentions, or non-participant mention */
+            /** @description Invalid message body, >3 mentions, or non-participant mention */
             400: {
                 headers: {
                     [name: string]: unknown;

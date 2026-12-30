@@ -73,6 +73,8 @@ interface ActionSuccess {
   message: string;
   /** Set when the resolved card came from an agent room the owner may want to open. */
   roomId?: string;
+  /** The decision was saved, but the room never received it. */
+  roomDeliveryFailed?: boolean;
 }
 
 /** Which reply form is open. With none open the card shows its decision buttons. */
@@ -464,9 +466,20 @@ export function InboxView({
           extras.push("blocked ticket restored to prior stage");
         }
         const roomId = res.card.comms_room_id;
+        // Omitted by older servers, so only an explicit `false` is a failure.
+        const roomDeliveryFailed =
+          Boolean(roomId) && res.comms_room_delivered === false;
+        let roomMessage = "";
+        if (roomDeliveryFailed) {
+          roomMessage =
+            " The answer could not be delivered to the room automatically. Open the room to post your update or resume manually.";
+        } else if (roomId) {
+          roomMessage = " Your answer was sent back to the room.";
+        }
         setActionSuccess({
-          message: `Decision recorded (${formatResolutionActionLabel(res.card.resolution?.action ?? variables.action)})${extras.length > 0 ? ` — ${extras.join(", ")}` : ""}.${roomId ? " Your answer was sent back to the room." : ""}`,
+          message: `Decision recorded (${formatResolutionActionLabel(res.card.resolution?.action ?? variables.action)})${extras.length > 0 ? ` — ${extras.join(", ")}` : ""}.${roomMessage}`,
           roomId,
+          roomDeliveryFailed,
         });
         retireResolvedCard(res.card);
       }
@@ -678,7 +691,12 @@ export function InboxView({
       ) : null}
 
       {actionSuccess ? (
-        <div className="success-banner" role="status">
+        <div
+          className={
+            actionSuccess.roomDeliveryFailed ? "error-banner" : "success-banner"
+          }
+          role="status"
+        >
           <span>{actionSuccess.message}</span>
           <span className="inbox-banner-actions">
             {actionSuccess.roomId ? (

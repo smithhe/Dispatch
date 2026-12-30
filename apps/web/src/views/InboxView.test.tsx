@@ -53,6 +53,7 @@ function renderInbox(
   initial: InboxCardItem[],
   url = "/inbox",
   cachedPending?: InboxCardItem[],
+  commsRoomDelivered?: boolean,
 ) {
   let cards = initial;
   const queryClient = new QueryClient();
@@ -91,7 +92,12 @@ function renderInbox(
                 resolution: { action: body.action, summary: "Done" },
               };
         cards = cards.map((c) => (c.id === cardId ? card : c));
-        return { card, answered_questions: 0, ticket_unblocked: false };
+        return {
+          card,
+          answered_questions: 0,
+          ticket_unblocked: false,
+          comms_room_delivered: commsRoomDelivered,
+        };
       },
     ),
   };
@@ -215,6 +221,49 @@ describe("InboxView resolving cards", () => {
     await user.click(within(banner).getByRole("button", { name: "Open room" }));
     await screen.findByText("Comms page");
     expect(history.location.search).toContain("room_1");
+  });
+
+  it("warns when the answer could not be delivered to the room", async () => {
+    const { user, history } = renderInbox(
+      [makeCard("a", { comms_room_id: "room_1" })],
+      "/inbox",
+      undefined,
+      false,
+    );
+    await viewer("a");
+    await user.click(screen.getByRole("button", { name: "Accept" }));
+
+    const banner = await screen.findByRole("status");
+    expect(banner).toHaveTextContent("Decision recorded");
+    expect(banner).toHaveTextContent(
+      "The answer could not be delivered to the room automatically. Open the room to post your update or resume manually.",
+    );
+    expect(banner).not.toHaveTextContent(
+      "Your answer was sent back to the room.",
+    );
+    expect(banner).not.toHaveClass("success-banner");
+    await user.click(within(banner).getByRole("button", { name: "Open room" }));
+    await screen.findByText("Comms page");
+    expect(history.location.search).toContain("room_1");
+  });
+
+  it("confirms delivery when the server reports the room received the answer", async () => {
+    const { user } = renderInbox(
+      [makeCard("a", { comms_room_id: "room_1" })],
+      "/inbox",
+      undefined,
+      true,
+    );
+    await viewer("a");
+    await user.click(screen.getByRole("button", { name: "Accept" }));
+
+    const banner = await screen.findByRole("status");
+    expect(banner).toHaveTextContent("Your answer was sent back to the room.");
+    expect(banner).not.toHaveTextContent("could not be delivered");
+    expect(banner).toHaveClass("success-banner");
+    expect(
+      within(banner).getByRole("button", { name: "Open room" }),
+    ).toBeInTheDocument();
   });
 
   it("does not mention a room for cards that did not come from one", async () => {
