@@ -7587,6 +7587,9 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     paths += 1;
                     continue;
                 }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
+                }
                 if a == "--" {
                     after_sep = true;
                     continue;
@@ -7631,6 +7634,9 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     paths += 1;
                     i += 1;
                     continue;
+                }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
                 }
                 if a == "--" {
                     after_sep = true;
@@ -7683,6 +7689,9 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     }
                     paths += 1;
                     continue;
+                }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
                 }
                 if a == "--" {
                     after_sep = true;
@@ -7845,7 +7854,7 @@ fn is_safe_read_only_shell_argv_in_cwd(
         "grep" | "egrep" | "fgrep" => {
             // Strictly non-recursive: disallow `-r`, `-R`, `--recursive`, `-S`, `-d`,
             // `--directories`, `--devices`, `-f`, `--file`, and require at least one explicit,
-            // confined, non-sensitive, non-root file path operand.
+            // confined, non-sensitive, non-root file path operand (or piped stdin).
             let mut after_sep = false;
             let mut saw_explicit_pattern = false;
             let mut saw_positional_pattern = false;
@@ -7863,6 +7872,13 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     }
                     i += 1;
                     continue;
+                }
+                // Enforce strict POSIX option-before-operand ordering: once a positional
+                // pattern or file path has been parsed without `--`, reject `--` and any
+                // `-`-prefixed token so GNU and BSD/POSIX getopt cannot diverge or open
+                // dash-prefixed filenames.
+                if (saw_positional_pattern || path_count > 0) && a.starts_with('-') {
+                    return false;
                 }
                 if a == "--" {
                     after_sep = true;
@@ -7993,6 +8009,9 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     }
                     i += 1;
                     continue;
+                }
+                if (saw_positional_pattern || path_count > 0) && a.starts_with('-') {
+                    return false;
                 }
                 if a == "--" {
                     after_sep = true;
@@ -8162,6 +8181,9 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     i += 1;
                     continue;
                 }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
+                }
                 if a == "--" {
                     after_sep = true;
                     i += 1;
@@ -8232,11 +8254,17 @@ fn is_safe_read_only_shell_argv_in_cwd(
         "uniq" => {
             // CRITICAL POSIX SAFETY: `uniq INPUT OUTPUT` writes to its 2nd positional operand.
             // Allow ONLY 0 paths when fed by a pipe, and ONLY 1 confined path when standalone.
+            // Once the single allowed input path has been seen, reject ANY subsequent argument
+            // (flags, `--`, or a 2nd operand) so non-permuting POSIX `getopt` implementations
+            // can never open a trailing argument as an output file.
             let mut after_sep = false;
             let mut paths = 0usize;
             let mut i = 0usize;
             while i < args.len() {
                 let a = args[i].as_str();
+                if paths > 0 {
+                    return false;
+                }
                 if after_sep {
                     if a == "-" || !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                         return false;
@@ -8249,6 +8277,11 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     after_sep = true;
                     i += 1;
                     continue;
+                }
+                // Reject legacy `+N` skip syntax before `--` so standalone `uniq +1` cannot
+                // read stdin under BSD/legacy-POSIX `uniq`.
+                if a.starts_with('+') {
+                    return false;
                 }
                 if matches!(
                     a,
@@ -8305,6 +8338,9 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     paths += 1;
                     i += 1;
                     continue;
+                }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
                 }
                 if a == "--" {
                     after_sep = true;
@@ -8400,6 +8436,9 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     }
                     operands += 1;
                     continue;
+                }
+                if operands > 0 && a.starts_with('-') {
+                    return false;
                 }
                 if a == "--" {
                     after_sep = true;
@@ -36969,6 +37008,107 @@ done
                     Some(ws_str),
                 ),
                 "ACP MUST reject command: `{cmd}`"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_enforces_strict_option_before_operand_ordering_and_uniq_legacy_plus_guards() {
+        let ws_dir = tempfile::tempdir().expect("option ordering regression workspace");
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("README.md"), "alpha:1\nbeta:2\n").unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn root() {}\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", ws_dir.path().join("-n"))
+            .expect("create dash-prefixed symlink");
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Options placed before operands remain allowed.
+        let allowed_commands = [
+            "uniq -c README.md",
+            "ls -la | uniq -c",
+            "ls -la | grep -n root",
+            "ls -la | grep -A 1 root",
+            "grep -n root src/lib.rs",
+            "rg -i root src",
+            "ls -la | rg -n root",
+            "sort -k 1 README.md",
+            "cut -f1 -s README.md",
+            "cat -n README.md",
+            "head -n 5 README.md",
+            "tail -n 5 README.md",
+            "wc -l README.md",
+            "ls -la | tr -d 'a'",
+        ];
+        for cmd in allowed_commands {
+            assert!(
+                is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected option-before-operand command to be ALLOWED: `{cmd}`"
+            );
+        }
+
+        // Trailing flags, `--`, or legacy `+N` after/before operands MUST fail closed.
+        let rejected_commands = [
+            // Strict `uniq` single-input ordering (prevent non-permuting getopt from opening 2nd arg as output file)
+            "uniq README.md -c",
+            "uniq README.md --count",
+            "uniq README.md -f1",
+            "uniq README.md --",
+            "uniq -- README.md -c",
+            // Legacy `+N` syntax in `uniq`
+            "uniq +1",
+            "uniq -c +1",
+            "ls -la | uniq +1",
+            // Strict POSIX option-before-operand ordering across grep/egrep/fgrep/rg
+            "ls -la | grep root -n",
+            "ls -la | grep root -A 1",
+            "grep root src/lib.rs -n",
+            "grep root -- src/lib.rs",
+            "ls -la | egrep root -n",
+            "ls -la | fgrep root -n",
+            "rg root -i src",
+            "rg root src -n",
+            "ls -la | rg root -n",
+            // Strict POSIX option-before-operand ordering across sort/cut/cat/head/tail/wc/tr
+            "sort README.md -k 1",
+            "sort README.md --",
+            "cut -f1 README.md -s",
+            "cut -f1 README.md --",
+            "cat README.md -n",
+            "cat README.md --",
+            "head README.md -n 5",
+            "head README.md --",
+            "tail README.md -n 5",
+            "wc README.md -l",
+            "wc README.md --",
+            "ls -la | tr 'a' -d",
+            "ls -la | tr 'a' -- 'b'",
+        ];
+        for cmd in rejected_commands {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected trailing-option or legacy-plus command to FAIL CLOSED: `{cmd}`"
+            );
+            let acp_bad = json!({
+                "sessionId": "acp_option_ordering_bad",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "Cwd": ws_str
+                    }
+                }
+            });
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &acp_bad,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                ),
+                "ACP MUST reject trailing-option or legacy-plus command: `{cmd}`"
             );
         }
     }
