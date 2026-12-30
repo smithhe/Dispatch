@@ -5332,8 +5332,8 @@ fn is_verified_dispatch_chat_mcp_permission_request(params: &Value) -> bool {
 /// Explicitly disallowed shell/interpreter/network/mutation commands (in addition to the strict
 /// read-only command allowlist below).
 const FORBIDDEN_READ_ONLY_SHELL_COMMANDS: &[&str] = &[
-    "eval", "exec", "sh", "bash", "zsh", "dash", "fish", "python", "python3", "node", "perl",
-    "ruby", "sed", "awk", "xargs", "env", "printenv", "set", "export", "curl", "wget", "ssh",
+    "eval", "exec", "cd", "sh", "bash", "zsh", "dash", "fish", "python", "python3", "node", "perl",
+    "ruby", "jq", "sed", "awk", "xargs", "env", "printenv", "set", "export", "curl", "wget", "ssh",
     "scp", "rsync", "chmod", "chown", "rm", "mv", "cp", "touch", "mkdir", "tee", "dd", "sudo",
     "su",
 ];
@@ -5379,7 +5379,11 @@ const ALLOWED_NATIVE_EXECUTE_TOOL_NAMES: &[&str] = &[
     "command",
 ];
 
-fn contains_forbidden_raw_shell_chars(raw: &str) -> bool {
+const MAX_READ_ONLY_PIPELINE_SEGMENTS: usize = 8;
+
+/// Characters/sequences rejected unconditionally anywhere in a read-only shell command string,
+/// including inside single or double quotes.
+fn contains_always_forbidden_raw_shell_chars(raw: &str) -> bool {
     if raw
         .bytes()
         .any(|b| b == 0 || b == b'\n' || b == b'\r' || (b < 0x20 && b != b'\t') || b == 0x7f)
@@ -5389,17 +5393,26 @@ fn contains_forbidden_raw_shell_chars(raw: &str) -> bool {
     if raw.contains("$(") || raw.contains("${") {
         return true;
     }
-    raw.bytes()
-        .any(|b| matches!(b, b';' | b'|' | b'&' | b'`' | b'<' | b'>' | b'\\'))
+    raw.bytes().any(|b| matches!(b, b'`' | b'<' | b'>' | b'\\'))
 }
 
-/// Simple fail-closed POSIX-like tokenizer for read-only shell command inspection.
-///
-/// Rejects empty input, control characters, shell metacharacters (`;`, `|`, `&`, `` ` ``,
-/// `$(`, `${`, `<`, `>`, `\`), unclosed quotes, unquoted `$`/`(`/`)`/`*`/`?`/`[`/`]`/`{`/`}`/`~`/`!`/`#`,
-/// and `$`/`` ` ``/`\` inside double quotes.
-fn parse_simple_posix_tokens(command: &str) -> Option<Vec<String>> {
-    if command.trim().is_empty() || contains_forbidden_raw_shell_chars(command) {
+fn contains_forbidden_raw_shell_chars(raw: &str) -> bool {
+    if contains_always_forbidden_raw_shell_chars(raw) {
+        return true;
+    }
+    raw.bytes().any(|b| matches!(b, b';' | b'|' | b'&'))
+}
+
+fn parse_posix_tokens_inner(command: &str, allow_quoted_chain_ops: bool) -> Option<Vec<String>> {
+    if command.trim().is_empty() {
+        return None;
+    }
+    let has_forbidden = if allow_quoted_chain_ops {
+        contains_always_forbidden_raw_shell_chars(command)
+    } else {
+        contains_forbidden_raw_shell_chars(command)
+    };
+    if has_forbidden {
         return None;
     }
 
@@ -5440,6 +5453,9 @@ fn parse_simple_posix_tokens(command: &str) -> Option<Vec<String>> {
                 '$' | '(' | ')' | '*' | '?' | '[' | ']' | '{' | '}' | '~' | '!' | '#' => {
                     return None;
                 }
+                '|' | '&' | ';' => {
+                    return None;
+                }
                 c => {
                     current.push(c);
                     in_token = true;
@@ -5460,6 +5476,137 @@ fn parse_simple_posix_tokens(command: &str) -> Option<Vec<String>> {
     } else {
         Some(tokens)
     }
+}
+
+/// Simple fail-closed POSIX-like tokenizer for read-only shell command inspection.
+///
+/// Rejects empty input, control characters, shell metacharacters (`;`, `|`, `&`, `` ` ``,
+/// `$(`, `${`, `<`, `>`, `\`), unclosed quotes, unquoted `$`/`(`/`)`/`*`/`?`/`[`/`]`/`{`/`}`/`~`/`!`/`#`,
+/// and `$`/`` ` ``/`\` inside double quotes.
+fn parse_simple_posix_tokens(command: &str) -> Option<Vec<String>> {
+    parse_posix_tokens_inner(command, false)
+}
+
+/// Quote-aware fail-closed splitter for read-only shell pipelines and chains.
+///
+/// Splits ONLY on unquoted `|`, `&&`, `||`, and `;`, returning `(argv, receives_stdin_pipe)` per
+/// segment (`receives_stdin_pipe` is `false` for segment 0 and `true` ONLY when the immediately
+/// preceding separator was a single `|` pipe).
+///
+/// Rejects:
+/// - Control chars, NUL, `\n`, `\r`, `` ` ``, `$(`, `${`, `<`, `>`, `\` anywhere (even inside quotes)
+/// - `$`, `` ` ``, `\` inside double quotes
+/// - Unquoted `$`, `(`, `)`, `*`, `?`, `[`, `]`, `{`, `}`, `~`, `!`, `#`
+/// - Standalone `&`, `|&`, `;;`, `&&&`, `|||`, leading/trailing/adjacent operators, empty segments,
+///   unclosed quotes, and commands exceeding [`MAX_READ_ONLY_PIPELINE_SEGMENTS`] segments.
+fn split_read_only_shell_segments(command: &str) -> Option<Vec<(Vec<String>, bool)>> {
+    if command.trim().is_empty() || contains_always_forbidden_raw_shell_chars(command) {
+        return None;
+    }
+
+    let mut raw_segments: Vec<(&str, bool)> = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut seg_start = 0usize;
+    let mut current_receives_stdin_pipe = false;
+    let mut idx = 0usize;
+
+    while idx < command.len() {
+        let ch = command[idx..].chars().next()?;
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+                idx += ch.len_utf8();
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '$' || ch == '`' || ch == '\\' {
+                    return None;
+                }
+                idx += ch.len_utf8();
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    idx += 1;
+                }
+                '$' | '(' | ')' | '*' | '?' | '[' | ']' | '{' | '}' | '~' | '!' | '#' => {
+                    return None;
+                }
+                '|' | '&' | ';' => {
+                    let seg = &command[seg_start..idx];
+                    if seg.trim().is_empty() {
+                        return None;
+                    }
+                    let rest = &command[idx..];
+                    let (op_len, next_receives_stdin_pipe) =
+                        if rest.starts_with("&&") || rest.starts_with("||") {
+                            (2usize, false)
+                        } else if rest.starts_with("|&") {
+                            return None;
+                        } else if ch == '|' {
+                            (1usize, true)
+                        } else if ch == ';' {
+                            (1usize, false)
+                        } else {
+                            // Standalone `&` (backgrounding) is strictly rejected.
+                            return None;
+                        };
+                    let after_op = idx + op_len;
+                    if command
+                        .as_bytes()
+                        .get(after_op)
+                        .is_some_and(|b| matches!(b, b'|' | b'&' | b';'))
+                    {
+                        return None;
+                    }
+                    raw_segments.push((seg, current_receives_stdin_pipe));
+                    if raw_segments.len() >= MAX_READ_ONLY_PIPELINE_SEGMENTS {
+                        return None;
+                    }
+                    current_receives_stdin_pipe = next_receives_stdin_pipe;
+                    idx = after_op;
+                    seg_start = after_op;
+                }
+                _ => {
+                    idx += ch.len_utf8();
+                }
+            },
+            Some(_) => return None,
+        }
+    }
+
+    if quote.is_some() {
+        return None;
+    }
+    let tail = &command[seg_start..];
+    if tail.trim().is_empty() {
+        return None;
+    }
+    raw_segments.push((tail, current_receives_stdin_pipe));
+    if raw_segments.is_empty() || raw_segments.len() > MAX_READ_ONLY_PIPELINE_SEGMENTS {
+        return None;
+    }
+
+    // Permit quoted `;`/`|`/`&` ONLY when splitting a single unsplit segment (so top-level
+    // single-level shell wrappers such as `/bin/bash -lc 'ls -la | head -n 5'` can be unwrapped);
+    // every multi-segment or non-wrapper segment is tokenized with `parse_simple_posix_tokens`.
+    let allow_quoted_chain_ops = raw_segments.len() == 1;
+    let mut segments = Vec::with_capacity(raw_segments.len());
+    for (raw_seg, receives_stdin_pipe) in raw_segments {
+        let tokens = if allow_quoted_chain_ops {
+            parse_posix_tokens_inner(raw_seg, true)?
+        } else {
+            parse_simple_posix_tokens(raw_seg)?
+        };
+        if tokens.is_empty() {
+            return None;
+        }
+        segments.push((tokens, receives_stdin_pipe));
+    }
+    Some(segments)
 }
 
 fn is_windows_drive_or_unc_path(trimmed: &str) -> bool {
@@ -7208,6 +7355,36 @@ fn is_safe_find_numeric_arg(val: &str) -> bool {
     is_ascii_uint(digits)
 }
 
+fn is_safe_sort_keydef(s: &str) -> bool {
+    !s.is_empty()
+        && s.as_bytes()[0].is_ascii_digit()
+        && s.bytes().all(|b| {
+            b.is_ascii_digit()
+                || matches!(
+                    b,
+                    b'.' | b','
+                        | b'b'
+                        | b'd'
+                        | b'f'
+                        | b'g'
+                        | b'h'
+                        | b'i'
+                        | b'M'
+                        | b'n'
+                        | b'R'
+                        | b'r'
+                        | b'V'
+                )
+        })
+}
+
+fn is_safe_cut_list(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b',' | b'-'))
+        && s.bytes().any(|b| b.is_ascii_digit())
+}
+
 /// Fail-closed verifier for pre-tokenized shell argv slices (`Vec<String>` / `&[String]`)
 /// permitting ONLY curated read-only inspection commands with explicit positive option allowlists
 /// and strict path confinement within `ws_path` (resolving relative path operands against
@@ -7217,6 +7394,7 @@ fn is_safe_read_only_shell_argv_in_cwd(
     ws_path: &Path,
     effective_cwd: &Path,
     allow_git_read_only: bool,
+    receives_stdin_pipe: bool,
 ) -> bool {
     let Some(ws_str) = ws_path.to_str() else {
         return false;
@@ -7390,7 +7568,7 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     paths += 1;
                 }
             }
-            paths >= 1
+            paths >= 1 || receives_stdin_pipe
         }
         "head" | "tail" => {
             let is_tail = program == "tail";
@@ -7445,7 +7623,7 @@ fn is_safe_read_only_shell_argv_in_cwd(
                 }
                 i += 1;
             }
-            paths >= 1
+            paths >= 1 || receives_stdin_pipe
         }
         "wc" => {
             let mut after_sep = false;
@@ -7478,7 +7656,7 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     paths += 1;
                 }
             }
-            paths >= 1
+            paths >= 1 || receives_stdin_pipe
         }
         "stat" => {
             let mut after_sep = false;
@@ -7737,7 +7915,8 @@ fn is_safe_read_only_shell_argv_in_cwd(
                 }
                 i += 1;
             }
-            (saw_explicit_pattern || saw_positional_pattern) && path_count >= 1
+            (saw_explicit_pattern || saw_positional_pattern)
+                && (path_count >= 1 || receives_stdin_pipe)
         }
         "rg" => {
             // Strictly separate ripgrep verifier: disallow `-r`/`--replace`, `-u`/`--unrestricted`,
@@ -7912,7 +8091,277 @@ fn is_safe_read_only_shell_argv_in_cwd(
                 }
                 i += 1;
             }
-            (files_only || saw_explicit_pattern || saw_positional_pattern) && path_count >= 1
+            if files_only {
+                path_count >= 1
+            } else {
+                (saw_explicit_pattern || saw_positional_pattern)
+                    && (path_count >= 1 || receives_stdin_pipe)
+            }
+        }
+        "sort" => {
+            // Strictly omit mutating/exec/resource-bypass flags (`-o`, `--output`,
+            // `--compress-program`, `--files0-from`, `-T`, `--temporary-directory`,
+            // `--random-source`, `-S`, `--buffer-size`, `--parallel`, `--batch-size`).
+            let mut after_sep = false;
+            let mut paths = 0usize;
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if after_sep {
+                    if a == "-" || !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(a, "-k" | "--key") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_safe_sort_keydef(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if matches!(a, "-t" | "--field-separator") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.chars().count() != 1 {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--reverse"
+                            | "--numeric-sort"
+                            | "--unique"
+                            | "--ignore-case"
+                            | "--human-numeric-sort"
+                            | "--version-sort"
+                            | "--stable"
+                            | "--check"
+                            | "--dictionary-order"
+                            | "--ignore-leading-blanks"
+                            | "--ignore-nonprinting"
+                    ) || is_short_flag_cluster(
+                        a,
+                        &[
+                            'r', 'n', 'u', 'f', 'h', 'b', 'd', 'i', 'M', 'V', 's', 'c', 'C', 'g',
+                            'R',
+                        ],
+                    ) || a.strip_prefix("-k").is_some_and(is_safe_sort_keydef)
+                        || a.strip_prefix("--key=").is_some_and(is_safe_sort_keydef)
+                        || a.strip_prefix("-t").is_some_and(|v| v.chars().count() == 1)
+                        || a.strip_prefix("--field-separator=")
+                            .is_some_and(|v| v.chars().count() == 1);
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                }
+                i += 1;
+            }
+            paths >= 1 || receives_stdin_pipe
+        }
+        "uniq" => {
+            // CRITICAL POSIX SAFETY: `uniq INPUT OUTPUT` writes to its 2nd positional operand.
+            // Allow ONLY 0 paths when fed by a pipe, and ONLY 1 confined path when standalone.
+            let mut after_sep = false;
+            let mut paths = 0usize;
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if after_sep {
+                    if a == "-" || !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(
+                    a,
+                    "-f" | "--skip-fields" | "-s" | "--skip-chars" | "-w" | "--check-chars"
+                ) {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_ascii_uint(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--count" | "--repeated" | "--all-repeated" | "--ignore-case" | "--unique"
+                    ) || is_short_flag_cluster(a, &['c', 'd', 'D', 'i', 'u'])
+                        || a.strip_prefix("-f").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-s").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-w").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--skip-fields=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--skip-chars=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--check-chars=").is_some_and(is_ascii_uint);
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                }
+                i += 1;
+            }
+            if receives_stdin_pipe {
+                paths == 0
+            } else {
+                paths == 1
+            }
+        }
+        "cut" => {
+            let mut after_sep = false;
+            let mut saw_mode = false;
+            let mut paths = 0usize;
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if after_sep {
+                    if a == "-" || !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(
+                    a,
+                    "-b" | "--bytes" | "-c" | "--characters" | "-f" | "--fields"
+                ) {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_safe_cut_list(val) {
+                        return false;
+                    }
+                    saw_mode = true;
+                    i += 2;
+                    continue;
+                }
+                if matches!(a, "-d" | "--delimiter") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.chars().count() != 1 {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a == "--output-delimiter" {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.is_empty() {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    if a.strip_prefix("-b").is_some_and(is_safe_cut_list)
+                        || a.strip_prefix("-c").is_some_and(is_safe_cut_list)
+                        || a.strip_prefix("-f").is_some_and(is_safe_cut_list)
+                        || a.strip_prefix("--bytes=").is_some_and(is_safe_cut_list)
+                        || a.strip_prefix("--characters=")
+                            .is_some_and(is_safe_cut_list)
+                        || a.strip_prefix("--fields=").is_some_and(is_safe_cut_list)
+                    {
+                        saw_mode = true;
+                        i += 1;
+                        continue;
+                    }
+                    let ok = matches!(a, "--only-delimited" | "--complement")
+                        || is_short_flag_cluster(a, &['s', 'n'])
+                        || a.strip_prefix("-d").is_some_and(|v| v.chars().count() == 1)
+                        || a.strip_prefix("--delimiter=")
+                            .is_some_and(|v| v.chars().count() == 1)
+                        || a.strip_prefix("--output-delimiter=")
+                            .is_some_and(|v| !v.is_empty());
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
+                }
+                i += 1;
+            }
+            saw_mode && (paths >= 1 || receives_stdin_pipe)
+        }
+        "tr" => {
+            if !receives_stdin_pipe {
+                return false;
+            }
+            let mut after_sep = false;
+            let mut operands = 0usize;
+            for arg in args {
+                let a = arg.as_str();
+                if after_sep {
+                    if a.is_empty() {
+                        return false;
+                    }
+                    operands += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--complement" | "--delete" | "--squeeze-repeats" | "--truncate-set1"
+                    ) || is_short_flag_cluster(a, &['c', 'C', 'd', 's', 't']);
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if a.is_empty() {
+                        return false;
+                    }
+                    operands += 1;
+                }
+            }
+            matches!(operands, 1 | 2)
         }
         "find" => {
             let mut i = 0usize;
@@ -8005,7 +8454,43 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
         return false;
     }
     let ws_path = Path::new(ws_str.trim());
-    is_safe_read_only_shell_argv_in_cwd(argv, ws_path, ws_path, true)
+    is_safe_read_only_shell_argv_in_cwd(argv, ws_path, ws_path, true, false)
+}
+
+fn is_shell_wrapper_binary(program: &str) -> bool {
+    matches!(
+        program,
+        "/bin/bash" | "bash" | "/usr/bin/bash" | "/bin/sh" | "sh" | "/usr/bin/sh"
+    )
+}
+
+fn is_single_level_shell_wrapper(argv: &[String], allow_login_shell_wrapper: bool) -> bool {
+    let flag_allowed = argv
+        .get(1)
+        .is_some_and(|flag| flag == "-c" || (allow_login_shell_wrapper && flag == "-lc"));
+    argv.len() == 3 && is_shell_wrapper_binary(argv[0].as_str()) && flag_allowed
+}
+
+fn is_safe_read_only_shell_segments_in_cwd(
+    segments: &[(Vec<String>, bool)],
+    ws_path: &Path,
+    effective_cwd: &Path,
+    allow_git_read_only: bool,
+) -> bool {
+    if segments.is_empty() || segments.len() > MAX_READ_ONLY_PIPELINE_SEGMENTS {
+        return false;
+    }
+    segments.iter().all(|(seg_argv, receives_stdin_pipe)| {
+        !seg_argv.is_empty()
+            && !is_shell_wrapper_binary(seg_argv[0].as_str())
+            && is_safe_read_only_shell_argv_in_cwd(
+                seg_argv,
+                ws_path,
+                effective_cwd,
+                allow_git_read_only,
+                *receives_stdin_pipe,
+            )
+    })
 }
 
 #[cfg(test)]
@@ -8014,16 +8499,17 @@ fn is_safe_read_only_shell_command_in_cwd(
     ws_path: &Path,
     effective_cwd: &Path,
 ) -> bool {
-    let Some(tokens) = parse_simple_posix_tokens(command) else {
+    let Some(segments) = split_read_only_shell_segments(command) else {
         return false;
     };
-    is_safe_read_only_shell_argv_in_cwd(&tokens, ws_path, effective_cwd, true)
+    is_safe_read_only_shell_segments_in_cwd(&segments, ws_path, effective_cwd, true)
 }
 
-/// Pure fail-closed verifier for single-string shell commands permitting ONLY curated read-only
-/// inspection commands without shell chaining, redirections, expansions, globs, or sensitive paths,
-/// strictly confined within an existing `workspace_root` directory (always returning `false` when
-/// `workspace_root` is `None`).
+/// Pure fail-closed verifier for single-string shell commands (including safe curated read-only
+/// pipelines and chains via `|`, `&&`, `||`, `;`) permitting ONLY curated read-only inspection
+/// commands without redirections, expansions, globs, backgrounding, nested shell wrappers, or
+/// sensitive paths, strictly confined within an existing `workspace_root` directory (always
+/// returning `false` when `workspace_root` is `None`).
 #[cfg(test)]
 pub(crate) fn is_safe_read_only_shell_command(command: &str, workspace_root: Option<&str>) -> bool {
     let Some(ws_str) = workspace_root else {
@@ -8036,49 +8522,89 @@ pub(crate) fn is_safe_read_only_shell_command(command: &str, workspace_root: Opt
     is_safe_read_only_shell_command_in_cwd(command, ws_path, ws_path)
 }
 
-fn is_shell_wrapper_binary(program: &str) -> bool {
-    matches!(
-        program,
-        "/bin/bash" | "bash" | "/usr/bin/bash" | "/bin/sh" | "sh" | "/usr/bin/sh"
-    )
-}
-
-/// Strictly non-recursive (max 1 unwrap) single-command shell wrapper verifier for provider
-/// execute payloads (e.g. isolated Codex wrapping commands in `/bin/bash -lc 'ls -la'`).
+/// Verifies a provider execute command JSON value (string or argv array), unwrapping at most ONE
+/// top-level POSIX shell wrapper (`-c`, or `-lc` when `allow_login_shell_wrapper` is `true`) and
+/// verifying every resulting pipeline/chain segment non-recursively.
 ///
-/// Only unwraps an exact 3-token `<shell> <flag> <inner>` invocation where `<shell>` is in the
-/// POSIX shell allowlist, `<flag>` is `-c` (or `-lc` ONLY when `allow_login_shell_wrapper` is
-/// `true`), and `<inner>` tokenizes via [`parse_simple_posix_tokens`] into a non-shell command
-/// verified directly by [`is_safe_read_only_shell_argv_in_cwd`].
-fn is_safe_read_only_shell_argv_or_single_wrapper_in_cwd(
-    argv: &[String],
+/// Returns `Some(verified_segments)` containing `(argv, receives_stdin_pipe)` for every segment on
+/// success, or `None` fail-closed.
+fn verify_and_extract_read_only_command_segments_in_cwd(
+    val: &Value,
     ws_path: &Path,
     effective_cwd: &Path,
     allow_login_shell_wrapper: bool,
     allow_git_read_only: bool,
-) -> bool {
-    let flag_allowed = argv
-        .get(1)
-        .is_some_and(|flag| flag == "-c" || (allow_login_shell_wrapper && flag == "-lc"));
-    if argv.len() == 3 && is_shell_wrapper_binary(argv[0].as_str()) && flag_allowed {
-        let inner = argv[2].as_str();
-        if inner.trim().is_empty() {
-            return false;
+) -> Option<Vec<(Vec<String>, bool)>> {
+    match val {
+        Value::String(s) => {
+            let segments = split_read_only_shell_segments(s)?;
+            if segments.len() == 1
+                && is_single_level_shell_wrapper(&segments[0].0, allow_login_shell_wrapper)
+            {
+                let inner = segments[0].0[2].as_str();
+                if inner.trim().is_empty() {
+                    return None;
+                }
+                let inner_segments = split_read_only_shell_segments(inner)?;
+                if !is_safe_read_only_shell_segments_in_cwd(
+                    &inner_segments,
+                    ws_path,
+                    effective_cwd,
+                    allow_git_read_only,
+                ) {
+                    return None;
+                }
+                return Some(inner_segments);
+            }
+            if !is_safe_read_only_shell_segments_in_cwd(
+                &segments,
+                ws_path,
+                effective_cwd,
+                allow_git_read_only,
+            ) {
+                return None;
+            }
+            Some(segments)
         }
-        let Some(inner_argv) = parse_simple_posix_tokens(inner) else {
-            return false;
-        };
-        if inner_argv.is_empty() || is_shell_wrapper_binary(inner_argv[0].as_str()) {
-            return false;
+        Value::Array(arr) if !arr.is_empty() => {
+            let mut argv = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str()?;
+                argv.push(s.to_string());
+            }
+            if is_single_level_shell_wrapper(&argv, allow_login_shell_wrapper) {
+                let inner = argv[2].as_str();
+                if inner.trim().is_empty() {
+                    return None;
+                }
+                let inner_segments = split_read_only_shell_segments(inner)?;
+                if !is_safe_read_only_shell_segments_in_cwd(
+                    &inner_segments,
+                    ws_path,
+                    effective_cwd,
+                    allow_git_read_only,
+                ) {
+                    return None;
+                }
+                return Some(inner_segments);
+            }
+            // Non-wrapper JSON argv arrays are executed directly via execve (never split on
+            // `|`/`&&`/`||`/`;`, which would be literal argv entries).
+            if is_shell_wrapper_binary(argv[0].as_str())
+                || !is_safe_read_only_shell_argv_in_cwd(
+                    &argv,
+                    ws_path,
+                    effective_cwd,
+                    allow_git_read_only,
+                    false,
+                )
+            {
+                return None;
+            }
+            Some(vec![(argv, false)])
         }
-        return is_safe_read_only_shell_argv_in_cwd(
-            &inner_argv,
-            ws_path,
-            effective_cwd,
-            allow_git_read_only,
-        );
+        _ => None,
     }
-    is_safe_read_only_shell_argv_in_cwd(argv, ws_path, effective_cwd, allow_git_read_only)
 }
 
 fn is_safe_read_only_command_value_in_cwd(
@@ -8088,37 +8614,14 @@ fn is_safe_read_only_command_value_in_cwd(
     allow_login_shell_wrapper: bool,
     allow_git_read_only: bool,
 ) -> bool {
-    match val {
-        Value::String(s) => {
-            let Some(tokens) = parse_simple_posix_tokens(s) else {
-                return false;
-            };
-            is_safe_read_only_shell_argv_or_single_wrapper_in_cwd(
-                &tokens,
-                ws_path,
-                effective_cwd,
-                allow_login_shell_wrapper,
-                allow_git_read_only,
-            )
-        }
-        Value::Array(arr) if !arr.is_empty() => {
-            let mut argv = Vec::with_capacity(arr.len());
-            for item in arr {
-                let Some(s) = item.as_str() else {
-                    return false;
-                };
-                argv.push(s.to_string());
-            }
-            is_safe_read_only_shell_argv_or_single_wrapper_in_cwd(
-                &argv,
-                ws_path,
-                effective_cwd,
-                allow_login_shell_wrapper,
-                allow_git_read_only,
-            )
-        }
-        _ => false,
-    }
+    verify_and_extract_read_only_command_segments_in_cwd(
+        val,
+        ws_path,
+        effective_cwd,
+        allow_login_shell_wrapper,
+        allow_git_read_only,
+    )
+    .is_some()
 }
 
 const CODEX_READ_ONLY_COMMAND_VALUE_KEYS: &[&str] = &["command", "cmd", "parsedCmd", "argv"];
@@ -8601,9 +9104,45 @@ fn validate_codex_execpolicy_amendment(
         };
         argv.push(s.to_string());
     }
-    is_safe_read_only_shell_argv_in_cwd(&argv, ws_path, effective_cwd, allow_git_read_only)
+    is_safe_read_only_shell_argv_in_cwd(&argv, ws_path, effective_cwd, allow_git_read_only, false)
 }
 
+fn is_safe_codex_command_action_command(
+    cmd_val: &Value,
+    ws_path: &Path,
+    effective_cwd: &Path,
+    allow_login_shell_wrapper: bool,
+    allow_git_read_only: bool,
+    verified_piped_segment_argvs: &[Vec<String>],
+) -> bool {
+    if is_safe_read_only_command_value_in_cwd(
+        cmd_val,
+        ws_path,
+        effective_cwd,
+        allow_login_shell_wrapper,
+        allow_git_read_only,
+    ) {
+        return true;
+    }
+    if verified_piped_segment_argvs.is_empty() {
+        return false;
+    }
+    let parsed_single_argv: Option<Vec<String>> = match cmd_val {
+        Value::String(s) => parse_simple_posix_tokens(s),
+        Value::Array(arr) if !arr.is_empty() => arr
+            .iter()
+            .map(|item| item.as_str().map(str::to_string))
+            .collect(),
+        _ => None,
+    };
+    parsed_single_argv.is_some_and(|argv| {
+        verified_piped_segment_argvs
+            .iter()
+            .any(|verified| verified == &argv)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_codex_top_level_metadata(
     map: &serde_json::Map<String, Value>,
     ws_path: &Path,
@@ -8612,6 +9151,7 @@ fn validate_codex_top_level_metadata(
     expected_turn_id: Option<&str>,
     allow_login_shell_wrapper: bool,
     allow_git_read_only: bool,
+    verified_piped_segment_argvs: &[Vec<String>],
 ) -> bool {
     let Some(ws_str) = ws_path.to_str() else {
         return false;
@@ -8749,12 +9289,13 @@ fn validate_codex_top_level_metadata(
                 "listFiles" | "read" | "search" => {
                     if let Some(cmd_val) = action_map.get("command")
                         && !cmd_val.is_null()
-                        && !is_safe_read_only_command_value_in_cwd(
+                        && !is_safe_codex_command_action_command(
                             cmd_val,
                             ws_path,
                             effective_cwd,
                             allow_login_shell_wrapper,
                             allow_git_read_only,
+                            verified_piped_segment_argvs,
                         )
                     {
                         return false;
@@ -8792,12 +9333,13 @@ fn validate_codex_top_level_metadata(
                     let Some(cmd_val) = action_map.get("command").filter(|v| !v.is_null()) else {
                         return false;
                     };
-                    if !is_safe_read_only_command_value_in_cwd(
+                    if !is_safe_codex_command_action_command(
                         cmd_val,
                         ws_path,
                         effective_cwd,
                         allow_login_shell_wrapper,
                         allow_git_read_only,
+                        verified_piped_segment_argvs,
                     ) {
                         return false;
                     }
@@ -9281,6 +9823,38 @@ fn is_safe_read_only_codex_command_approval_for_turn(
         return false;
     };
 
+    let mut found_command = false;
+    let mut verified_piped_segment_argvs: Vec<Vec<String>> = Vec::new();
+    for container in &containers {
+        let Some(c_map) = container.as_object() else {
+            continue;
+        };
+        for key in CODEX_READ_ONLY_COMMAND_VALUE_KEYS {
+            if let Some(val) = c_map.get(*key)
+                && !val.is_null()
+            {
+                let Some(segments) = verify_and_extract_read_only_command_segments_in_cwd(
+                    val,
+                    ws_path,
+                    &effective_cwd,
+                    allow_login_shell_wrapper,
+                    allow_git_read_only,
+                ) else {
+                    return false;
+                };
+                for (seg_argv, receives_stdin_pipe) in segments {
+                    if receives_stdin_pipe {
+                        verified_piped_segment_argvs.push(seg_argv);
+                    }
+                }
+                found_command = true;
+            }
+        }
+    }
+    if !found_command {
+        return false;
+    }
+
     if !validate_codex_top_level_metadata(
         map,
         ws_path,
@@ -9289,6 +9863,7 @@ fn is_safe_read_only_codex_command_approval_for_turn(
         expected_turn_id,
         allow_login_shell_wrapper,
         allow_git_read_only,
+        &verified_piped_segment_argvs,
     ) {
         return false;
     }
@@ -9304,30 +9879,7 @@ fn is_safe_read_only_codex_command_approval_for_turn(
             return false;
         }
     }
-
-    let mut found_command = false;
-    for container in &containers {
-        let Some(c_map) = container.as_object() else {
-            continue;
-        };
-        for key in CODEX_READ_ONLY_COMMAND_VALUE_KEYS {
-            if let Some(val) = c_map.get(*key)
-                && !val.is_null()
-            {
-                if !is_safe_read_only_command_value_in_cwd(
-                    val,
-                    ws_path,
-                    &effective_cwd,
-                    allow_login_shell_wrapper,
-                    allow_git_read_only,
-                ) {
-                    return false;
-                }
-                found_command = true;
-            }
-        }
-    }
-    found_command
+    true
 }
 
 #[cfg(test)]
@@ -29057,7 +29609,7 @@ done
             "ls\r",
             "ls; rm -rf /",
             "cat a && touch b",
-            "cat a || ls",
+            "cat a || touch b",
             "git status | sh",
             "ls &",
             "cat $(whoami)",
@@ -35179,5 +35731,918 @@ done
             Some(ws_str),
             false,
         ));
+    }
+
+    #[test]
+    fn read_only_shell_pipelines_and_chains_allow_safe_and_reject_adversarial() {
+        let ws_dir = tempfile::tempdir().expect("pipeline ws tempdir");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("README.md"), "hello:world\nfoo:bar\n").unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn hello() {}\n").unwrap();
+        std::fs::write(ws_dir.path().join(".env"), "SECRET=1\n").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // `parse_simple_posix_tokens` itself remains strictly single-command.
+        assert!(parse_simple_posix_tokens("ls -la | head -n 5").is_none());
+        assert!(parse_simple_posix_tokens("pwd && ls -la").is_none());
+        assert!(parse_simple_posix_tokens("ls -la || pwd").is_none());
+        assert!(parse_simple_posix_tokens("ls -la; uname -s").is_none());
+
+        // Safe pipelines and chains.
+        let safe_commands = [
+            "ls -la | head -n 20",
+            "ls -la | grep README | wc -l",
+            "rg \"hello\" src | sort -u | head -n 10",
+            "cat README.md | cut -d: -f1 | uniq -c",
+            "cat README.md | tr 'a-z' 'A-Z' | tail -n 5",
+            "git log --oneline -n 10 | grep init | wc -l",
+            "pwd && ls -la",
+            "ls -la; uname -s",
+            "ls -la src || ls -la",
+            "cat README.md | sort -rn -k 1,1 -t: | uniq -i | head -n 5",
+            "cat README.md | tr -d ' ' | cut -c 1-5",
+            "uniq README.md",
+            "sort -u README.md",
+            "cut -d: -f1 README.md",
+            "ls -la | rg hello",
+            "ls -la | cat | cat | cat | cat | cat | cat | head -n 5", // exactly 8 segments
+        ];
+        for cmd in safe_commands {
+            assert!(
+                is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected safe read-only pipeline/chain to be ALLOWED: `{cmd}`"
+            );
+            assert!(
+                !is_safe_read_only_shell_command(cmd, None),
+                "expected safe read-only pipeline/chain to FAIL CLOSED without workspace: `{cmd}`"
+            );
+
+            // ACP Antigravity CommandLine + toolCall.args form.
+            let acp_payload = json!({
+                "sessionId": "acp_pipe_test",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "args": {
+                        "CommandLine": cmd,
+                        "Cwd": ws_str,
+                        "WaitMsBeforeAsync": 5000,
+                        "toolSummary": "Inspect workspace"
+                    },
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "Cwd": ws_str,
+                        "WaitMsBeforeAsync": 5000,
+                        "toolSummary": "Inspect workspace"
+                    }
+                }
+            });
+            assert!(
+                is_safe_read_only_acp_permission_request(
+                    &acp_payload,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                ),
+                "ACP must allow safe pipeline/chain: `{cmd}`"
+            );
+        }
+
+        // Git pipeline fails closed when `allow_git_read_only == false`.
+        let acp_git_pipe = json!({
+            "sessionId": "acp_git_pipe",
+            "toolCall": {
+                "sessionUpdate": "tool_call",
+                "name": "run_command",
+                "kind": "execute",
+                "rawInput": {
+                    "CommandLine": "git log --oneline -n 10 | grep init | wc -l",
+                    "Cwd": ws_str
+                }
+            }
+        });
+        assert!(!is_safe_read_only_acp_permission_request_with_git_policy(
+            &acp_git_pipe,
+            "execute",
+            RuntimeKind::Antigravity,
+            Some(ws_str),
+            false,
+        ));
+
+        // Codex `/bin/bash -lc '...'` wrapped pipelines & chains with real commandActions and
+        // proposedExecpolicyAmendment.
+        let codex_allowed_payloads = [
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-1",
+                "environmentId": "local",
+                "command": "/bin/bash -lc 'ls -la | head -n 20'",
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": "listFiles", "command": "ls -la", "path": null },
+                    { "type": "unknown", "command": "head -n 20" }
+                ],
+                "proposedExecpolicyAmendment": ["ls", "-la"],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-2",
+                "environmentId": "local",
+                "command": "/bin/bash -lc 'ls -la | grep README | wc -l'",
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": "listFiles", "command": "ls -la", "path": null },
+                    { "type": "search", "command": "grep README", "query": "README" },
+                    { "type": "unknown", "command": "wc -l" }
+                ],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-3",
+                "environmentId": "local",
+                "command": ["/bin/bash", "-lc", "rg \"hello\" src | sort -u | head -n 10"],
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": "search", "command": "rg \"hello\" src", "query": "hello", "path": "src" },
+                    { "type": "unknown", "command": "sort -u" },
+                    { "type": "unknown", "command": "head -n 10" }
+                ],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-4",
+                "environmentId": "local",
+                "command": "/bin/bash -lc 'cat README.md | cut -d: -f1 | uniq -c'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-5",
+                "environmentId": "local",
+                "command": "/bin/bash -lc \"cat README.md | tr 'a-z' 'A-Z' | tail -n 5\"",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-6",
+                "environmentId": "local",
+                "command": "/bin/bash -lc 'git log --oneline -n 10 | grep init | wc -l'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-7",
+                "environmentId": "local",
+                "command": "/bin/bash -lc 'pwd && ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-8",
+                "environmentId": "local",
+                "command": "/bin/bash -lc 'ls -la; uname -s'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "threadId": "thr_pipe_1",
+                "turnId": "turn_pipe_1",
+                "itemId": "exec-pipe-9",
+                "environmentId": "local",
+                "command": "/bin/bash -lc 'ls -la src || ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+        ];
+        for payload in codex_allowed_payloads {
+            assert!(
+                is_safe_read_only_codex_command_approval_for_turn(
+                    &payload,
+                    Some(ws_str),
+                    Some("thr_pipe_1"),
+                    Some("turn_pipe_1"),
+                    true,
+                    true,
+                ),
+                "Codex must allow safe wrapped pipeline/chain: {payload}"
+            );
+        }
+
+        // Adversarial rejections: ALL must return false!
+        let rejected_commands = [
+            // Disallowed mutating/exec/filter commands
+            "ls | tee out.txt",
+            "ls | xargs rm",
+            "ls | sed -i 's/a/b/' README.md",
+            "ls | awk '{system(\"id\")}'",
+            "ls | jq .",
+            "cd src && ls",
+            // Redirections and bash stderr pipe
+            "ls > out.txt",
+            "ls >> out.txt",
+            "cat < README.md",
+            "ls 2>&1 | head -n 5",
+            "ls |& head -n 5",
+            // Backgrounding and mutating chains
+            "ls & id",
+            "ls && rm -rf .",
+            "ls || touch evil.txt",
+            "ls; touch evil.txt",
+            // Malformed / leading / trailing / empty / triple operators
+            "ls |",
+            "| ls",
+            "ls &&",
+            "&& ls",
+            "ls ||",
+            "|| ls",
+            "ls ;",
+            "; ls",
+            "ls ;; pwd",
+            "ls ; ; pwd",
+            "ls | | head -n 5",
+            "ls &&& pwd",
+            "ls ||| pwd",
+            // Path escapes / sensitive files / pathless rg --files inside pipes
+            "ls | cat /etc/passwd",
+            "ls | cat .env",
+            "ls | grep foo .env",
+            "ls | grep foo .",
+            "ls | rg --files",
+            "ls | rg --files .",
+            "ls | rg --hidden foo",
+            "ls | rg -u foo",
+            // Forbidden sort flags
+            "ls | sort -o out.txt",
+            "ls | sort --output=out.txt",
+            "ls | sort --compress-program=sh",
+            "ls | sort --files0-from=README.md",
+            "ls | sort -T /tmp",
+            "ls | sort --temporary-directory=/tmp",
+            "ls | sort --random-source=/dev/urandom",
+            "ls | sort -S 1G",
+            "ls | sort --buffer-size=1G",
+            "ls | sort --parallel=4",
+            "ls | sort --batch-size=4",
+            // CRITICAL POSIX uniq output-file protections
+            "ls | uniq out.txt",
+            "uniq README.md out.txt",
+            "ls | uniq README.md",
+            "ls | uniq -- README.md",
+            // Follow / substitution / nested shell wrappers
+            "ls | tail -f",
+            "ls | tail --follow",
+            "ls | tail -F",
+            "ls | head -n 5 | $(id)",
+            "ls | bash -c 'head -n 5'",
+            "bash -c 'ls' && bash -c 'pwd'",
+            // Standalone pathless filters MUST remain rejected when NOT fed by a pipe
+            "cat",
+            "head -n 5",
+            "tail -n 5",
+            "wc -l",
+            "grep foo",
+            "rg foo",
+            "sort",
+            "uniq",
+            "cut -f1",
+            "tr a b",
+            // Non-pipe chain operators MUST reset `receives_stdin_pipe = false`
+            "pwd && head -n 5",
+            "ls -la; wc -l",
+            "ls -la || grep foo",
+            "pwd && tr a b",
+            "ls -la && uniq",
+            // Exceeding MAX_READ_ONLY_PIPELINE_SEGMENTS (9 segments)
+            "ls -la | cat | cat | cat | cat | cat | cat | cat | head -n 5",
+            // tr invalid operand counts / flags
+            "ls | tr",
+            "ls | tr a b c",
+            "ls | tr -z a b",
+            // cut invalid list syntax / missing mode
+            "ls | cut -f abc",
+            "ls | cut -d:",
+            "ls | cut -f1 /etc/passwd",
+        ];
+        for cmd in rejected_commands {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "direct shell verifier MUST reject adversarial pipeline/chain: `{cmd}`"
+            );
+            let acp_bad = json!({
+                "sessionId": "acp_pipe_bad",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "name": "run_command",
+                    "kind": "execute",
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "Cwd": ws_str
+                    }
+                }
+            });
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &acp_bad,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str),
+                ),
+                "ACP verifier MUST reject adversarial pipeline/chain: `{cmd}`"
+            );
+        }
+
+        // Codex-specific adversarial cases:
+        // 1. Spoofed pathless `commandActions` when primary command is NOT piped.
+        // 2. Spoofed downstream `commandActions` that does NOT match verified piped segment.
+        // 3. Non-wrapper JSON array containing literal `|` must NOT be split.
+        // 4. Nested shell wrapper inside `/bin/bash -lc '...'`.
+        // 5. Login shell `-lc` rejected when `allow_login_shell_wrapper == false`.
+        let codex_rejected_payloads = [
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": "listFiles", "command": "ls -la", "path": null },
+                    { "type": "unknown", "command": "head -n 5" }
+                ],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'ls -la | head -n 5'",
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": "listFiles", "command": "ls -la", "path": null },
+                    { "type": "unknown", "command": "tail -n 5" }
+                ],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'pwd && ls -la'",
+                "cwd": ws_str,
+                "commandActions": [
+                    { "type": "unknown", "command": "head -n 5" }
+                ],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": ["ls", "-la", "|", "head", "-n", "5"],
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'ls -la | bash -c \"head -n 5\"'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'ls -la' | head -n 5",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            }),
+            json!({
+                "kind": "command",
+                "command": "/bin/bash -lc 'ls -la | head -n 5'",
+                "cwd": ws_str,
+                "proposedExecpolicyAmendment": ["head", "-n", "5"],
+                "availableDecisions": ["accept", "cancel"]
+            }),
+        ];
+        for bad in codex_rejected_payloads {
+            assert!(
+                !is_safe_read_only_codex_command_approval(&bad, Some(ws_str)),
+                "Codex verifier MUST reject adversarial payload: {bad}"
+            );
+        }
+
+        // Wrapper `-lc` with pipeline rejected when `allow_login_shell_wrapper == false`.
+        let lc_pipe = json!({
+            "kind": "command",
+            "command": "/bin/bash -lc 'ls -la | head -n 5'",
+            "cwd": ws_str,
+            "availableDecisions": ["accept", "cancel"]
+        });
+        assert!(!is_safe_read_only_codex_command_approval_for_turn(
+            &lc_pipe,
+            Some(ws_str),
+            None,
+            None,
+            false,
+            true,
+        ));
+    }
+
+    #[tokio::test]
+    async fn acp_and_codex_unbound_comms_auto_approve_safe_pipelines_while_normal_chat_escalates() {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_pipe_provider_test").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let sandbox_dir = tempfile::tempdir().expect("pipeline provider sandbox dir");
+        std::fs::write(sandbox_dir.path().join("README.md"), "# sandbox\n").unwrap();
+
+        let make_agy_pipe_perm = |cmd: &str| {
+            json!({
+                "sessionId": "acp_pipe_sess",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": format!("call_{cmd}"),
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": cmd,
+                        "WaitMsBeforeAsync": 5000,
+                        "toolSummary": "List top entries"
+                    },
+                    "status": "pending",
+                    "kind": "execute",
+                    "title": cmd,
+                    "rawInput": {
+                        "CommandLine": cmd,
+                        "WaitMsBeforeAsync": 5000,
+                        "toolSummary": "List top entries"
+                    }
+                },
+                "options": [
+                    { "optionId": "allow", "name": "Allow", "kind": "allow_once" },
+                    { "optionId": "deny", "name": "Deny", "kind": "reject_once" }
+                ]
+            })
+        };
+
+        // 1A. ACP unbound `/comms` room auto-approves `ls -la | head -n 5`.
+        {
+            let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            let transport = Arc::new(
+                ScriptedAcpTransport::new()
+                    .with_default_resolved_cwd(sandbox_dir.path().to_path_buf()),
+            );
+            let perm = make_agy_pipe_perm("ls -la | head -n 5");
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                let perm = perm.clone();
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_pipe_sess" } }))
+                        .await
+                        .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 5101,
+                        "method": "session/request_permission",
+                        "params": perm
+                    }))
+                    .await
+                    .unwrap();
+                    let reply = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(reply["result"]["outcome"].clone());
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "ok" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::with_transport(
+                RuntimeKind::Antigravity,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let mut req =
+                sample_turn_request("t_acp_pipe_comms", 1, ChatAutonomyMode::ApprovalRequired);
+            req.working_directory = None;
+            let mut bridge_cfg = McpBridgeConfig::new(
+                "http://127.0.0.1:8080",
+                RuntimeSecret::new("tok_acp_pipe_comms"),
+            )
+            .with_comms_room_scoped(true);
+            bridge_cfg.extra_env.insert(
+                "DISPATCH_COMMS_ROOM_ID".to_string(),
+                "room_pipe_acp".to_string(),
+            );
+            req.mcp_bridge = Some(bridge_cfg);
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            provider
+                .run_turn(req, ev_tx)
+                .await
+                .expect("ACP comms pipeline turn succeeds");
+            assert_eq!(bridge_reqs.lock().unwrap().len(), 0);
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec![json!({ "outcome": "selected", "optionId": "allow" })]
+            );
+        }
+
+        // 1B. ACP normal `/chat` still escalates `ls -la | head -n 5`.
+        {
+            let outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            let transport = Arc::new(
+                ScriptedAcpTransport::new()
+                    .with_default_resolved_cwd(sandbox_dir.path().to_path_buf()),
+            );
+            let perm = make_agy_pipe_perm("ls -la | head -n 5");
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                let perm = perm.clone();
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                        .await
+                        .unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_pipe_chat" } }))
+                        .await
+                        .unwrap();
+                    let prompt = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 5102,
+                        "method": "session/request_permission",
+                        "params": perm
+                    }))
+                    .await
+                    .unwrap();
+                    let reply = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(reply["result"]["outcome"].clone());
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt["id"],
+                        "result": { "stopReason": "end_turn", "text": "ok" }
+                    }))
+                    .await
+                    .unwrap();
+                }
+            });
+
+            let provider = AcpChatProvider::with_transport(
+                RuntimeKind::Antigravity,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let mut req =
+                sample_turn_request("t_acp_pipe_chat", 1, ChatAutonomyMode::ApprovalRequired);
+            req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
+            req.mcp_bridge = None;
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            provider
+                .run_turn(req, ev_tx)
+                .await
+                .expect("ACP normal chat pipeline turn succeeds");
+            assert_eq!(bridge_reqs.lock().unwrap().len(), 1);
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec![json!({ "outcome": "selected", "optionId": "deny" })]
+            );
+        }
+
+        // 2A. Codex unbound `/comms` room auto-approves `/bin/bash -lc 'ls -la | head -n 5'`.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let decisions_c = Arc::clone(&decisions);
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let mut observed_cwd = String::new();
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let v: Value = serde_json::from_str(&txt).unwrap();
+                    let id = v.get("id").cloned();
+                    let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "initialize" => {
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        "thread/start" => {
+                            observed_cwd = v["params"]
+                                .get("cwd")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "thread": { "id": "thr_pipe_comms" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        "turn/start" => {
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "turn": { "id": "turn_pipe_comms" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+
+                            let pipe_params = json!({
+                                "kind": "command",
+                                "threadId": "thr_pipe_comms",
+                                "turnId": "turn_pipe_comms",
+                                "itemId": "exec-pipe-live-1",
+                                "startedAtMs": 1798651630026_u64,
+                                "environmentId": "local",
+                                "command": "/bin/bash -lc 'ls -la | head -n 5'",
+                                "cwd": observed_cwd,
+                                "commandActions": [
+                                    { "type": "listFiles", "command": "ls -la", "path": null },
+                                    { "type": "unknown", "command": "head -n 5" }
+                                ],
+                                "proposedExecpolicyAmendment": ["ls", "-la"],
+                                "availableDecisions": [
+                                    "accept",
+                                    { "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["ls", "-la"] } },
+                                    "cancel"
+                                ]
+                            });
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 9951,
+                                    "method": "item/commandExecution/requestApproval",
+                                    "params": pipe_params
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                                let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                                decisions_c.lock().unwrap().push(
+                                    reply["result"]["decision"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_string(),
+                                );
+                            }
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "turn/completed",
+                                    "params": { "turn": { "id": "turn_pipe_comms", "status": "completed" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let codex = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_isolated_home(true),
+            )
+            .expect("valid loopback codex config");
+            let mut req =
+                sample_turn_request("t_codex_pipe_comms", 1, ChatAutonomyMode::ApprovalRequired);
+            req.working_directory = None;
+            let mut bridge_cfg = McpBridgeConfig::new(
+                "http://127.0.0.1:8080",
+                RuntimeSecret::new("tok_codex_pipe_comms"),
+            )
+            .with_comms_room_scoped(true);
+            bridge_cfg.extra_env.insert(
+                "DISPATCH_COMMS_ROOM_ID".to_string(),
+                "room_pipe_codex".to_string(),
+            );
+            req.mcp_bridge = Some(bridge_cfg);
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            codex
+                .run_turn(req, ev_tx)
+                .await
+                .expect("Codex comms pipeline turn succeeds");
+            server.await.unwrap();
+            assert_eq!(bridge_reqs.lock().unwrap().len(), 0);
+            assert_eq!(*decisions.lock().unwrap(), vec!["accept".to_string()]);
+        }
+
+        // 2B. Codex normal `/chat` still escalates `/bin/bash -lc 'ls -la | head -n 5'`.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let decisions_c = Arc::clone(&decisions);
+            let ws_str = sandbox_dir.path().to_str().unwrap().to_string();
+            let ws_str_srv = ws_str.clone();
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let v: Value = serde_json::from_str(&txt).unwrap();
+                    let id = v.get("id").cloned();
+                    let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        "initialize" => {
+                            ws.send(Message::Text(
+                                json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        "thread/start" => {
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "thread": { "id": "thr_pipe_chat" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        "turn/start" => {
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "turn": { "id": "turn_pipe_chat" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+
+                            let pipe_params = json!({
+                                "kind": "command",
+                                "threadId": "thr_pipe_chat",
+                                "turnId": "turn_pipe_chat",
+                                "itemId": "exec-pipe-chat-1",
+                                "environmentId": "local",
+                                "command": "/bin/bash -lc 'ls -la | head -n 5'",
+                                "cwd": ws_str_srv,
+                                "commandActions": [
+                                    { "type": "listFiles", "command": "ls -la", "path": null },
+                                    { "type": "unknown", "command": "head -n 5" }
+                                ],
+                                "availableDecisions": ["accept", "decline", "cancel"]
+                            });
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 9952,
+                                    "method": "item/commandExecution/requestApproval",
+                                    "params": pipe_params
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                                let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                                decisions_c.lock().unwrap().push(
+                                    reply["result"]["decision"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_string(),
+                                );
+                            }
+                            ws.send(Message::Text(
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "turn/completed",
+                                    "params": { "turn": { "id": "turn_pipe_chat", "status": "completed" } }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let codex = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_isolated_home(true),
+            )
+            .expect("valid loopback codex config");
+            let mut req =
+                sample_turn_request("t_codex_pipe_chat", 1, ChatAutonomyMode::ApprovalRequired);
+            req.working_directory = Some(ws_str);
+            req.mcp_bridge = None;
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            codex
+                .run_turn(req, ev_tx)
+                .await
+                .expect("Codex normal chat pipeline turn succeeds");
+            server.await.unwrap();
+            assert_eq!(bridge_reqs.lock().unwrap().len(), 1);
+            assert_eq!(*decisions.lock().unwrap(), vec!["decline".to_string()]);
+        }
     }
 }
