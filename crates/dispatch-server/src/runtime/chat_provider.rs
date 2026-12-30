@@ -5764,7 +5764,22 @@ fn is_explicit_non_root_search_path(candidate: &str, ws_path: &Path, effective_c
     let Some(norm_target) = normalize_absolute_lexical_path(&joined) else {
         return false;
     };
-    norm_target != norm_root
+    if norm_target == norm_root {
+        return false;
+    }
+    match std::fs::symlink_metadata(&norm_target) {
+        Ok(_) => {
+            let Some(canon_root) = ws_path
+                .to_str()
+                .and_then(|s| canonical_existing_workspace_root(Some(s)))
+            else {
+                return false;
+            };
+            std::fs::canonicalize(&norm_target).is_ok_and(|canon| canon != canon_root)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
 }
 
 /// Verifies a `git grep` path operand strictly:
@@ -6829,6 +6844,9 @@ fn is_safe_git_read_only_argv_in_cwd(
                     continue;
                 }
                 if a == "--" {
+                    if path_count > 0 {
+                        return false;
+                    }
                     after_sep = true;
                     i += 1;
                     continue;
@@ -30796,6 +30814,131 @@ done
                 }
             }),
             "read",
+            RuntimeKind::Antigravity,
+            Some(ws_str)
+        ));
+    }
+
+    #[test]
+    fn round4_blocks_git_grep_operand_before_double_dash() {
+        let ws_dir = tempfile::tempdir().expect("git grep r4 tempdir");
+        let git_dir = ws_dir.path().join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(
+            git_dir.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("docs")).unwrap();
+        std::fs::write(ws_dir.path().join("docs/guide.md"), "KEY=example\n").unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("src/main"), "KEY=example\n").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Any `<tree-or-path> --` form MUST be rejected so a branch/tag sharing a path name
+        // can never trigger a whole-tree `git grep` scan.
+        let rejected = [
+            "git grep -e KEY docs --",
+            "git grep KEY docs --",
+            "git -C src grep -e KEY main --",
+            "git grep -e KEY docs -- docs/guide.md",
+            "git grep -e KEY --",
+        ];
+        for cmd in rejected {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "git grep must reject operand before `--` or empty pathspec after `--`: `{cmd}`"
+            );
+        }
+
+        // Legitimate `git grep` forms with paths strictly after `--` or without `--` still pass.
+        let allowed = [
+            "git grep -e KEY -- docs",
+            "git grep -e KEY docs",
+            "git -C src grep -e KEY -- main",
+            "git -C src grep -e KEY main",
+        ];
+        for cmd in allowed {
+            assert!(
+                is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "git grep must allow legitimate scoped search: `{cmd}`"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round4_blocks_in_workspace_symlink_to_workspace_root_in_search_paths() {
+        let ws_dir = tempfile::tempdir().expect("symlink root search r4 tempdir");
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::write(ws_dir.path().join("src/lib.rs"), "pub fn foo() {}\n").unwrap();
+        std::os::unix::fs::symlink(".", ws_dir.path().join("top")).unwrap();
+        std::os::unix::fs::symlink("..", ws_dir.path().join("src/root")).unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        for cmd in [
+            "rg foo top",
+            "rg foo src/root",
+            "grep foo top",
+            "grep foo src/root",
+        ] {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "search command must reject in-workspace symlink resolving to workspace root: `{cmd}`"
+            );
+        }
+
+        for (kind, payload) in [
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "rawInput": { "path": "top", "query": "foo" }
+                    }
+                }),
+            ),
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "rawInput": { "path": "src/root", "query": "foo" }
+                    }
+                }),
+            ),
+            (
+                "read",
+                json!({
+                    "toolCall": {
+                        "kind": "read",
+                        "toolName": "grep_search",
+                        "rawInput": { "path": "top", "query": "foo" }
+                    }
+                }),
+            ),
+        ] {
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &payload,
+                    kind,
+                    RuntimeKind::Antigravity,
+                    Some(ws_str)
+                ),
+                "ACP `{kind}` must reject symlink resolving to workspace root: {payload}"
+            );
+        }
+
+        // Legitimate non-root subdirectory still passes for both shell and ACP search.
+        assert!(is_safe_read_only_shell_command("rg foo src", Some(ws_str)));
+        assert!(is_safe_read_only_acp_permission_request(
+            &json!({
+                "toolCall": {
+                    "kind": "search",
+                    "rawInput": { "path": "src", "query": "foo" }
+                }
+            }),
+            "search",
             RuntimeKind::Antigravity,
             Some(ws_str)
         ));
