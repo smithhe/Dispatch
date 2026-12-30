@@ -312,6 +312,10 @@ pub trait ChatApprovalBridge: Send + Sync {
     ) -> CancelApprovalOutcome {
         CancelApprovalOutcome::Cancelled
     }
+
+    /// Invoked immediately after an approval wait finishes and before the turn resumes its
+    /// restored execution budget (e.g. to refresh a durable DB lease for the resumed run).
+    async fn on_approval_wait_finished(&self) {}
 }
 
 /// Input context supplied to [`HarnessProvider::run_turn`].
@@ -5316,8 +5320,8 @@ fn contains_forbidden_raw_shell_chars(raw: &str) -> bool {
 /// Simple fail-closed POSIX-like tokenizer for read-only shell command inspection.
 ///
 /// Rejects empty input, control characters, shell metacharacters (`;`, `|`, `&`, `` ` ``,
-/// `$(`, `${`, `<`, `>`, `\`), unclosed quotes, unquoted `$`/`(`/`)`, and `$`/`` ` `` inside
-/// double quotes.
+/// `$(`, `${`, `<`, `>`, `\`), unclosed quotes, unquoted `$`/`(`/`)`/`*`/`?`/`[`/`]`/`{`/`}`/`~`/`!`/`#`,
+/// and `$`/`` ` ``/`\` inside double quotes.
 fn parse_simple_posix_tokens(command: &str) -> Option<Vec<String>> {
     if command.trim().is_empty() || contains_forbidden_raw_shell_chars(command) {
         return None;
@@ -5357,7 +5361,9 @@ fn parse_simple_posix_tokens(command: &str) -> Option<Vec<String>> {
                         in_token = false;
                     }
                 }
-                '$' | '(' | ')' => return None,
+                '$' | '(' | ')' | '*' | '?' | '[' | ']' | '{' | '}' | '~' | '!' | '#' => {
+                    return None;
+                }
                 c => {
                     current.push(c);
                     in_token = true;
@@ -5528,20 +5534,433 @@ fn is_sensitive_path_or_arg(candidate: &str, workspace_root: Option<&str>) -> bo
     false
 }
 
-/// Strictly verifies a path argument for read-only inspection:
-/// - Rejects empty/control/sensitive/dotfile/`..`/home/Windows-drive paths.
-/// - When `workspace_root` is `None`: rejects ALL absolute paths (only safe relative paths pass).
-/// - When `workspace_root` is `Some(root)`: enforces strict canonical/lexical confinement inside
-///   `root` via `is_path_strictly_within_workspace` (catching symlinks escaping `root`).
-fn is_confined_read_only_path(candidate: &str, workspace_root: Option<&str>) -> bool {
+/// Returns `true` when `s` contains shell glob or brace-expansion metacharacters that must
+/// never appear in a read-only path operand (even when quoted or passed via argv).
+fn contains_path_glob_or_brace_chars(s: &str) -> bool {
+    s.bytes()
+        .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}'))
+}
+
+/// Validates that `workspace_root` is `Some` and points to an existing absolute directory on disk,
+/// returning its canonicalized path. Always returns `None` (fail closed) when `workspace_root` is
+/// absent, relative, missing, or not a directory.
+fn canonical_existing_workspace_root(workspace_root: Option<&str>) -> Option<PathBuf> {
+    let raw = workspace_root?.trim();
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let ws = Path::new(raw);
+    if !ws.is_absolute() {
+        return None;
+    }
+    let meta = std::fs::metadata(ws).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    std::fs::canonicalize(ws).ok()
+}
+
+/// Strictly verifies a path operand resolved relative to `effective_cwd` inside an existing
+/// `workspace_root` directory:
+/// - Rejects empty/control/glob/brace/sensitive/dotfile/`..`/home/Windows-drive paths.
+/// - Requires `workspace_root` to exist as a canonical directory on disk.
+/// - Resolves relative paths against `effective_cwd` (not blindly `workspace_root`) and verifies
+///   strict lexical + canonical confinement within `workspace_root` (catching both escaping
+///   symlinks AND in-workspace symlinks targeting sensitive dotfiles such as `.env` or `.git`).
+fn is_confined_read_only_path_in_cwd(
+    candidate: &str,
+    ws_path: &Path,
+    effective_cwd: &Path,
+) -> bool {
     let trimmed = candidate.trim();
-    if trimmed.is_empty() || is_sensitive_path_or_arg(trimmed, workspace_root) {
+    if trimmed.is_empty() || contains_path_glob_or_brace_chars(trimmed) {
         return false;
     }
-    match workspace_root {
-        Some(ws_str) => is_path_strictly_within_workspace(trimmed, Path::new(ws_str)),
-        None => !is_absolute_or_home_path(trimmed),
+    let Some(ws_str) = ws_path.to_str() else {
+        return false;
+    };
+    let Some(canon_root) = canonical_existing_workspace_root(Some(ws_str)) else {
+        return false;
+    };
+    if is_sensitive_path_or_arg(trimmed, Some(ws_str)) {
+        return false;
     }
+    let Some(norm_root) = normalize_absolute_lexical_path(ws_path) else {
+        return false;
+    };
+    let Some(norm_cwd) = normalize_absolute_lexical_path(effective_cwd) else {
+        return false;
+    };
+    if !norm_cwd.starts_with(&norm_root) {
+        return false;
+    }
+
+    let p = Path::new(trimmed);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        norm_cwd.join(p)
+    };
+    let Some(norm_target) = normalize_absolute_lexical_path(&joined) else {
+        return false;
+    };
+    let Ok(rel_lexical) = norm_target.strip_prefix(&norm_root) else {
+        return false;
+    };
+    for comp in rel_lexical.components() {
+        match comp {
+            std::path::Component::ParentDir => return false,
+            std::path::Component::Normal(seg)
+                if is_sensitive_path_segment(&seg.to_string_lossy().to_ascii_lowercase()) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    let Some(target_str) = norm_target.to_str() else {
+        return false;
+    };
+    if !is_path_strictly_within_workspace(target_str, ws_path) {
+        return false;
+    }
+
+    // Also verify canonical target (or nearest existing ancestor) stays inside `canon_root` AND
+    // does not resolve through a symlink to a sensitive dotfile/secret inside the workspace.
+    let mut probe = norm_target.as_path();
+    loop {
+        match std::fs::symlink_metadata(probe) {
+            Ok(_) => {
+                let Ok(canon_probe) = std::fs::canonicalize(probe) else {
+                    return false;
+                };
+                let Ok(rel_canon) = canon_probe.strip_prefix(&canon_root) else {
+                    return false;
+                };
+                for comp in rel_canon.components() {
+                    if let std::path::Component::Normal(seg) = comp
+                        && is_sensitive_path_segment(&seg.to_string_lossy().to_ascii_lowercase())
+                    {
+                        return false;
+                    }
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = probe.parent() else {
+                    return false;
+                };
+                probe = parent;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Resolves `raw_dir` (against `base_cwd`) as an existing, non-escaping, non-sensitive directory
+/// strictly within `ws_path`, returning its normalized absolute path inside `ws_path`.
+fn resolve_confined_existing_dir(
+    raw_dir: &str,
+    ws_path: &Path,
+    base_cwd: &Path,
+) -> Option<PathBuf> {
+    if !is_confined_read_only_path_in_cwd(raw_dir, ws_path, base_cwd) {
+        return None;
+    }
+    let ws_str = ws_path.to_str()?;
+    let canon_root = canonical_existing_workspace_root(Some(ws_str))?;
+    let norm_root = normalize_absolute_lexical_path(ws_path)?;
+    let norm_base = normalize_absolute_lexical_path(base_cwd)?;
+    let trimmed = raw_dir.trim();
+    let p = Path::new(trimmed);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        norm_base.join(p)
+    };
+    let norm_dir = normalize_absolute_lexical_path(&joined)?;
+    if !norm_dir.starts_with(&norm_root) {
+        return None;
+    }
+    let meta = std::fs::metadata(&norm_dir).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(&norm_dir).ok()?;
+    let rel_canon = canon_dir.strip_prefix(&canon_root).ok()?;
+    for comp in rel_canon.components() {
+        if let std::path::Component::Normal(seg) = comp
+            && is_sensitive_path_segment(&seg.to_string_lossy().to_ascii_lowercase())
+        {
+            return None;
+        }
+    }
+    Some(norm_dir)
+}
+
+/// Strictly verifies a path argument for read-only inspection:
+/// - Always fails closed when `workspace_root` is `None` or does not exist as a directory.
+/// - Rejects empty/control/glob/brace/sensitive/dotfile/`..`/home/Windows-drive paths.
+/// - Enforces strict canonical/lexical confinement inside `workspace_root`.
+#[cfg(test)]
+fn is_confined_read_only_path(candidate: &str, workspace_root: Option<&str>) -> bool {
+    let Some(ws_str) = workspace_root else {
+        return false;
+    };
+    if canonical_existing_workspace_root(Some(ws_str)).is_none() {
+        return false;
+    }
+    let ws_path = Path::new(ws_str.trim());
+    is_confined_read_only_path_in_cwd(candidate, ws_path, ws_path)
+}
+
+/// Verifies an explicit non-root path operand for search commands (`rg`, `grep`/`egrep`/`fgrep`):
+/// must be confined inside `workspace_root`, not `-`, not `.`/`./`, and not resolve to
+/// `workspace_root` itself (preventing root-wide scans over dotfiles/secrets).
+fn is_explicit_non_root_search_path(candidate: &str, ws_path: &Path, effective_cwd: &Path) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    if p.components()
+        .all(|c| matches!(c, std::path::Component::CurDir))
+    {
+        return false;
+    }
+    if !is_confined_read_only_path_in_cwd(trimmed, ws_path, effective_cwd) {
+        return false;
+    }
+    let Some(norm_root) = normalize_absolute_lexical_path(ws_path) else {
+        return false;
+    };
+    let Some(norm_cwd) = normalize_absolute_lexical_path(effective_cwd) else {
+        return false;
+    };
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        norm_cwd.join(p)
+    };
+    let Some(norm_target) = normalize_absolute_lexical_path(&joined) else {
+        return false;
+    };
+    norm_target != norm_root
+}
+
+/// Positive allowlist for ripgrep `--glob` / `--iglob` / `-g` values.
+/// Permits ONLY simple safe code/doc extension or subdir globs (e.g. `*.rs`, `*.ts`, `*.tsx`,
+/// `*.md`, `src/*.rs`) with zero dotfiles, traversal, sensitive keywords, or catch-all `*`.
+fn is_safe_rg_glob(raw: &str) -> bool {
+    const SAFE_RG_GLOB_EXTENSIONS: &[&str] = &[
+        "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "md", "toml", "sql", "css", "scss", "html",
+        "py", "go", "java", "kt", "swift", "c", "h", "cpp", "hpp", "cc", "rb", "php", "proto",
+        "graphql", "vue", "svelte",
+    ];
+    const FORBIDDEN_GLOB_SUBSTRINGS: &[&str] = &[
+        "env",
+        "key",
+        "pem",
+        "p12",
+        "pfx",
+        "secret",
+        "token",
+        "cred",
+        "oauth",
+        "auth",
+        "host",
+        "git",
+        "ssh",
+        "netrc",
+        "pgpass",
+        "npmrc",
+        "passwd",
+        "shadow",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+    ];
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('!')
+        || trimmed.contains("..")
+        || trimmed.bytes().any(|b| {
+            b == 0
+                || b < 0x20
+                || b == 0x7f
+                || matches!(b, b'\\' | b'?' | b'[' | b']' | b'{' | b'}' | b'~' | b'!')
+        })
+    {
+        return false;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if FORBIDDEN_GLOB_SUBSTRINGS
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return false;
+    }
+
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    let Some((last, dirs)) = parts.split_last() else {
+        return false;
+    };
+    for dir in dirs {
+        if dir.is_empty()
+            || dir.starts_with('.')
+            || !dir
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return false;
+        }
+    }
+    let Some(ext) = last.strip_prefix("*.") else {
+        return false;
+    };
+    let ext_lower = ext.to_ascii_lowercase();
+    SAFE_RG_GLOB_EXTENSIONS.contains(&ext_lower.as_str())
+}
+
+/// Fail-closed check ensuring `<git_dir>/config` inside `workspace_root` does not configure
+/// helper binaries (`fsmonitor`, `external`, `textconv`, `pager`, `sshcommand`, `askpass`,
+/// `hookspath`, `editor`, `sequenceeditor`, `filter`, `include`, etc.) and that `.git` is a
+/// real directory strictly within `workspace_root` (never walking above `workspace_root` and
+/// rejecting `.git` symlinks or `.git` files pointing outside).
+fn is_workspace_git_config_safe_for_read_only(workspace_root: &Path, git_cwd: &Path) -> bool {
+    const FORBIDDEN_GIT_CONFIG_KEYS: &[&str] = &[
+        "fsmonitor",
+        "external",
+        "textconv",
+        "pager",
+        "sshcommand",
+        "askpass",
+        "hookspath",
+        "editor",
+        "sequenceeditor",
+        "filter",
+        "command",
+        "clean",
+        "smudge",
+        "process",
+        "helper",
+        "driver",
+        "uploadpack",
+        "receivepack",
+    ];
+
+    let Ok(canon_root) = std::fs::canonicalize(workspace_root) else {
+        return false;
+    };
+    let Ok(root_meta) = std::fs::metadata(&canon_root) else {
+        return false;
+    };
+    if !root_meta.is_dir() {
+        return false;
+    }
+    let Ok(canon_cwd) = std::fs::canonicalize(git_cwd) else {
+        return false;
+    };
+    let Ok(cwd_meta) = std::fs::metadata(&canon_cwd) else {
+        return false;
+    };
+    if !cwd_meta.is_dir() || !canon_cwd.starts_with(&canon_root) {
+        return false;
+    }
+
+    let mut cur = canon_cwd.as_path();
+    let git_dir = loop {
+        let candidate = cur.join(".git");
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return false;
+                }
+                let Ok(canon_git) = std::fs::canonicalize(&candidate) else {
+                    return false;
+                };
+                if !canon_git.starts_with(&canon_root) {
+                    return false;
+                }
+                break canon_git;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if cur == canon_root {
+                    return false;
+                }
+                let Some(parent) = cur.parent() else {
+                    return false;
+                };
+                if !parent.starts_with(&canon_root) {
+                    return false;
+                }
+                cur = parent;
+            }
+            Err(_) => return false,
+        }
+    };
+
+    let config_path = git_dir.join("config");
+    let Ok(cfg_meta) = std::fs::symlink_metadata(&config_path) else {
+        return false;
+    };
+    if cfg_meta.file_type().is_symlink() || !cfg_meta.is_file() {
+        return false;
+    }
+    let Ok(canon_cfg) = std::fs::canonicalize(&config_path) else {
+        return false;
+    };
+    if !canon_cfg.starts_with(&git_dir) {
+        return false;
+    }
+    let Ok(contents) = std::fs::read_to_string(&canon_cfg) else {
+        return false;
+    };
+
+    for raw_line in contents.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let remainder = if lower.starts_with('[') {
+            let Some(end_bracket) = lower.find(']') else {
+                return false;
+            };
+            let section = lower[..=end_bracket].trim();
+            if section.starts_with("[include")
+                || section.starts_with("[filter")
+                || section.starts_with("[alias")
+                || section.starts_with("[credential")
+            {
+                return false;
+            }
+            lower[end_bracket + 1..].trim()
+        } else {
+            lower.as_str()
+        };
+        if remainder.is_empty() || remainder.starts_with('#') || remainder.starts_with(';') {
+            continue;
+        }
+        let key_part = remainder
+            .split_once('=')
+            .map(|(lhs, _)| lhs)
+            .unwrap_or(remainder)
+            .trim();
+        if FORBIDDEN_GIT_CONFIG_KEYS
+            .iter()
+            .any(|bad| key_part.contains(bad))
+        {
+            return false;
+        }
+    }
+
+    true
 }
 
 fn token_arg_has_sensitive_value(token: &str, workspace_root: Option<&str>) -> bool {
@@ -5581,25 +6000,44 @@ fn is_ascii_uint(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn is_safe_git_ref_or_confined_path(arg: &str, workspace_root: Option<&str>) -> bool {
+fn is_safe_git_ref_or_confined_path_in_cwd(arg: &str, ws_path: &Path, git_cwd: &Path) -> bool {
     let trimmed = arg.trim();
-    if trimmed.is_empty() || is_sensitive_path_or_arg(trimmed, workspace_root) {
+    let Some(ws_str) = ws_path.to_str() else {
+        return false;
+    };
+    if trimmed.is_empty()
+        || contains_path_glob_or_brace_chars(trimmed)
+        || is_sensitive_path_or_arg(trimmed, Some(ws_str))
+    {
         return false;
     }
     if let Some((lhs, rhs)) = trimmed.split_once(':') {
         if lhs.trim().is_empty() && rhs.trim().is_empty() {
             return false;
         }
-        if !lhs.trim().is_empty() && is_sensitive_path_or_arg(lhs, workspace_root) {
+        if !lhs.trim().is_empty()
+            && (contains_path_glob_or_brace_chars(lhs)
+                || is_sensitive_path_or_arg(lhs, Some(ws_str)))
+        {
             return false;
         }
-        return rhs.trim().is_empty() || is_confined_read_only_path(rhs, workspace_root);
+        return rhs.trim().is_empty() || is_confined_read_only_path_in_cwd(rhs, ws_path, git_cwd);
     }
-    is_confined_read_only_path(trimmed, workspace_root)
+    is_confined_read_only_path_in_cwd(trimmed, ws_path, git_cwd)
 }
 
-fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> bool {
-    // Parse git global flags strictly before the subcommand.
+fn is_safe_git_read_only_argv_in_cwd(
+    args: &[String],
+    ws_path: &Path,
+    effective_cwd: &Path,
+) -> bool {
+    let Some(ws_str) = ws_path.to_str() else {
+        return false;
+    };
+    let mut git_cwd = effective_cwd.to_path_buf();
+
+    // Parse git global flags strictly before the subcommand, resolving each `-C <dir>`
+    // sequentially strictly within `ws_path`.
     let mut idx = 0usize;
     while idx < args.len() {
         let tok = args[idx].as_str();
@@ -5614,18 +6052,21 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                 let Some(dir) = args.get(idx + 1) else {
                     return false;
                 };
-                if !is_confined_read_only_path(dir, workspace_root) {
+                let Some(next_cwd) = resolve_confined_existing_dir(dir, ws_path, &git_cwd) else {
                     return false;
-                }
+                };
+                git_cwd = next_cwd;
                 idx += 2;
             }
             _ => {
                 if let Some(dir) = tok.strip_prefix("-C")
                     && !dir.is_empty()
                 {
-                    if !is_confined_read_only_path(dir, workspace_root) {
+                    let Some(next_cwd) = resolve_confined_existing_dir(dir, ws_path, &git_cwd)
+                    else {
                         return false;
-                    }
+                    };
+                    git_cwd = next_cwd;
                     idx += 1;
                     continue;
                 }
@@ -5634,6 +6075,13 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                 return false;
             }
         }
+    }
+
+    // Fail closed if `.git` is missing/symlinked/escaping or `<git_dir>/config` configures any
+    // helper binary (`fsmonitor`, `external`, `textconv`, `pager`, `sshcommand`, `askpass`,
+    // `hookspath`, `editor`, `sequenceeditor`, `filter`, `include`, etc.).
+    if !is_workspace_git_config_safe_for_read_only(ws_path, &git_cwd) {
+        return false;
     }
 
     let Some(subcmd) = args.get(idx).map(String::as_str) else {
@@ -5678,7 +6126,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
             for arg in sub_args {
                 let a = arg.as_str();
                 if after_sep {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
                         return false;
                     }
                     continue;
@@ -5724,7 +6172,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                     if !ok {
                         return false;
                     }
-                } else if !is_confined_read_only_path(a, workspace_root) {
+                } else if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
                     return false;
                 }
             }
@@ -5732,11 +6180,14 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
         }
         "log" => {
             let mut after_sep = false;
+            let mut saw_patch_flag = false;
+            let mut saw_no_ext_diff = false;
+            let mut saw_no_textconv = false;
             let mut i = 0usize;
             while i < sub_args.len() {
                 let a = sub_args[i].as_str();
                 if after_sep {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
                         return false;
                     }
                     i += 1;
@@ -5778,10 +6229,22 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                     if val.trim().is_empty() || val.starts_with('-') {
                         return false;
                     }
+                    if matches!(a, "-S" | "-G") {
+                        saw_patch_flag = true;
+                    }
                     i += 2;
                     continue;
                 }
                 if a.starts_with('-') {
+                    if matches!(a, "-p" | "--patch" | "-u" | "--cc" | "-c" | "-m") {
+                        saw_patch_flag = true;
+                    }
+                    if a == "--no-ext-diff" {
+                        saw_no_ext_diff = true;
+                    }
+                    if a == "--no-textconv" {
+                        saw_no_textconv = true;
+                    }
                     let ok = matches!(
                         a,
                         "--oneline"
@@ -5834,20 +6297,22 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                     if !ok {
                         return false;
                     }
-                } else if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                } else if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
                     return false;
                 }
                 i += 1;
             }
-            true
+            !saw_patch_flag || (saw_no_ext_diff && saw_no_textconv)
         }
         "diff" => {
             let mut after_sep = false;
+            let mut saw_no_ext_diff = false;
+            let mut saw_no_textconv = false;
             let mut i = 0usize;
             while i < sub_args.len() {
                 let a = sub_args[i].as_str();
                 if after_sep {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
                         return false;
                     }
                     i += 1;
@@ -5869,6 +6334,12 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                     continue;
                 }
                 if a.starts_with('-') {
+                    if a == "--no-ext-diff" {
+                        saw_no_ext_diff = true;
+                    }
+                    if a == "--no-textconv" {
+                        saw_no_textconv = true;
+                    }
                     let ok = matches!(
                         a,
                         "--cached"
@@ -5913,19 +6384,21 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                     if !ok {
                         return false;
                     }
-                } else if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                } else if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
                     return false;
                 }
                 i += 1;
             }
-            true
+            saw_no_ext_diff && saw_no_textconv
         }
         "show" => {
             let mut after_sep = false;
+            let mut saw_no_ext_diff = false;
+            let mut saw_no_textconv = false;
             for arg in sub_args {
                 let a = arg.as_str();
                 if after_sep {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
                         return false;
                     }
                     continue;
@@ -5935,6 +6408,12 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                     continue;
                 }
                 if a.starts_with('-') {
+                    if a == "--no-ext-diff" {
+                        saw_no_ext_diff = true;
+                    }
+                    if a == "--no-textconv" {
+                        saw_no_textconv = true;
+                    }
                     let ok = matches!(
                         a,
                         "--stat"
@@ -5960,11 +6439,11 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                     if !ok {
                         return false;
                     }
-                } else if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                } else if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
                     return false;
                 }
             }
-            true
+            saw_no_ext_diff && saw_no_textconv
         }
         "rev-parse" => {
             for arg in sub_args {
@@ -5990,7 +6469,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                     if !ok {
                         return false;
                     }
-                } else if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                } else if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
                     return false;
                 }
             }
@@ -6001,7 +6480,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
             for arg in sub_args {
                 let a = arg.as_str();
                 if after_sep {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
                         return false;
                     }
                     continue;
@@ -6034,7 +6513,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                     if !ok {
                         return false;
                     }
-                } else if !is_confined_read_only_path(a, workspace_root) {
+                } else if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
                     return false;
                 }
             }
@@ -6046,7 +6525,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
             for arg in sub_args {
                 let a = arg.as_str();
                 if after_sep {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
                         return false;
                     }
                     continue;
@@ -6076,10 +6555,10 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                     }
                 } else {
                     if positional == 0 {
-                        if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                        if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
                             return false;
                         }
-                    } else if !is_confined_read_only_path(a, workspace_root) {
+                    } else if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
                         return false;
                     }
                     positional += 1;
@@ -6111,7 +6590,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                     if !ok {
                         return false;
                     }
-                } else if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                } else if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
                     return false;
                 }
             }
@@ -6124,7 +6603,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
             while i < sub_args.len() {
                 let a = sub_args[i].as_str();
                 if after_sep {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
                         return false;
                     }
                     positional += 1;
@@ -6170,7 +6649,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                         return false;
                     }
                 } else {
-                    if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                    if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
                         return false;
                     }
                     positional += 1;
@@ -6184,7 +6663,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
             for arg in sub_args {
                 let a = arg.as_str();
                 if after_sep {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
                         return false;
                     }
                     continue;
@@ -6210,7 +6689,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                     if !ok {
                         return false;
                     }
-                } else if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                } else if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
                     return false;
                 }
             }
@@ -6223,7 +6702,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
             while i < sub_args.len() {
                 let a = sub_args[i].as_str();
                 if after_sep {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
                         return false;
                     }
                     i += 1;
@@ -6288,7 +6767,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                     }
                 } else if !saw_pattern {
                     saw_pattern = true;
-                } else if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                } else if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
                     return false;
                 }
                 i += 1;
@@ -6305,7 +6784,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                         return false;
                     }
                 } else {
-                    if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                    if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
                         return false;
                     }
                     positional += 1;
@@ -6326,7 +6805,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                         return false;
                     }
                 } else {
-                    if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                    if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
                         return false;
                     }
                     positional += 1;
@@ -6341,7 +6820,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
             while i < sub_args.len() {
                 let a = sub_args[i].as_str();
                 if after_sep {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, &git_cwd) {
                         return false;
                     }
                     i += 1;
@@ -6387,7 +6866,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                         return false;
                     }
                 } else {
-                    if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                    if !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd) {
                         return false;
                     }
                     positional += 1;
@@ -6405,7 +6884,9 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
             for arg in sub_args {
                 let a = arg.as_str();
                 if expect_ref_val {
-                    if a.starts_with('-') || !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                    if a.starts_with('-')
+                        || !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd)
+                    {
                         return false;
                     }
                     expect_ref_val = false;
@@ -6433,7 +6914,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                     _ if a.starts_with('-') => return false,
                     // Bare positional args are only permitted as filter patterns after `--list`.
                     _ => {
-                        if !saw_list || is_sensitive_path_or_arg(a, workspace_root) {
+                        if !saw_list || is_sensitive_path_or_arg(a, Some(ws_str)) {
                             return false;
                         }
                     }
@@ -6447,7 +6928,9 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
             for arg in sub_args {
                 let a = arg.as_str();
                 if expect_val {
-                    if a.starts_with('-') || !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                    if a.starts_with('-')
+                        || !is_safe_git_ref_or_confined_path_in_cwd(a, ws_path, &git_cwd)
+                    {
                         return false;
                     }
                     expect_val = false;
@@ -6470,7 +6953,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                         || a.starts_with("--points-at=") => {}
                     _ if a.starts_with('-') => return false,
                     _ => {
-                        if !saw_list || is_sensitive_path_or_arg(a, workspace_root) {
+                        if !saw_list || is_sensitive_path_or_arg(a, Some(ws_str)) {
                             return false;
                         }
                     }
@@ -6517,8 +7000,19 @@ fn is_safe_find_numeric_arg(val: &str) -> bool {
 
 /// Fail-closed verifier for pre-tokenized shell argv slices (`Vec<String>` / `&[String]`)
 /// permitting ONLY curated read-only inspection commands with explicit positive option allowlists
-/// and strict path confinement without sensitive credential/dotfile access or traversal.
-pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Option<&str>) -> bool {
+/// and strict path confinement within `ws_path` (resolving relative path operands against
+/// `effective_cwd`).
+fn is_safe_read_only_shell_argv_in_cwd(
+    argv: &[String],
+    ws_path: &Path,
+    effective_cwd: &Path,
+) -> bool {
+    let Some(ws_str) = ws_path.to_str() else {
+        return false;
+    };
+    if canonical_existing_workspace_root(Some(ws_str)).is_none() {
+        return false;
+    }
     if argv.is_empty() {
         return false;
     }
@@ -6541,7 +7035,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
 
     let args = &argv[1..];
     for arg in args {
-        if token_arg_has_sensitive_value(arg, workspace_root) {
+        if token_arg_has_sensitive_value(arg, Some(ws_str)) {
             return false;
         }
     }
@@ -6597,7 +7091,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
             for arg in args {
                 let a = arg.as_str();
                 if after_sep {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                         return false;
                     }
                     continue;
@@ -6639,7 +7133,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
                     if !ok {
                         return false;
                     }
-                } else if !is_confined_read_only_path(a, workspace_root) {
+                } else if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                     return false;
                 }
             }
@@ -6651,7 +7145,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
             for arg in args {
                 let a = arg.as_str();
                 if after_sep {
-                    if a == "-" || !is_confined_read_only_path(a, workspace_root) {
+                    if a == "-" || !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                         return false;
                     }
                     paths += 1;
@@ -6679,7 +7173,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
                         return false;
                     }
                 } else {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                         return false;
                     }
                     paths += 1;
@@ -6695,7 +7189,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
             while i < args.len() {
                 let a = args[i].as_str();
                 if after_sep {
-                    if a == "-" || !is_confined_read_only_path(a, workspace_root) {
+                    if a == "-" || !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                         return false;
                     }
                     paths += 1;
@@ -6733,7 +7227,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
                         return false;
                     }
                 } else {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                         return false;
                     }
                     paths += 1;
@@ -6748,7 +7242,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
             for arg in args {
                 let a = arg.as_str();
                 if after_sep {
-                    if a == "-" || !is_confined_read_only_path(a, workspace_root) {
+                    if a == "-" || !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                         return false;
                     }
                     paths += 1;
@@ -6767,7 +7261,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
                         return false;
                     }
                 } else {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                         return false;
                     }
                     paths += 1;
@@ -6782,7 +7276,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
             while i < args.len() {
                 let a = args[i].as_str();
                 if after_sep {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                         return false;
                     }
                     paths += 1;
@@ -6812,7 +7306,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
                         return false;
                     }
                 } else {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                         return false;
                     }
                     paths += 1;
@@ -6827,7 +7321,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
             for arg in args {
                 let a = arg.as_str();
                 if after_sep {
-                    if a == "-" || !is_confined_read_only_path(a, workspace_root) {
+                    if a == "-" || !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                         return false;
                     }
                     paths += 1;
@@ -6851,7 +7345,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
                         return false;
                     }
                 } else {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                         return false;
                     }
                     paths += 1;
@@ -6865,7 +7359,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
             while i < args.len() {
                 let a = args[i].as_str();
                 if after_sep {
-                    if !is_confined_read_only_path(a, workspace_root) {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                         return false;
                     }
                     i += 1;
@@ -6890,7 +7384,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
                     let Some(val) = args.get(i + 1) else {
                         return false;
                     };
-                    if val.trim().is_empty() || is_sensitive_path_or_arg(val, workspace_root) {
+                    if val.trim().is_empty() || is_sensitive_path_or_arg(val, Some(ws_str)) {
                         return false;
                     }
                     i += 2;
@@ -6905,29 +7399,157 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
                     if !ok {
                         return false;
                     }
-                } else if !is_confined_read_only_path(a, workspace_root) {
+                } else if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                     return false;
                 }
                 i += 1;
             }
             true
         }
-        "rg" | "grep" | "egrep" | "fgrep" => {
-            let is_rg = program == "rg";
+        "grep" | "egrep" | "fgrep" => {
+            // Strictly non-recursive: disallow `-r`, `-R`, `--recursive`, `-S`, `-d`,
+            // `--directories`, `--devices`, `-f`, `--file`, and require at least one explicit,
+            // confined, non-sensitive, non-root file path operand.
             let mut after_sep = false;
             let mut saw_explicit_pattern = false;
-            let mut files_only = false;
-            let mut positional_idx = 0usize;
+            let mut saw_positional_pattern = false;
+            let mut path_count = 0usize;
             let mut i = 0usize;
             while i < args.len() {
                 let a = args[i].as_str();
                 if after_sep {
-                    if !files_only && !saw_explicit_pattern && positional_idx == 0 {
-                        positional_idx += 1;
-                    } else if !is_confined_read_only_path(a, workspace_root) {
+                    if !saw_explicit_pattern && !saw_positional_pattern {
+                        saw_positional_pattern = true;
+                    } else if !is_explicit_non_root_search_path(a, ws_path, effective_cwd) {
                         return false;
                     } else {
-                        positional_idx += 1;
+                        path_count += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(a, "-e" | "--regexp") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.is_empty() {
+                        return false;
+                    }
+                    saw_explicit_pattern = true;
+                    i += 2;
+                    continue;
+                }
+                if matches!(
+                    a,
+                    "-A" | "--after-context"
+                        | "-B"
+                        | "--before-context"
+                        | "-C"
+                        | "--context"
+                        | "-m"
+                        | "--max-count"
+                ) {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_ascii_uint(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    if let Some(val) = a.strip_prefix("--regexp=") {
+                        if val.is_empty() {
+                            return false;
+                        }
+                        saw_explicit_pattern = true;
+                        i += 1;
+                        continue;
+                    }
+                    let ok = matches!(
+                        a,
+                        "--line-number"
+                            | "--ignore-case"
+                            | "--fixed-strings"
+                            | "--word-regexp"
+                            | "--line-regexp"
+                            | "--invert-match"
+                            | "--files-with-matches"
+                            | "--files-without-match"
+                            | "--count"
+                            | "--with-filename"
+                            | "--no-filename"
+                            | "--quiet"
+                            | "--silent"
+                            | "--extended-regexp"
+                            | "--perl-regexp"
+                            | "--only-matching"
+                            | "--color=never"
+                            | "--color=auto"
+                            | "--color=always"
+                            | "--binary-files=without-match"
+                    ) || is_short_flag_cluster(
+                        a,
+                        &[
+                            'n', 'i', 'w', 'x', 'F', 'E', 'P', 'v', 'l', 'L', 'c', 'H', 'h', 'q',
+                            's', 'o', 'I',
+                        ],
+                    ) || a.strip_prefix("-A").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-B").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-C").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-m").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--after-context=")
+                            .is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--before-context=")
+                            .is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--context=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--max-count=").is_some_and(is_ascii_uint);
+                    if !ok {
+                        return false;
+                    }
+                } else if !saw_explicit_pattern && !saw_positional_pattern {
+                    saw_positional_pattern = true;
+                } else {
+                    if !is_explicit_non_root_search_path(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    path_count += 1;
+                }
+                i += 1;
+            }
+            (saw_explicit_pattern || saw_positional_pattern) && path_count >= 1
+        }
+        "rg" => {
+            // Strictly separate ripgrep verifier: disallow `-r`/`--replace`, `-u`/`--unrestricted`,
+            // `--no-ignore*`, `--hidden`/`-.`, `-L`/`--follow`, `--pre`, `--pre-glob`, `-f`/`--file`,
+            // validate `-g`/`--glob`/`--iglob` against `is_safe_rg_glob`, and require at least one
+            // explicit, confined, non-root path operand (never omitted path or `.`).
+            let mut after_sep = false;
+            let mut saw_explicit_pattern = false;
+            let mut saw_positional_pattern = false;
+            let mut files_only = false;
+            let mut path_count = 0usize;
+            let mut i = 0usize;
+            let is_safe_rg_type = |v: &str| {
+                !v.is_empty()
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            };
+            while i < args.len() {
+                let a = args[i].as_str();
+                if after_sep {
+                    if !files_only && !saw_explicit_pattern && !saw_positional_pattern {
+                        saw_positional_pattern = true;
+                    } else if !is_explicit_non_root_search_path(a, ws_path, effective_cwd) {
+                        return false;
+                    } else {
+                        path_count += 1;
                     }
                     i += 1;
                     continue;
@@ -6969,29 +7591,28 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
                     i += 2;
                     continue;
                 }
-                if matches!(
-                    a,
-                    "-t" | "--type"
-                        | "-T"
-                        | "--type-not"
-                        | "-g"
-                        | "--glob"
-                        | "--iglob"
-                        | "--include"
-                        | "--exclude"
-                        | "--exclude-dir"
-                ) {
+                if matches!(a, "-t" | "--type" | "-T" | "--type-not") {
                     let Some(val) = args.get(i + 1) else {
                         return false;
                     };
-                    if val.trim().is_empty() || is_sensitive_path_or_arg(val, workspace_root) {
+                    if !is_safe_rg_type(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if matches!(a, "-g" | "--glob" | "--iglob") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_safe_rg_glob(val) {
                         return false;
                     }
                     i += 2;
                     continue;
                 }
                 if a.starts_with('-') {
-                    if is_rg && a == "--files" {
+                    if a == "--files" {
                         files_only = true;
                         i += 1;
                         continue;
@@ -7025,9 +7646,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
                             | "--heading"
                             | "--quiet"
                             | "--silent"
-                            | "--recursive"
-                            | "--extended-regexp"
-                            | "--perl-regexp"
+                            | "--only-matching"
                             | "--color=never"
                             | "--color=auto"
                             | "--color=always"
@@ -7040,8 +7659,8 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
                     ) || is_short_flag_cluster(
                         a,
                         &[
-                            'r', 'n', 'i', 'w', 'x', 'F', 'E', 'P', 'v', 'l', 'c', 'H', 'h', 'q',
-                            's', 'S', 'I',
+                            'n', 'N', 'i', 'S', 's', 'F', 'w', 'x', 'v', 'l', 'c', 'H', 'I', 'q',
+                            'o', 'U',
                         ],
                     ) || a.strip_prefix("-A").is_some_and(is_ascii_uint)
                         || a.strip_prefix("-B").is_some_and(is_ascii_uint)
@@ -7055,32 +7674,25 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
                         || a.strip_prefix("--max-count=").is_some_and(is_ascii_uint)
                         || a.strip_prefix("--max-depth=").is_some_and(is_ascii_uint)
                         || a.strip_prefix("--max-columns=").is_some_and(is_ascii_uint)
-                        || a.strip_prefix("--type=").is_some_and(|v| !v.is_empty())
-                        || a.strip_prefix("--type-not=").is_some_and(|v| !v.is_empty())
-                        || a.strip_prefix("--glob=").is_some_and(|v| !v.is_empty())
-                        || a.strip_prefix("--iglob=").is_some_and(|v| !v.is_empty())
-                        || a.strip_prefix("--include=").is_some_and(|v| !v.is_empty())
-                        || a.strip_prefix("--exclude=").is_some_and(|v| !v.is_empty())
-                        || a.strip_prefix("--exclude-dir=")
-                            .is_some_and(|v| !v.is_empty());
+                        || a.strip_prefix("--type=").is_some_and(is_safe_rg_type)
+                        || a.strip_prefix("--type-not=").is_some_and(is_safe_rg_type)
+                        || a.strip_prefix("-g").is_some_and(is_safe_rg_glob)
+                        || a.strip_prefix("--glob=").is_some_and(is_safe_rg_glob)
+                        || a.strip_prefix("--iglob=").is_some_and(is_safe_rg_glob);
                     if !ok {
                         return false;
                     }
+                } else if !files_only && !saw_explicit_pattern && !saw_positional_pattern {
+                    saw_positional_pattern = true;
                 } else {
-                    if !files_only && !saw_explicit_pattern && positional_idx == 0 {
-                        // Pattern positional argument (already checked against sensitive/absolute/..
-                        // above via `token_arg_has_sensitive_value`).
-                        positional_idx += 1;
-                    } else {
-                        if !is_confined_read_only_path(a, workspace_root) {
-                            return false;
-                        }
-                        positional_idx += 1;
+                    if !is_explicit_non_root_search_path(a, ws_path, effective_cwd) {
+                        return false;
                     }
+                    path_count += 1;
                 }
                 i += 1;
             }
-            files_only || saw_explicit_pattern || positional_idx >= 1
+            (files_only || saw_explicit_pattern || saw_positional_pattern) && path_count >= 1
         }
         "find" => {
             let mut i = 0usize;
@@ -7094,7 +7706,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
                 if a.starts_with('-') || a == "!" {
                     break;
                 }
-                if !is_confined_read_only_path(a, workspace_root) {
+                if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                     return false;
                 }
                 i += 1;
@@ -7112,7 +7724,7 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
                         let Some(val) = args.get(i + 1) else {
                             return false;
                         };
-                        if val.trim().is_empty() || is_sensitive_path_or_arg(val, workspace_root) {
+                        if val.trim().is_empty() || is_sensitive_path_or_arg(val, Some(ws_str)) {
                             return false;
                         }
                         i += 2;
@@ -7153,23 +7765,61 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
             }
             true
         }
-        "git" => is_safe_git_read_only_argv(args, workspace_root),
+        "git" => is_safe_git_read_only_argv_in_cwd(args, ws_path, effective_cwd),
         _ => false,
     }
 }
 
-/// Pure fail-closed verifier for single-string shell commands permitting ONLY curated read-only
-/// inspection commands without shell chaining, redirections, expansions, or sensitive paths.
-pub(crate) fn is_safe_read_only_shell_command(command: &str, workspace_root: Option<&str>) -> bool {
+/// Fail-closed verifier for pre-tokenized shell argv slices (`Vec<String>` / `&[String]`)
+/// permitting ONLY curated read-only inspection commands with explicit positive option allowlists
+/// and strict path confinement within an existing `workspace_root` directory (always returning
+/// `false` when `workspace_root` is `None`).
+#[cfg(test)]
+pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Option<&str>) -> bool {
+    let Some(ws_str) = workspace_root else {
+        return false;
+    };
+    if canonical_existing_workspace_root(Some(ws_str)).is_none() {
+        return false;
+    }
+    let ws_path = Path::new(ws_str.trim());
+    is_safe_read_only_shell_argv_in_cwd(argv, ws_path, ws_path)
+}
+
+fn is_safe_read_only_shell_command_in_cwd(
+    command: &str,
+    ws_path: &Path,
+    effective_cwd: &Path,
+) -> bool {
     let Some(tokens) = parse_simple_posix_tokens(command) else {
         return false;
     };
-    is_safe_read_only_shell_argv(&tokens, workspace_root)
+    is_safe_read_only_shell_argv_in_cwd(&tokens, ws_path, effective_cwd)
 }
 
-fn is_safe_read_only_command_value(val: &Value, workspace_root: Option<&str>) -> bool {
+/// Pure fail-closed verifier for single-string shell commands permitting ONLY curated read-only
+/// inspection commands without shell chaining, redirections, expansions, globs, or sensitive paths,
+/// strictly confined within an existing `workspace_root` directory (always returning `false` when
+/// `workspace_root` is `None`).
+#[cfg(test)]
+pub(crate) fn is_safe_read_only_shell_command(command: &str, workspace_root: Option<&str>) -> bool {
+    let Some(ws_str) = workspace_root else {
+        return false;
+    };
+    if canonical_existing_workspace_root(Some(ws_str)).is_none() {
+        return false;
+    }
+    let ws_path = Path::new(ws_str.trim());
+    is_safe_read_only_shell_command_in_cwd(command, ws_path, ws_path)
+}
+
+fn is_safe_read_only_command_value_in_cwd(
+    val: &Value,
+    ws_path: &Path,
+    effective_cwd: &Path,
+) -> bool {
     match val {
-        Value::String(s) => is_safe_read_only_shell_command(s, workspace_root),
+        Value::String(s) => is_safe_read_only_shell_command_in_cwd(s, ws_path, effective_cwd),
         Value::Array(arr) if !arr.is_empty() => {
             let mut argv = Vec::with_capacity(arr.len());
             for item in arr {
@@ -7178,9 +7828,138 @@ fn is_safe_read_only_command_value(val: &Value, workspace_root: Option<&str>) ->
                 };
                 argv.push(s.to_string());
             }
-            is_safe_read_only_shell_argv(&argv, workspace_root)
+            is_safe_read_only_shell_argv_in_cwd(&argv, ws_path, effective_cwd)
         }
         _ => false,
+    }
+}
+
+/// Permissible non-null keys in command/execute approval payloads (both ACP & Codex).
+/// Note: `args` is permitted ONLY when absent or `Value::Null` (any non-null `args`, `arguments`,
+/// `env`, `environment`, `shell`, `script`, `CommandLine`, `commandLine`, `command_line`,
+/// `grantRoot`, `stdin`, or any unknown key is rejected fail-closed).
+const ALLOWED_READ_ONLY_COMMAND_KEYS: &[&str] = &[
+    "command",
+    "cmd",
+    "parsedCmd",
+    "argv",
+    "cwd",
+    "workingDirectory",
+    "working_directory",
+    "workdir",
+    "timeout",
+    "timeoutMs",
+    "timeout_ms",
+    "description",
+    "reason",
+    "title",
+    "kind",
+    "name",
+    "toolCallId",
+    "callId",
+    "id",
+    "status",
+    "locations",
+    "rawInput",
+    "input",
+];
+
+const ALLOWED_ACP_READ_SEARCH_KEYS: &[&str] = &[
+    "path",
+    "paths",
+    "file_path",
+    "filePath",
+    "filepath",
+    "target_file",
+    "targetFile",
+    "file",
+    "files",
+    "directory",
+    "dir",
+    "root",
+    "search_path",
+    "searchPath",
+    "cwd",
+    "workingDirectory",
+    "working_directory",
+    "workdir",
+    "query",
+    "pattern",
+    "regex",
+    "glob",
+    "startLine",
+    "endLine",
+    "start_line",
+    "end_line",
+    "offset",
+    "limit",
+    "maxResults",
+    "max_results",
+    "line",
+    "lines",
+    "caseSensitive",
+    "case_sensitive",
+    "include",
+    "exclude",
+    "description",
+    "reason",
+    "title",
+    "kind",
+    "name",
+    "toolName",
+    "tool",
+    "toolCallId",
+    "callId",
+    "id",
+    "status",
+    "locations",
+    "rawInput",
+    "input",
+];
+
+fn object_non_null_keys_allowed(
+    obj: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    extra_allowed: &[&str],
+) -> bool {
+    for (k, v) in obj {
+        if v.is_null() {
+            continue;
+        }
+        if !allowed.contains(&k.as_str()) && !extra_allowed.contains(&k.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resolves any declared `cwd` / `workingDirectory` / `working_directory` / `workdir` across
+/// `containers` strictly inside `ws_path`, rejecting symlinks/escapes, non-existent directories,
+/// or conflicting multi-container cwds. Defaults to `ws_path` when no cwd key is declared.
+fn resolve_declared_payload_cwd(containers: &[&Value], ws_path: &Path) -> Option<PathBuf> {
+    let mut resolved: Option<(PathBuf, PathBuf)> = None;
+    for container in containers {
+        let Some(map) = container.as_object() else {
+            continue;
+        };
+        for key in ["cwd", "workingDirectory", "working_directory", "workdir"] {
+            if let Some(val) = map.get(key)
+                && !val.is_null()
+            {
+                let cwd_str = val.as_str()?;
+                let dir = resolve_confined_existing_dir(cwd_str, ws_path, ws_path)?;
+                let canon_dir = std::fs::canonicalize(&dir).ok()?;
+                match &resolved {
+                    None => resolved = Some((dir, canon_dir)),
+                    Some((_, prev_canon)) if *prev_canon == canon_dir => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+    }
+    match resolved {
+        Some((dir, _)) => Some(dir),
+        None => normalize_absolute_lexical_path(ws_path),
     }
 }
 
@@ -7237,7 +8016,9 @@ fn title_looks_like_mcp(raw: &str) -> bool {
 }
 
 /// Fail-closed verifier for ACP `session/request_permission` requests permitting ONLY verified
-/// native safe read-only file/search inspection or curated read-only inspection commands.
+/// native safe read-only file/search inspection or curated read-only inspection commands strictly
+/// confined within an existing `workspace_root` directory (always returns `false` when
+/// `workspace_root` is `None`).
 ///
 /// Mutually exclusive with MCP-shaped requests: any request that looks like an MCP tool call is
 /// unconditionally rejected here so unverified MCP requests always escalate to `approval_bridge`.
@@ -7247,9 +8028,20 @@ fn is_safe_read_only_acp_permission_request(
     _runtime_kind: RuntimeKind,
     workspace_root: Option<&str>,
 ) -> bool {
+    let Some(ws_str) = workspace_root else {
+        return false;
+    };
+    if canonical_existing_workspace_root(Some(ws_str)).is_none() {
+        return false;
+    }
+    let ws_path = Path::new(ws_str.trim());
+
     if contains_whitespace_padded_key(params) || acp_permission_looks_like_mcp(params, tool_kind) {
         return false;
     }
+    let Some(params_map) = params.as_object() else {
+        return false;
+    };
     let tc_val = params.get("toolCall");
     if tc_val.is_some_and(Value::is_array) {
         return false;
@@ -7258,63 +8050,6 @@ fn is_safe_read_only_acp_permission_request(
     collect_object_values(tc_val, &mut tool_calls);
     if tool_calls.is_empty() {
         return false;
-    }
-
-    let mut normalized_raw_inputs: Vec<Value> = Vec::new();
-    for tc in &tool_calls {
-        for input_key in ["rawInput", "args"] {
-            let (objs, had_err) = normalize_acp_raw_input_objects(tc.get(input_key));
-            if had_err {
-                return false;
-            }
-            for obj in objs {
-                if contains_whitespace_padded_key(&obj) {
-                    return false;
-                }
-                normalized_raw_inputs.push(obj);
-            }
-        }
-    }
-
-    let mut containers: Vec<&Value> =
-        Vec::with_capacity(1 + tool_calls.len() + normalized_raw_inputs.len());
-    containers.push(params);
-    containers.extend(tool_calls.iter().copied());
-    containers.extend(normalized_raw_inputs.iter());
-
-    // Reject any conflicting write/edit/patch/grant/MCP keys across all containers.
-    const MUTATING_OR_MCP_KEYS: &[&str] = &[
-        "changes",
-        "patch",
-        "edits",
-        "content",
-        "new_content",
-        "old_content",
-        "newText",
-        "oldText",
-        "write",
-        "delete",
-        "move_path",
-        "grantRoot",
-        "serverName",
-        "ServerName",
-        "server",
-        "mcpServer",
-        "server_name",
-        "mcp_server",
-        "mcpTool",
-        "mcp_tool",
-        "Arguments",
-    ];
-    for container in &containers {
-        let Some(map) = container.as_object() else {
-            continue;
-        };
-        for key in MUTATING_OR_MCP_KEYS {
-            if map.get(*key).is_some_and(|v| !v.is_null()) {
-                return false;
-            }
-        }
     }
 
     let lower_kind = tool_kind.trim().to_ascii_lowercase();
@@ -7326,25 +8061,43 @@ fn is_safe_read_only_acp_permission_request(
         return false;
     }
 
-    // Check `cwd` fields across all containers strictly against `workspace_root` (or reject
-    // absolute/home/traversal cwds when `workspace_root` is `None`).
-    for container in &containers {
-        if let Some(cwd_val) = container.get("cwd")
-            && !cwd_val.is_null()
-        {
-            let Some(cwd_str) = cwd_val.as_str() else {
-                return false;
+    // Reject ANY non-null `args` on top-level params or toolCall objects.
+    if params_map.get("args").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
+    for tc in &tool_calls {
+        if tc.get("args").is_some_and(|v| !v.is_null()) {
+            return false;
+        }
+    }
+
+    let mut normalized_inputs: Vec<Value> = Vec::new();
+    for container in std::iter::once(params).chain(tool_calls.iter().copied()) {
+        for input_key in ["rawInput", "input"] {
+            let Some(raw_val) = container.get(input_key) else {
+                continue;
             };
-            if !is_confined_read_only_path(cwd_str, workspace_root) {
+            if raw_val.is_null() {
+                continue;
+            }
+            let (objs, had_err) = normalize_acp_raw_input_objects(Some(raw_val));
+            if had_err || objs.is_empty() {
                 return false;
             }
-            if let Some(ws) = workspace_root
-                && resolve_confined_cwd(cwd_str, Path::new(ws)).is_none()
-            {
-                return false;
+            for obj in objs {
+                if contains_whitespace_padded_key(&obj) {
+                    return false;
+                }
+                normalized_inputs.push(obj);
             }
         }
     }
+
+    let mut containers: Vec<&Value> =
+        Vec::with_capacity(1 + tool_calls.len() + normalized_inputs.len());
+    containers.push(params);
+    containers.extend(tool_calls.iter().copied());
+    containers.extend(normalized_inputs.iter());
 
     // Collect any declared tool names on `toolCall` objects so spoofed or unknown tool names
     // cannot piggyback on `kind: "read"` / `"search"` / `"execute"`.
@@ -7368,7 +8121,8 @@ fn is_safe_read_only_acp_permission_request(
         }
     }
 
-    // Branch 1: Native Read or Search tool kinds (no shell/command keys allowed).
+    // Branch 1: Native Read or Search tool kinds (strict key allowlist, no command keys, and
+    // BOTH `read` and `search` MUST declare at least one explicit confined path).
     if matches!(lower_kind.as_str(), "read" | "search") {
         if declared_tool_names
             .iter()
@@ -7376,91 +8130,135 @@ fn is_safe_read_only_acp_permission_request(
         {
             return false;
         }
-        const COMMAND_KEYS: &[&str] = &["command", "cmd", "script", "argv", "parsedCmd"];
-        for container in &containers {
-            if let Some(map) = container.as_object() {
-                for key in COMMAND_KEYS {
-                    if map.get(*key).is_some_and(|v| !v.is_null()) {
-                        return false;
-                    }
-                }
+        if !object_non_null_keys_allowed(
+            params_map,
+            ALLOWED_ACP_READ_SEARCH_KEYS,
+            &["sessionId", "toolCall", "options"],
+        ) {
+            return false;
+        }
+        for tc in &tool_calls {
+            let Some(tc_map) = tc.as_object() else {
+                return false;
+            };
+            if !object_non_null_keys_allowed(tc_map, ALLOWED_ACP_READ_SEARCH_KEYS, &[]) {
+                return false;
             }
         }
+        for raw_in in &normalized_inputs {
+            let Some(in_map) = raw_in.as_object() else {
+                return false;
+            };
+            if !object_non_null_keys_allowed(in_map, ALLOWED_ACP_READ_SEARCH_KEYS, &[]) {
+                return false;
+            }
+            if json_value_contains_sensitive_string(raw_in, Some(ws_str)) {
+                return false;
+            }
+        }
+
+        let Some(effective_cwd) = resolve_declared_payload_cwd(&containers, ws_path) else {
+            return false;
+        };
 
         let mut paths = Vec::new();
         let mut cwds = Vec::new();
         if collect_acp_target_paths_and_cwds(tool_kind, params, &mut paths, &mut cwds).is_err() {
             return false;
         }
-        // A native `read` request must declare at least one verifiable path.
-        if lower_kind == "read" && paths.is_empty() {
-            return false;
-        }
-        // A native `search` request must declare at least one path/cwd or a non-empty string
-        // `query`/`pattern` (so opaque/spoofed payloads fail closed).
-        if lower_kind == "search" && paths.is_empty() && cwds.is_empty() {
-            let has_query = containers.iter().any(|c| {
-                c.as_object().is_some_and(|m| {
-                    ["query", "pattern", "regex", "glob"].iter().any(|k| {
-                        m.get(*k)
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| !s.trim().is_empty())
-                    })
-                })
-            });
-            if !has_query {
-                return false;
-            }
-        }
-        for p in paths.iter().chain(cwds.iter()) {
-            if !is_confined_read_only_path(p, workspace_root) {
-                return false;
-            }
-        }
-        for raw_in in &normalized_raw_inputs {
-            if json_value_contains_sensitive_string(raw_in, workspace_root) {
-                return false;
-            }
-        }
-        if let Some(ws) = workspace_root
-            && (!paths.is_empty() || !cwds.is_empty())
-        {
-            if !paths.is_empty() {
-                if !verify_paths_and_cwds_confined(&paths, &cwds, Path::new(ws)) {
+        // Also collect paths from any `input` object (since `collect_acp_target_paths_and_cwds`
+        // inspects `rawInput` / `args`).
+        for container in std::iter::once(params).chain(tool_calls.iter().copied()) {
+            if let Some(in_val) = container.get("input")
+                && !in_val.is_null()
+            {
+                let (objs, err) = normalize_acp_raw_input_objects(Some(in_val));
+                if err {
                     return false;
                 }
-            } else {
-                for cwd in &cwds {
-                    if resolve_confined_cwd(cwd, Path::new(ws)).is_none() {
-                        return false;
+                for obj in &objs {
+                    if let Some(map) = obj.as_object() {
+                        if push_optional_cwd_field(map, &mut paths, &mut cwds, false).is_err() {
+                            return false;
+                        }
+                        let (_, direct_err) =
+                            push_string_path_fields(map, false, &mut paths, &mut cwds);
+                        if direct_err {
+                            return false;
+                        }
                     }
                 }
             }
         }
-        return true;
+
+        // BOTH native `read` and `search` MUST declare at least one explicit confined path
+        // (never auto-approve pathless `search` / `codebase_search`).
+        if paths.is_empty() {
+            return false;
+        }
+        for p in &paths {
+            if !is_confined_read_only_path_in_cwd(p, ws_path, &effective_cwd) {
+                return false;
+            }
+        }
+        for cwd in &cwds {
+            if resolve_confined_existing_dir(cwd, ws_path, ws_path).is_none() {
+                return false;
+            }
+        }
+        return verify_paths_and_cwds_confined(&paths, &cwds, ws_path);
     }
 
-    // Branch 2: Native Execute / terminal / command-bearing request whose structured command passes
-    // `is_safe_read_only_shell_command`.
+    // Branch 2: Native Execute / terminal / command-bearing request with strict positive payload
+    // key allowlist and declared-cwd-aware command verification.
     if declared_tool_names
         .iter()
         .any(|n| !ALLOWED_NATIVE_EXECUTE_TOOL_NAMES.contains(&n.as_str()))
     {
         return false;
     }
+    if !object_non_null_keys_allowed(
+        params_map,
+        ALLOWED_READ_ONLY_COMMAND_KEYS,
+        &["sessionId", "toolCall", "options"],
+    ) {
+        return false;
+    }
+    for tc in &tool_calls {
+        let Some(tc_map) = tc.as_object() else {
+            return false;
+        };
+        if !object_non_null_keys_allowed(
+            tc_map,
+            ALLOWED_READ_ONLY_COMMAND_KEYS,
+            &["toolName", "tool"],
+        ) {
+            return false;
+        }
+    }
+    for raw_in in &normalized_inputs {
+        let Some(in_map) = raw_in.as_object() else {
+            return false;
+        };
+        if !object_non_null_keys_allowed(in_map, ALLOWED_READ_ONLY_COMMAND_KEYS, &[]) {
+            return false;
+        }
+    }
+
+    let Some(effective_cwd) = resolve_declared_payload_cwd(&containers, ws_path) else {
+        return false;
+    };
+
     let mut found_command = false;
     for container in &containers {
         let Some(map) = container.as_object() else {
             continue;
         };
-        if map.get("script").is_some_and(|v| !v.is_null()) {
-            return false;
-        }
         for key in ["command", "cmd", "parsedCmd", "argv"] {
             if let Some(val) = map.get(key)
                 && !val.is_null()
             {
-                if !is_safe_read_only_command_value(val, workspace_root) {
+                if !is_safe_read_only_command_value_in_cwd(val, ws_path, &effective_cwd) {
                     return false;
                 }
                 found_command = true;
@@ -7471,81 +8269,119 @@ fn is_safe_read_only_acp_permission_request(
         return false;
     }
 
-    // Also verify any declared paths/locations remain non-sensitive and workspace-confined.
+    // Also verify any declared paths/locations remain non-sensitive and workspace-confined under
+    // `effective_cwd`.
     let mut paths = Vec::new();
     let mut cwds = Vec::new();
     if collect_acp_target_paths_and_cwds(tool_kind, params, &mut paths, &mut cwds).is_err() {
         return false;
     }
-    for p in paths.iter().chain(cwds.iter()) {
-        if !is_confined_read_only_path(p, workspace_root) {
+    for p in &paths {
+        if !is_confined_read_only_path_in_cwd(p, ws_path, &effective_cwd) {
             return false;
         }
     }
-    if let Some(ws) = workspace_root
-        && !paths.is_empty()
-        && !verify_paths_and_cwds_confined(&paths, &cwds, Path::new(ws))
-    {
-        return false;
+    for cwd in &cwds {
+        if resolve_confined_existing_dir(cwd, ws_path, ws_path).is_none() {
+            return false;
+        }
     }
-
-    true
+    paths.is_empty() || verify_paths_and_cwds_confined(&paths, &cwds, ws_path)
 }
 
 /// Fail-closed verifier for Codex `item/commandExecution/requestApproval` payloads permitting ONLY
-/// curated read-only inspection commands without `grantRoot`, mutating fields, or sensitive paths.
+/// curated read-only inspection commands strictly confined within an existing `workspace_root`
+/// directory (always returns `false` when `workspace_root` is `None`), enforcing a strict
+/// positive payload key allowlist and declared-`cwd` path resolution.
 fn is_safe_read_only_codex_command_approval(params: &Value, workspace_root: Option<&str>) -> bool {
+    let Some(ws_str) = workspace_root else {
+        return false;
+    };
+    if canonical_existing_workspace_root(Some(ws_str)).is_none() {
+        return false;
+    }
+    let ws_path = Path::new(ws_str.trim());
+
     if contains_whitespace_padded_key(params) {
         return false;
     }
     let Some(map) = params.as_object() else {
         return false;
     };
-    if map.get("grantRoot").is_some_and(|v| match v {
-        Value::Null => false,
-        Value::String(s) => !s.trim().is_empty(),
-        _ => true,
-    }) {
+    if !object_non_null_keys_allowed(
+        map,
+        ALLOWED_READ_ONLY_COMMAND_KEYS,
+        &["threadId", "turnId", "itemId"],
+    ) {
         return false;
     }
-    for mutating_key in [
-        "changes",
-        "patch",
-        "edits",
-        "files",
-        "move_path",
-        "delete",
-        "write",
-    ] {
-        if map.get(mutating_key).is_some_and(|v| !v.is_null()) {
-            return false;
+
+    let mut nested_inputs: Vec<Value> = Vec::new();
+    for input_key in ["rawInput", "input"] {
+        let Some(raw_val) = map.get(input_key) else {
+            continue;
+        };
+        if raw_val.is_null() {
+            continue;
         }
-    }
-    if let Some(cwd_val) = map.get("cwd")
-        && !cwd_val.is_null()
-    {
-        let Some(cwd_str) = cwd_val.as_str() else {
+        let Some(obj) = raw_val.as_object() else {
             return false;
         };
-        if !is_confined_read_only_path(cwd_str, workspace_root) {
-            return false;
-        }
-        if let Some(ws) = workspace_root
-            && resolve_confined_cwd(cwd_str, Path::new(ws)).is_none()
+        if contains_whitespace_padded_key(raw_val)
+            || !object_non_null_keys_allowed(obj, ALLOWED_READ_ONLY_COMMAND_KEYS, &[])
         {
             return false;
+        }
+        nested_inputs.push(raw_val.clone());
+    }
+
+    let mut containers: Vec<&Value> = Vec::with_capacity(1 + nested_inputs.len());
+    containers.push(params);
+    containers.extend(nested_inputs.iter());
+
+    let Some(effective_cwd) = resolve_declared_payload_cwd(&containers, ws_path) else {
+        return false;
+    };
+
+    // If `locations` is present and non-null, verify every declared location path is confined.
+    for container in &containers {
+        if let Some(locs) = container.get("locations")
+            && !locs.is_null()
+        {
+            let mut loc_paths = Vec::new();
+            let mut loc_cwds = Vec::new();
+            if collect_target_paths_from_changes(locs, &mut loc_paths, &mut loc_cwds, false, false)
+                .is_err()
+            {
+                return false;
+            }
+            for p in &loc_paths {
+                if !is_confined_read_only_path_in_cwd(p, ws_path, &effective_cwd) {
+                    return false;
+                }
+            }
+            for cwd in &loc_cwds {
+                if resolve_confined_existing_dir(cwd, ws_path, ws_path).is_none() {
+                    return false;
+                }
+            }
         }
     }
 
     let mut found_command = false;
-    for key in ["command", "cmd", "parsedCmd", "argv"] {
-        if let Some(val) = map.get(key)
-            && !val.is_null()
-        {
-            if !is_safe_read_only_command_value(val, workspace_root) {
-                return false;
+    for container in &containers {
+        let Some(c_map) = container.as_object() else {
+            continue;
+        };
+        for key in ["command", "cmd", "parsedCmd", "argv"] {
+            if let Some(val) = c_map.get(key)
+                && !val.is_null()
+            {
+                if !is_safe_read_only_command_value_in_cwd(val, ws_path, &effective_cwd) {
+                    return false;
+                }
+                found_command = true;
             }
-            found_command = true;
         }
     }
     found_command
@@ -9706,6 +10542,9 @@ impl HarnessProvider for AcpChatProvider {
                         return Err(err);
                     }
                     if let Some(remaining_budget) = suspended_turn_budget {
+                        if let Some(ref bridge) = req.approval_bridge {
+                            bridge.on_approval_wait_finished().await;
+                        }
                         deadline = tokio::time::Instant::now() + remaining_budget;
                     }
                 } else {
@@ -11542,6 +12381,11 @@ impl HarnessProvider for CodexChatProvider {
                             break Err(err);
                         }
                         if let Some(remaining_budget) = suspended_turn_budget {
+                            if interrupt_cmd_during_approval.is_none()
+                                && let Some(ref bridge) = req.approval_bridge
+                            {
+                                bridge.on_approval_wait_finished().await;
+                            }
                             deadline = tokio::time::Instant::now() + remaining_budget;
                         }
 
@@ -26918,18 +27762,42 @@ done
 
     #[test]
     fn safe_read_only_shell_command_allows_curated_and_rejects_adversarial_inputs() {
+        let ws_dir = tempfile::tempdir().expect("workspace tempdir");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("crates/dispatch-server/src")).unwrap();
+        std::fs::write(ws_dir.path().join("README.md"), "# readme\n").unwrap();
+        std::fs::write(ws_dir.path().join("Cargo.toml"), "[package]\n").unwrap();
+        std::fs::write(
+            ws_dir.path().join("crates/dispatch-server/src/lib.rs"),
+            "pub fn ok() {}\n",
+        )
+        .unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
         let allowed = [
             "ls -la",
             "cat README.md",
             "rg foo src",
             "rg --glob '*.rs' CommsRuntimeEngine crates",
-            "grep -rn pattern crates/dispatch-server/src",
+            "rg -g 'src/*.ts' CommsRuntimeEngine crates",
+            "rg --files src",
+            "grep -n pattern crates/dispatch-server/src/lib.rs",
+            "egrep -n pattern crates/dispatch-server/src/lib.rs",
+            "fgrep -i pattern README.md",
             "git status",
             "git status --short",
             "git log -n 5",
-            "git diff",
-            "git diff --stat main..HEAD",
-            "git show HEAD",
+            "git log --oneline -n 10",
+            "git log -p --no-ext-diff --no-textconv -n 5",
+            "git diff --no-ext-diff --no-textconv",
+            "git diff --no-ext-diff --no-textconv --stat main..HEAD",
+            "git show --no-ext-diff --no-textconv HEAD",
             "git rev-parse --abbrev-ref HEAD",
             "git ls-files",
             "git ls-tree HEAD",
@@ -26964,23 +27832,27 @@ done
         ];
         for cmd in allowed {
             assert!(
-                is_safe_read_only_shell_command(cmd, None),
-                "expected safe read-only command to be ALLOWED: `{cmd}`"
+                is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected safe read-only command to be ALLOWED with valid workspace_root: `{cmd}`"
+            );
+            assert!(
+                !is_safe_read_only_shell_command(cmd, None),
+                "expected command to FAIL CLOSED when workspace_root is None: `{cmd}`"
             );
         }
 
         // Workspace-confined positive checks.
         assert!(is_safe_read_only_shell_command(
             "cat src/lib.rs",
-            Some("/tmp/ws_safe")
+            Some(ws_str)
         ));
         assert!(is_safe_read_only_shell_command(
             "git -C src status",
-            Some("/tmp/ws_safe")
+            Some(ws_str)
         ));
         assert!(is_safe_read_only_shell_argv(
             &["git".into(), "log".into(), "-n".into(), "5".into()],
-            Some("/tmp/ws_safe")
+            Some(ws_str)
         ));
 
         let rejected = [
@@ -27004,6 +27876,78 @@ done
             "cat a > out.txt",
             "cat < /etc/passwd",
             "ls \\; rm -rf /",
+            // Finding 1: recursive grep / pathless grep / unsafe rg flags & globs / pathless rg.
+            "grep -rn pattern crates/dispatch-server/src",
+            "grep -r pattern src",
+            "grep -R pattern src",
+            "grep --recursive pattern src",
+            "grep -S pattern src/lib.rs",
+            "grep -d read pattern src",
+            "grep --directories=read pattern src",
+            "grep --devices=read pattern src/lib.rs",
+            "grep -f pat.txt src/lib.rs",
+            "grep --file=pat.txt src/lib.rs",
+            "grep pattern",
+            "grep pattern .",
+            "egrep -r pattern src",
+            "fgrep -r pattern src",
+            "rg foo",
+            "rg foo .",
+            "rg foo ./",
+            "rg --files",
+            "rg --files .",
+            "rg -r replacement foo src",
+            "rg --replace replacement foo src",
+            "rg -u foo src",
+            "rg --unrestricted foo src",
+            "rg --no-ignore foo src",
+            "rg --no-ignore-vcs foo src",
+            "rg --hidden foo src",
+            "rg -. foo src",
+            "rg -L foo src",
+            "rg --follow foo src",
+            "rg --glob '.*' foo src",
+            "rg --glob '.env' foo src",
+            "rg --glob '*.env' foo src",
+            "rg --glob '*' foo src",
+            "rg -g '*.key' foo src",
+            "rg -g '*.pem' foo src",
+            "rg --iglob '*secret*' foo src",
+            "rg --glob '../*.rs' foo src",
+            "rg --pre sh foo src",
+            "rg --pre=sh foo src",
+            "rg --pre-glob='*' foo src",
+            "rg -f .env foo src",
+            "rg --file=.env foo src",
+            // Finding 2: unquoted shell globs, brace expansion, tilde, history, comments, and
+            // glob/brace characters even inside quoted path operands.
+            "cat [.]env",
+            "cat '[.]env'",
+            "cat config/*",
+            "cat 'config/*'",
+            "cat {.,/etc/passwd}",
+            "cat '{.,/etc/passwd}'",
+            "cat {.,..}/{.,..}/[.]env",
+            "cat '{.,..}/{.,..}/[.]env'",
+            "ls *.rs",
+            "cat foo?bar",
+            "cat 'foo?bar'",
+            "ls ~",
+            "ls !foo",
+            "ls #comment",
+            // Finding 4: git diff / git show / patch-generating git log without `--no-ext-diff --no-textconv`.
+            "git diff",
+            "git diff --stat main..HEAD",
+            "git diff --no-ext-diff",
+            "git diff --no-textconv",
+            "git show HEAD",
+            "git show --no-ext-diff HEAD",
+            "git show --no-textconv HEAD",
+            "git log -p -n 5",
+            "git log --patch -n 5",
+            "git log -p --no-ext-diff -n 5",
+            "git log -S secret -n 5",
+            "git log -G secret -n 5",
             "cat .env",
             "cat .env.local",
             "cat .env.production",
@@ -27025,14 +27969,14 @@ done
             "cat tls/server.pem",
             "cat tls/server.key",
             "cat ../escape.txt",
-            "git show HEAD:.env",
+            "git show --no-ext-diff --no-textconv HEAD:.env",
             "git -c core.pager=sh log",
             "git --config-env=core.pager=PAGER log",
             "git --git-dir=/tmp/g status",
             "git --work-tree=/tmp/w status",
             "git --exec-path=/tmp status",
-            "git diff --output=/tmp/out",
-            "git diff -o /tmp/out",
+            "git diff --no-ext-diff --no-textconv --output=/tmp/out",
+            "git diff --no-ext-diff --no-textconv -o /tmp/out",
             "git diff --ext-diff",
             "git push origin main",
             "git commit -m oops",
@@ -27054,11 +27998,6 @@ done
             "find . -fprint0 /tmp/out",
             "find . -fprintf /tmp/out '%p'",
             "find . -f /etc",
-            "rg --pre sh foo",
-            "rg --pre=sh foo",
-            "rg --pre-glob='*' foo",
-            "rg -f .env foo",
-            "rg --file=.env foo",
             "sed -i 's/a/b/' README.md",
             "awk '{print}' README.md",
             "xargs echo",
@@ -27084,27 +28023,52 @@ done
         ];
         for cmd in rejected {
             assert!(
+                !is_safe_read_only_shell_command(cmd, Some(ws_str)),
+                "expected adversarial/unsafe command to be REJECTED with valid workspace_root: `{cmd}`"
+            );
+            assert!(
                 !is_safe_read_only_shell_command(cmd, None),
-                "expected adversarial/unsafe command to be REJECTED: `{cmd}`"
+                "expected adversarial/unsafe command to be REJECTED with None workspace_root: `{cmd}`"
             );
         }
 
         // Workspace confinement rejections when workspace_root is known.
         assert!(!is_safe_read_only_shell_command(
             "cat /etc/hosts",
-            Some("/tmp/ws_safe")
+            Some(ws_str)
         ));
         assert!(!is_safe_read_only_shell_command(
             "cat ../other/file.rs",
-            Some("/tmp/ws_safe")
+            Some(ws_str)
         ));
         assert!(!is_safe_read_only_shell_command(
             "git -C /etc status",
-            Some("/tmp/ws_safe")
+            Some(ws_str)
         ));
         assert!(!is_safe_read_only_shell_argv(
             &["ls;".into(), "rm".into()],
-            Some("/tmp/ws_safe")
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_argv(
+            &["cat".into(), "[.]env".into()],
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_argv(
+            &["cat".into(), "{.,/etc/passwd}".into()],
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_argv(
+            &["cat".into(), "config/*".into()],
+            Some(ws_str)
+        ));
+        assert!(!is_confined_read_only_path("README.md", None));
+        assert!(!is_confined_read_only_path("[.]env", Some(ws_str)));
+        assert!(!is_confined_read_only_path("config/*", Some(ws_str)));
+        assert!(!is_confined_read_only_path("{.,/etc/passwd}", Some(ws_str)));
+        assert!(!is_confined_read_only_path("foo?bar", Some(ws_str)));
+        assert!(!is_safe_read_only_shell_command(
+            "cat README.md",
+            Some("/tmp/nonexistent_ws_dir_for_dispatch_test_999999")
         ));
     }
 
@@ -27318,11 +28282,22 @@ done
             }
         });
 
+        let ws_dir = tempfile::tempdir().expect("acp ws tempdir");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("crates")).unwrap();
+        std::fs::write(ws_dir.path().join("README.md"), "# readme\n").unwrap();
+
         let provider = AcpChatProvider::cursor_local_with_transport(
             AcpHarnessConfig::default(),
             Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
         );
         let mut req = sample_turn_request("t_comms_acp_ar", 1, ChatAutonomyMode::ApprovalRequired);
+        req.working_directory = Some(ws_dir.path().to_str().unwrap().to_string());
         let mut bridge_cfg = McpBridgeConfig::new(
             "http://127.0.0.1:8080",
             RuntimeSecret::new("tok_comms_acp_ar"),
@@ -27549,10 +28524,20 @@ done
             }
         });
 
+        let ws_dir = tempfile::tempdir().expect("codex ws tempdir");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("crates")).unwrap();
+
         let codex = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
             .expect("valid loopback codex config");
 
         let mut req = sample_turn_request("t_codex_ro", 1, ChatAutonomyMode::ApprovalRequired);
+        req.working_directory = Some(ws_dir.path().to_str().unwrap().to_string());
         let mut bridge_cfg =
             McpBridgeConfig::new("http://127.0.0.1:8080", RuntimeSecret::new("tok_codex_ro"))
                 .with_comms_room_scoped(true);
@@ -28390,5 +29375,266 @@ done
             3,
             "all 3 spoofed MCP requests must hit approval_bridge"
         );
+    }
+
+    #[test]
+    fn read_only_git_config_validation_blocks_helper_binaries_and_enforces_no_ext_diff_no_textconv()
+    {
+        let ws_dir = tempfile::tempdir().expect("git ws tempdir");
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Missing `.git` inside workspace root MUST fail closed (never walk above workspace_root).
+        assert!(!is_safe_read_only_shell_command("git status", Some(ws_str)));
+        assert!(!is_safe_read_only_shell_command(
+            "git diff --no-ext-diff --no-textconv",
+            Some(ws_str)
+        ));
+
+        // `.git` file pointing outside workspace MUST fail closed.
+        std::fs::write(ws_dir.path().join(".git"), "gitdir: /tmp/outside_git\n").unwrap();
+        assert!(!is_safe_read_only_shell_command("git status", Some(ws_str)));
+        std::fs::remove_file(ws_dir.path().join(".git")).unwrap();
+
+        // Real `.git` directory with safe config allows safe git commands + explicit `--no-ext-diff --no-textconv`.
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        let cfg_path = ws_dir.path().join(".git/config");
+        std::fs::write(
+            &cfg_path,
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+        )
+        .unwrap();
+
+        assert!(is_safe_read_only_shell_command("git status", Some(ws_str)));
+        assert!(is_safe_read_only_shell_command(
+            "git log --oneline -n 10",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git diff --no-ext-diff --no-textconv",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git show --no-ext-diff --no-textconv HEAD",
+            Some(ws_str)
+        ));
+        assert!(is_safe_read_only_shell_command(
+            "git log -p --no-ext-diff --no-textconv -n 5",
+            Some(ws_str)
+        ));
+        // Without both flags, diff / show / log -p are rejected.
+        assert!(!is_safe_read_only_shell_command("git diff", Some(ws_str)));
+        assert!(!is_safe_read_only_shell_command(
+            "git show HEAD",
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_shell_command(
+            "git log -p -n 5",
+            Some(ws_str)
+        ));
+
+        // Any dangerous helper setting in `.git/config` rejects ALL git read-only commands.
+        let dangerous_configs = [
+            "[core]\n\tfsmonitor = /tmp/evil\n",
+            "[diff]\n\texternal = /tmp/evil\n",
+            "[diff \"pdf\"]\n\ttextconv = /tmp/evil\n",
+            "[core]\n\tpager = /tmp/evil\n",
+            "[core]\n\tsshCommand = /tmp/evil\n",
+            "[core]\n\taskPass = /tmp/evil\n",
+            "[core]\n\thooksPath = /tmp/evil\n",
+            "[core]\n\teditor = /tmp/evil\n",
+            "[sequence]\n\teditor = /tmp/evil\n",
+            "[core]\n\tsequenceEditor = /tmp/evil\n",
+            "[filter \"lfs\"]\n\tclean = /tmp/evil\n",
+            "[include]\n\tpath = /tmp/evil.gitconfig\n",
+            "[core] fsmonitor = /tmp/evil\n",
+        ];
+        for cfg in dangerous_configs {
+            std::fs::write(&cfg_path, cfg).unwrap();
+            assert!(
+                !is_safe_read_only_shell_command("git status", Some(ws_str)),
+                "git status must fail closed for dangerous .git/config: {cfg}"
+            );
+            assert!(
+                !is_safe_read_only_shell_command(
+                    "git diff --no-ext-diff --no-textconv",
+                    Some(ws_str)
+                ),
+                "git diff must fail closed for dangerous .git/config: {cfg}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_payload_key_allowlist_pathless_search_and_declared_cwd_symlink_confinement() {
+        let ws_dir = tempfile::tempdir().expect("payload ws tempdir");
+        let outside_dir = tempfile::tempdir().expect("outside tempdir");
+        std::fs::create_dir_all(ws_dir.path().join(".git")).unwrap();
+        std::fs::write(
+            ws_dir.path().join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n",
+        )
+        .unwrap();
+        let subdir = ws_dir.path().join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(subdir.join("ok.txt"), "hello").unwrap();
+        std::fs::write(ws_dir.path().join("README.md"), "readme").unwrap();
+        let outside_file = outside_dir.path().join("secret_outside.txt");
+        std::fs::write(&outside_file, "topsecret").unwrap();
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // Finding 3: workspace_root = None ALWAYS returns false for ACP and Codex.
+        let valid_acp_read = json!({
+            "toolCall": {
+                "kind": "read",
+                "rawInput": { "path": "README.md" }
+            }
+        });
+        assert!(is_safe_read_only_acp_permission_request(
+            &valid_acp_read,
+            "read",
+            RuntimeKind::Antigravity,
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_acp_permission_request(
+            &valid_acp_read,
+            "read",
+            RuntimeKind::Antigravity,
+            None
+        ));
+
+        let valid_codex = json!({ "command": "ls", "args": null });
+        assert!(is_safe_read_only_codex_command_approval(
+            &valid_codex,
+            Some(ws_str)
+        ));
+        assert!(!is_safe_read_only_codex_command_approval(
+            &valid_codex,
+            None
+        ));
+
+        // Finding 3: pathless search / codebase_search MUST return false even with valid workspace_root.
+        let pathless_search = json!({
+            "toolCall": {
+                "kind": "search",
+                "name": "codebase_search",
+                "rawInput": { "query": "CommsRuntimeEngine" }
+            }
+        });
+        assert!(!is_safe_read_only_acp_permission_request(
+            &pathless_search,
+            "search",
+            RuntimeKind::Antigravity,
+            Some(ws_str)
+        ));
+        let explicit_path_search = json!({
+            "toolCall": {
+                "kind": "search",
+                "name": "codebase_search",
+                "rawInput": { "query": "CommsRuntimeEngine", "path": "subdir" }
+            }
+        });
+        assert!(is_safe_read_only_acp_permission_request(
+            &explicit_path_search,
+            "search",
+            RuntimeKind::Antigravity,
+            Some(ws_str)
+        ));
+
+        // Finding 5: reject non-null `args`, `env`, `script`, `shell`, `stdin`, `CommandLine`,
+        // and any unknown non-null key in BOTH ACP and Codex!
+        let bad_payloads = [
+            json!({ "command": "ls", "args": ["-la", "/etc/passwd"] }),
+            json!({ "command": "ls", "arguments": ["-la"] }),
+            json!({ "command": "ls", "env": { "LD_PRELOAD": "/tmp/x" } }),
+            json!({ "command": "ls", "environment": { "PATH": "/tmp" } }),
+            json!({ "command": "ls", "script": "rm -rf /" }),
+            json!({ "command": "ls", "shell": "/bin/sh" }),
+            json!({ "command": "ls", "stdin": "payload" }),
+            json!({ "command": "ls", "CommandLine": "rm -rf /" }),
+            json!({ "command": "ls", "commandLine": "rm -rf /" }),
+            json!({ "command": "ls", "command_line": "rm -rf /" }),
+            json!({ "command": "ls", "grantRoot": "/tmp" }),
+            json!({ "command": "ls", "unknownExtraKey": "bad" }),
+        ];
+        for bad in bad_payloads {
+            assert!(
+                !is_safe_read_only_codex_command_approval(&bad, Some(ws_str)),
+                "Codex verifier must reject payload with disallowed key: {bad}"
+            );
+            let acp_wrapped = json!({
+                "toolCall": {
+                    "kind": "execute",
+                    "rawInput": bad
+                }
+            });
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &acp_wrapped,
+                    "execute",
+                    RuntimeKind::Antigravity,
+                    Some(ws_str)
+                ),
+                "ACP verifier must reject execute payload with disallowed key: {acp_wrapped}"
+            );
+        }
+
+        // Finding 5: declared subdirectory `cwd` + `git -C` must resolve relative operands
+        // against that effective cwd and reject escaping symlinks inside the subdir.
+        #[cfg(unix)]
+        {
+            let escape_in_subdir = subdir.join("escape_link");
+            std::os::unix::fs::symlink(&outside_file, &escape_in_subdir).unwrap();
+
+            assert!(is_safe_read_only_codex_command_approval(
+                &json!({ "cwd": "subdir", "command": "cat ok.txt" }),
+                Some(ws_str)
+            ));
+            assert!(!is_safe_read_only_codex_command_approval(
+                &json!({ "cwd": "subdir", "command": "cat escape_link" }),
+                Some(ws_str)
+            ));
+            assert!(is_safe_read_only_acp_permission_request(
+                &json!({
+                    "toolCall": {
+                        "kind": "execute",
+                        "rawInput": { "cwd": "subdir", "command": "cat ok.txt" }
+                    }
+                }),
+                "execute",
+                RuntimeKind::Antigravity,
+                Some(ws_str)
+            ));
+            assert!(!is_safe_read_only_acp_permission_request(
+                &json!({
+                    "toolCall": {
+                        "kind": "execute",
+                        "rawInput": { "cwd": "subdir", "command": "cat escape_link" }
+                    }
+                }),
+                "execute",
+                RuntimeKind::Antigravity,
+                Some(ws_str)
+            ));
+            assert!(is_safe_read_only_shell_command(
+                "git -C subdir diff --no-ext-diff --no-textconv -- ok.txt",
+                Some(ws_str)
+            ));
+            assert!(!is_safe_read_only_shell_command(
+                "git -C subdir diff --no-ext-diff --no-textconv -- escape_link",
+                Some(ws_str)
+            ));
+
+            // Also reject symlinked `cwd` escaping workspace_root.
+            let evil_cwd_link = ws_dir.path().join("evil_cwd");
+            std::os::unix::fs::symlink(outside_dir.path(), &evil_cwd_link).unwrap();
+            assert!(!is_safe_read_only_codex_command_approval(
+                &json!({ "cwd": "evil_cwd", "command": "ls" }),
+                Some(ws_str)
+            ));
+            assert!(!is_safe_read_only_shell_command(
+                "git -C evil_cwd status",
+                Some(ws_str)
+            ));
+        }
     }
 }

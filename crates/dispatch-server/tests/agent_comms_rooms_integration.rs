@@ -8742,3 +8742,294 @@ async fn room_tool_approval_resolution_and_cancellation_leave_linked_blocked_tic
         "rejecting a room tool approval must NOT place a rejection hold on the linked ticket"
     );
 }
+
+#[tokio::test]
+async fn stale_turn_recovery_cancels_orphaned_pending_comms_approval_cards_and_blocks_late_approve()
+{
+    use dispatch_core::{
+        ActionType, CommsTurnStatus, DecisionCard, DecisionCardId, DecisionCardKind, Product,
+        ProductStatus, RoomMessageId,
+    };
+    use dispatch_server::owner::backend::{EnqueueCommsTurnInput, OwnerBackend};
+    use dispatch_server::owner::comms_engine::CommsRuntimeEngine;
+
+    // Part A: `fail_stale_running_comms_turn_if_expired` inside `drain_room_turns` cancels the
+    // orphaned turn's pending `comms_approval` Inbox card so a later Approve cannot emit
+    // `approved: true` for the failed turn.
+    let (config, auth, owner_bearer) = setup_test_owner_auth("stale_orphan_card").await;
+    let backend = Arc::new(InMemoryOwnerBackend::new());
+    let org_id = OrgId::new("org_stale_orphan_card").unwrap();
+    backend
+        .seed_organization(
+            Organization::new(org_id.clone(), "Stale Orphan Org", "stale-orphan-org").unwrap(),
+        )
+        .await
+        .unwrap();
+    let prod_id = ProductId::new("prod_stale_orphan_card").unwrap();
+    backend
+        .seed_product(
+            Product::new(
+                prod_id.clone(),
+                org_id.clone(),
+                "Stale Orphan Product",
+                "stale-orphan",
+                "",
+                ProductStatus::Active,
+            )
+            .unwrap(),
+        )
+        .await;
+    let team_id = TeamId::new("team_stale_orphan").unwrap();
+    backend
+        .seed_team(Team::new(team_id.clone(), org_id.clone(), "Team", "TM").unwrap())
+        .await
+        .unwrap();
+    let dev_id = AgentId::new("agent_stale_orphan_1").unwrap();
+    backend
+        .seed_agent(
+            Agent::new(
+                dev_id.clone(),
+                org_id.clone(),
+                team_id,
+                "Worker",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let comms_engine = CommsRuntimeEngine::new()
+        .with_turn_timeout(Duration::from_millis(80))
+        .with_orphan_running_grace(Duration::ZERO);
+    let mut state = AppState::with_auth(config, auth).with_owner_backend(backend.clone());
+    state.comms_runtime = comms_engine.clone();
+    let owner = state.owner.clone();
+    let auth_svc = state.auth.clone();
+    let ai_service = state.ai_chat.clone();
+    let chat_runtime = state.chat_runtime.clone();
+    let hosts = state.hosts.clone();
+    let app = build_router(state).expect("build router");
+
+    let (st, created) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Stale Recovery Card Cancellation Room",
+            "participant_agent_ids": [dev_id.as_str()],
+            "product_id": prod_id.as_str(),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create room failed: {created}");
+    let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+
+    // Seed an orphaned running turn (not in local `active_turns`) with an expired lease AND a
+    // linked Pending `comms_approval` Decision Inbox card.
+    let seed_msg_id = RoomMessageId::new("rmsg_orphan_seed_1").unwrap();
+    let orphan_turn_id = RoomTurnId::new("rturn_orphan_card_1").unwrap();
+    backend
+        .enqueue_comms_turns(&[EnqueueCommsTurnInput {
+            id: orphan_turn_id.clone(),
+            org_id: org_id.clone(),
+            room_id: room_id.clone(),
+            triggered_by_message_id: seed_msg_id,
+            target_agent_id: dev_id.clone(),
+        }])
+        .await
+        .unwrap();
+    let _ = backend
+        .claim_next_queued_comms_turn(&org_id, &room_id)
+        .await
+        .unwrap();
+
+    let orphan_card_id = DecisionCardId::new("card_orphan_stale_1").unwrap();
+    let orphan_card = DecisionCard::new(
+        orphan_card_id.clone(),
+        org_id.clone(),
+        prod_id.clone(),
+        "Orphaned room approval",
+        DecisionCardKind::PlanActionApproval {
+            summary: "Run guarded command".to_string(),
+            action: ActionType::RunTests,
+            target_environment: None,
+            repository: Some(dispatch_core::RepoIdentifier::parse("acme/core").unwrap()),
+        },
+    )
+    .unwrap()
+    .with_context(None, None, Some(dev_id.clone()))
+    .unwrap();
+    backend
+        .create_decision_card_with_metadata(
+            &orphan_card,
+            &json!({
+                "source": "agent_comms_room",
+                "comms_approval": true,
+                "comms_room_id": room_id.as_str(),
+                "comms_turn_id": orphan_turn_id.as_str(),
+                "comms_agent_id": dev_id.as_str(),
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Wait past the short 80ms lease timeout, then trigger room drain.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    comms_engine.ensure_room_worker(
+        owner.clone(),
+        auth_svc.clone(),
+        ai_service.clone(),
+        chat_runtime.clone(),
+        hosts.clone(),
+        org_id.clone(),
+        room_id.clone(),
+    );
+
+    // Wait until the orphaned running turn transitions to `Failed`.
+    let mut recovered = false;
+    for _ in 0..80 {
+        let turns = backend.list_comms_turns(&org_id, &room_id).await.unwrap();
+        if turns
+            .iter()
+            .any(|t| t.id == orphan_turn_id && t.status == CommsTurnStatus::Failed)
+        {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(recovered, "expired orphaned turn must be marked Failed");
+
+    // Verify the orphaned pending Inbox card was atomically cancelled and `approval_resolved`
+    // (`approved: false, resolution: "cancelled"`) was persisted on the room stream.
+    let card_after = backend
+        .get_decision_card_record(&org_id, &orphan_card_id)
+        .await
+        .unwrap()
+        .expect("card exists");
+    assert!(
+        !card_after.card.is_pending(),
+        "stale-turn recovery must cancel the orphaned Pending comms_approval card"
+    );
+
+    let events = backend
+        .list_comms_events(&org_id, &room_id, 0)
+        .await
+        .unwrap();
+    assert!(
+        events.iter().any(|ev| {
+            ev.event_type == "approval_resolved"
+                && ev.payload_json["decision_card_id"] == orphan_card_id.as_str()
+                && ev.payload_json["approved"] == false
+                && ev.payload_json["resolution"] == "cancelled"
+        }),
+        "stale-turn recovery must emit approval_resolved(cancelled) for orphaned card; events={events:?}"
+    );
+
+    // A later owner Approve against `/api/v1/inbox/{id}/resolve` MUST fail with 409 Conflict
+    // and NEVER emit `approved: true`!
+    let (st_late, _) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/inbox/{orphan_card_id}/resolve"),
+        &owner_bearer,
+        Some(json!({ "action": "accept" })),
+    )
+    .await;
+    assert_eq!(
+        st_late,
+        StatusCode::CONFLICT,
+        "late Approve on recovered orphan card must fail with 409 Conflict"
+    );
+    let events_after_late = backend
+        .list_comms_events(&org_id, &room_id, 0)
+        .await
+        .unwrap();
+    assert!(
+        !events_after_late.iter().any(|ev| {
+            ev.event_type == "approval_resolved"
+                && ev.payload_json["decision_card_id"] == orphan_card_id.as_str()
+                && ev.payload_json["approved"] == true
+        }),
+        "late Approve must never emit approved=true for a recovered failed turn"
+    );
+
+    // Part B: startup `recover_stale_turns` ALSO cancels orphaned pending `comms_approval` cards!
+    let restart_turn_id = RoomTurnId::new("rturn_orphan_restart_2").unwrap();
+    backend
+        .enqueue_comms_turns(&[EnqueueCommsTurnInput {
+            id: restart_turn_id.clone(),
+            org_id: org_id.clone(),
+            room_id: room_id.clone(),
+            triggered_by_message_id: RoomMessageId::new("rmsg_orphan_seed_2").unwrap(),
+            target_agent_id: dev_id.clone(),
+        }])
+        .await
+        .unwrap();
+    let _ = backend
+        .claim_next_queued_comms_turn(&org_id, &room_id)
+        .await
+        .unwrap();
+
+    let restart_card_id = DecisionCardId::new("card_orphan_restart_2").unwrap();
+    let restart_card = DecisionCard::new(
+        restart_card_id.clone(),
+        org_id.clone(),
+        prod_id.clone(),
+        "Restart orphaned approval",
+        DecisionCardKind::PlanActionApproval {
+            summary: "Run command before restart".to_string(),
+            action: ActionType::RunTests,
+            target_environment: None,
+            repository: Some(dispatch_core::RepoIdentifier::parse("acme/core").unwrap()),
+        },
+    )
+    .unwrap()
+    .with_context(None, None, Some(dev_id.clone()))
+    .unwrap();
+    backend
+        .create_decision_card_with_metadata(
+            &restart_card,
+            &json!({
+                "source": "agent_comms_room",
+                "comms_approval": true,
+                "comms_room_id": room_id.as_str(),
+                "comms_turn_id": restart_turn_id.as_str(),
+                "comms_agent_id": dev_id.as_str(),
+            }),
+        )
+        .await
+        .unwrap();
+
+    let recovered_count = comms_engine
+        .recover_stale_turns(&owner, &auth_svc, &ai_service, &chat_runtime, &hosts)
+        .await
+        .unwrap();
+    assert_eq!(recovered_count, 1);
+
+    let restart_card_after = backend
+        .get_decision_card_record(&org_id, &restart_card_id)
+        .await
+        .unwrap()
+        .expect("restart card exists");
+    assert!(
+        !restart_card_after.card.is_pending(),
+        "startup recover_stale_turns must cancel orphaned Pending comms_approval card"
+    );
+    let restart_events = backend
+        .list_comms_events(&org_id, &room_id, 0)
+        .await
+        .unwrap();
+    assert!(
+        restart_events.iter().any(|ev| {
+            ev.event_type == "approval_resolved"
+                && ev.payload_json["decision_card_id"] == restart_card_id.as_str()
+                && ev.payload_json["approved"] == false
+                && ev.payload_json["resolution"] == "cancelled"
+        }),
+        "startup recover_stale_turns must emit approval_resolved(cancelled)"
+    );
+}

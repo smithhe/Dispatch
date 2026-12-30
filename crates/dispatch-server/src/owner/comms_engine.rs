@@ -662,6 +662,32 @@ impl CommsRuntimeEngine {
         reason: &str,
         exclude_turn_id: Option<&RoomTurnId>,
     ) -> bool {
+        self.interrupt_room_turn_filtered(org_id, room_id, reason, exclude_turn_id, None)
+            .await
+    }
+
+    /// Requests interruption of the active turn in `(org_id, room_id)` ONLY if its turn ID
+    /// strictly equals `only_turn_id` (preventing a stale lease-loss heartbeat for `T1` from
+    /// ever interrupting a newly started turn `T2`).
+    async fn interrupt_room_turn_if_active_turn_matches(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        only_turn_id: &RoomTurnId,
+        reason: &str,
+    ) -> bool {
+        self.interrupt_room_turn_filtered(org_id, room_id, reason, None, Some(only_turn_id))
+            .await
+    }
+
+    async fn interrupt_room_turn_filtered(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        reason: &str,
+        exclude_turn_id: Option<&RoomTurnId>,
+        only_turn_id: Option<&RoomTurnId>,
+    ) -> bool {
         let ctrl = {
             let map = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
             map.get(&(org_id.clone(), room_id.clone())).cloned()
@@ -670,6 +696,9 @@ impl CommsRuntimeEngine {
             return false;
         };
         if exclude_turn_id.is_some_and(|excl| &ctrl.turn_id == excl) {
+            return false;
+        }
+        if only_turn_id.is_some_and(|only| &ctrl.turn_id != only) {
             return false;
         }
         // FIRST: mark turn interrupted before touching cancellation notifiers or worker tokens.
@@ -688,6 +717,7 @@ impl CommsRuntimeEngine {
             "cancelled",
             reason,
             exclude_turn_id,
+            only_turn_id,
         )
         .await;
         ctrl.wait_notify.notify_one();
@@ -717,6 +747,7 @@ impl CommsRuntimeEngine {
             "cancelled",
             reason,
             exclude_turn_id,
+            only_turn_id,
         )
         .await;
         true
@@ -732,6 +763,7 @@ impl CommsRuntimeEngine {
         resolution: &str,
         reason: &str,
         exclude_turn_id: Option<&RoomTurnId>,
+        only_turn_id: Option<&RoomTurnId>,
     ) {
         let room_card_ids: Vec<(DecisionCardId, RoomTurnId, AgentId)> = {
             let map = self
@@ -743,6 +775,7 @@ impl CommsRuntimeEngine {
                     o == org_id
                         && r == room_id
                         && exclude_turn_id.is_none_or(|excl| &entry.turn_id != excl)
+                        && only_turn_id.is_none_or(|only| &entry.turn_id == only)
                         && matches!(
                             entry.state,
                             RoomApprovalState::Pending { .. } | RoomApprovalState::Resolving { .. }
@@ -783,6 +816,7 @@ impl CommsRuntimeEngine {
                     o == org_id
                         && entry.room_id == *room_id
                         && exclude_turn_id.is_none_or(|excl| &entry.turn_id != excl)
+                        && only_turn_id.is_none_or(|only| &entry.turn_id == only)
                 })
                 .map(|((_, cid), entry)| {
                     (
@@ -804,6 +838,43 @@ impl CommsRuntimeEngine {
                     Some(&agent_id),
                     &card_id,
                     resolution,
+                    reason,
+                )
+                .await;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn cancel_orphaned_pending_comms_approval_cards_for_turn(
+        &self,
+        backend: &dyn OwnerBackend,
+        ai_service: &WorkspaceAiService,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+        target_agent_id: &AgentId,
+        reason: &str,
+    ) {
+        let Ok(pending_cards) = backend
+            .list_pending_comms_approval_cards_for_turn(org_id, room_id, turn_id)
+            .await
+        else {
+            return;
+        };
+        for record in pending_cards {
+            if !record.card.is_pending() {
+                continue;
+            }
+            let _ = self
+                .cancel_single_comms_approval(
+                    backend,
+                    ai_service,
+                    org_id,
+                    room_id,
+                    Some(turn_id),
+                    Some(target_agent_id),
+                    record.card.id(),
+                    "cancelled",
                     reason,
                 )
                 .await;
@@ -1023,6 +1094,16 @@ impl CommsRuntimeEngine {
                         CommsTurnStatus::Interrupted,
                         Some("Interrupted by server restart".to_string()),
                         "turn_interrupted",
+                    )
+                    .await;
+                    self.cancel_orphaned_pending_comms_approval_cards_for_turn(
+                        backend.as_ref(),
+                        ai_service,
+                        &turn.org_id,
+                        &turn.room_id,
+                        &turn.id,
+                        &turn.target_agent_id,
+                        "Interrupted by server restart",
                     )
                     .await;
                     recovered += 1;
@@ -2329,6 +2410,16 @@ impl CommsRuntimeEngine {
                 let commit_resolution = resolution.clone();
                 let approved = req.approve;
                 tokio::spawn(async move {
+                    let lease_chrono = ChronoDuration::from_std(commit_engine.lease_duration())
+                        .unwrap_or_else(|_| ChronoDuration::seconds(360));
+                    let _ = commit_backend
+                        .renew_comms_turn_lease(
+                            &commit_org_id,
+                            &commit_room_id,
+                            &turn_id,
+                            Utc::now() + lease_chrono,
+                        )
+                        .await;
                     let _ = commit_engine
                         .record_and_publish_event(
                             commit_backend.as_ref(),
@@ -2618,6 +2709,23 @@ impl CommsRuntimeEngine {
         else {
             return true;
         };
+
+        let claimed_meta = {
+            let map = self
+                .pending_inbox_approvals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(&(org_id.clone(), record.card.id().clone()))
+                .map(|entry| (entry.room_id.clone(), entry.turn_id.clone()))
+        };
+        if let Some((ref room_id, ref turn_id)) = claimed_meta {
+            let lease_chrono = ChronoDuration::from_std(self.lease_duration())
+                .unwrap_or_else(|_| ChronoDuration::seconds(360));
+            let _ = owner
+                .backend()
+                .renew_comms_turn_lease(&org_id, room_id, turn_id, Utc::now() + lease_chrono)
+                .await;
+        }
 
         let claimed =
             self.deliver_pending_room_approval_decision(&org_id, record.card.id(), decision);
@@ -3673,6 +3781,16 @@ impl CommsRuntimeEngine {
                                     turn_id = %orphan.id,
                                     "recovered stale running comms turn past lease timeout"
                                 );
+                                self.cancel_orphaned_pending_comms_approval_cards_for_turn(
+                                    backend.as_ref(),
+                                    &ai_service,
+                                    &org_id,
+                                    &room_id,
+                                    &orphan.id,
+                                    &orphan.target_agent_id,
+                                    error_msg,
+                                )
+                                .await;
                                 if self
                                     .record_and_publish_event(
                                         backend.as_ref(),
@@ -5361,25 +5479,34 @@ fn extract_comms_approval_decision_from_card(
                 (true, "exact_plan_approved".to_string(), None)
             }
             Some(DecisionResolution::Answered { answer }) => {
-                let is_request_changes = record
+                let is_explicit_accept = record
                     .inbox_metadata
                     .get("resolution_action")
                     .and_then(Value::as_str)
-                    == Some("request_changes");
-                let selected_is_reject = record
+                    == Some("accept");
+                let selected_outcome = record
                     .inbox_metadata
                     .get("resolution_selected_option")
                     .and_then(Value::as_str)
-                    .is_some_and(|opt| {
+                    .and_then(|opt| {
                         record
                             .inbox_metadata
                             .get("option_outcomes")
                             .and_then(Value::as_object)
                             .and_then(|outcomes| outcomes.get(opt))
                             .and_then(Value::as_str)
-                            .is_some_and(|outcome| outcome.eq_ignore_ascii_case("reject"))
                     });
-                if is_request_changes || selected_is_reject {
+                let selected_is_approve =
+                    selected_outcome.is_some_and(|o| o.eq_ignore_ascii_case("approve"));
+                let selected_is_reject = selected_outcome.is_some_and(|o| {
+                    o.eq_ignore_ascii_case("reject") || o.eq_ignore_ascii_case("defer")
+                });
+                // Positive allowlist: approve ONLY when `resolution_selected_option` explicitly
+                // maps to `"approve"` in `option_outcomes`, OR `resolution_action` is explicitly
+                // `"accept"` (and does not conflict with a reject/defer option outcome).
+                if selected_is_approve || (is_explicit_accept && !selected_is_reject) {
+                    (true, "answered".to_string(), None)
+                } else {
                     let reason = record
                         .inbox_metadata
                         .get("resolution_note")
@@ -5387,15 +5514,13 @@ fn extract_comms_approval_decision_from_card(
                         .map(str::to_string)
                         .unwrap_or_else(|| answer.clone());
                     (false, "rejected".to_string(), Some(reason))
-                } else {
-                    (true, "answered".to_string(), None)
                 }
             }
-            Some(DecisionResolution::EscalationResolved { .. }) => {
-                (true, "escalation_resolved".to_string(), None)
+            Some(DecisionResolution::EscalationResolved { note }) => {
+                (false, "escalation_resolved".to_string(), Some(note.clone()))
             }
-            Some(DecisionResolution::HoldReconciled { .. }) => {
-                (true, "hold_reconciled".to_string(), None)
+            Some(DecisionResolution::HoldReconciled { note, .. }) => {
+                (false, "hold_reconciled".to_string(), Some(note.clone()))
             }
             Some(DecisionResolution::Rejected { reason }) => {
                 (false, "rejected".to_string(), Some(reason.clone()))
@@ -5446,9 +5571,14 @@ struct CommsRoomApprovalBridge {
 impl CommsRoomApprovalBridge {
     fn lease_extension_chrono(&self) -> ChronoDuration {
         let lease_extension = self
-            .approval_timeout
-            .saturating_add(self.engine.orphan_running_grace);
-        ChronoDuration::from_std(lease_extension).unwrap_or_else(|_| ChronoDuration::seconds(240))
+            .engine
+            .lease_duration()
+            .max(
+                self.approval_timeout
+                    .saturating_add(self.engine.orphan_running_grace),
+            )
+            .saturating_add(ROOM_APPROVAL_LEASE_HEARTBEAT_INTERVAL);
+        ChronoDuration::from_std(lease_extension).unwrap_or_else(|_| ChronoDuration::seconds(390))
     }
 
     fn current_interrupt_reason(&self) -> String {
@@ -5462,7 +5592,7 @@ impl CommsRoomApprovalBridge {
 
     /// Performs the initial lease renewal before registering an approval wait.
     /// Returns `Ok(false)` when the turn is no longer `running` / lease was lost, and immediately
-    /// triggers turn interruption so the caller fails closed.
+    /// triggers turn interruption scoped strictly to `self.turn_id` so the caller fails closed.
     async fn renew_initial_lease(&self) -> bool {
         let ext_chrono = self.lease_extension_chrono();
         match self
@@ -5485,11 +5615,11 @@ impl CommsRoomApprovalBridge {
                 );
                 let _ = self
                     .engine
-                    .interrupt_room_turn(
+                    .interrupt_room_turn_if_active_turn_matches(
                         &self.org_id,
                         &self.room.id,
+                        &self.turn_id,
                         "Turn lease lost before approval wait",
-                        None,
                     )
                     .await;
                 false
@@ -5540,15 +5670,20 @@ impl CommsRoomApprovalBridge {
                     biased;
                     _ = &mut stop_rx => break,
                     _ = lease_tick.tick() => {
-                        match backend
-                            .renew_comms_turn_lease(
+                        let renew_res = tokio::select! {
+                            biased;
+                            _ = &mut stop_rx => break,
+                            res = backend.renew_comms_turn_lease(
                                 &org_id,
                                 &room_id,
                                 &turn_id,
                                 Utc::now() + ext_chrono,
-                            )
-                            .await
-                        {
+                            ) => res,
+                        };
+                        if !matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                            break;
+                        }
+                        match renew_res {
                             Ok(true) => {}
                             Ok(false) => {
                                 tracing::warn!(
@@ -5558,11 +5693,11 @@ impl CommsRoomApprovalBridge {
                                     "comms turn lease lost during approval wait; interrupting turn"
                                 );
                                 let _ = engine
-                                    .interrupt_room_turn(
+                                    .interrupt_room_turn_if_active_turn_matches(
                                         &org_id,
                                         &room_id,
+                                        &turn_id,
                                         "Turn lease lost while awaiting approval",
-                                        None,
                                     )
                                     .await;
                                 break;
@@ -5574,11 +5709,29 @@ impl CommsRoomApprovalBridge {
                         let Some(ref card_id) = inbox_card_id else {
                             continue;
                         };
-                        if let Ok(Some(record)) =
-                            backend.get_decision_card_record(&org_id, card_id).await
+                        let card_res = tokio::select! {
+                            biased;
+                            _ = &mut stop_rx => break,
+                            res = backend.get_decision_card_record(&org_id, card_id) => res,
+                        };
+                        if !matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                            break;
+                        }
+                        if let Ok(Some(record)) = card_res
                             && let Some((decision, approved, resolution_label, safe_reason)) =
                                 extract_comms_approval_decision_from_card(&record)
                         {
+                            let resume_lease =
+                                ChronoDuration::from_std(engine.lease_duration())
+                                    .unwrap_or_else(|_| ChronoDuration::seconds(360));
+                            let _ = backend
+                                .renew_comms_turn_lease(
+                                    &org_id,
+                                    &room_id,
+                                    &turn_id,
+                                    Utc::now() + resume_lease,
+                                )
+                                .await;
                             if let Some((r_id, t_id, agent_id, sent)) = engine
                                 .deliver_pending_room_approval_decision(&org_id, card_id, decision)
                                 && sent
@@ -5942,6 +6095,23 @@ impl ChatApprovalBridge for CommsRoomApprovalBridge {
             )
             .await
     }
+
+    async fn on_approval_wait_finished(&self) {
+        if self.interrupt_flag.load(Ordering::SeqCst) {
+            return;
+        }
+        let lease_chrono = ChronoDuration::from_std(self.engine.lease_duration())
+            .unwrap_or_else(|_| ChronoDuration::seconds(360));
+        let _ = self
+            .backend
+            .renew_comms_turn_lease(
+                &self.org_id,
+                &self.room.id,
+                &self.turn_id,
+                Utc::now() + lease_chrono,
+            )
+            .await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5998,12 +6168,6 @@ async fn prepare_comms_approval_card(
                         .map(|p| &p.product_id)
                         .filter(|pid| is_active_product(pid))
                         .cloned()
-                })
-                .or_else(|| {
-                    products
-                        .iter()
-                        .find(|p| !p.product.status().is_archived())
-                        .map(|p| p.product.id().clone())
                 })?
         }
     };
@@ -8671,5 +8835,375 @@ mod tests {
             1,
             "subsequent retry must not duplicate message_posted"
         );
+    }
+
+    #[test]
+    fn extract_comms_approval_decision_uses_positive_allowlist() {
+        use dispatch_core::{
+            ActionType, DecisionActor, RepoIdentifier, Sha256Digest, TerminalOutcome,
+        };
+
+        let org_id = OrgId::new("org_allowlist").unwrap();
+        let prod_id = ProductId::new("prod_allowlist").unwrap();
+        let make_rec = |card: DecisionCard, meta: Value| DecisionCardRecord {
+            card,
+            inbox_metadata: meta,
+            created_at: Utc::now(),
+            resolved_at: Some(Utc::now()),
+        };
+
+        // 1. Approved -> Approved
+        let mut c_approved = DecisionCard::new(
+            DecisionCardId::new("card_al_1").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Approve",
+            DecisionCardKind::PlanActionApproval {
+                summary: "Open PR".into(),
+                action: ActionType::OpenPullRequest,
+                target_environment: None,
+                repository: Some(RepoIdentifier::parse("acme/core").unwrap()),
+            },
+        )
+        .unwrap();
+        c_approved.approve_plan_action(None, "owner-1").unwrap();
+        let (dec, approved, _, _) =
+            extract_comms_approval_decision_from_card(&make_rec(c_approved, json!({}))).unwrap();
+        assert!(approved && dec.is_approved());
+
+        // 2. ExactPlanApproved -> Approved
+        let sha = Sha256Digest::parse("b".repeat(64)).unwrap();
+        let mut c_exact = DecisionCard::new(
+            DecisionCardId::new("card_al_2").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Exact",
+            DecisionCardKind::InfraExactPlanApproval {
+                summary: "Apply".into(),
+                target_environment: dispatch_core::TargetEnvironment::staging(),
+                plan_sha256: sha.clone(),
+                artifact_ref: None,
+            },
+        )
+        .unwrap();
+        c_exact
+            .approve_infra_exact_plan(sha, None, "owner-1")
+            .unwrap();
+        let (dec, approved, _, _) =
+            extract_comms_approval_decision_from_card(&make_rec(c_exact, json!({}))).unwrap();
+        assert!(approved && dec.is_approved());
+
+        // 3. Answered with explicit `resolution_action: "accept"` -> Approved
+        let mut c_ans_accept = DecisionCard::new(
+            DecisionCardId::new("card_al_3").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Clarify",
+            DecisionCardKind::ClarificationQuestion {
+                question: "Proceed?".into(),
+                options: vec!["Approve action".into(), "Reject action".into()],
+            },
+        )
+        .unwrap();
+        c_ans_accept
+            .answer_clarification("Approve action", "owner-1")
+            .unwrap();
+        let (dec, approved, _, _) = extract_comms_approval_decision_from_card(&make_rec(
+            c_ans_accept.clone(),
+            json!({ "resolution_action": "accept" }),
+        ))
+        .unwrap();
+        assert!(approved && dec.is_approved());
+
+        // 4. Answered with selected option explicitly mapped to "approve" in option_outcomes -> Approved
+        let (dec, approved, _, _) = extract_comms_approval_decision_from_card(&make_rec(
+            c_ans_accept.clone(),
+            json!({
+                "resolution_action": "choose_alternative",
+                "resolution_selected_option": "Approve action",
+                "option_outcomes": { "Approve action": "approve", "Reject action": "reject" }
+            }),
+        ))
+        .unwrap();
+        assert!(approved && dec.is_approved());
+
+        // 5. Answered with missing metadata / unmapped option / request_changes / reject option -> Rejected
+        for bad_meta in [
+            json!({}),
+            json!({ "resolution_action": "request_changes" }),
+            json!({
+                "resolution_action": "choose_alternative",
+                "resolution_selected_option": "Reject action",
+                "option_outcomes": { "Approve action": "approve", "Reject action": "reject" }
+            }),
+            json!({
+                "resolution_action": "choose_alternative",
+                "resolution_selected_option": "Defer",
+                "option_outcomes": { "Approve action": "approve" }
+            }),
+            json!({
+                "resolution_action": "accept",
+                "resolution_selected_option": "Reject action",
+                "option_outcomes": { "Reject action": "reject" }
+            }),
+        ] {
+            let (dec, approved, _, _) = extract_comms_approval_decision_from_card(&make_rec(
+                c_ans_accept.clone(),
+                bad_meta.clone(),
+            ))
+            .unwrap();
+            assert!(
+                !approved && !dec.is_approved(),
+                "Answered card with metadata {bad_meta} must be rejected under positive allowlist"
+            );
+        }
+
+        // 6. EscalationResolved -> Rejected
+        let mut c_esc = DecisionCard::new(
+            DecisionCardId::new("card_al_6").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Esc",
+            DecisionCardKind::EscalationHoldResolution {
+                execution_id: None,
+                reason: "Blocked".into(),
+                is_unknown_outcome_hold: false,
+            },
+        )
+        .unwrap();
+        c_esc.resolve_escalation("Handled", "owner-1").unwrap();
+        let (dec, approved, _, _) =
+            extract_comms_approval_decision_from_card(&make_rec(c_esc, json!({}))).unwrap();
+        assert!(!approved && !dec.is_approved());
+
+        // 7. HoldReconciled -> Rejected
+        let mut c_hold = DecisionCard::new(
+            DecisionCardId::new("card_al_7").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Hold",
+            DecisionCardKind::EscalationHoldResolution {
+                execution_id: Some(dispatch_core::ExecutionId::new("exec_al_1").unwrap()),
+                reason: "Unknown".into(),
+                is_unknown_outcome_hold: true,
+            },
+        )
+        .unwrap();
+        c_hold
+            .reconcile_unknown_hold(TerminalOutcome::Completed, "Checked", "owner-1")
+            .unwrap();
+        let (dec, approved, _, _) =
+            extract_comms_approval_decision_from_card(&make_rec(c_hold, json!({}))).unwrap();
+        assert!(!approved && !dec.is_approved());
+
+        // 8. Rejected / Superseded / Expired -> Rejected
+        let mut c_rej = DecisionCard::new(
+            DecisionCardId::new("card_al_8").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Rej",
+            DecisionCardKind::EscalationHoldResolution {
+                execution_id: None,
+                reason: "No".into(),
+                is_unknown_outcome_hold: false,
+            },
+        )
+        .unwrap();
+        c_rej.reject("Declined", "owner-1").unwrap();
+        let (dec, approved, _, _) =
+            extract_comms_approval_decision_from_card(&make_rec(c_rej, json!({}))).unwrap();
+        assert!(!approved && !dec.is_approved());
+
+        let mut c_sup = DecisionCard::new(
+            DecisionCardId::new("card_al_9").unwrap(),
+            org_id.clone(),
+            prod_id.clone(),
+            "Sup",
+            DecisionCardKind::ClarificationQuestion {
+                question: "Old?".into(),
+                options: Vec::new(),
+            },
+        )
+        .unwrap();
+        c_sup
+            .supersede("Replaced", DecisionActor::operator("owner-1").unwrap())
+            .unwrap();
+        let (dec, approved, _, _) =
+            extract_comms_approval_decision_from_card(&make_rec(c_sup, json!({}))).unwrap();
+        assert!(!approved && !dec.is_approved());
+
+        let mut c_exp = DecisionCard::new(
+            DecisionCardId::new("card_al_10").unwrap(),
+            org_id,
+            prod_id,
+            "Exp",
+            DecisionCardKind::ClarificationQuestion {
+                question: "Old?".into(),
+                options: Vec::new(),
+            },
+        )
+        .unwrap();
+        c_exp.expire().unwrap();
+        let (dec, approved, _, _) =
+            extract_comms_approval_decision_from_card(&make_rec(c_exp, json!({}))).unwrap();
+        assert!(!approved && !dec.is_approved());
+    }
+
+    #[tokio::test]
+    async fn prepare_comms_approval_card_returns_none_for_org_wide_room_even_with_active_product() {
+        let fixture = setup_wake_test_fixture(false).await;
+        let prod_id = ProductId::new("prod_unrelated").unwrap();
+        fixture
+            .backend
+            .seed_product(
+                dispatch_core::Product::new(
+                    prod_id.clone(),
+                    fixture.org_id.clone(),
+                    "Unrelated Product",
+                    "unrelated-product",
+                    "Active product in org",
+                    dispatch_core::ProductStatus::Active,
+                )
+                .unwrap(),
+            )
+            .await;
+
+        let org_wide_room = fixture
+            .backend
+            .get_comms_room(&fixture.org_id, &fixture.room_id)
+            .await
+            .unwrap()
+            .expect("room exists");
+        assert!(org_wide_room.product_id.is_none());
+        assert!(org_wide_room.project_id.is_none());
+        assert!(org_wide_room.ticket_id.is_none());
+
+        let turn_id = RoomTurnId::new("rturn_org_wide_1").unwrap();
+        let agent_id = AgentId::new("agent_org_wide_1").unwrap();
+        let prepared = prepare_comms_approval_card(
+            fixture.backend.as_ref(),
+            &fixture.org_id,
+            &org_wide_room,
+            &turn_id,
+            &agent_id,
+            ActionType::RunTests,
+            "Run workspace tests",
+            None,
+        )
+        .await;
+        assert!(
+            prepared.is_none(),
+            "org-wide room without product_id/project_id/ticket_id must NOT attach to an arbitrary product"
+        );
+
+        // When product_id IS explicitly set, card preparation succeeds.
+        let mut scoped_room = org_wide_room;
+        scoped_room.product_id = Some(prod_id);
+        let prepared_scoped = prepare_comms_approval_card(
+            fixture.backend.as_ref(),
+            &fixture.org_id,
+            &scoped_room,
+            &turn_id,
+            &agent_id,
+            ActionType::RunTests,
+            "Run workspace tests",
+            None,
+        )
+        .await;
+        assert!(
+            prepared_scoped.is_some(),
+            "product-scoped room must prepare an Inbox-backed approval card"
+        );
+    }
+
+    #[tokio::test]
+    async fn lease_extension_and_scoped_turn_interrupt_prevent_stale_heartbeat_crosstalk() {
+        let fixture = setup_wake_test_fixture(false).await;
+        let engine = CommsRuntimeEngine::new()
+            .with_turn_timeout(Duration::from_secs(300))
+            .with_orphan_running_grace(Duration::from_secs(60))
+            .with_approval_timeout(Duration::from_secs(10));
+        let room = fixture
+            .backend
+            .get_comms_room(&fixture.org_id, &fixture.room_id)
+            .await
+            .unwrap()
+            .expect("room exists");
+        let turn_1 = RoomTurnId::new("rturn_stale_hb_1").unwrap();
+        let turn_2 = RoomTurnId::new("rturn_active_hb_2").unwrap();
+
+        let agent_id = AgentId::new("agent_stale_hb_1").unwrap();
+
+        // Finding 7: `lease_extension_chrono()` must at least cover `lease_duration + heartbeat_interval`
+        // even when `approval_timeout` is shorter than `lease_duration`.
+        let bridge = CommsRoomApprovalBridge {
+            engine: engine.clone(),
+            backend: Arc::clone(&fixture.backend) as Arc<dyn OwnerBackend>,
+            ai_service: fixture.ai_service.clone(),
+            org_id: fixture.org_id.clone(),
+            room,
+            turn_id: turn_1.clone(),
+            target_agent_id: agent_id,
+            approval_timeout: Duration::from_secs(10),
+            interrupt_flag: Arc::new(AtomicBool::new(false)),
+            interrupt_reason: Arc::new(StdMutex::new(None)),
+        };
+        let expected_ext = ChronoDuration::from_std(
+            engine
+                .lease_duration()
+                .saturating_add(ROOM_APPROVAL_LEASE_HEARTBEAT_INTERVAL),
+        )
+        .unwrap();
+        assert_eq!(bridge.lease_extension_chrono(), expected_ext);
+
+        // Finding 6: register active turn `T2`, then invoke scoped interrupt for stale `T1`.
+        // `T2` MUST NOT be interrupted!
+        let t2_flag = Arc::new(AtomicBool::new(false));
+        let t2_ctrl = ActiveRoomTurnControl {
+            turn_id: turn_2.clone(),
+            interrupt_flag: Arc::clone(&t2_flag),
+            interrupt_reason: Arc::new(StdMutex::new(None)),
+            cancel_notify: Arc::new(Notify::new()),
+            wait_notify: Arc::new(Notify::new()),
+            token_id: Arc::new(StdMutex::new(None)),
+            auth: fixture.auth.clone(),
+            provider: None,
+            backend: Arc::clone(&fixture.backend) as Arc<dyn OwnerBackend>,
+            ai_service: fixture.ai_service.clone(),
+            performed_room_action: Arc::new(AtomicBool::new(false)),
+        };
+        engine
+            .active_turns
+            .lock()
+            .unwrap()
+            .insert((fixture.org_id.clone(), fixture.room_id.clone()), t2_ctrl);
+
+        let interrupted_t1 = engine
+            .interrupt_room_turn_if_active_turn_matches(
+                &fixture.org_id,
+                &fixture.room_id,
+                &turn_1,
+                "stale T1 lease lost",
+            )
+            .await;
+        assert!(
+            !interrupted_t1,
+            "stale T1 heartbeat must NOT interrupt active turn T2"
+        );
+        assert!(
+            !t2_flag.load(Ordering::SeqCst),
+            "T2 interrupt_flag must remain false"
+        );
+
+        let interrupted_t2 = engine
+            .interrupt_room_turn_if_active_turn_matches(
+                &fixture.org_id,
+                &fixture.room_id,
+                &turn_2,
+                "T2 lease lost",
+            )
+            .await;
+        assert!(interrupted_t2, "matching turn ID T2 MUST be interrupted");
+        assert!(t2_flag.load(Ordering::SeqCst));
     }
 }

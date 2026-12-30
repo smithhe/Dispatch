@@ -1388,6 +1388,43 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(cards)
     }
 
+    async fn list_pending_comms_approval_cards_for_turn(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+    ) -> Result<Vec<DecisionCardRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut cards: Vec<DecisionCardRecord> = guard
+            .decision_cards
+            .values()
+            .filter(|rec| {
+                rec.card.org_id() == org_id
+                    && rec.card.is_pending()
+                    && rec
+                        .inbox_metadata
+                        .get("comms_approval")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    && rec
+                        .inbox_metadata
+                        .get("comms_room_id")
+                        .and_then(Value::as_str)
+                        == Some(room_id.as_str())
+                    && rec
+                        .inbox_metadata
+                        .get("comms_turn_id")
+                        .and_then(Value::as_str)
+                        == Some(turn_id.as_str())
+            })
+            .cloned()
+            .collect();
+        cards.sort_by(|a, b| {
+            (a.created_at, a.card.id().as_str()).cmp(&(b.created_at, b.card.id().as_str()))
+        });
+        Ok(cards)
+    }
+
     async fn get_decision_card_record(
         &self,
         org_id: &OrgId,

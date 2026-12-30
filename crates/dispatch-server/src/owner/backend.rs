@@ -510,6 +510,16 @@ pub trait OwnerBackend: Send + Sync {
         org_id: &OrgId,
     ) -> Result<Vec<DecisionCardRecord>, OwnerError>;
 
+    /// Lists still-`Pending` Decision Inbox cards in `org_id` linked to a specific mid-turn
+    /// comms approval (`inbox_metadata.comms_approval == true`, `comms_room_id == room_id`,
+    /// `comms_turn_id == turn_id`).
+    async fn list_pending_comms_approval_cards_for_turn(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+    ) -> Result<Vec<DecisionCardRecord>, OwnerError>;
+
     async fn get_decision_card_record(
         &self,
         org_id: &OrgId,

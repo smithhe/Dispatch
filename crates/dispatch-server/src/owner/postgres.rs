@@ -1502,6 +1502,39 @@ impl OwnerBackend for PostgresOwnerBackend {
             .map_err(map_db_err)
     }
 
+    async fn list_pending_comms_approval_cards_for_turn(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+    ) -> Result<Vec<DecisionCardRecord>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, product_id, project_id, ticket_id, requested_by,
+                title, payload, resolution, inbox_metadata, created_at, resolved_at
+            FROM decision_cards
+            WHERE org_id = $1
+              AND resolution IS NULL
+              AND (inbox_metadata->>'comms_approval') = 'true'
+              AND (inbox_metadata->>'comms_room_id') = $2
+              AND (inbox_metadata->>'comms_turn_id') = $3
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(turn_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        rows.iter()
+            .map(map_decision_card_record_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
     async fn get_decision_card_record(
         &self,
         org_id: &OrgId,
