@@ -7524,13 +7524,18 @@ fn is_safe_read_only_shell_argv_in_cwd(
         }
         "ls" => {
             let mut after_sep = false;
+            let mut paths = 0usize;
             for arg in args {
                 let a = arg.as_str();
                 if after_sep {
                     if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                         return false;
                     }
+                    paths += 1;
                     continue;
+                }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
                 }
                 if a == "--" {
                     after_sep = true;
@@ -7569,8 +7574,11 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     if !ok {
                         return false;
                     }
-                } else if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
-                    return false;
+                } else {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
                 }
             }
             true
@@ -7642,6 +7650,11 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     after_sep = true;
                     i += 1;
                     continue;
+                }
+                // Reject obsolete `+`-prefixed legacy options before `--` so `tail +1f` /
+                // `tail +f` cannot enable follow mode and standalone `tail +5` cannot read stdin.
+                if a.starts_with('+') {
+                    return false;
                 }
                 if matches!(a, "-n" | "--lines" | "-c" | "--bytes") {
                     let Some(val) = args.get(i + 1) else {
@@ -7728,6 +7741,9 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     i += 1;
                     continue;
                 }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
+                }
                 if a == "--" {
                     after_sep = true;
                     i += 1;
@@ -7772,6 +7788,9 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     paths += 1;
                     continue;
                 }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
+                }
                 if a == "--" {
                     after_sep = true;
                     continue;
@@ -7800,6 +7819,7 @@ fn is_safe_read_only_shell_argv_in_cwd(
         }
         "tree" => {
             let mut after_sep = false;
+            let mut paths = 0usize;
             let mut i = 0usize;
             while i < args.len() {
                 let a = args[i].as_str();
@@ -7807,8 +7827,12 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
                         return false;
                     }
+                    paths += 1;
                     i += 1;
                     continue;
+                }
+                if paths > 0 && a.starts_with('-') {
+                    return false;
                 }
                 if a == "--" {
                     after_sep = true;
@@ -7844,8 +7868,11 @@ fn is_safe_read_only_shell_argv_in_cwd(
                     if !ok {
                         return false;
                     }
-                } else if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
-                    return false;
+                } else {
+                    if !is_confined_read_only_path_in_cwd(a, ws_path, effective_cwd) {
+                        return false;
+                    }
+                    paths += 1;
                 }
                 i += 1;
             }
@@ -37037,8 +37064,13 @@ done
             "cat -n README.md",
             "head -n 5 README.md",
             "tail -n 5 README.md",
+            "tail -n +5 README.md",
             "wc -l README.md",
             "ls -la | tr -d 'a'",
+            "ls -la README.md",
+            "file -b README.md",
+            "stat -c %s README.md",
+            "tree -L 2 src",
         ];
         for cmd in allowed_commands {
             assert!(
@@ -37059,6 +37091,12 @@ done
             "uniq +1",
             "uniq -c +1",
             "ls -la | uniq +1",
+            // Legacy `+`-prefixed obsolete options in `head` / `tail`
+            "tail +5",
+            "tail +1f README.md",
+            "tail +f README.md",
+            "ls -la | tail +1f",
+            "head +5 README.md",
             // Strict POSIX option-before-operand ordering across grep/egrep/fgrep/rg
             "ls -la | grep root -n",
             "ls -la | grep root -A 1",
@@ -37083,6 +37121,15 @@ done
             "wc README.md --",
             "ls -la | tr 'a' -d",
             "ls -la | tr 'a' -- 'b'",
+            // Strict POSIX option-before-operand ordering across ls/file/stat/tree
+            "ls README.md -n",
+            "ls README.md --",
+            "file README.md -b",
+            "file README.md --",
+            "stat README.md -t",
+            "stat README.md --",
+            "tree src -n",
+            "tree src --",
         ];
         for cmd in rejected_commands {
             assert!(
