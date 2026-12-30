@@ -440,6 +440,8 @@ pub struct CommsRuntimeEngine {
     #[cfg(test)]
     test_fail_record_approval_resolved_remaining: Arc<StdMutex<usize>>,
     #[cfg(test)]
+    test_fail_after_commit_approval_resolved_remaining: Arc<StdMutex<usize>>,
+    #[cfg(test)]
     test_fail_renew_lease_skip: Arc<StdMutex<usize>>,
     #[cfg(test)]
     test_fail_renew_lease_remaining: Arc<StdMutex<usize>>,
@@ -505,6 +507,8 @@ impl CommsRuntimeEngine {
             test_fail_latest_approval_event_remaining: Arc::new(StdMutex::new(0)),
             #[cfg(test)]
             test_fail_record_approval_resolved_remaining: Arc::new(StdMutex::new(0)),
+            #[cfg(test)]
+            test_fail_after_commit_approval_resolved_remaining: Arc::new(StdMutex::new(0)),
             #[cfg(test)]
             test_fail_renew_lease_skip: Arc::new(StdMutex::new(0)),
             #[cfg(test)]
@@ -1099,14 +1103,14 @@ impl CommsRuntimeEngine {
             return;
         }
 
-        let mut room_events = None;
+        let mut turn_approval_events = None;
         for (attempt, backoff_ms) in RETRY_BACKOFFS_MS.into_iter().enumerate() {
             match backend
-                .list_comms_events_filtered(org_id, room_id, 0, true, usize::MAX)
+                .list_comms_turn_events_by_type(org_id, room_id, turn_id, "approval_requested")
                 .await
             {
                 Ok(events) => {
-                    room_events = Some(events);
+                    turn_approval_events = Some(events);
                     break;
                 }
                 Err(err) => {
@@ -1116,7 +1120,7 @@ impl CommsRuntimeEngine {
                         turn_id = %turn_id,
                         attempt = attempt + 1,
                         error = ?err,
-                        "failed listing room events while reconciling unresolved approval requests for turn"
+                        "failed listing turn approval_requested events while reconciling unresolved approval requests for turn"
                     );
                     if let Some(delay_ms) = backoff_ms {
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -1124,11 +1128,11 @@ impl CommsRuntimeEngine {
                 }
             }
         }
-        let Some(room_events) = room_events else {
+        let Some(turn_approval_events) = turn_approval_events else {
             return;
         };
         let mut seen_cards = HashSet::new();
-        for ev in room_events {
+        for ev in turn_approval_events {
             if ev.turn_id.as_ref() != Some(turn_id) || ev.event_type != "approval_requested" {
                 continue;
             }
@@ -1349,7 +1353,7 @@ impl CommsRuntimeEngine {
                     if is_local {
                         continue;
                     }
-                    self.finish_turn(
+                    self.finish_turn_with_reconcile(
                         backend.as_ref(),
                         ai_service,
                         &turn.org_id,
@@ -1358,6 +1362,7 @@ impl CommsRuntimeEngine {
                         CommsTurnStatus::Interrupted,
                         Some("Interrupted by server restart".to_string()),
                         "turn_interrupted",
+                        true,
                     )
                     .await;
                     recovered += 1;
@@ -3209,6 +3214,36 @@ impl CommsRuntimeEngine {
             return false;
         }
         for (attempt, backoff_ms) in RETRY_BACKOFFS_MS.into_iter().enumerate() {
+            if attempt > 0 {
+                match self
+                    .latest_approval_resolved_event_for_card(backend, org_id, room_id, card_id)
+                    .await
+                {
+                    Ok(None) => {}
+                    Ok(Some(latest)) => {
+                        if !(supersede_approved && latest.approved) {
+                            return false;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            org_id = %org_id,
+                            room_id = %room_id,
+                            card_id = %card_id,
+                            attempt = attempt + 1,
+                            emit_on_lookup_err,
+                            error = ?err,
+                            "transient error re-checking latest approval_resolved event before retry"
+                        );
+                        if !emit_on_lookup_err {
+                            if let Some(delay_ms) = backoff_ms {
+                                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
             #[cfg(test)]
             let injected_publish_err = {
                 let mut rem = self
@@ -3229,22 +3264,49 @@ impl CommsRuntimeEngine {
                     "injected transient approval_resolved publish error",
                 ))
             } else {
-                self.record_and_publish_event(
-                    backend,
-                    org_id,
-                    room_id,
-                    turn_id.clone(),
-                    "approval_resolved",
-                    json!({
-                        "turn_id": turn_id,
-                        "target_agent_id": target_agent_id,
-                        "decision_card_id": card_id,
-                        "approved": approved,
-                        "resolution": resolution,
-                        "reason": reason,
-                    }),
-                )
-                .await
+                let res = self
+                    .record_and_publish_event(
+                        backend,
+                        org_id,
+                        room_id,
+                        turn_id.clone(),
+                        "approval_resolved",
+                        json!({
+                            "turn_id": turn_id,
+                            "target_agent_id": target_agent_id,
+                            "decision_card_id": card_id,
+                            "approved": approved,
+                            "resolution": resolution,
+                            "reason": reason,
+                        }),
+                    )
+                    .await;
+                #[cfg(test)]
+                let res = match res {
+                    Ok(ev) => {
+                        let drop_ack = {
+                            let mut rem = self
+                                .test_fail_after_commit_approval_resolved_remaining
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if *rem > 0 {
+                                *rem -= 1;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if drop_ack {
+                            Err(OwnerError::ServiceUnavailable(
+                                "injected post-commit approval_resolved ack drop",
+                            ))
+                        } else {
+                            Ok(ev)
+                        }
+                    }
+                    Err(err) => Err(err),
+                };
+                res
             };
             match publish_res {
                 Ok(_) => return true,
@@ -5905,6 +5967,33 @@ impl CommsRuntimeEngine {
         error_message: Option<String>,
         event_type: &str,
     ) {
+        self.finish_turn_with_reconcile(
+            backend,
+            ai_service,
+            org_id,
+            room_id,
+            turn,
+            status,
+            error_message,
+            event_type,
+            false,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_turn_with_reconcile(
+        &self,
+        backend: &dyn OwnerBackend,
+        ai_service: &WorkspaceAiService,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn: &CommsTurnRecord,
+        status: CommsTurnStatus,
+        error_message: Option<String>,
+        event_type: &str,
+        reconcile_unresolved_events: bool,
+    ) {
         let primary = CompleteCommsTurnInput {
             org_id: org_id.clone(),
             room_id: room_id.clone(),
@@ -5973,7 +6062,7 @@ impl CommsRuntimeEngine {
             &turn.id,
             &turn.target_agent_id,
             cleanup_reason,
-            final_status != CommsTurnStatus::Completed,
+            reconcile_unresolved_events,
         )
         .await;
         match self
@@ -12806,6 +12895,318 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "finish_turn(Completed) must NOT emit cancelled for non-pending approval_requested events"
+        );
+    }
+
+    #[tokio::test]
+    async fn round9_turn_events_by_type_finish_turn_scope_and_retry_recheck() {
+        let f = setup_wake_test_fixture(true).await;
+        let engine = CommsRuntimeEngine::new();
+        let agent_a = AgentId::new("agent_wake_a").unwrap();
+        let other_turn_id = RoomTurnId::new("turn_r9_other").unwrap();
+
+        let prod_id = ProductId::new("prod_r9_checks").unwrap();
+        let product = dispatch_core::Product::new(
+            prod_id.clone(),
+            f.org_id.clone(),
+            "Core Product",
+            "core-product-r9-checks",
+            "Core product for round 9 approval checks",
+            dispatch_core::ProductStatus::Active,
+        )
+        .unwrap();
+        let policy = dispatch_core::ProductPolicy {
+            org_id: f.org_id.clone(),
+            product_id: prod_id.clone(),
+            scope: dispatch_core::PolicyScope::new(vec![], vec![], vec![]).unwrap(),
+            execution_guardrails: dispatch_core::ExecutionGuardrails::default(),
+            project_guardrails: dispatch_core::ProjectGuardrails::default(),
+        };
+        f.backend
+            .create_product_with_policy(&product, &policy, &[])
+            .await
+            .unwrap();
+
+        // 1. Verify `list_comms_turn_events_by_type` scopes strictly by turn_id + event_type
+        //    in ascending seq order, ignoring other turns, room-level events, and other types.
+        let card_1 = DecisionCardId::new("card_r9_turn_ev_1").unwrap();
+        let card_2 = DecisionCardId::new("card_r9_turn_ev_2").unwrap();
+        let other_card = DecisionCardId::new("card_r9_other_turn").unwrap();
+        engine
+            .record_and_publish_event(
+                f.backend.as_ref(),
+                &f.org_id,
+                &f.room_id,
+                Some(f.remote_turn_id.clone()),
+                "approval_requested",
+                json!({ "decision_card_id": card_1 }),
+            )
+            .await
+            .unwrap();
+        engine
+            .record_and_publish_event(
+                f.backend.as_ref(),
+                &f.org_id,
+                &f.room_id,
+                Some(f.remote_turn_id.clone()),
+                "delta_text",
+                json!({ "text": "hello" }),
+            )
+            .await
+            .unwrap();
+        engine
+            .record_and_publish_event(
+                f.backend.as_ref(),
+                &f.org_id,
+                &f.room_id,
+                None,
+                "approval_requested",
+                json!({ "decision_card_id": "card_r9_room_level" }),
+            )
+            .await
+            .unwrap();
+        engine
+            .record_and_publish_event(
+                f.backend.as_ref(),
+                &f.org_id,
+                &f.room_id,
+                Some(other_turn_id),
+                "approval_requested",
+                json!({ "decision_card_id": other_card }),
+            )
+            .await
+            .unwrap();
+        engine
+            .record_and_publish_event(
+                f.backend.as_ref(),
+                &f.org_id,
+                &f.room_id,
+                Some(f.remote_turn_id.clone()),
+                "approval_requested",
+                json!({ "decision_card_id": card_2 }),
+            )
+            .await
+            .unwrap();
+
+        let filtered = f
+            .backend
+            .list_comms_turn_events_by_type(
+                &f.org_id,
+                &f.room_id,
+                &f.remote_turn_id,
+                "approval_requested",
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered.len(), 2);
+        assert!(filtered[0].seq < filtered[1].seq);
+        assert_eq!(
+            filtered[0]
+                .payload_json
+                .get("decision_card_id")
+                .and_then(Value::as_str),
+            Some(card_1.as_str())
+        );
+        assert_eq!(
+            filtered[1]
+                .payload_json
+                .get("decision_card_id")
+                .and_then(Value::as_str),
+            Some(card_2.as_str())
+        );
+
+        // 2. Verify local `finish_turn` with non-Completed status (Failed) cancels still-Pending
+        //    Inbox cards without reconciling unresolved `approval_requested` events.
+        let running_turn = f
+            .backend
+            .list_comms_turns(&f.org_id, &f.room_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == f.remote_turn_id)
+            .expect("running turn exists");
+        let pending_card_id = DecisionCardId::new("card_r9_failed_pending").unwrap();
+        let pending_card = DecisionCard::new(
+            pending_card_id.clone(),
+            f.org_id.clone(),
+            prod_id.clone(),
+            "Pending card during failed turn",
+            DecisionCardKind::PlanActionApproval {
+                summary: "Run guarded command".to_string(),
+                action: ActionType::RunTests,
+                target_environment: None,
+                repository: Some(RepoIdentifier::parse("acme/core").unwrap()),
+            },
+        )
+        .unwrap();
+        f.backend
+            .create_decision_card_with_metadata(
+                &pending_card,
+                &json!({
+                    "source": "agent_comms_room",
+                    "comms_approval": true,
+                    "comms_room_id": f.room_id.as_str(),
+                    "comms_turn_id": running_turn.id.as_str(),
+                    "comms_agent_id": agent_a.as_str(),
+                }),
+            )
+            .await
+            .unwrap();
+
+        engine
+            .finish_turn(
+                f.backend.as_ref(),
+                &f.ai_service,
+                &f.org_id,
+                &f.room_id,
+                &running_turn,
+                CommsTurnStatus::Failed,
+                Some("runtime error".to_string()),
+                "turn_failed",
+            )
+            .await;
+
+        let pending_after = f
+            .backend
+            .get_decision_card_record(&f.org_id, &pending_card_id)
+            .await
+            .unwrap()
+            .expect("pending card exists");
+        assert!(
+            !pending_after.card.is_pending(),
+            "finish_turn(Failed) must still cancel orphaned Pending Inbox cards"
+        );
+        assert!(
+            engine
+                .latest_approval_resolved_event_for_card(
+                    f.backend.as_ref(),
+                    &f.org_id,
+                    &f.room_id,
+                    &pending_card_id,
+                )
+                .await
+                .unwrap()
+                .is_some(),
+            "finish_turn(Failed) must emit approval_resolved(cancelled) for cancelled Pending card"
+        );
+        assert!(
+            engine
+                .latest_approval_resolved_event_for_card(
+                    f.backend.as_ref(),
+                    &f.org_id,
+                    &f.room_id,
+                    &card_1,
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "local finish_turn(Failed) must NOT emit cancelled for non-pending approval_requested events"
+        );
+
+        // 3. Verify `record_approval_resolved_with_retry` re-checks latest persisted event on
+        //    retry (`attempt > 0`) so a post-commit ack drop never inserts a duplicate row.
+        let dup_card_id = DecisionCardId::new("card_r9_commit_ack_drop").unwrap();
+        *engine
+            .test_fail_after_commit_approval_resolved_remaining
+            .lock()
+            .unwrap() = 1;
+        let emitted = engine
+            .record_approval_resolved_with_retry(
+                f.backend.as_ref(),
+                &f.org_id,
+                &f.room_id,
+                Some(running_turn.id.clone()),
+                Some(agent_a.clone()),
+                &dup_card_id,
+                true,
+                "approved",
+                None,
+                true,
+                false,
+            )
+            .await;
+        assert!(
+            !emitted,
+            "retry iteration must skip re-emitting once the committed row is observed"
+        );
+        let resolved_rows: Vec<_> = f
+            .backend
+            .list_comms_turn_events_by_type(
+                &f.org_id,
+                &f.room_id,
+                &running_turn.id,
+                "approval_resolved",
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|ev| {
+                ev.payload_json
+                    .get("decision_card_id")
+                    .and_then(Value::as_str)
+                    == Some(dup_card_id.as_str())
+            })
+            .collect();
+        assert_eq!(
+            resolved_rows.len(),
+            1,
+            "commit-ack drop must not produce duplicate approval_resolved rows"
+        );
+
+        // Also verify `supersede_approved = true` still retries and supersedes an `approved = true`
+        // row after a pre-commit publish error, then stops if the cancel commits with an ack drop.
+        *engine
+            .test_fail_record_approval_resolved_remaining
+            .lock()
+            .unwrap() = 1;
+        *engine
+            .test_fail_after_commit_approval_resolved_remaining
+            .lock()
+            .unwrap() = 1;
+        let _ = engine
+            .record_approval_resolved_with_retry(
+                f.backend.as_ref(),
+                &f.org_id,
+                &f.room_id,
+                Some(running_turn.id.clone()),
+                Some(agent_a),
+                &dup_card_id,
+                false,
+                "cancelled",
+                Some("superseded after failure".to_string()),
+                true,
+                true,
+            )
+            .await;
+        let resolved_rows_after: Vec<_> = f
+            .backend
+            .list_comms_turn_events_by_type(
+                &f.org_id,
+                &f.room_id,
+                &running_turn.id,
+                "approval_resolved",
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|ev| {
+                ev.payload_json
+                    .get("decision_card_id")
+                    .and_then(Value::as_str)
+                    == Some(dup_card_id.as_str())
+            })
+            .collect();
+        assert_eq!(
+            resolved_rows_after.len(),
+            2,
+            "supersede_approved must emit exactly one superseding cancelled row without duplicating on ack drop"
+        );
+        assert_eq!(
+            resolved_rows_after[1]
+                .payload_json
+                .get("resolution")
+                .and_then(Value::as_str),
+            Some("cancelled")
         );
     }
 }

@@ -4727,6 +4727,30 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(non_delta_events)
     }
 
+    async fn list_comms_turn_events_by_type(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+        event_type: &str,
+    ) -> Result<Vec<CommsEventRecord>, OwnerError> {
+        let guard = self.inner.read().await;
+        let mut events: Vec<CommsEventRecord> = guard
+            .comms_events
+            .get(&(org_id.clone(), room_id.clone()))
+            .map(|list| {
+                list.iter()
+                    .filter(|ev| {
+                        ev.turn_id.as_ref() == Some(turn_id) && ev.event_type == event_type
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        events.sort_by_key(|e| e.seq);
+        Ok(events)
+    }
+
     async fn get_latest_comms_approval_resolved_event(
         &self,
         org_id: &OrgId,
