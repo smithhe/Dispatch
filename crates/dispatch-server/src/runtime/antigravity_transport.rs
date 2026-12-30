@@ -1402,11 +1402,6 @@ impl AcpProcessTransport for StdAcpProcessTransport {
                 }
                 cmd.env(key, value.as_str());
             }
-            // Prevent host `/etc/gitconfig` and `~/.gitconfig` from injecting external helpers
-            // into read-only git commands executed by the ACP harness.
-            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
-            cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
-            cmd.env("GIT_PAGER", "cat");
 
             #[cfg(unix)]
             {

@@ -2480,9 +2480,12 @@ pub trait AcpChatConnection: Send {
 pub trait AcpChatTransport: Send + Sync {
     /// Spawns a new ACP v1 stdio connection rooted at `working_directory` (or a fresh ephemeral
     /// `0700` directory when `working_directory` is `None`), returning `(connection, resolved_cwd)`.
+    /// When `isolate_git_config` is `true`, host Git configuration (`GIT_CONFIG_GLOBAL`,
+    /// `GIT_CONFIG_SYSTEM`, `GIT_PAGER`) is neutralized for `/comms` read-only inspection safety.
     async fn connect(
         &self,
         working_directory: Option<&Path>,
+        isolate_git_config: bool,
     ) -> Result<(Box<dyn AcpChatConnection>, PathBuf), ChatProviderError>;
 }
 
@@ -2695,6 +2698,7 @@ impl AcpChatTransport for StdAcpChatTransport {
     async fn connect(
         &self,
         working_directory: Option<&Path>,
+        isolate_git_config: bool,
     ) -> Result<(Box<dyn AcpChatConnection>, PathBuf), ChatProviderError> {
         let config = self.config.clone();
         let diagnostic_label = self.diagnostic_label;
@@ -2768,12 +2772,15 @@ impl AcpChatTransport for StdAcpChatTransport {
                         cmd.env(trimmed, val);
                     }
                 }
-                // Prevent host `/etc/gitconfig` and `~/.gitconfig` from injecting external helpers
-                // (`fsmonitor`, `pager`, `diff.external`, `textconv`, `gpg.program`) into
-                // read-only git commands executed by the ACP harness.
-                cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
-                cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
-                cmd.env("GIT_PAGER", "cat");
+                if isolate_git_config {
+                    // Prevent host `/etc/gitconfig` and `~/.gitconfig` from injecting external
+                    // helpers (`fsmonitor`, `pager`, `diff.external`, `textconv`, `gpg.program`)
+                    // into read-only git commands executed by the ACP harness during `/comms`
+                    // turns, while keeping personal `/chat` git config intact.
+                    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+                    cmd.env("GIT_CONFIG_SYSTEM", "/dev/null");
+                    cmd.env("GIT_PAGER", "cat");
+                }
 
                 #[cfg(unix)]
                 {
@@ -3376,6 +3383,40 @@ fn build_acp_chat_mcp_servers(mcp_bin: &str, bridge: Option<&McpBridgeConfig>) -
             "env": env_entries,
         }
     ])
+}
+
+/// Returns the first explicit single-use `allow_once` `optionId` advertised in ACP
+/// `session/request_permission` `params.options`, strictly ignoring `allow_always`.
+fn select_acp_allow_once_option(params: &Value) -> Option<String> {
+    params
+        .get("options")
+        .and_then(Value::as_array)
+        .and_then(|opts| {
+            opts.iter().find_map(|opt| {
+                let kind = opt.get("kind").and_then(Value::as_str)?;
+                if kind == "allow_once" {
+                    opt.get("optionId")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.trim().is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        })
+}
+
+fn build_acp_chat_permission_selected_response(id: &Value, option_id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "outcome": {
+                "outcome": "selected",
+                "optionId": option_id,
+            }
+        },
+    })
 }
 
 fn build_acp_chat_permission_response(id: &Value, params: &Value, allow: bool) -> Value {
@@ -4928,26 +4969,28 @@ fn is_verified_dispatch_mcp_permission_request_inner(
     }
 
     let mut input_objs: Vec<Value> = Vec::new();
-    for input_key in ["rawInput", "args"] {
-        if let Some(raw_input) = tool_call.get(input_key)
-            && !raw_input.is_null()
-        {
-            let valid_raw_input_shape = raw_input.is_object()
-                || raw_input.as_str().is_some_and(|s| {
-                    serde_json::from_str::<Value>(s)
-                        .map(|v| v.is_object())
-                        .unwrap_or(false)
-                });
-            if !valid_raw_input_shape {
+    for container in [tool_call, params_obj] {
+        for input_key in ["rawInput", "input", "args"] {
+            if let Some(raw_input) = container.get(input_key)
+                && !raw_input.is_null()
+            {
+                let valid_raw_input_shape = raw_input.is_object()
+                    || raw_input.as_str().is_some_and(|s| {
+                        serde_json::from_str::<Value>(s)
+                            .map(|v| v.is_object())
+                            .unwrap_or(false)
+                    });
+                if !valid_raw_input_shape {
+                    return false;
+                }
+            }
+
+            let (objs, input_err) = normalize_acp_raw_input_objects(container.get(input_key));
+            if input_err || objs.iter().any(contains_whitespace_padded_key) {
                 return false;
             }
+            input_objs.extend(objs);
         }
-
-        let (objs, input_err) = normalize_acp_raw_input_objects(tool_call.get(input_key));
-        if input_err || objs.iter().any(contains_whitespace_padded_key) {
-            return false;
-        }
-        input_objs.extend(objs);
     }
 
     let mut matched_tool: Option<&'static str> = None;
@@ -5084,7 +5127,17 @@ fn is_verified_dispatch_mcp_permission_request_inner(
             for (k, v) in map {
                 if matches!(
                     k.to_ascii_lowercase().as_str(),
-                    "command" | "cmd" | "shell" | "script" | "argv" | "locations" | "changes"
+                    "command"
+                        | "cmd"
+                        | "commandline"
+                        | "command_line"
+                        | "parsedcmd"
+                        | "parsed_cmd"
+                        | "shell"
+                        | "script"
+                        | "argv"
+                        | "locations"
+                        | "changes"
                 ) {
                     let is_empty_collection = matches!(v, Value::Null)
                         || v.as_array().is_some_and(Vec::is_empty)
@@ -7982,20 +8035,22 @@ fn is_shell_wrapper_binary(program: &str) -> bool {
 }
 
 /// Strictly non-recursive (max 1 unwrap) single-command shell wrapper verifier for provider
-/// execute payloads (e.g. Codex wrapping commands in `/bin/bash -lc 'ls -la'`).
+/// execute payloads (e.g. isolated Codex wrapping commands in `/bin/bash -lc 'ls -la'`).
 ///
-/// Only unwraps an exact 3-token `<shell> (-c|-lc) <inner>` invocation where `<shell>` is in the
-/// POSIX shell allowlist and `<inner>` tokenizes via [`parse_simple_posix_tokens`] into a
-/// non-shell command verified directly by [`is_safe_read_only_shell_argv_in_cwd`].
+/// Only unwraps an exact 3-token `<shell> <flag> <inner>` invocation where `<shell>` is in the
+/// POSIX shell allowlist, `<flag>` is `-c` (or `-lc` ONLY when `allow_login_shell_wrapper` is
+/// `true`), and `<inner>` tokenizes via [`parse_simple_posix_tokens`] into a non-shell command
+/// verified directly by [`is_safe_read_only_shell_argv_in_cwd`].
 fn is_safe_read_only_shell_argv_or_single_wrapper_in_cwd(
     argv: &[String],
     ws_path: &Path,
     effective_cwd: &Path,
+    allow_login_shell_wrapper: bool,
 ) -> bool {
-    if argv.len() == 3
-        && is_shell_wrapper_binary(argv[0].as_str())
-        && matches!(argv[1].as_str(), "-c" | "-lc")
-    {
+    let flag_allowed = argv
+        .get(1)
+        .is_some_and(|flag| flag == "-c" || (allow_login_shell_wrapper && flag == "-lc"));
+    if argv.len() == 3 && is_shell_wrapper_binary(argv[0].as_str()) && flag_allowed {
         let inner = argv[2].as_str();
         if inner.trim().is_empty() {
             return false;
@@ -8015,13 +8070,19 @@ fn is_safe_read_only_command_value_in_cwd(
     val: &Value,
     ws_path: &Path,
     effective_cwd: &Path,
+    allow_login_shell_wrapper: bool,
 ) -> bool {
     match val {
         Value::String(s) => {
             let Some(tokens) = parse_simple_posix_tokens(s) else {
                 return false;
             };
-            is_safe_read_only_shell_argv_or_single_wrapper_in_cwd(&tokens, ws_path, effective_cwd)
+            is_safe_read_only_shell_argv_or_single_wrapper_in_cwd(
+                &tokens,
+                ws_path,
+                effective_cwd,
+                allow_login_shell_wrapper,
+            )
         }
         Value::Array(arr) if !arr.is_empty() => {
             let mut argv = Vec::with_capacity(arr.len());
@@ -8031,7 +8092,12 @@ fn is_safe_read_only_command_value_in_cwd(
                 };
                 argv.push(s.to_string());
             }
-            is_safe_read_only_shell_argv_or_single_wrapper_in_cwd(&argv, ws_path, effective_cwd)
+            is_safe_read_only_shell_argv_or_single_wrapper_in_cwd(
+                &argv,
+                ws_path,
+                effective_cwd,
+                allow_login_shell_wrapper,
+            )
         }
         _ => false,
     }
@@ -8479,7 +8545,40 @@ fn validate_codex_top_level_metadata(
     ws_path: &Path,
     effective_cwd: &Path,
     ws_str: &str,
+    expected_thread_id: Option<&str>,
+    expected_turn_id: Option<&str>,
+    allow_login_shell_wrapper: bool,
 ) -> bool {
+    if let Some(val) = map.get("threadId")
+        && !val.is_null()
+    {
+        let Some(tid) = val.as_str() else {
+            return false;
+        };
+        if tid.trim().is_empty() {
+            return false;
+        }
+        if let Some(exp) = expected_thread_id
+            && tid != exp
+        {
+            return false;
+        }
+    }
+    if let Some(val) = map.get("turnId")
+        && !val.is_null()
+    {
+        let Some(tid) = val.as_str() else {
+            return false;
+        };
+        if tid.trim().is_empty() {
+            return false;
+        }
+        if let Some(exp) = expected_turn_id
+            && tid != exp
+        {
+            return false;
+        }
+    }
     if let Some(val) = map.get("startedAtMs")
         && !val.is_null()
         && val.as_u64().is_none()
@@ -8492,12 +8591,7 @@ fn validate_codex_top_level_metadata(
         let Some(env_id) = val.as_str() else {
             return false;
         };
-        if env_id.is_empty()
-            || env_id.len() > 64
-            || !env_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
+        if env_id != "local" {
             return false;
         }
     }
@@ -8513,13 +8607,22 @@ fn validate_codex_top_level_metadata(
         let Some(arr) = val.as_array() else {
             return false;
         };
+        if arr.is_empty() {
+            return false;
+        }
+        let mut has_accept = false;
         for item in arr {
             match item {
                 Value::String(s)
                     if matches!(
                         s.as_str(),
                         "accept" | "acceptForSession" | "decline" | "cancel"
-                    ) => {}
+                    ) =>
+                {
+                    if s == "accept" {
+                        has_accept = true;
+                    }
+                }
                 Value::Object(obj) if obj.len() == 1 => {
                     let Some(amend_obj) = obj
                         .get("acceptWithExecpolicyAmendment")
@@ -8539,6 +8642,9 @@ fn validate_codex_top_level_metadata(
                 }
                 _ => return false,
             }
+        }
+        if !has_accept {
+            return false;
         }
     }
     if let Some(val) = map.get("commandActions")
@@ -8568,7 +8674,12 @@ fn validate_codex_top_level_metadata(
             }
             if let Some(cmd_val) = action_map.get("command")
                 && !cmd_val.is_null()
-                && !is_safe_read_only_command_value_in_cwd(cmd_val, ws_path, effective_cwd)
+                && !is_safe_read_only_command_value_in_cwd(
+                    cmd_val,
+                    ws_path,
+                    effective_cwd,
+                    allow_login_shell_wrapper,
+                )
             {
                 return false;
             }
@@ -8941,7 +9052,7 @@ fn is_safe_read_only_acp_permission_request(
             if let Some(val) = map.get(*key)
                 && !val.is_null()
             {
-                if !is_safe_read_only_command_value_in_cwd(val, ws_path, &effective_cwd) {
+                if !is_safe_read_only_command_value_in_cwd(val, ws_path, &effective_cwd, false) {
                     return false;
                 }
                 found_command = true;
@@ -8970,8 +9081,15 @@ fn is_safe_read_only_acp_permission_request(
 /// Fail-closed verifier for Codex `item/commandExecution/requestApproval` payloads permitting ONLY
 /// curated read-only inspection commands strictly confined within an existing `workspace_root`
 /// directory (always returns `false` when `workspace_root` is `None`), enforcing a strict
-/// positive payload key allowlist and declared-`cwd` path resolution.
-fn is_safe_read_only_codex_command_approval(params: &Value, workspace_root: Option<&str>) -> bool {
+/// positive payload key allowlist, active thread/turn/environment binding, and declared-`cwd`
+/// path resolution.
+fn is_safe_read_only_codex_command_approval_for_turn(
+    params: &Value,
+    workspace_root: Option<&str>,
+    expected_thread_id: Option<&str>,
+    expected_turn_id: Option<&str>,
+    allow_login_shell_wrapper: bool,
+) -> bool {
     let Some(ws_str) = workspace_root else {
         return false;
     };
@@ -9036,7 +9154,15 @@ fn is_safe_read_only_codex_command_approval(params: &Value, workspace_root: Opti
         return false;
     };
 
-    if !validate_codex_top_level_metadata(map, ws_path, &effective_cwd, ws_str) {
+    if !validate_codex_top_level_metadata(
+        map,
+        ws_path,
+        &effective_cwd,
+        ws_str,
+        expected_thread_id,
+        expected_turn_id,
+        allow_login_shell_wrapper,
+    ) {
         return false;
     }
 
@@ -9061,7 +9187,12 @@ fn is_safe_read_only_codex_command_approval(params: &Value, workspace_root: Opti
             if let Some(val) = c_map.get(*key)
                 && !val.is_null()
             {
-                if !is_safe_read_only_command_value_in_cwd(val, ws_path, &effective_cwd) {
+                if !is_safe_read_only_command_value_in_cwd(
+                    val,
+                    ws_path,
+                    &effective_cwd,
+                    allow_login_shell_wrapper,
+                ) {
                     return false;
                 }
                 found_command = true;
@@ -9069,6 +9200,11 @@ fn is_safe_read_only_codex_command_approval(params: &Value, workspace_root: Opti
         }
     }
     found_command
+}
+
+#[cfg(test)]
+fn is_safe_read_only_codex_command_approval(params: &Value, workspace_root: Option<&str>) -> bool {
+    is_safe_read_only_codex_command_approval_for_turn(params, workspace_root, None, None, true)
 }
 
 fn acp_permission_looks_like_mcp(params: &Value, tool_kind: &str) -> bool {
@@ -9568,7 +9704,9 @@ impl HarnessProvider for AcpChatProvider {
                     stale.conn.terminate().await;
                 }
                 let connect_wd = effective_handle_cwd.as_deref().map(Path::new);
-                let (mut conn, resolved_cwd_path) = transport.connect(connect_wd).await?;
+                let (mut conn, resolved_cwd_path) = transport
+                    .connect(connect_wd, is_comms_room_scoped_mcp)
+                    .await?;
                 let Some(resolved_cwd) = resolved_cwd_path.to_str().map(str::to_string) else {
                     conn.terminate().await;
                     return Err(ChatProviderError::Unavailable {
@@ -10784,7 +10922,9 @@ impl HarnessProvider for AcpChatProvider {
                     let (tool_kind, action, summary) =
                         classify_acp_permission_request(&params, &secret_refs);
                     let looks_like_mcp = acp_permission_looks_like_mcp(&params, &tool_kind);
+                    let mut waited_on_approval_bridge = false;
                     let mut suspended_turn_budget: Option<Duration> = None;
+                    let mut forced_allow_option_id: Option<String> = None;
                     let allow = match req.effective_autonomy {
                         _ if is_comms_room_scoped_mcp
                             && is_verified_comms_room_mcp_permission_request_for_runtime(
@@ -10863,8 +11003,10 @@ impl HarnessProvider for AcpChatProvider {
                                             .as_deref()
                                             .unwrap_or(live.resolved_cwd.as_str()),
                                     ),
-                                ) =>
+                                )
+                                && select_acp_allow_once_option(&params).is_some() =>
                         {
+                            forced_allow_option_id = select_acp_allow_once_option(&params);
                             let _ = event_tx
                                 .send(ChatTurnEvent::ApprovalResolved {
                                     decision_card_id: None,
@@ -10940,12 +11082,19 @@ impl HarnessProvider for AcpChatProvider {
                                 {
                                     None => false,
                                     Some(mut pending) => {
+                                        waited_on_approval_bridge = true;
                                         let card_id = pending.decision_card_id().clone();
-                                        let remaining_turn_budget = deadline
-                                            .saturating_duration_since(tokio::time::Instant::now());
-                                        suspended_turn_budget = Some(remaining_turn_budget);
-                                        let appr_deadline =
-                                            tokio::time::Instant::now() + approval_timeout;
+                                        let appr_deadline = if is_comms_room_scoped_mcp {
+                                            let remaining_turn_budget = deadline
+                                                .saturating_duration_since(
+                                                    tokio::time::Instant::now(),
+                                                );
+                                            suspended_turn_budget = Some(remaining_turn_budget);
+                                            tokio::time::Instant::now() + approval_timeout
+                                        } else {
+                                            (tokio::time::Instant::now() + approval_timeout)
+                                                .min(deadline)
+                                        };
                                         enum AcpApprovalWaitOutcome {
                                             Decided(bool),
                                             TimedOut,
@@ -11115,18 +11264,31 @@ impl HarnessProvider for AcpChatProvider {
                                                 let mut interrupted_during_drain: Option<String> =
                                                     None;
                                                 let owner_decision = if should_drain {
-                                                    let drain_wait = Duration::from_secs(10);
-                                                    tokio::select! {
-                                                        _ = cancel_rx.changed() => {
-                                                            let reason = cancel_rx
-                                                                .borrow()
-                                                                .clone()
-                                                                .unwrap_or_else(|| "interrupted by owner".to_string());
-                                                            interrupted_during_drain = Some(reason);
-                                                            None
-                                                        }
-                                                        res = timeout(drain_wait, pending.receiver_mut()) => {
-                                                            res.ok().and_then(Result::ok)
+                                                    let drain_wait =
+                                                        if suspended_turn_budget.is_some() {
+                                                            Duration::from_secs(10)
+                                                        } else {
+                                                            deadline
+                                                                .saturating_duration_since(
+                                                                    tokio::time::Instant::now(),
+                                                                )
+                                                                .min(Duration::from_secs(10))
+                                                        };
+                                                    if drain_wait.is_zero() {
+                                                        None
+                                                    } else {
+                                                        tokio::select! {
+                                                            _ = cancel_rx.changed() => {
+                                                                let reason = cancel_rx
+                                                                    .borrow()
+                                                                    .clone()
+                                                                    .unwrap_or_else(|| "interrupted by owner".to_string());
+                                                                interrupted_during_drain = Some(reason);
+                                                                None
+                                                            }
+                                                            res = timeout(drain_wait, pending.receiver_mut()) => {
+                                                                res.ok().and_then(Result::ok)
+                                                            }
                                                         }
                                                     }
                                                 } else {
@@ -11167,7 +11329,12 @@ impl HarnessProvider for AcpChatProvider {
                                                     )
                                                     .await);
                                                 }
-                                                if let Some(decision) = owner_decision {
+                                                let within_turn_deadline = suspended_turn_budget
+                                                    .is_some()
+                                                    || tokio::time::Instant::now() < deadline;
+                                                if let Some(decision) = owner_decision
+                                                    && within_turn_deadline
+                                                {
                                                     decision.is_approved()
                                                 } else {
                                                     if removed_waiter {
@@ -11183,7 +11350,15 @@ impl HarnessProvider for AcpChatProvider {
                                                             })
                                                             .await;
                                                     }
-                                                    if remaining_turn_budget.is_zero() {
+                                                    let turn_budget_exhausted =
+                                                        match suspended_turn_budget {
+                                                            Some(rem) => rem.is_zero(),
+                                                            None => {
+                                                                tokio::time::Instant::now()
+                                                                    >= deadline
+                                                            }
+                                                        };
+                                                    if turn_budget_exhausted {
                                                         let reject_reply =
                                                             build_acp_chat_permission_response(
                                                                 req_id, &params, false,
@@ -11230,7 +11405,7 @@ impl HarnessProvider for AcpChatProvider {
                         }
                     };
                     let mut lease_lost_on_resume = false;
-                    if suspended_turn_budget.is_some()
+                    if waited_on_approval_bridge
                         && let Some(ref bridge) = req.approval_bridge
                         && !bridge.on_approval_wait_finished().await
                     {
@@ -11238,7 +11413,11 @@ impl HarnessProvider for AcpChatProvider {
                     }
                     let effective_allow = allow && !lease_lost_on_resume;
                     let reply =
-                        build_acp_chat_permission_response(req_id, &params, effective_allow);
+                        if effective_allow && let Some(ref option_id) = forced_allow_option_id {
+                            build_acp_chat_permission_selected_response(req_id, option_id)
+                        } else {
+                            build_acp_chat_permission_response(req_id, &params, effective_allow)
+                        };
                     if let Err(err) = live.conn.send_frame(reply).await {
                         live.conn.terminate().await;
                         return Err(err);
@@ -12692,6 +12871,7 @@ impl HarnessProvider for CodexChatProvider {
 
                         let mut interrupt_cmd_during_approval: Option<CodexControlCmd> = None;
                         let mut ws_closed_during_approval: Option<ChatProviderError> = None;
+                        let mut waited_on_approval_bridge = false;
                         let mut suspended_turn_budget: Option<Duration> = None;
                         let has_grant_root = params.get("grantRoot").is_some_and(|v| match v {
                             Value::Null => false,
@@ -12722,11 +12902,14 @@ impl HarnessProvider for CodexChatProvider {
                                         "item/commandexecution/requestapproval"
                                             | "item/command_execution/requestapproval"
                                     )
-                                    && is_safe_read_only_codex_command_approval(
+                                    && is_safe_read_only_codex_command_approval_for_turn(
                                         &params,
                                         req.working_directory
                                             .as_deref()
                                             .or(ephemeral_codex_cwd.as_deref()),
+                                        Some(thread_id.as_str()),
+                                        remote_turn_id.as_deref(),
+                                        cfg.isolated_home,
                                     ) =>
                             {
                                 let _ = event_tx
@@ -12823,14 +13006,19 @@ impl HarnessProvider for CodexChatProvider {
                                     {
                                         None => "decline",
                                         Some(mut pending) => {
+                                            waited_on_approval_bridge = true;
                                             let card_id = pending.decision_card_id().clone();
-                                            let remaining_turn_budget = deadline
-                                                .saturating_duration_since(
-                                                    tokio::time::Instant::now(),
-                                                );
-                                            suspended_turn_budget = Some(remaining_turn_budget);
-                                            let appr_deadline =
-                                                tokio::time::Instant::now() + approval_timeout;
+                                            let appr_deadline = if desired_comms_room_scoped {
+                                                let remaining_turn_budget = deadline
+                                                    .saturating_duration_since(
+                                                        tokio::time::Instant::now(),
+                                                    );
+                                                suspended_turn_budget = Some(remaining_turn_budget);
+                                                tokio::time::Instant::now() + approval_timeout
+                                            } else {
+                                                (tokio::time::Instant::now() + approval_timeout)
+                                                    .min(deadline)
+                                            };
                                             enum CodexApprovalWaitOutcome {
                                                 Decided(&'static str),
                                                 TimedOut,
@@ -12952,8 +13140,14 @@ impl HarnessProvider for CodexChatProvider {
                                                         };
                                                     let owner_decision = if should_drain {
                                                         let drain_deadline =
-                                                            tokio::time::Instant::now()
-                                                                + Duration::from_secs(10);
+                                                            if suspended_turn_budget.is_some() {
+                                                                tokio::time::Instant::now()
+                                                                    + Duration::from_secs(10)
+                                                            } else {
+                                                                (tokio::time::Instant::now()
+                                                                    + Duration::from_secs(10))
+                                                                .min(deadline)
+                                                            };
                                                         loop {
                                                             let wait = drain_deadline
                                                                 .saturating_duration_since(
@@ -12988,6 +13182,9 @@ impl HarnessProvider for CodexChatProvider {
                                                     let removed_waiter = removed_early
                                                         .unwrap_or_else(|| pending.take_waiter());
                                                     drop(pending);
+                                                    let within_turn_deadline = suspended_turn_budget
+                                                        .is_some()
+                                                        || tokio::time::Instant::now() < deadline;
                                                     if interrupt_cmd_during_approval.is_some() {
                                                         if removed_waiter {
                                                             let _ = event_tx
@@ -13004,7 +13201,9 @@ impl HarnessProvider for CodexChatProvider {
                                                                 .await;
                                                         }
                                                         "decline"
-                                                    } else if let Some(decision) = owner_decision {
+                                                    } else if let Some(decision) = owner_decision
+                                                        && within_turn_deadline
+                                                    {
                                                         if decision.is_approved() {
                                                             "accept"
                                                         } else {
@@ -13106,7 +13305,7 @@ impl HarnessProvider for CodexChatProvider {
                         }
 
                         let mut lease_lost_on_resume = false;
-                        if suspended_turn_budget.is_some()
+                        if waited_on_approval_bridge
                             && interrupt_cmd_during_approval.is_none()
                             && let Some(ref bridge) = req.approval_bridge
                             && !bridge.on_approval_wait_finished().await
@@ -16244,6 +16443,7 @@ mod tests {
         async fn connect(
             &self,
             working_directory: Option<&Path>,
+            _isolate_git_config: bool,
         ) -> Result<(Box<dyn AcpChatConnection>, PathBuf), ChatProviderError> {
             let wd = working_directory.map(Path::to_path_buf);
             self.connect_cwds
@@ -17295,14 +17495,38 @@ done
             .expect("real stdio ACP subprocess turn must succeed");
         let reply = out.final_text.as_deref().expect("final_text");
         assert!(
-            reply.starts_with("stdio-ok pkg=clean dir=clean git=/dev/null:/dev/null:cat cwd="),
-            "parent Cargo env vars must be scrubbed by env_clear() and GIT_CONFIG_* / GIT_PAGER hardened, got: {reply}"
+            reply.starts_with("stdio-ok pkg=clean dir=clean git=unset:unset:unset cwd="),
+            "ordinary /chat must scrub parent Cargo env vars without suppressing host git config, got: {reply}"
         );
         assert!(
             reply.contains("dispatch-acp-chat-") && !reply.contains("cwd=/var/tmp"),
             "PlanReadOnly must execute in ephemeral 0700 sandbox rather than config.working_directory, got: {reply}"
         );
         assert_eq!(out.new_handle.unwrap()["session_id"], "real_stdio_sess");
+
+        // Comms-room-scoped ACP spawns MUST neutralize host git config and pager.
+        let mut comms_req =
+            sample_turn_request("turn_stdio_comms", 2, ChatAutonomyMode::ApprovalRequired);
+        comms_req.working_directory = None;
+        let mut comms_bridge =
+            McpBridgeConfig::new("http://127.0.0.1:8080", RuntimeSecret::new("tok_stdio"))
+                .with_comms_room_scoped(true);
+        comms_bridge.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_stdio_git_iso".to_string(),
+        );
+        comms_req.mcp_bridge = Some(comms_bridge);
+        let (tx2, _rx2) = mpsc::channel(16);
+        let comms_out = provider
+            .run_turn(comms_req, tx2)
+            .await
+            .expect("real stdio comms ACP subprocess turn must succeed");
+        let comms_reply = comms_out.final_text.as_deref().expect("comms final_text");
+        assert!(
+            comms_reply
+                .starts_with("stdio-ok pkg=clean dir=clean git=/dev/null:/dev/null:cat cwd="),
+            "comms-room ACP spawns must isolate GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM/GIT_PAGER, got: {comms_reply}"
+        );
     }
 
     #[test]
@@ -29320,8 +29544,10 @@ done
         .unwrap();
         std::fs::create_dir_all(ws_dir.path().join("crates")).unwrap();
 
-        let codex = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
-            .expect("valid loopback codex config");
+        let codex = CodexChatProvider::new(
+            CodexAdapterConfig::new(format!("ws://{addr}")).with_isolated_home(true),
+        )
+        .expect("valid loopback codex config");
 
         let mut req = sample_turn_request("t_codex_ro", 1, ChatAutonomyMode::ApprovalRequired);
         req.working_directory = Some(ws_dir.path().to_str().unwrap().to_string());
@@ -29888,6 +30114,16 @@ done
             sample_turn_request("t_suspend_acp", 1, ChatAutonomyMode::ApprovalRequired);
         acp_req.timeout = Duration::from_millis(250);
         acp_req.approval_timeout = Some(Duration::from_secs(1));
+        let mut acp_comms_bridge = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_suspend_acp"),
+        )
+        .with_comms_room_scoped(true);
+        acp_comms_bridge.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_suspend_acp".to_string(),
+        );
+        acp_req.mcp_bridge = Some(acp_comms_bridge);
         acp_req.approval_bridge = Some(Arc::new(DelayedApproveBridge {
             delay: Duration::from_millis(350),
         }));
@@ -29993,6 +30229,16 @@ done
             sample_turn_request("t_suspend_codex", 1, ChatAutonomyMode::ApprovalRequired);
         codex_req.timeout = Duration::from_millis(250);
         codex_req.approval_timeout = Some(Duration::from_secs(1));
+        let mut codex_comms_bridge = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_suspend_codex"),
+        )
+        .with_comms_room_scoped(true);
+        codex_comms_bridge.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_suspend_codex".to_string(),
+        );
+        codex_req.mcp_bridge = Some(codex_comms_bridge);
         codex_req.approval_bridge = Some(Arc::new(DelayedApproveBridge {
             delay: Duration::from_millis(350),
         }));
@@ -30009,6 +30255,153 @@ done
                 .unwrap_or("")
                 .contains("codex resumed after approval")
         );
+
+        // 3. Ordinary `/chat` turns (non-comms-room-scoped) must NOT suspend or extend the turn
+        // deadline during an approval wait: approval wait stays capped by `req.timeout`.
+        let chat_acp_transport = Arc::new(ScriptedAcpTransport::new());
+        chat_acp_transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                .await
+                .unwrap();
+            let snew = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_chat_cap" } }))
+                .await
+                .unwrap();
+            let _prompt = rx.recv().await.unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": 9102,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {
+                        "kind": "edit",
+                        "title": "Edit src/lib.rs",
+                        "rawInput": { "path": "src/lib.rs", "content": "fn ok() {}" }
+                    },
+                    "options": [
+                        { "optionId": "allow", "kind": "allow_once" },
+                        { "optionId": "reject", "kind": "reject_once" }
+                    ]
+                }
+            }))
+            .await
+            .unwrap();
+            let _ = rx.recv().await;
+        });
+        let chat_acp = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&chat_acp_transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut chat_acp_req =
+            sample_turn_request("t_chat_cap_acp", 1, ChatAutonomyMode::ApprovalRequired);
+        chat_acp_req.timeout = Duration::from_millis(120);
+        chat_acp_req.approval_timeout = Some(Duration::from_secs(5));
+        chat_acp_req.approval_bridge = Some(Arc::new(DelayedApproveBridge {
+            delay: Duration::from_secs(2),
+        }));
+        let (chat_ev_tx, _chat_ev_rx) = mpsc::channel(16);
+        let chat_acp_started = Instant::now();
+        let chat_acp_err = chat_acp
+            .run_turn(chat_acp_req, chat_ev_tx)
+            .await
+            .expect_err("ordinary /chat ACP turn must time out at turn deadline");
+        assert!(
+            chat_acp_started.elapsed() < Duration::from_secs(1),
+            "ordinary /chat ACP approval wait must remain bounded by turn deadline"
+        );
+        assert!(
+            matches!(chat_acp_err, ChatProviderError::Unavailable { .. }),
+            "unexpected ordinary /chat ACP timeout error: {chat_acp_err:?}"
+        );
+
+        let chat_codex_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let chat_codex_addr = chat_codex_listener.local_addr().unwrap();
+        let chat_codex_decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let chat_codex_decisions_c = Arc::clone(&chat_codex_decisions);
+        let chat_codex_server = tokio::spawn(async move {
+            let (stream, _) = chat_codex_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v.get("id").cloned();
+                match v.get("method").and_then(Value::as_str).unwrap_or("") {
+                    "initialize" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/start" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "thr_chat_cap" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/start" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn_chat_cap" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 9202,
+                                "method": "item/fileChange/requestApproval",
+                                "params": { "changes": [{ "path": "src/lib.rs" }] }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                            let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                            if let Some(d) = reply["result"]["decision"].as_str() {
+                                chat_codex_decisions_c.lock().unwrap().push(d.to_string());
+                            }
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let chat_codex =
+            CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{chat_codex_addr}")))
+                .expect("codex chat provider");
+        let mut chat_codex_req =
+            sample_turn_request("t_chat_cap_codex", 1, ChatAutonomyMode::ApprovalRequired);
+        chat_codex_req.timeout = Duration::from_millis(120);
+        chat_codex_req.approval_timeout = Some(Duration::from_secs(5));
+        chat_codex_req.approval_bridge = Some(Arc::new(DelayedApproveBridge {
+            delay: Duration::from_secs(2),
+        }));
+        let (chat_codex_ev_tx, _chat_codex_ev_rx) = mpsc::channel(16);
+        let chat_codex_started = Instant::now();
+        let chat_codex_err = chat_codex
+            .run_turn(chat_codex_req, chat_codex_ev_tx)
+            .await
+            .expect_err("ordinary /chat Codex turn must time out at turn deadline");
+        chat_codex_server.await.unwrap();
+        assert!(
+            chat_codex_started.elapsed() < Duration::from_secs(1),
+            "ordinary /chat Codex approval wait must remain bounded by turn deadline"
+        );
+        assert!(
+            matches!(chat_codex_err, ChatProviderError::Unavailable { .. }),
+            "unexpected ordinary /chat Codex timeout error: {chat_codex_err:?}"
+        );
+        assert_eq!(*chat_codex_decisions.lock().unwrap(), vec!["decline"]);
     }
 
     #[tokio::test]
@@ -31610,7 +32003,7 @@ done
                 "turnId": "turn_live_1",
                 "itemId": "exec-124",
                 "startedAtMs": 1798651630027_u64,
-                "environmentId": "local-host_1",
+                "environmentId": "local",
                 "command": wrapped_cmd,
                 "cwd": ws_str,
                 "availableDecisions": ["accept", "decline", "cancel"]
@@ -32100,8 +32493,10 @@ done
             }
         });
 
-        let codex = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
-            .expect("valid loopback codex config");
+        let codex = CodexChatProvider::new(
+            CodexAdapterConfig::new(format!("ws://{addr}")).with_isolated_home(true),
+        )
+        .expect("valid loopback codex config");
         let mut req =
             sample_turn_request("t_live_codex_comms", 1, ChatAutonomyMode::ApprovalRequired);
         req.working_directory = None;
@@ -32294,5 +32689,414 @@ done
             "normal /chat Codex session under ApprovalRequired must STILL escalate ls -la to approval_bridge"
         );
         assert_eq!(*chat_decisions.lock().unwrap(), vec!["decline"]);
+    }
+
+    #[tokio::test]
+    async fn acp_read_only_auto_approval_requires_allow_once_and_never_selects_allow_always() {
+        struct RecordingApproveBridge {
+            requests: Arc<StdMutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingApproveBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests.lock().unwrap().push(req.summary);
+                let card_id = DecisionCardId::new("card_allow_always_guard").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("rejected in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let ws_dir = tempfile::tempdir().expect("allow_once ws tempdir");
+        let ws_str = ws_dir.path().to_str().unwrap().to_string();
+        let ws_str_c = ws_str.clone();
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let observed_outcomes = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let observed_outcomes_c = Arc::clone(&observed_outcomes);
+
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let outcomes = Arc::clone(&observed_outcomes_c);
+            let ws = ws_str_c.clone();
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "sess_allow_once" } }))
+                    .await
+                    .unwrap();
+                let prompt = rx.recv().await.unwrap();
+
+                // Request 1: safe `pwd` offering ONLY `allow_always` + `reject_once` -> MUST NOT auto-approve!
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 9301,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "sess_allow_once",
+                        "toolCall": {
+                            "kind": "execute",
+                            "rawInput": { "CommandLine": "pwd", "Cwd": ws }
+                        },
+                        "options": [
+                            { "optionId": "always_opt", "kind": "allow_always" },
+                            { "optionId": "reject_opt", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let reply1 = rx.recv().await.unwrap();
+                outcomes.lock().unwrap().push(reply1["result"]["outcome"].clone());
+
+                // Request 2: safe `pwd` offering `allow_always`, `allow_once`, `reject_once` ->
+                // MUST auto-approve using strictly `allow_once` optionId.
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 9302,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": "sess_allow_once",
+                        "toolCall": {
+                            "kind": "execute",
+                            "rawInput": { "CommandLine": "pwd", "Cwd": ws }
+                        },
+                        "options": [
+                            { "optionId": "always_opt", "kind": "allow_always" },
+                            { "optionId": "once_opt", "kind": "allow_once" },
+                            { "optionId": "reject_opt", "kind": "reject_once" }
+                        ]
+                    }
+                }))
+                .await
+                .unwrap();
+                let reply2 = rx.recv().await.unwrap();
+                outcomes.lock().unwrap().push(reply2["result"]["outcome"].clone());
+
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "done" }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+
+        let provider = AcpChatProvider::with_transport(
+            RuntimeKind::Antigravity,
+            AcpHarnessConfig::default(),
+            transport,
+        );
+        let mut req =
+            sample_turn_request("t_allow_once_only", 1, ChatAutonomyMode::ApprovalRequired);
+        req.working_directory = Some(ws_str);
+        let mut bridge_cfg = McpBridgeConfig::new(
+            "http://127.0.0.1:8080",
+            RuntimeSecret::new("tok_allow_once"),
+        )
+        .with_comms_room_scoped(true);
+        bridge_cfg.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_allow_once".to_string(),
+        );
+        req.mcp_bridge = Some(bridge_cfg);
+        let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+        req.approval_bridge = Some(Arc::new(RecordingApproveBridge {
+            requests: Arc::clone(&bridge_reqs),
+        }));
+
+        let (ev_tx, mut ev_rx) = mpsc::channel(32);
+        provider
+            .run_turn(req, ev_tx)
+            .await
+            .expect("turn must finish cleanly");
+
+        assert_eq!(
+            bridge_reqs.lock().unwrap().len(),
+            1,
+            "safe pwd offering only allow_always must escalate to approval_bridge"
+        );
+        let outcomes = observed_outcomes.lock().unwrap().clone();
+        assert_eq!(
+            outcomes,
+            vec![
+                json!({ "outcome": "selected", "optionId": "reject_opt" }),
+                json!({ "outcome": "selected", "optionId": "once_opt" }),
+            ]
+        );
+        let mut auto_resolutions = Vec::new();
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let ChatTurnEvent::ApprovalResolved {
+                approved: true,
+                resolution,
+                ..
+            } = ev
+            {
+                auto_resolutions.push(resolution);
+            }
+        }
+        assert_eq!(
+            auto_resolutions,
+            vec!["auto_approved_read_only_inspection".to_string()]
+        );
+    }
+
+    #[test]
+    fn login_shell_wrapper_restricted_to_isolated_codex_only() {
+        let ws_dir = tempfile::tempdir().expect("login shell wrapper ws tempdir");
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        // ACP must reject `/bin/bash -lc 'pwd'` while allowing `/bin/bash -c 'pwd'`.
+        let acp_login_shell = json!({
+            "toolCall": {
+                "kind": "execute",
+                "rawInput": { "CommandLine": "/bin/bash -lc 'pwd'", "Cwd": ws_str }
+            }
+        });
+        assert!(
+            !is_safe_read_only_acp_permission_request(
+                &acp_login_shell,
+                "execute",
+                RuntimeKind::Antigravity,
+                Some(ws_str),
+            ),
+            "ACP must reject login shell -lc wrapper"
+        );
+        let acp_non_login_shell = json!({
+            "toolCall": {
+                "kind": "execute",
+                "rawInput": { "CommandLine": "/bin/bash -c 'pwd'", "Cwd": ws_str }
+            }
+        });
+        assert!(
+            is_safe_read_only_acp_permission_request(
+                &acp_non_login_shell,
+                "execute",
+                RuntimeKind::Antigravity,
+                Some(ws_str),
+            ),
+            "ACP must still permit single non-login -c wrapper"
+        );
+
+        // Isolated Codex (`allow_login_shell_wrapper = true`) allows `/bin/bash -lc 'ls -la'`;
+        // non-isolated Codex (`allow_login_shell_wrapper = false`) rejects `-lc` and accepts `-c`.
+        let codex_login = json!({
+            "kind": "command",
+            "command": "/bin/bash -lc 'ls -la'",
+            "cwd": ws_str,
+            "environmentId": "local",
+            "availableDecisions": ["accept", "cancel"]
+        });
+        assert!(is_safe_read_only_codex_command_approval_for_turn(
+            &codex_login,
+            Some(ws_str),
+            None,
+            None,
+            true,
+        ));
+        assert!(!is_safe_read_only_codex_command_approval_for_turn(
+            &codex_login,
+            Some(ws_str),
+            None,
+            None,
+            false,
+        ));
+
+        let codex_non_login = json!({
+            "kind": "command",
+            "command": "/bin/bash -c 'ls -la'",
+            "cwd": ws_str,
+            "environmentId": "local",
+            "availableDecisions": ["accept", "cancel"]
+        });
+        assert!(is_safe_read_only_codex_command_approval_for_turn(
+            &codex_non_login,
+            Some(ws_str),
+            None,
+            None,
+            false,
+        ));
+    }
+
+    #[test]
+    fn mcp_verifiers_inspect_input_and_reject_command_line_and_parsed_cmd() {
+        let base_room_mcp = json!({
+            "toolCall": {
+                "kind": "mcp",
+                "name": "mcp_dispatch_post_room_message",
+                "rawInput": { "room_id": "room_1", "body": "hello" }
+            }
+        });
+        assert!(is_verified_comms_room_mcp_permission_request_for_runtime(
+            &base_room_mcp,
+            Some("room_1"),
+            RuntimeKind::CursorCloud,
+        ));
+        assert!(
+            is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                &base_room_mcp,
+                RuntimeKind::CursorCloud,
+            )
+        );
+
+        let adversarial_mcp = [
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "rawInput": { "room_id": "room_1", "body": "hello" },
+                    "input": { "CommandLine": "rm -rf /" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "rawInput": { "room_id": "room_1", "CommandLine": "ls" }
+                }
+            }),
+            json!({
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "input": { "parsedCmd": ["ls", "-la"] }
+                }
+            }),
+            json!({
+                "input": { "CommandLine": "rm -rf /" },
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "rawInput": { "room_id": "room_1", "body": "hello" }
+                }
+            }),
+            json!({
+                "input": { "room_id": "room_other" },
+                "toolCall": {
+                    "kind": "mcp",
+                    "name": "mcp_dispatch_post_room_message",
+                    "rawInput": { "room_id": "room_1", "body": "hello" }
+                }
+            }),
+        ];
+        for (idx, bad) in adversarial_mcp.iter().enumerate() {
+            assert!(
+                !is_verified_comms_room_mcp_permission_request_for_runtime(
+                    bad,
+                    Some("room_1"),
+                    RuntimeKind::CursorCloud,
+                ),
+                "room MCP verifier must reject case {idx}: {bad}"
+            );
+            if idx < 4 {
+                assert!(
+                    !is_verified_dispatch_chat_mcp_permission_request_for_runtime(
+                        bad,
+                        RuntimeKind::CursorCloud,
+                    ),
+                    "chat MCP verifier must reject case {idx}: {bad}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codex_command_approval_binds_thread_turn_environment_and_requires_accept_decision() {
+        let ws_dir = tempfile::tempdir().expect("codex bind ws tempdir");
+        let ws_str = ws_dir.path().to_str().unwrap();
+
+        let valid = json!({
+            "kind": "command",
+            "threadId": "thr_active",
+            "turnId": "turn_active",
+            "environmentId": "local",
+            "command": "/bin/bash -lc 'ls -la'",
+            "cwd": ws_str,
+            "availableDecisions": ["accept", "decline", "cancel"]
+        });
+        assert!(is_safe_read_only_codex_command_approval_for_turn(
+            &valid,
+            Some(ws_str),
+            Some("thr_active"),
+            Some("turn_active"),
+            true,
+        ));
+
+        // Mismatched threadId fails closed.
+        assert!(!is_safe_read_only_codex_command_approval_for_turn(
+            &valid,
+            Some(ws_str),
+            Some("thr_other"),
+            Some("turn_active"),
+            true,
+        ));
+
+        // Mismatched turnId fails closed.
+        assert!(!is_safe_read_only_codex_command_approval_for_turn(
+            &valid,
+            Some(ws_str),
+            Some("thr_active"),
+            Some("turn_other"),
+            true,
+        ));
+
+        // Non-"local" environmentId fails closed.
+        for bad_env in ["remote", "local-host_1", "Local", " local ", ""] {
+            let bad = json!({
+                "kind": "command",
+                "threadId": "thr_active",
+                "turnId": "turn_active",
+                "environmentId": bad_env,
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": ["accept", "cancel"]
+            });
+            assert!(
+                !is_safe_read_only_codex_command_approval_for_turn(
+                    &bad,
+                    Some(ws_str),
+                    Some("thr_active"),
+                    Some("turn_active"),
+                    true,
+                ),
+                "non-local environmentId `{bad_env}` must fail closed"
+            );
+        }
+
+        // Empty or accept-less availableDecisions fails closed.
+        for bad_decisions in [
+            json!([]),
+            json!(["decline", "cancel"]),
+            json!(["acceptForSession", "cancel"]),
+        ] {
+            let bad = json!({
+                "kind": "command",
+                "threadId": "thr_active",
+                "turnId": "turn_active",
+                "environmentId": "local",
+                "command": "/bin/bash -lc 'ls -la'",
+                "cwd": ws_str,
+                "availableDecisions": bad_decisions
+            });
+            assert!(
+                !is_safe_read_only_codex_command_approval_for_turn(
+                    &bad,
+                    Some(ws_str),
+                    Some("thr_active"),
+                    Some("turn_active"),
+                    true,
+                ),
+                "availableDecisions without explicit accept must fail closed: {bad}"
+            );
+        }
     }
 }

@@ -74,6 +74,10 @@ pub struct CodexAdapterConfig {
     /// Optional live refcounted map of loopback ports currently owned by Dispatch-managed local
     /// Codex supervisors, dynamically excluded when dialing `external_ws` endpoints.
     pub forbidden_loopback_ports: Option<Arc<StdMutex<HashMap<u16, usize>>>>,
+    /// When `true`, the supervised Codex server runs with a Dispatch-managed isolated `HOME`
+    /// directory (no inherited host login shell profiles), permitting single-level `-lc` wrapper
+    /// inspection during room-scoped read-only command verification.
+    pub isolated_home: bool,
 }
 
 impl CodexAdapterConfig {
@@ -90,6 +94,7 @@ impl CodexAdapterConfig {
             mcp_bin: "dispatch-mcp".to_string(),
             enforce_public_ws_ip: false,
             forbidden_loopback_ports: None,
+            isolated_home: false,
         }
     }
 
@@ -118,6 +123,12 @@ impl CodexAdapterConfig {
         ports: Arc<StdMutex<HashMap<u16, usize>>>,
     ) -> Self {
         self.forbidden_loopback_ports = Some(ports);
+        self
+    }
+
+    /// Marks whether the target Codex server runs inside a Dispatch-managed isolated `HOME`.
+    pub fn with_isolated_home(mut self, isolated_home: bool) -> Self {
+        self.isolated_home = isolated_home;
         self
     }
 
@@ -170,6 +181,7 @@ impl fmt::Debug for CodexAdapterConfig {
             .field("cancel_poll_interval", &self.cancel_poll_interval)
             .field("max_frame_bytes", &self.max_frame_bytes)
             .field("mcp_bin", &self.mcp_bin)
+            .field("isolated_home", &self.isolated_home)
             .finish()
     }
 }

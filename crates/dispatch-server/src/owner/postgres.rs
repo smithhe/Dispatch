@@ -6929,6 +6929,12 @@ impl OwnerBackend for PostgresOwnerBackend {
             UPDATE agent_comms_turns
             SET leased_until = GREATEST(COALESCE(leased_until, $4), $4)
             WHERE org_id = $1 AND room_id = $2 AND id = $3 AND status = 'running'
+              AND EXISTS (
+                  SELECT 1 FROM agent_comms_rooms r
+                  WHERE r.org_id = agent_comms_turns.org_id
+                    AND r.id = agent_comms_turns.room_id
+                    AND r.status = 'active'
+              )
             "#,
         )
         .bind(org_id.as_str())

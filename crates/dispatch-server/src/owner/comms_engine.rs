@@ -10497,6 +10497,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn renew_comms_turn_lease_and_approval_resolution_fail_closed_when_room_paused_or_closed()
+    {
+        for target_status in [CommsRoomStatus::Paused, CommsRoomStatus::Closed] {
+            let f = setup_wake_test_fixture(true).await;
+            let engine = CommsRuntimeEngine::new()
+                .with_turn_timeout(Duration::from_secs(120))
+                .with_approval_timeout(Duration::from_secs(30));
+
+            // Confirm lease renewal succeeds while the parent room is active and the turn is running.
+            let renewed_active = f
+                .backend
+                .renew_comms_turn_lease(
+                    &f.org_id,
+                    &f.room_id,
+                    &f.remote_turn_id,
+                    Utc::now() + ChronoDuration::seconds(30),
+                )
+                .await
+                .unwrap();
+            assert!(
+                renewed_active,
+                "renew_comms_turn_lease must succeed while room is active"
+            );
+
+            // Simulate another replica pausing or closing the parent room while the turn is still running.
+            f.backend
+                .pause_comms_room(
+                    &f.org_id,
+                    &f.room_id,
+                    target_status,
+                    "cross-replica room status transition",
+                    None,
+                )
+                .await
+                .unwrap()
+                .expect("room exists");
+
+            let renewed_after = f
+                .backend
+                .renew_comms_turn_lease(
+                    &f.org_id,
+                    &f.room_id,
+                    &f.remote_turn_id,
+                    Utc::now() + ChronoDuration::seconds(60),
+                )
+                .await
+                .unwrap();
+            assert!(
+                !renewed_after,
+                "renew_comms_turn_lease must return Ok(false) once parent room is {target_status:?}"
+            );
+
+            let agent_a = AgentId::new("agent_wake_a").unwrap();
+            let room = f
+                .backend
+                .get_comms_room(&f.org_id, &f.room_id)
+                .await
+                .unwrap()
+                .expect("room exists");
+
+            let t_flag = Arc::new(AtomicBool::new(false));
+            engine.active_turns.lock().unwrap().insert(
+                (f.org_id.clone(), f.room_id.clone()),
+                ActiveRoomTurnControl {
+                    turn_id: f.remote_turn_id.clone(),
+                    interrupt_flag: Arc::clone(&t_flag),
+                    interrupt_reason: Arc::new(StdMutex::new(None)),
+                    cancel_notify: Arc::new(Notify::new()),
+                    wait_notify: Arc::new(Notify::new()),
+                    token_id: Arc::new(StdMutex::new(None)),
+                    auth: f.auth.clone(),
+                    provider: None,
+                    backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+                    ai_service: f.ai_service.clone(),
+                    performed_room_action: Arc::new(AtomicBool::new(false)),
+                },
+            );
+
+            let room_card_id = DecisionCardId::new("card_room_non_active_guard").unwrap();
+            let (room_tx, mut room_rx) = oneshot::channel::<ChatApprovalDecision>();
+            engine.pending_room_approvals.lock().unwrap().insert(
+                (f.org_id.clone(), f.room_id.clone(), room_card_id.clone()),
+                PendingRoomApprovalEntry {
+                    turn_id: f.remote_turn_id.clone(),
+                    target_agent_id: agent_a.clone(),
+                    created_at: std::time::Instant::now(),
+                    waiter_claimed_by_owner: false,
+                    dropped: false,
+                    state: RoomApprovalState::Pending { tx: room_tx },
+                },
+            );
+
+            let principal = OwnerPrincipal {
+                session_id: "sess_owner_room_guard".to_string(),
+                subject: "owner-room-guard".to_string(),
+                email: Some("owner@example.com".to_string()),
+                name: Some("Owner".to_string()),
+                kind: crate::auth::SessionKind::WebCookie,
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+            };
+
+            let resolve_res = engine
+                .resolve_room_approval(
+                    &f.owner,
+                    &f.auth,
+                    &f.ai_service,
+                    &f.chat_runtime,
+                    &f.hosts,
+                    &principal,
+                    Some(f.org_id.as_str()),
+                    &f.room_id,
+                    &room_card_id,
+                    ResolveCommsApprovalRequest {
+                        approve: true,
+                        note: None,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(resolve_res, Err(OwnerError::Conflict(_))),
+                "resolve_room_approval must fail closed with Conflict when room is {target_status:?}, got: {resolve_res:?}"
+            );
+            assert!(
+                !matches!(
+                    room_rx.try_recv(),
+                    Ok(ChatApprovalDecision::Approved { .. })
+                ),
+                "approval waiter must not receive Approved when room is {target_status:?}"
+            );
+
+            let bridge = CommsRoomApprovalBridge {
+                engine: engine.clone(),
+                backend: Arc::clone(&f.backend) as Arc<dyn OwnerBackend>,
+                ai_service: f.ai_service.clone(),
+                org_id: f.org_id.clone(),
+                room,
+                turn_id: f.remote_turn_id.clone(),
+                target_agent_id: agent_a,
+                approval_timeout: Duration::from_secs(10),
+                interrupt_flag: Arc::new(AtomicBool::new(false)),
+                interrupt_reason: Arc::new(StdMutex::new(None)),
+            };
+            assert!(
+                !bridge.on_approval_wait_finished().await,
+                "on_approval_wait_finished must return false when parent room is {target_status:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn round2_cross_replica_approval_resolved_refuses_approved_true_for_terminal_turn() {
         let f = setup_wake_test_fixture(true).await;
         let engine = CommsRuntimeEngine::new();

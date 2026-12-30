@@ -9038,3 +9038,139 @@ async fn stale_turn_recovery_cancels_orphaned_pending_comms_approval_cards_and_b
         "startup recover_stale_turns must emit approval_resolved(cancelled)"
     );
 }
+
+#[tokio::test]
+async fn renew_comms_turn_lease_returns_false_after_room_paused_or_closed() {
+    use dispatch_core::{CommsRoomKind, CommsRoomStatus, RoomMessageId};
+    use dispatch_server::owner::backend::{
+        ClaimNextCommsTurnResult, CommsParticipantRecord, CommsRoomRecord, EnqueueCommsTurnInput,
+        NewCommsRoomInput, OwnerBackend,
+    };
+
+    for non_active_status in [CommsRoomStatus::Paused, CommsRoomStatus::Closed] {
+        let backend = InMemoryOwnerBackend::new();
+        let org_id = OrgId::new("org_lease_guard").unwrap();
+        backend
+            .seed_organization(
+                Organization::new(org_id.clone(), "Lease Guard Org", "lease-guard-org").unwrap(),
+            )
+            .await
+            .unwrap();
+        let team_id = TeamId::new("team_lease_guard").unwrap();
+        backend
+            .seed_team(Team::new(team_id.clone(), org_id.clone(), "Team", "TM").unwrap())
+            .await
+            .unwrap();
+        let room_id = RoomId::new("room_lease_guard").unwrap();
+        let turn_id = RoomTurnId::new("rturn_lease_guard").unwrap();
+        let agent_id = AgentId::new("agent_lease_guard").unwrap();
+        backend
+            .seed_agent(
+                Agent::new(
+                    agent_id.clone(),
+                    org_id.clone(),
+                    team_id,
+                    "Worker",
+                    "engineer",
+                    RuntimeKind::Codex,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let now = Utc::now();
+
+        backend
+            .create_comms_room(&NewCommsRoomInput {
+                room: CommsRoomRecord {
+                    id: room_id.clone(),
+                    org_id: org_id.clone(),
+                    title: "Lease guard room".to_string(),
+                    topic: "Verify lease renewal stops after room pause or close".to_string(),
+                    kind: CommsRoomKind::IntraTeam,
+                    status: CommsRoomStatus::Active,
+                    pause_reason: None,
+                    created_by_agent_id: None,
+                    created_by_owner: true,
+                    parent_chat_session_id: None,
+                    product_id: None,
+                    project_id: None,
+                    ticket_id: None,
+                    turn_count: 0,
+                    turn_limit: DEFAULT_COMMS_ROOM_TURN_LIMIT,
+                    escalation_card_id: None,
+                    created_at: now,
+                    updated_at: now,
+                    closed_at: None,
+                },
+                participants: vec![CommsParticipantRecord {
+                    room_id: room_id.clone(),
+                    agent_id: agent_id.clone(),
+                    org_id: org_id.clone(),
+                    invited_by_agent_id: None,
+                    invited_by_owner: true,
+                    joined_at: now,
+                }],
+            })
+            .await
+            .unwrap();
+
+        backend
+            .enqueue_comms_turns(&[EnqueueCommsTurnInput {
+                id: turn_id.clone(),
+                org_id: org_id.clone(),
+                room_id: room_id.clone(),
+                triggered_by_message_id: RoomMessageId::new("rmsg_lease_guard_1").unwrap(),
+                target_agent_id: agent_id,
+            }])
+            .await
+            .unwrap();
+
+        let claimed = backend
+            .claim_next_queued_comms_turn(&org_id, &room_id)
+            .await
+            .unwrap();
+        assert!(
+            matches!(claimed, ClaimNextCommsTurnResult::Claimed { .. }),
+            "queued turn must be claimed"
+        );
+
+        assert!(
+            backend
+                .renew_comms_turn_lease(
+                    &org_id,
+                    &room_id,
+                    &turn_id,
+                    Utc::now() + ChronoDuration::seconds(60),
+                )
+                .await
+                .unwrap(),
+            "lease renewal must succeed while room is active"
+        );
+
+        backend
+            .pause_comms_room(
+                &org_id,
+                &room_id,
+                non_active_status,
+                "transitioned by peer replica",
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("room exists");
+
+        assert!(
+            !backend
+                .renew_comms_turn_lease(
+                    &org_id,
+                    &room_id,
+                    &turn_id,
+                    Utc::now() + ChronoDuration::seconds(90),
+                )
+                .await
+                .unwrap(),
+            "lease renewal must fail closed when room status is {non_active_status:?}"
+        );
+    }
+}

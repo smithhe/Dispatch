@@ -7718,6 +7718,7 @@ async fn live_mid_turn_approval_pause_resume_codex_antigravity_and_cursor_follow
         async fn connect(
             &self,
             working_directory: Option<&Path>,
+            _isolate_git_config: bool,
         ) -> Result<(Box<dyn AcpChatConnection>, PathBuf), ChatProviderError> {
             let script = self
                 .scripts

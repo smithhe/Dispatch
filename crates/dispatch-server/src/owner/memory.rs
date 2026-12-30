@@ -4395,6 +4395,12 @@ impl OwnerBackend for InMemoryOwnerBackend {
     ) -> Result<bool, OwnerError> {
         let mut guard = self.inner.write().await;
         let key = (org_id.clone(), room_id.clone());
+        let Some(room) = guard.comms_rooms.get(&key) else {
+            return Ok(false);
+        };
+        if room.status != CommsRoomStatus::Active {
+            return Ok(false);
+        }
         let Some(list) = guard.comms_turns.get_mut(&key) else {
             return Ok(false);
         };
