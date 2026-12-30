@@ -31,11 +31,11 @@ pub use chat_provider::{
     AcpChatConnection, AcpChatProvider, AcpChatTransport, AntigravityChatProvider,
     CancelApprovalOutcome, ChatApprovalBridge, ChatApprovalDecision, ChatApprovalRequest,
     ChatProviderError, ChatProviderRegistry, ChatProviderTurnOutput, ChatProviderTurnRequest,
-    ChatTurnEvent, CodexChatProvider, CursorCloudChatProvider, DEFAULT_CURSOR_ACP_ARGS,
-    DEFAULT_CURSOR_ACP_BINARY, HarnessCapabilities, HarnessProvider, HarnessProviderDescriptor,
-    HarnessProviderRegistry, MockHarnessProvider, MockTurnBehavior, PendingChatApproval,
-    RecordedMockTurnCall, StdAcpChatTransport, normalize_acp_notification,
-    normalize_codex_notification,
+    ChatTurnEvent, CodexChatProvider, CursorCloudChatProvider, DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT,
+    DEFAULT_CURSOR_ACP_ARGS, DEFAULT_CURSOR_ACP_BINARY, HarnessCapabilities, HarnessProvider,
+    HarnessProviderDescriptor, HarnessProviderRegistry, MAX_ACP_CHAT_HANDSHAKE_TIMEOUT,
+    MockHarnessProvider, MockTurnBehavior, PendingChatApproval, RecordedMockTurnCall,
+    StdAcpChatTransport, normalize_acp_notification, normalize_codex_notification,
 };
 pub use codex::{CodexAdapter, CodexAdapterConfig};
 pub use cursor_cloud::{CursorCloudAdapter, CursorCloudAdapterConfig, normalize_cursor_repository};

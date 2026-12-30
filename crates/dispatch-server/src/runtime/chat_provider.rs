@@ -442,6 +442,11 @@ pub trait HarnessProvider: Send + Sync {
 pub const DEFAULT_CURSOR_ACP_BINARY: &str = "cursor-agent";
 /// Default CLI arguments for Cursor Local ACP (`cursor-agent acp`).
 pub const DEFAULT_CURSOR_ACP_ARGS: &[&str] = &["acp"];
+/// Default ACP handshake timeout for interactive chat/comms sessions (45 seconds to accommodate
+/// cold CLI startup, upstream auth/config fetches, and MCP preloading during `session/new`).
+pub const DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(45);
+/// Upper ceiling for ACP chat handshake timeout (60 seconds).
+pub const MAX_ACP_CHAT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Default)]
 struct HarnessProviderRegistryInner {
@@ -603,6 +608,7 @@ impl HarnessProviderRegistry {
                 binary,
                 args,
                 inherit_user_home,
+                handshake_timeout: DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT,
                 ..AcpHarnessConfig::default()
             };
             match AcpChatProvider::cursor_local(cfg) {
@@ -669,6 +675,7 @@ impl HarnessProviderRegistry {
                 binary,
                 args,
                 inherit_user_home,
+                handshake_timeout: DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT,
                 ..AcpHarnessConfig::default()
             };
             match AntigravityChatProvider::new(cfg) {
@@ -5406,7 +5413,7 @@ impl AcpChatProvider {
         config: AcpHarnessConfig,
     ) -> Result<Self, ChatProviderError> {
         config
-            .validate()
+            .validate_with_max_handshake_timeout(MAX_ACP_CHAT_HANDSHAKE_TIMEOUT)
             .map_err(|err| ChatProviderError::Unavailable {
                 reason: err.to_string(),
                 retryable: false,
@@ -24097,5 +24104,88 @@ done
             Some(expected),
             "Codex final_text must match paragraph-separated stream"
         );
+    }
+
+    #[test]
+    fn acp_chat_providers_validate_chat_handshake_timeout_without_changing_writing_default() {
+        assert_eq!(DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT, Duration::from_secs(45));
+        assert_eq!(MAX_ACP_CHAT_HANDSHAKE_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(
+            crate::writing::config::DEFAULT_ACP_HANDSHAKE_TIMEOUT,
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            crate::writing::config::MAX_ACP_HANDSHAKE_TIMEOUT,
+            Duration::from_secs(30)
+        );
+
+        let valid_default_cfg = AcpHarnessConfig {
+            handshake_timeout: DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT,
+            ..AcpHarnessConfig::default()
+        };
+        assert!(
+            valid_default_cfg.validate().is_err(),
+            "writing pipeline config validation must keep its 30s ceiling"
+        );
+
+        let agy = AntigravityChatProvider::new(valid_default_cfg.clone())
+            .expect("AntigravityChatProvider accepts 45s chat handshake timeout");
+        assert_eq!(
+            agy.0.config.as_ref().map(|c| c.handshake_timeout),
+            Some(DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT)
+        );
+
+        let cursor = AcpChatProvider::cursor_local(valid_default_cfg)
+            .expect("Cursor local AcpChatProvider accepts 45s chat handshake timeout");
+        assert_eq!(
+            cursor.config.as_ref().map(|c| c.handshake_timeout),
+            Some(DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT)
+        );
+
+        let max_cfg = AcpHarnessConfig {
+            handshake_timeout: MAX_ACP_CHAT_HANDSHAKE_TIMEOUT,
+            ..AcpHarnessConfig::default()
+        };
+        assert!(AntigravityChatProvider::new(max_cfg.clone()).is_ok());
+        assert!(AcpChatProvider::cursor_local(max_cfg).is_ok());
+
+        let zero_cfg = AcpHarnessConfig {
+            handshake_timeout: Duration::ZERO,
+            ..AcpHarnessConfig::default()
+        };
+        assert!(AntigravityChatProvider::new(zero_cfg.clone()).is_err());
+        assert!(AcpChatProvider::cursor_local(zero_cfg).is_err());
+
+        let too_large_cfg = AcpHarnessConfig {
+            handshake_timeout: MAX_ACP_CHAT_HANDSHAKE_TIMEOUT + Duration::from_secs(1),
+            ..AcpHarnessConfig::default()
+        };
+        assert!(AntigravityChatProvider::new(too_large_cfg.clone()).is_err());
+        assert!(AcpChatProvider::cursor_local(too_large_cfg).is_err());
+
+        // Existing binary, cancel_grace, and isolated_home_dir checks remain enforced.
+        let empty_bin_cfg = AcpHarnessConfig {
+            binary: "   ".to_string(),
+            handshake_timeout: DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT,
+            ..AcpHarnessConfig::default()
+        };
+        assert!(AntigravityChatProvider::new(empty_bin_cfg.clone()).is_err());
+        assert!(AcpChatProvider::cursor_local(empty_bin_cfg).is_err());
+
+        let bad_cancel_cfg = AcpHarnessConfig {
+            handshake_timeout: DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT,
+            cancel_grace: crate::writing::config::MAX_ACP_CANCEL_GRACE + Duration::from_secs(1),
+            ..AcpHarnessConfig::default()
+        };
+        assert!(AntigravityChatProvider::new(bad_cancel_cfg.clone()).is_err());
+        assert!(AcpChatProvider::cursor_local(bad_cancel_cfg).is_err());
+
+        let bad_home_cfg = AcpHarnessConfig {
+            handshake_timeout: DEFAULT_ACP_CHAT_HANDSHAKE_TIMEOUT,
+            isolated_home_dir: Some(PathBuf::from("/tmp/../escape")),
+            ..AcpHarnessConfig::default()
+        };
+        assert!(AntigravityChatProvider::new(bad_home_cfg.clone()).is_err());
+        assert!(AcpChatProvider::cursor_local(bad_home_cfg).is_err());
     }
 }

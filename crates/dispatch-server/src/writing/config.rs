@@ -107,18 +107,25 @@ impl Default for AcpHarnessConfig {
 
 impl AcpHarnessConfig {
     pub fn validate(&self) -> Result<(), WritingError> {
+        self.validate_with_max_handshake_timeout(MAX_ACP_HANDSHAKE_TIMEOUT)
+    }
+
+    pub fn validate_with_max_handshake_timeout(
+        &self,
+        max_handshake_timeout: Duration,
+    ) -> Result<(), WritingError> {
         if self.binary.trim().is_empty() {
             return Err(WritingError::InvalidConfig {
                 field: "acp.binary",
                 reason: "ACP binary must not be empty".to_string(),
             });
         }
-        if self.handshake_timeout.is_zero() || self.handshake_timeout > MAX_ACP_HANDSHAKE_TIMEOUT {
+        if self.handshake_timeout.is_zero() || self.handshake_timeout > max_handshake_timeout {
             return Err(WritingError::InvalidConfig {
                 field: "acp.handshake_timeout",
                 reason: format!(
                     "ACP handshake_timeout must be between 1ms and {:?}",
-                    MAX_ACP_HANDSHAKE_TIMEOUT
+                    max_handshake_timeout
                 ),
             });
         }
