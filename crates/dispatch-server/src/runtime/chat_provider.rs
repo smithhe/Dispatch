@@ -5258,28 +5258,45 @@ const FORBIDDEN_READ_ONLY_SHELL_COMMANDS: &[&str] = &[
     "su",
 ];
 
-/// Curated simple read-only commands allowed without subcommand gating.
-const ALLOWED_SIMPLE_READ_ONLY_COMMANDS: &[&str] = &[
-    "ls", "pwd", "wc", "head", "tail", "cat", "stat", "file", "tree", "which", "uname", "whoami",
-    "id",
+/// Positive allowlist of native ACP read/search tool names when `toolCall.name` / `toolName` is
+/// explicitly populated on a `read` or `search` permission request.
+const ALLOWED_NATIVE_READ_SEARCH_TOOL_NAMES: &[&str] = &[
+    "read",
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "get_file",
+    "open_file",
+    "cat",
+    "list_dir",
+    "list_directory",
+    "ls",
+    "glob",
+    "find_by_name",
+    "find_files",
+    "search",
+    "grep",
+    "grep_search",
+    "ripgrep",
+    "rg",
+    "codebase_search",
+    "search_files",
+    "file_search",
+    "text_search",
+    "find",
 ];
 
-/// Curated strictly read-only `git` subcommands.
-const ALLOWED_GIT_READ_ONLY_SUBCOMMANDS: &[&str] = &[
-    "status",
-    "log",
-    "diff",
-    "show",
-    "rev-parse",
-    "ls-files",
-    "ls-tree",
-    "describe",
-    "blame",
-    "shortlog",
-    "grep",
-    "cat-file",
-    "merge-base",
-    "rev-list",
+/// Positive allowlist of native ACP command-execution tool names when `toolCall.name` / `toolName`
+/// is explicitly populated on an `execute` / `terminal` permission request.
+const ALLOWED_NATIVE_EXECUTE_TOOL_NAMES: &[&str] = &[
+    "execute",
+    "run_command",
+    "terminal",
+    "shell",
+    "bash",
+    "exec_command",
+    "command",
 ];
 
 fn contains_forbidden_raw_shell_chars(raw: &str) -> bool {
@@ -5363,14 +5380,35 @@ fn parse_simple_posix_tokens(command: &str) -> Option<Vec<String>> {
     }
 }
 
+fn is_windows_drive_or_unc_path(trimmed: &str) -> bool {
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") || trimmed.starts_with('\\') {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_absolute_or_home_path(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.starts_with('/')
+        || trimmed.starts_with('~')
+        || is_windows_drive_or_unc_path(trimmed)
+        || Path::new(trimmed).is_absolute()
+}
+
 fn is_sensitive_path_segment(seg_lower: &str) -> bool {
     if seg_lower.is_empty() {
         return false;
     }
-    if seg_lower == ".env"
-        || seg_lower.starts_with(".env.")
-        || seg_lower.ends_with(".env")
-        || seg_lower == ".ssh"
+    // Reject hidden dotfile/dotdir inspection targets (`.git`, `.env*`, `.ssh`, `.netrc`,
+    // `.pgpass`, `.npmrc`, `.secrets`, `.aws`, etc.) while keeping `.` and `..` handled
+    // explicitly by traversal/confinement checks.
+    if seg_lower.starts_with('.') && seg_lower != "." && seg_lower != ".." {
+        return true;
+    }
+    if seg_lower.ends_with(".env")
         || seg_lower == "id_rsa"
         || seg_lower.starts_with("id_rsa.")
         || seg_lower == "id_ed25519"
@@ -5379,28 +5417,25 @@ fn is_sensitive_path_segment(seg_lower: &str) -> bool {
         || seg_lower.starts_with("id_ecdsa.")
         || seg_lower == "auth.json"
         || seg_lower == "host.json"
-        || seg_lower == ".netrc"
-        || seg_lower == ".pgpass"
-        || seg_lower == ".npmrc"
-        || seg_lower == "secrets"
-        || seg_lower == ".secrets"
-        || seg_lower.starts_with("secrets.")
-        || seg_lower.contains("credentials")
-        || seg_lower.contains("oauth-token")
-        || seg_lower.contains("oauth_token")
-        || seg_lower.contains("antigravity-oauth")
+        || seg_lower.contains("credential")
+        || seg_lower.contains("oauth")
+        || seg_lower.contains("token")
+        || seg_lower.contains("secret")
         || seg_lower.contains("private_key")
         || seg_lower.contains("private-key")
         || seg_lower.ends_with(".pem")
         || seg_lower.ends_with(".key")
+        || seg_lower.ends_with(".p12")
+        || seg_lower.ends_with(".pfx")
     {
         return true;
     }
     false
 }
 
-/// Returns `true` when `candidate` targets a sensitive secret/credential path or escapes
-/// `workspace_root` (when known) or contains `..` path traversal.
+/// Returns `true` when `candidate` targets a sensitive secret/credential/dotfile path, contains
+/// `..` traversal, uses home/Windows-drive expansion, or escapes `workspace_root` (or uses ANY
+/// absolute path when `workspace_root` is `None`).
 fn is_sensitive_path_or_arg(candidate: &str, workspace_root: Option<&str>) -> bool {
     let trimmed = candidate.trim();
     if trimmed.is_empty() {
@@ -5413,8 +5448,8 @@ fn is_sensitive_path_or_arg(candidate: &str, workspace_root: Option<&str>) -> bo
         return true;
     }
 
-    // Reject home-directory expansion (`~`, `~/...`, `~user/...`).
-    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+    // Reject home-directory expansion (`~`, `~/...`, `~user/...`) and Windows drive/UNC paths.
+    if trimmed.starts_with('~') || is_windows_drive_or_unc_path(trimmed) {
         return true;
     }
 
@@ -5429,21 +5464,59 @@ fn is_sensitive_path_or_arg(candidate: &str, workspace_root: Option<&str>) -> bo
         return true;
     }
 
-    let mut has_parent_dir = false;
-    for seg in lower.split(['/', '\\']) {
-        if seg == ".." {
-            has_parent_dir = true;
+    // Reject `..` traversal in any segment unconditionally.
+    if lower.split(['/', '\\']).any(|seg| seg == "..") {
+        return true;
+    }
+
+    // Check confinement BEFORE checking dotfile/sensitive segments so an absolute path strictly
+    // inside a workspace root whose own parent path contains a hidden directory (e.g.
+    // `/tmp/.tmpXXXXXX/...` or `/.../.t3/worktrees/...`) inspects the workspace-relative suffix
+    // rather than rejecting the workspace root's own ancestors.
+    let inspect_target_owned: Option<String> = if let Some(ws_str) = workspace_root {
+        let ws = Path::new(ws_str);
+        if is_absolute_or_home_path(trimmed) {
+            if !is_path_strictly_within_workspace(trimmed, ws) {
+                return true;
+            }
+            let norm_root = normalize_absolute_lexical_path(ws);
+            let norm_target = normalize_absolute_lexical_path(Path::new(trimmed));
+            match (norm_root, norm_target) {
+                (Some(r), Some(t)) => match t.strip_prefix(&r) {
+                    Ok(rel) => Some(rel.to_string_lossy().into_owned()),
+                    Err(_) => return true,
+                },
+                _ => return true,
+            }
+        } else {
+            None
         }
-        if is_sensitive_path_segment(seg) {
+    } else if is_absolute_or_home_path(trimmed) {
+        // When no workspace root is bound, reject ALL absolute paths fail-closed.
+        return true;
+    } else {
+        None
+    };
+
+    let inspect_lower = inspect_target_owned
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or(lower);
+    for seg in inspect_lower.split(['/', '\\']) {
+        if seg == ".." || is_sensitive_path_segment(seg) {
             return true;
         }
     }
 
-    // Also inspect git revision-qualified file specs such as `HEAD:.env` or `main:config/auth.json`.
+    // Also inspect git revision-qualified file specs such as `HEAD:.env`, `HEAD:.git/config`,
+    // `HEAD:/etc/passwd`, or `main:config/auth.json`.
     if let Some((_, rhs)) = trimmed.split_once(':')
         && !rhs.is_empty()
         && !trimmed.starts_with('/')
     {
+        if is_absolute_or_home_path(rhs.trim()) {
+            return true;
+        }
         let rhs_lower = rhs.to_ascii_lowercase();
         for seg in rhs_lower.split(['/', '\\']) {
             if seg == ".." || is_sensitive_path_segment(seg) {
@@ -5452,18 +5525,23 @@ fn is_sensitive_path_or_arg(candidate: &str, workspace_root: Option<&str>) -> bo
         }
     }
 
-    if let Some(ws_str) = workspace_root {
-        let ws = Path::new(ws_str);
-        if (has_parent_dir || Path::new(trimmed).is_absolute())
-            && !is_path_strictly_within_workspace(trimmed, ws)
-        {
-            return true;
-        }
-    } else if has_parent_dir {
-        return true;
-    }
-
     false
+}
+
+/// Strictly verifies a path argument for read-only inspection:
+/// - Rejects empty/control/sensitive/dotfile/`..`/home/Windows-drive paths.
+/// - When `workspace_root` is `None`: rejects ALL absolute paths (only safe relative paths pass).
+/// - When `workspace_root` is `Some(root)`: enforces strict canonical/lexical confinement inside
+///   `root` via `is_path_strictly_within_workspace` (catching symlinks escaping `root`).
+fn is_confined_read_only_path(candidate: &str, workspace_root: Option<&str>) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || is_sensitive_path_or_arg(trimmed, workspace_root) {
+        return false;
+    }
+    match workspace_root {
+        Some(ws_str) => is_path_strictly_within_workspace(trimmed, Path::new(ws_str)),
+        None => !is_absolute_or_home_path(trimmed),
+    }
 }
 
 fn token_arg_has_sensitive_value(token: &str, workspace_root: Option<&str>) -> bool {
@@ -5475,11 +5553,49 @@ fn token_arg_has_sensitive_value(token: &str, workspace_root: Option<&str>) -> b
     {
         return true;
     }
-    // Check attached short-flag path forms such as `-C/etc/shadow` or `-f.env`.
-    token.starts_with('-')
-        && !token.starts_with("--")
-        && token.len() > 2
-        && is_sensitive_path_or_arg(&token[2..], workspace_root)
+    // Check attached short-flag path forms such as `-C/etc/shadow` or `-f.env` using UTF-8-safe
+    // char iteration (never byte-slicing `&token[2..]`, which panics on multi-byte flags like `-é`).
+    let mut chars = token.chars();
+    if chars.next() == Some('-')
+        && let Some(flag_ch) = chars.next()
+        && flag_ch != '-'
+    {
+        let rest = chars.as_str();
+        if !rest.is_empty() && is_sensitive_path_or_arg(rest, workspace_root) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether `arg` is a short ASCII flag cluster (`-la`, `-rn`) where every flag char is in
+/// `allowed_chars`. UTF-8 safe (never panics on non-ASCII inputs like `-é` or `-🦀`).
+fn is_short_flag_cluster(arg: &str, allowed_chars: &[char]) -> bool {
+    let Some(rest) = arg.strip_prefix('-') else {
+        return false;
+    };
+    !rest.is_empty() && !rest.starts_with('-') && rest.chars().all(|c| allowed_chars.contains(&c))
+}
+
+fn is_ascii_uint(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_safe_git_ref_or_confined_path(arg: &str, workspace_root: Option<&str>) -> bool {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() || is_sensitive_path_or_arg(trimmed, workspace_root) {
+        return false;
+    }
+    if let Some((lhs, rhs)) = trimmed.split_once(':') {
+        if lhs.trim().is_empty() && rhs.trim().is_empty() {
+            return false;
+        }
+        if !lhs.trim().is_empty() && is_sensitive_path_or_arg(lhs, workspace_root) {
+            return false;
+        }
+        return rhs.trim().is_empty() || is_confined_read_only_path(rhs, workspace_root);
+    }
+    is_confined_read_only_path(trimmed, workspace_root)
 }
 
 fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> bool {
@@ -5498,31 +5614,25 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                 let Some(dir) = args.get(idx + 1) else {
                     return false;
                 };
-                if dir.trim().is_empty() || is_sensitive_path_or_arg(dir, workspace_root) {
-                    return false;
-                }
-                if let Some(ws) = workspace_root
-                    && !is_path_strictly_within_workspace(dir, Path::new(ws))
-                {
+                if !is_confined_read_only_path(dir, workspace_root) {
                     return false;
                 }
                 idx += 2;
             }
-            _ if tok.starts_with("-C") && tok.len() > 2 => {
-                let dir = &tok[2..];
-                if dir.trim().is_empty() || is_sensitive_path_or_arg(dir, workspace_root) {
-                    return false;
-                }
-                if let Some(ws) = workspace_root
-                    && !is_path_strictly_within_workspace(dir, Path::new(ws))
+            _ => {
+                if let Some(dir) = tok.strip_prefix("-C")
+                    && !dir.is_empty()
                 {
-                    return false;
+                    if !is_confined_read_only_path(dir, workspace_root) {
+                        return false;
+                    }
+                    idx += 1;
+                    continue;
                 }
-                idx += 1;
+                // Reject `-c`, `--config-env`, `--git-dir`, `--work-tree`, `--exec-path`,
+                // `--upload-pack`, `--receive-pack`, and any other unknown global option.
+                return false;
             }
-            // Reject `-c`, `--config-env`, `--git-dir`, `--work-tree`, `--exec-path`,
-            // `--upload-pack`, `--receive-pack`, and any other unknown global option fail-closed.
-            _ => return false,
         }
     }
 
@@ -5552,26 +5662,750 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
             || a == "-o"
             || (a.starts_with("-o") && !a.starts_with("--"))
             || a == "--ext-diff"
+            || a == "--textconv"
             || a == "--no-index"
             || a == "--open-files-in-pager"
             || a == "-O"
+            || a == "--paginate"
         {
             return false;
         }
     }
 
-    if ALLOWED_GIT_READ_ONLY_SUBCOMMANDS.contains(&subcmd) {
-        return true;
-    }
-
     match subcmd {
+        "status" => {
+            let mut after_sep = false;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if after_sep {
+                    if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "-s" | "--short"
+                            | "-b"
+                            | "--branch"
+                            | "--show-stash"
+                            | "--porcelain"
+                            | "--porcelain=v1"
+                            | "--porcelain=v2"
+                            | "--long"
+                            | "-v"
+                            | "--verbose"
+                            | "-u"
+                            | "-uno"
+                            | "-unormal"
+                            | "-uall"
+                            | "--untracked-files"
+                            | "--untracked-files=no"
+                            | "--untracked-files=normal"
+                            | "--untracked-files=all"
+                            | "--ignored"
+                            | "--ignored=no"
+                            | "--ignored=traditional"
+                            | "--ignored=matching"
+                            | "--ahead-behind"
+                            | "--no-ahead-behind"
+                            | "--renames"
+                            | "--no-renames"
+                            | "--find-renames"
+                            | "-z"
+                            | "--column"
+                            | "--no-column"
+                    ) || is_short_flag_cluster(a, &['s', 'b', 'v', 'z']);
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_confined_read_only_path(a, workspace_root) {
+                    return false;
+                }
+            }
+            true
+        }
+        "log" => {
+            let mut after_sep = false;
+            let mut i = 0usize;
+            while i < sub_args.len() {
+                let a = sub_args[i].as_str();
+                if after_sep {
+                    if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if a == "-n" || a == "--max-count" || a == "--skip" {
+                    let Some(val) = sub_args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_ascii_uint(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if matches!(
+                    a,
+                    "--since"
+                        | "--after"
+                        | "--until"
+                        | "--before"
+                        | "--author"
+                        | "--committer"
+                        | "--grep"
+                        | "--pretty"
+                        | "--format"
+                        | "--date"
+                        | "-S"
+                        | "-G"
+                ) {
+                    let Some(val) = sub_args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.trim().is_empty() || val.starts_with('-') {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--oneline"
+                            | "--stat"
+                            | "--numstat"
+                            | "--shortstat"
+                            | "--name-only"
+                            | "--name-status"
+                            | "--graph"
+                            | "--decorate"
+                            | "--decorate=short"
+                            | "--decorate=full"
+                            | "--decorate=auto"
+                            | "--decorate=no"
+                            | "--no-decorate"
+                            | "--all"
+                            | "--branches"
+                            | "--tags"
+                            | "--remotes"
+                            | "--first-parent"
+                            | "--merges"
+                            | "--no-merges"
+                            | "--reverse"
+                            | "--abbrev-commit"
+                            | "--no-abbrev-commit"
+                            | "--follow"
+                            | "-p"
+                            | "--patch"
+                            | "--no-patch"
+                            | "-s"
+                            | "--no-textconv"
+                            | "--no-ext-diff"
+                            | "--color"
+                            | "--no-color"
+                    ) || a.strip_prefix('-').is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-n").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--max-count=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--skip=").is_some_and(is_ascii_uint)
+                        || a.starts_with("--pretty=")
+                        || a.starts_with("--format=")
+                        || a.starts_with("--date=")
+                        || a.starts_with("--since=")
+                        || a.starts_with("--after=")
+                        || a.starts_with("--until=")
+                        || a.starts_with("--before=")
+                        || a.starts_with("--author=")
+                        || a.starts_with("--committer=")
+                        || a.starts_with("--grep=")
+                        || a.starts_with("--color=");
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        "diff" => {
+            let mut after_sep = false;
+            let mut i = 0usize;
+            while i < sub_args.len() {
+                let a = sub_args[i].as_str();
+                if after_sep {
+                    if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if a == "-U" {
+                    let Some(val) = sub_args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_ascii_uint(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--cached"
+                            | "--staged"
+                            | "--stat"
+                            | "--numstat"
+                            | "--shortstat"
+                            | "--summary"
+                            | "--name-only"
+                            | "--name-status"
+                            | "--check"
+                            | "--compact-summary"
+                            | "--raw"
+                            | "--patch"
+                            | "-p"
+                            | "-w"
+                            | "--ignore-all-space"
+                            | "-b"
+                            | "--ignore-space-change"
+                            | "--ignore-space-at-eol"
+                            | "--ignore-blank-lines"
+                            | "--word-diff"
+                            | "--color"
+                            | "--no-color"
+                            | "--no-ext-diff"
+                            | "--no-textconv"
+                            | "--no-prefix"
+                            | "--submodule"
+                            | "--find-renames"
+                            | "-M"
+                            | "--find-copies"
+                            | "-C"
+                            | "--relative"
+                    ) || a.strip_prefix("-U").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--unified=").is_some_and(is_ascii_uint)
+                        || a.starts_with("--word-diff=")
+                        || a.starts_with("--color=")
+                        || a.starts_with("--submodule=")
+                        || a.starts_with("--find-renames=")
+                        || a.starts_with("--diff-filter=")
+                        || a.starts_with("--relative=");
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                    return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        "show" => {
+            let mut after_sep = false;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if after_sep {
+                    if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--stat"
+                            | "--numstat"
+                            | "--shortstat"
+                            | "--name-only"
+                            | "--name-status"
+                            | "--oneline"
+                            | "--no-patch"
+                            | "-s"
+                            | "-p"
+                            | "--patch"
+                            | "--color"
+                            | "--no-color"
+                            | "--no-ext-diff"
+                            | "--no-textconv"
+                            | "--abbrev-commit"
+                            | "--no-abbrev-commit"
+                    ) || a.starts_with("--pretty=")
+                        || a.starts_with("--format=")
+                        || a.starts_with("--date=")
+                        || a.starts_with("--color=");
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                    return false;
+                }
+            }
+            true
+        }
+        "rev-parse" => {
+            for arg in sub_args {
+                let a = arg.as_str();
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--abbrev-ref"
+                            | "--short"
+                            | "--verify"
+                            | "--show-toplevel"
+                            | "--show-prefix"
+                            | "--show-cdup"
+                            | "--is-inside-work-tree"
+                            | "--is-bare-repository"
+                            | "--symbolic"
+                            | "--symbolic-full-name"
+                            | "--quiet"
+                            | "-q"
+                            | "--"
+                    ) || a.strip_prefix("--short=").is_some_and(is_ascii_uint)
+                        || a.starts_with("--abbrev-ref=");
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                    return false;
+                }
+            }
+            true
+        }
+        "ls-files" => {
+            let mut after_sep = false;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if after_sep {
+                    if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--cached"
+                            | "-d"
+                            | "--deleted"
+                            | "-m"
+                            | "--modified"
+                            | "--others"
+                            | "--ignored"
+                            | "-s"
+                            | "--stage"
+                            | "-u"
+                            | "--unmerged"
+                            | "-k"
+                            | "--killed"
+                            | "--exclude-standard"
+                            | "-z"
+                            | "--full-name"
+                            | "--error-unmatch"
+                    ) || is_short_flag_cluster(a, &['d', 'm', 's', 'u', 'k', 'z']);
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_confined_read_only_path(a, workspace_root) {
+                    return false;
+                }
+            }
+            true
+        }
+        "ls-tree" => {
+            let mut after_sep = false;
+            let mut positional = 0usize;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if after_sep {
+                    if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "-d" | "-r"
+                            | "-t"
+                            | "-l"
+                            | "--long"
+                            | "-z"
+                            | "--name-only"
+                            | "--name-status"
+                            | "--full-name"
+                            | "--full-tree"
+                            | "--abbrev"
+                    ) || is_short_flag_cluster(a, &['d', 'r', 't', 'l', 'z'])
+                        || a.strip_prefix("--abbrev=").is_some_and(is_ascii_uint)
+                        || a.starts_with("--format=");
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if positional == 0 {
+                        if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                            return false;
+                        }
+                    } else if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    positional += 1;
+                }
+            }
+            positional >= 1
+        }
+        "describe" => {
+            for arg in sub_args {
+                let a = arg.as_str();
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--tags"
+                            | "--all"
+                            | "--long"
+                            | "--exact-match"
+                            | "--always"
+                            | "--dirty"
+                            | "--broken"
+                            | "--first-parent"
+                            | "--contains"
+                            | "--"
+                    ) || a.strip_prefix("--abbrev=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--candidates=").is_some_and(is_ascii_uint)
+                        || a.starts_with("--dirty=")
+                        || a.starts_with("--match=")
+                        || a.starts_with("--exclude=");
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                    return false;
+                }
+            }
+            true
+        }
+        "blame" => {
+            let mut after_sep = false;
+            let mut i = 0usize;
+            let mut positional = 0usize;
+            while i < sub_args.len() {
+                let a = sub_args[i].as_str();
+                if after_sep {
+                    if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    positional += 1;
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if a == "-L" {
+                    let Some(val) = sub_args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.trim().is_empty() || val.starts_with('-') {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "-n" | "--show-number"
+                            | "-e"
+                            | "--show-email"
+                            | "-w"
+                            | "-s"
+                            | "-l"
+                            | "-t"
+                            | "-f"
+                            | "--show-name"
+                            | "--line-porcelain"
+                            | "--porcelain"
+                            | "--incremental"
+                            | "--color-lines"
+                            | "--no-textconv"
+                    ) || a.strip_prefix("-L").is_some_and(|v| !v.is_empty())
+                        || a.starts_with("--date=")
+                        || a.strip_prefix("--abbrev=").is_some_and(is_ascii_uint);
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                        return false;
+                    }
+                    positional += 1;
+                }
+                i += 1;
+            }
+            positional >= 1
+        }
+        "shortlog" => {
+            let mut after_sep = false;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if after_sep {
+                    if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--summary"
+                            | "--numbered"
+                            | "--email"
+                            | "--committer"
+                            | "--no-merges"
+                            | "--all"
+                            | "--branches"
+                            | "--tags"
+                    ) || is_short_flag_cluster(a, &['s', 'n', 'e'])
+                        || a.starts_with("--since=")
+                        || a.starts_with("--until=");
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                    return false;
+                }
+            }
+            true
+        }
+        "grep" => {
+            let mut after_sep = false;
+            let mut saw_pattern = false;
+            let mut i = 0usize;
+            while i < sub_args.len() {
+                let a = sub_args[i].as_str();
+                if after_sep {
+                    if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if a == "-e" {
+                    let Some(val) = sub_args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.is_empty() {
+                        return false;
+                    }
+                    saw_pattern = true;
+                    i += 2;
+                    continue;
+                }
+                if matches!(a, "-A" | "-B" | "-C" | "--max-depth") {
+                    let Some(val) = sub_args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_ascii_uint(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--line-number"
+                            | "--ignore-case"
+                            | "--word-regexp"
+                            | "--fixed-strings"
+                            | "--extended-regexp"
+                            | "--perl-regexp"
+                            | "--invert-match"
+                            | "--files-with-matches"
+                            | "--files-without-match"
+                            | "--count"
+                            | "--quiet"
+                            | "--heading"
+                            | "--break"
+                            | "--cached"
+                            | "--untracked"
+                            | "--color"
+                            | "--no-color"
+                    ) || is_short_flag_cluster(
+                        a,
+                        &['n', 'i', 'w', 'F', 'E', 'P', 'v', 'l', 'L', 'h', 'H', 'q'],
+                    ) || a.strip_prefix("-A").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-B").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-C").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--max-depth=").is_some_and(is_ascii_uint)
+                        || a.starts_with("--color=");
+                    if !ok {
+                        return false;
+                    }
+                } else if !saw_pattern {
+                    saw_pattern = true;
+                } else if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                    return false;
+                }
+                i += 1;
+            }
+            saw_pattern
+        }
+        "cat-file" => {
+            let mut positional = 0usize;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if a.starts_with('-') {
+                    let ok = matches!(a, "-t" | "-s" | "-e" | "-p");
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                        return false;
+                    }
+                    positional += 1;
+                }
+            }
+            positional >= 1
+        }
+        "merge-base" => {
+            let mut positional = 0usize;
+            for arg in sub_args {
+                let a = arg.as_str();
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--is-ancestor" | "--all" | "--octopus" | "--independent" | "--fork-point"
+                    );
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                        return false;
+                    }
+                    positional += 1;
+                }
+            }
+            positional >= 2
+        }
+        "rev-list" => {
+            let mut after_sep = false;
+            let mut i = 0usize;
+            let mut positional = 0usize;
+            while i < sub_args.len() {
+                let a = sub_args[i].as_str();
+                if after_sep {
+                    if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if a == "-n" || a == "--max-count" {
+                    let Some(val) = sub_args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_ascii_uint(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--count"
+                            | "--first-parent"
+                            | "--merges"
+                            | "--no-merges"
+                            | "--left-right"
+                            | "--left-only"
+                            | "--right-only"
+                            | "--reverse"
+                            | "--all"
+                            | "--branches"
+                            | "--tags"
+                            | "--remotes"
+                            | "--abbrev-commit"
+                            | "--oneline"
+                    ) || a.strip_prefix("-n").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--max-count=").is_some_and(is_ascii_uint)
+                        || a.starts_with("--since=")
+                        || a.starts_with("--until=");
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_safe_git_ref_or_confined_path(a, workspace_root) {
+                        return false;
+                    }
+                    positional += 1;
+                }
+                i += 1;
+            }
+            positional >= 1
+                || sub_args
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "--all" | "--branches" | "--tags" | "--remotes"))
+        }
         "branch" => {
             let mut expect_ref_val = false;
             let mut saw_list = false;
             for arg in sub_args {
                 let a = arg.as_str();
                 if expect_ref_val {
-                    if a.starts_with('-') {
+                    if a.starts_with('-') || !is_safe_git_ref_or_confined_path(a, workspace_root) {
                         return false;
                     }
                     expect_ref_val = false;
@@ -5599,7 +6433,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                     _ if a.starts_with('-') => return false,
                     // Bare positional args are only permitted as filter patterns after `--list`.
                     _ => {
-                        if !saw_list {
+                        if !saw_list || is_sensitive_path_or_arg(a, workspace_root) {
                             return false;
                         }
                     }
@@ -5613,7 +6447,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
             for arg in sub_args {
                 let a = arg.as_str();
                 if expect_val {
-                    if a.starts_with('-') {
+                    if a.starts_with('-') || !is_safe_git_ref_or_confined_path(a, workspace_root) {
                         return false;
                     }
                     expect_val = false;
@@ -5626,7 +6460,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                     "-n" | "--contains" | "--no-contains" | "--points-at" => {
                         expect_val = true;
                     }
-                    _ if a.starts_with("-n")
+                    _ if a.strip_prefix("-n").is_some_and(is_ascii_uint)
                         || a.starts_with("--sort=")
                         || a.starts_with("--format=")
                         || a.starts_with("--contains=")
@@ -5636,7 +6470,7 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
                         || a.starts_with("--points-at=") => {}
                     _ if a.starts_with('-') => return false,
                     _ => {
-                        if !saw_list {
+                        if !saw_list || is_sensitive_path_or_arg(a, workspace_root) {
                             return false;
                         }
                     }
@@ -5644,21 +6478,46 @@ fn is_safe_git_read_only_argv(args: &[String], workspace_root: Option<&str>) -> 
             }
             saw_list && !expect_val
         }
+        // Explicitly disallow network-capable `git remote show`: allow ONLY `git remote` with no
+        // args or `-v` / `--verbose`.
         "remote" => match sub_args {
             [] => true,
-            [only] => matches!(only.as_str(), "-v" | "--verbose" | "show"),
-            [first, rest @ ..] if first == "show" => {
-                rest.iter().all(|r| r == "-n" || !r.starts_with('-'))
-            }
+            [only] => matches!(only.as_str(), "-v" | "--verbose"),
             _ => false,
         },
         _ => false,
     }
 }
 
+fn is_safe_head_tail_count(val: &str, allow_plus: bool) -> bool {
+    if let Some(rest) = val.strip_prefix('+') {
+        allow_plus && is_ascii_uint(rest)
+    } else {
+        is_ascii_uint(val)
+    }
+}
+
+fn is_safe_find_numeric_arg(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let body = trimmed
+        .strip_prefix('+')
+        .or_else(|| trimmed.strip_prefix('-'))
+        .unwrap_or(trimmed);
+    if body.is_empty() {
+        return false;
+    }
+    let digits = body
+        .strip_suffix(|c: char| matches!(c, 'b' | 'c' | 'w' | 'k' | 'M' | 'G'))
+        .unwrap_or(body);
+    is_ascii_uint(digits)
+}
+
 /// Fail-closed verifier for pre-tokenized shell argv slices (`Vec<String>` / `&[String]`)
-/// permitting ONLY curated read-only inspection commands without sensitive credential access
-/// or workspace traversal.
+/// permitting ONLY curated read-only inspection commands with explicit positive option allowlists
+/// and strict path confinement without sensitive credential/dotfile access or traversal.
 pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Option<&str>) -> bool {
     if argv.is_empty() {
         return false;
@@ -5687,101 +6546,609 @@ pub(crate) fn is_safe_read_only_shell_argv(argv: &[String], workspace_root: Opti
         }
     }
 
-    if ALLOWED_SIMPLE_READ_ONLY_COMMANDS.contains(&program) {
-        if program == "tail"
-            && args.iter().any(|a| {
-                matches!(a.as_str(), "-f" | "-F" | "--follow") || a.starts_with("--follow=")
-            })
-        {
-            return false;
-        }
-        if program == "tree"
-            && args
-                .iter()
-                .any(|a| a == "-o" || (a.starts_with("-o") && !a.starts_with("--")))
-        {
-            return false;
-        }
-        return true;
-    }
-
     match program {
-        "rg" | "grep" | "egrep" | "fgrep" => {
-            let mut idx = 0usize;
-            while idx < args.len() {
-                let a = args[idx].as_str();
-                if a == "--pre"
-                    || a.starts_with("--pre=")
-                    || a == "--pre-glob"
-                    || a.starts_with("--pre-glob=")
+        "pwd" => args
+            .iter()
+            .all(|a| matches!(a.as_str(), "-L" | "-P" | "--logical" | "--physical")),
+        "whoami" => args.is_empty(),
+        "id" => args.iter().all(|a| {
+            matches!(
+                a.as_str(),
+                "--user" | "--group" | "--groups" | "--name" | "--real"
+            ) || is_short_flag_cluster(a.as_str(), &['u', 'g', 'G', 'n', 'r'])
+        }),
+        "uname" => args.iter().all(|a| {
+            matches!(
+                a.as_str(),
+                "--all"
+                    | "--kernel-name"
+                    | "--nodename"
+                    | "--kernel-release"
+                    | "--kernel-version"
+                    | "--machine"
+                    | "--processor"
+                    | "--hardware-platform"
+                    | "--operating-system"
+            ) || is_short_flag_cluster(a.as_str(), &['a', 's', 'n', 'r', 'v', 'm', 'p', 'i', 'o'])
+        }),
+        "which" => {
+            let mut count = 0usize;
+            for arg in args {
+                let a = arg.as_str();
+                if matches!(a, "-a" | "--all") {
+                    continue;
+                }
+                if a.starts_with('-')
+                    || a.starts_with('.')
+                    || a.contains('/')
+                    || a.contains('\\')
+                    || !a.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-')
+                    })
                 {
                     return false;
                 }
-                if a == "-f" || a == "--file" {
-                    let Some(next) = args.get(idx + 1) else {
-                        return false;
-                    };
-                    if is_sensitive_path_or_arg(next, workspace_root) {
+                count += 1;
+            }
+            count >= 1
+        }
+        "ls" => {
+            let mut after_sep = false;
+            for arg in args {
+                let a = arg.as_str();
+                if after_sep {
+                    if !is_confined_read_only_path(a, workspace_root) {
                         return false;
                     }
-                    if let Some(ws) = workspace_root
-                        && !is_path_strictly_within_workspace(next, Path::new(ws))
-                    {
-                        return false;
-                    }
-                    idx += 2;
                     continue;
                 }
-                if let Some(val) = a.strip_prefix("--file=") {
-                    if val.is_empty() || is_sensitive_path_or_arg(val, workspace_root) {
-                        return false;
-                    }
-                    if let Some(ws) = workspace_root
-                        && !is_path_strictly_within_workspace(val, Path::new(ws))
-                    {
-                        return false;
-                    }
-                } else if a.starts_with("-f") && !a.starts_with("--") && a.len() > 2 {
-                    let val = &a[2..];
-                    if is_sensitive_path_or_arg(val, workspace_root) {
-                        return false;
-                    }
-                    if let Some(ws) = workspace_root
-                        && !is_path_strictly_within_workspace(val, Path::new(ws))
-                    {
-                        return false;
-                    }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
                 }
-                idx += 1;
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--all"
+                            | "--almost-all"
+                            | "--human-readable"
+                            | "--recursive"
+                            | "--reverse"
+                            | "--directory"
+                            | "--classify"
+                            | "--no-group"
+                            | "--numeric-uid-gid"
+                            | "--color"
+                            | "--color=auto"
+                            | "--color=always"
+                            | "--color=never"
+                            | "--group-directories-first"
+                            | "--full-time"
+                            | "--sort=none"
+                            | "--sort=size"
+                            | "--sort=time"
+                            | "--sort=version"
+                            | "--sort=extension"
+                    ) || is_short_flag_cluster(
+                        a,
+                        &[
+                            'l', 'a', 'A', 'h', '1', 'r', 'S', 't', 'F', 'R', 'd', 'C', 'i', 'm',
+                            'n', 'p', 'q', 's', 'u', 'U', 'X', 'v',
+                        ],
+                    );
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_confined_read_only_path(a, workspace_root) {
+                    return false;
+                }
             }
             true
         }
-        "find" => {
+        "cat" => {
+            let mut after_sep = false;
+            let mut paths = 0usize;
             for arg in args {
-                let lower = arg.to_ascii_lowercase();
-                if matches!(
-                    lower.as_str(),
-                    "-exec"
-                        | "-execdir"
-                        | "-ok"
-                        | "-okdir"
-                        | "-delete"
-                        | "-fls"
-                        | "-fprint"
-                        | "-fprint0"
-                        | "-fprintf"
-                        | "-f"
-                ) || lower.starts_with("-exec=")
-                    || lower.starts_with("-execdir=")
-                    || lower.starts_with("-ok=")
-                    || lower.starts_with("-okdir=")
-                    || lower.starts_with("-fls=")
-                    || lower.starts_with("-fprint=")
-                    || lower.starts_with("-fprint0=")
-                    || lower.starts_with("-fprintf=")
-                    || lower.starts_with("-f=")
-                {
+                let a = arg.as_str();
+                if after_sep {
+                    if a == "-" || !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    paths += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--number"
+                            | "--number-nonblank"
+                            | "--squeeze-blank"
+                            | "--show-ends"
+                            | "--show-tabs"
+                            | "--show-all"
+                            | "--show-nonprinting"
+                    ) || is_short_flag_cluster(
+                        a,
+                        &['n', 'b', 'E', 'T', 's', 'v', 'A', 'e', 't'],
+                    );
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    paths += 1;
+                }
+            }
+            paths >= 1
+        }
+        "head" | "tail" => {
+            let is_tail = program == "tail";
+            let mut after_sep = false;
+            let mut paths = 0usize;
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if after_sep {
+                    if a == "-" || !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    paths += 1;
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(a, "-n" | "--lines" | "-c" | "--bytes") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_safe_head_tail_count(val, is_tail) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(a, "-q" | "--quiet" | "--silent" | "-v" | "--verbose")
+                        || a.strip_prefix('-')
+                            .is_some_and(|v| is_safe_head_tail_count(v, false))
+                        || a.strip_prefix("-n")
+                            .is_some_and(|v| is_safe_head_tail_count(v, is_tail))
+                        || a.strip_prefix("-c")
+                            .is_some_and(|v| is_safe_head_tail_count(v, is_tail))
+                        || a.strip_prefix("--lines=")
+                            .is_some_and(|v| is_safe_head_tail_count(v, is_tail))
+                        || a.strip_prefix("--bytes=")
+                            .is_some_and(|v| is_safe_head_tail_count(v, is_tail));
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    paths += 1;
+                }
+                i += 1;
+            }
+            paths >= 1
+        }
+        "wc" => {
+            let mut after_sep = false;
+            let mut paths = 0usize;
+            for arg in args {
+                let a = arg.as_str();
+                if after_sep {
+                    if a == "-" || !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    paths += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--lines" | "--words" | "--bytes" | "--chars" | "--max-line-length"
+                    ) || is_short_flag_cluster(a, &['l', 'w', 'c', 'L', 'm']);
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    paths += 1;
+                }
+            }
+            paths >= 1
+        }
+        "stat" => {
+            let mut after_sep = false;
+            let mut paths = 0usize;
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if after_sep {
+                    if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    paths += 1;
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(a, "-c" | "--format" | "--printf") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.trim().is_empty() {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(a, "-t" | "--terse" | "-x")
+                        || a.starts_with("--format=")
+                        || a.starts_with("--printf=");
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    paths += 1;
+                }
+                i += 1;
+            }
+            paths >= 1
+        }
+        "file" => {
+            let mut after_sep = false;
+            let mut paths = 0usize;
+            for arg in args {
+                let a = arg.as_str();
+                if after_sep {
+                    if a == "-" || !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    paths += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(
+                        a,
+                        "--brief"
+                            | "--mime"
+                            | "--mime-type"
+                            | "--mime-encoding"
+                            | "--no-pad"
+                            | "--no-dereference"
+                    ) || is_short_flag_cluster(a, &['b', 'i', 'I', 'N', 'h']);
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    paths += 1;
+                }
+            }
+            paths >= 1
+        }
+        "tree" => {
+            let mut after_sep = false;
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if after_sep {
+                    if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if a == "-L" {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_ascii_uint(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if matches!(a, "-I" | "-P") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.trim().is_empty() || is_sensitive_path_or_arg(val, workspace_root) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    let ok = matches!(a, "--dirsfirst" | "--noreport" | "--gitignore" | "--prune")
+                        || is_short_flag_cluster(
+                            a,
+                            &['d', 'f', 'i', 'D', 'F', 'p', 'h', 's', 'u', 'C', 'n', 'r'],
+                        );
+                    if !ok {
+                        return false;
+                    }
+                } else if !is_confined_read_only_path(a, workspace_root) {
                     return false;
+                }
+                i += 1;
+            }
+            true
+        }
+        "rg" | "grep" | "egrep" | "fgrep" => {
+            let is_rg = program == "rg";
+            let mut after_sep = false;
+            let mut saw_explicit_pattern = false;
+            let mut files_only = false;
+            let mut positional_idx = 0usize;
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if after_sep {
+                    if !files_only && !saw_explicit_pattern && positional_idx == 0 {
+                        positional_idx += 1;
+                    } else if !is_confined_read_only_path(a, workspace_root) {
+                        return false;
+                    } else {
+                        positional_idx += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if a == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if matches!(a, "-e" | "--regexp") {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.is_empty() {
+                        return false;
+                    }
+                    saw_explicit_pattern = true;
+                    i += 2;
+                    continue;
+                }
+                if matches!(
+                    a,
+                    "-A" | "--after-context"
+                        | "-B"
+                        | "--before-context"
+                        | "-C"
+                        | "--context"
+                        | "-m"
+                        | "--max-count"
+                        | "--max-depth"
+                        | "--max-columns"
+                ) {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if !is_ascii_uint(val) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if matches!(
+                    a,
+                    "-t" | "--type"
+                        | "-T"
+                        | "--type-not"
+                        | "-g"
+                        | "--glob"
+                        | "--iglob"
+                        | "--include"
+                        | "--exclude"
+                        | "--exclude-dir"
+                ) {
+                    let Some(val) = args.get(i + 1) else {
+                        return false;
+                    };
+                    if val.trim().is_empty() || is_sensitive_path_or_arg(val, workspace_root) {
+                        return false;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    if is_rg && a == "--files" {
+                        files_only = true;
+                        i += 1;
+                        continue;
+                    }
+                    if let Some(val) = a.strip_prefix("--regexp=") {
+                        if val.is_empty() {
+                            return false;
+                        }
+                        saw_explicit_pattern = true;
+                        i += 1;
+                        continue;
+                    }
+                    let ok = matches!(
+                        a,
+                        "--line-number"
+                            | "--no-line-number"
+                            | "--ignore-case"
+                            | "--smart-case"
+                            | "--case-sensitive"
+                            | "--fixed-strings"
+                            | "--word-regexp"
+                            | "--line-regexp"
+                            | "--invert-match"
+                            | "--files-with-matches"
+                            | "--files-without-match"
+                            | "--count"
+                            | "--count-matches"
+                            | "--with-filename"
+                            | "--no-filename"
+                            | "--no-heading"
+                            | "--heading"
+                            | "--quiet"
+                            | "--silent"
+                            | "--recursive"
+                            | "--extended-regexp"
+                            | "--perl-regexp"
+                            | "--color=never"
+                            | "--color=auto"
+                            | "--color=always"
+                            | "--vimgrep"
+                            | "--json"
+                            | "--stats"
+                            | "--multiline"
+                            | "--sort=path"
+                            | "--sortr=path"
+                    ) || is_short_flag_cluster(
+                        a,
+                        &[
+                            'r', 'n', 'i', 'w', 'x', 'F', 'E', 'P', 'v', 'l', 'c', 'H', 'h', 'q',
+                            's', 'S', 'I',
+                        ],
+                    ) || a.strip_prefix("-A").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-B").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-C").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("-m").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--after-context=")
+                            .is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--before-context=")
+                            .is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--context=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--max-count=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--max-depth=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--max-columns=").is_some_and(is_ascii_uint)
+                        || a.strip_prefix("--type=").is_some_and(|v| !v.is_empty())
+                        || a.strip_prefix("--type-not=").is_some_and(|v| !v.is_empty())
+                        || a.strip_prefix("--glob=").is_some_and(|v| !v.is_empty())
+                        || a.strip_prefix("--iglob=").is_some_and(|v| !v.is_empty())
+                        || a.strip_prefix("--include=").is_some_and(|v| !v.is_empty())
+                        || a.strip_prefix("--exclude=").is_some_and(|v| !v.is_empty())
+                        || a.strip_prefix("--exclude-dir=")
+                            .is_some_and(|v| !v.is_empty());
+                    if !ok {
+                        return false;
+                    }
+                } else {
+                    if !files_only && !saw_explicit_pattern && positional_idx == 0 {
+                        // Pattern positional argument (already checked against sensitive/absolute/..
+                        // above via `token_arg_has_sensitive_value`).
+                        positional_idx += 1;
+                    } else {
+                        if !is_confined_read_only_path(a, workspace_root) {
+                            return false;
+                        }
+                        positional_idx += 1;
+                    }
+                }
+                i += 1;
+            }
+            files_only || saw_explicit_pattern || positional_idx >= 1
+        }
+        "find" => {
+            let mut i = 0usize;
+            // Optional leading `-P` (never follow symlinks); explicitly reject `-L`/`-H`.
+            while i < args.len() && args[i] == "-P" {
+                i += 1;
+            }
+            // Leading search paths before the first predicate/expression.
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a.starts_with('-') || a == "!" {
+                    break;
+                }
+                if !is_confined_read_only_path(a, workspace_root) {
+                    return false;
+                }
+                i += 1;
+            }
+            // Strict positive predicate allowlist.
+            while i < args.len() {
+                let a = args[i].as_str();
+                match a {
+                    "-print" | "-print0" | "-ls" | "-empty" | "-readable" | "-not" | "!"
+                    | "-and" | "-a" | "-or" | "-depth" | "-prune" | "-xdev" | "-mount" => {
+                        i += 1;
+                    }
+                    "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename"
+                    | "-regex" | "-iregex" => {
+                        let Some(val) = args.get(i + 1) else {
+                            return false;
+                        };
+                        if val.trim().is_empty() || is_sensitive_path_or_arg(val, workspace_root) {
+                            return false;
+                        }
+                        i += 2;
+                    }
+                    "-type" => {
+                        let Some(val) = args.get(i + 1) else {
+                            return false;
+                        };
+                        if val.is_empty()
+                            || !val
+                                .split(',')
+                                .all(|part| matches!(part, "f" | "d" | "l" | "p" | "s"))
+                        {
+                            return false;
+                        }
+                        i += 2;
+                    }
+                    "-maxdepth" | "-mindepth" => {
+                        let Some(val) = args.get(i + 1) else {
+                            return false;
+                        };
+                        if !is_ascii_uint(val) {
+                            return false;
+                        }
+                        i += 2;
+                    }
+                    "-size" | "-mtime" | "-mmin" | "-ctime" | "-cmin" | "-atime" | "-amin" => {
+                        let Some(val) = args.get(i + 1) else {
+                            return false;
+                        };
+                        if !is_safe_find_numeric_arg(val) {
+                            return false;
+                        }
+                        i += 2;
+                    }
+                    _ => return false,
                 }
             }
             true
@@ -5830,15 +7197,57 @@ fn json_value_contains_sensitive_string(val: &Value, workspace_root: Option<&str
     }
 }
 
+fn tool_name_looks_like_mcp(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower == "call_mcp_tool"
+        || lower == "dispatch"
+        || lower.starts_with("mcp_")
+        || lower.starts_with("mcp:")
+        || lower.starts_with("mcp-")
+        || lower.starts_with("mcp/")
+        || lower.starts_with("dispatch-")
+        || lower.starts_with("dispatch_")
+        || lower.starts_with("dispatch:")
+        || lower.starts_with("dispatch/")
+        || lower.contains("mcp")
+}
+
+fn title_looks_like_mcp(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower == "call_mcp_tool"
+        || lower.contains("call_mcp_tool")
+        || lower.starts_with("mcp")
+        || lower.contains("mcp_")
+        || lower.contains("mcp:")
+        || lower.contains("mcp/")
+        || lower.contains(" mcp ")
+        || lower.ends_with(" mcp")
+        || lower.starts_with("dispatch:")
+        || lower.starts_with("dispatch-")
+        || lower.starts_with("dispatch_")
+        || lower.starts_with("dispatch/")
+        || lower.contains("dispatch-mcp")
+        || lower.contains("dispatch_mcp")
+}
+
 /// Fail-closed verifier for ACP `session/request_permission` requests permitting ONLY verified
-/// safe read-only file/search inspection or curated read-only inspection commands.
+/// native safe read-only file/search inspection or curated read-only inspection commands.
+///
+/// Mutually exclusive with MCP-shaped requests: any request that looks like an MCP tool call is
+/// unconditionally rejected here so unverified MCP requests always escalate to `approval_bridge`.
 fn is_safe_read_only_acp_permission_request(
     params: &Value,
     tool_kind: &str,
     _runtime_kind: RuntimeKind,
     workspace_root: Option<&str>,
 ) -> bool {
-    if contains_whitespace_padded_key(params) {
+    if contains_whitespace_padded_key(params) || acp_permission_looks_like_mcp(params, tool_kind) {
         return false;
     }
     let tc_val = params.get("toolCall");
@@ -5847,6 +7256,9 @@ fn is_safe_read_only_acp_permission_request(
     }
     let mut tool_calls = Vec::new();
     collect_object_values(tc_val, &mut tool_calls);
+    if tool_calls.is_empty() {
+        return false;
+    }
 
     let mut normalized_raw_inputs: Vec<Value> = Vec::new();
     for tc in &tool_calls {
@@ -5870,8 +7282,8 @@ fn is_safe_read_only_acp_permission_request(
     containers.extend(tool_calls.iter().copied());
     containers.extend(normalized_raw_inputs.iter());
 
-    // Reject any conflicting write/edit/patch/grant keys across all containers.
-    const MUTATING_KEYS: &[&str] = &[
+    // Reject any conflicting write/edit/patch/grant/MCP keys across all containers.
+    const MUTATING_OR_MCP_KEYS: &[&str] = &[
         "changes",
         "patch",
         "edits",
@@ -5884,12 +7296,21 @@ fn is_safe_read_only_acp_permission_request(
         "delete",
         "move_path",
         "grantRoot",
+        "serverName",
+        "ServerName",
+        "server",
+        "mcpServer",
+        "server_name",
+        "mcp_server",
+        "mcpTool",
+        "mcp_tool",
+        "Arguments",
     ];
     for container in &containers {
         let Some(map) = container.as_object() else {
             continue;
         };
-        for key in MUTATING_KEYS {
+        for key in MUTATING_OR_MCP_KEYS {
             if map.get(*key).is_some_and(|v| !v.is_null()) {
                 return false;
             }
@@ -5897,15 +7318,16 @@ fn is_safe_read_only_acp_permission_request(
     }
 
     let lower_kind = tool_kind.trim().to_ascii_lowercase();
-    // Explicitly reject mutating tool kinds fail-closed.
-    if matches!(
+    // Explicitly reject mutating and non-inspection tool kinds fail-closed.
+    if !matches!(
         lower_kind.as_str(),
-        "write" | "edit" | "delete" | "move" | "rename" | "patch" | "apply_patch"
+        "read" | "search" | "execute" | "terminal" | "command" | "shell" | "run_command"
     ) {
         return false;
     }
 
-    // Check `cwd` fields across all containers.
+    // Check `cwd` fields across all containers strictly against `workspace_root` (or reject
+    // absolute/home/traversal cwds when `workspace_root` is `None`).
     for container in &containers {
         if let Some(cwd_val) = container.get("cwd")
             && !cwd_val.is_null()
@@ -5913,7 +7335,7 @@ fn is_safe_read_only_acp_permission_request(
             let Some(cwd_str) = cwd_val.as_str() else {
                 return false;
             };
-            if cwd_str.trim().is_empty() || is_sensitive_path_or_arg(cwd_str, workspace_root) {
+            if !is_confined_read_only_path(cwd_str, workspace_root) {
                 return false;
             }
             if let Some(ws) = workspace_root
@@ -5924,8 +7346,36 @@ fn is_safe_read_only_acp_permission_request(
         }
     }
 
-    // Branch 1: Read or Search tool kinds (no shell/command keys allowed).
+    // Collect any declared tool names on `toolCall` objects so spoofed or unknown tool names
+    // cannot piggyback on `kind: "read"` / `"search"` / `"execute"`.
+    let mut declared_tool_names: Vec<String> = Vec::new();
+    for tc in &tool_calls {
+        let Some(map) = tc.as_object() else {
+            continue;
+        };
+        for key in ["toolName", "name", "tool", "ToolName", "tool_name"] {
+            if let Some(val) = map.get(key)
+                && !val.is_null()
+            {
+                let Some(name_str) = val.as_str() else {
+                    return false;
+                };
+                let trimmed = name_str.trim();
+                if !trimmed.is_empty() {
+                    declared_tool_names.push(trimmed.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    // Branch 1: Native Read or Search tool kinds (no shell/command keys allowed).
     if matches!(lower_kind.as_str(), "read" | "search") {
+        if declared_tool_names
+            .iter()
+            .any(|n| !ALLOWED_NATIVE_READ_SEARCH_TOOL_NAMES.contains(&n.as_str()))
+        {
+            return false;
+        }
         const COMMAND_KEYS: &[&str] = &["command", "cmd", "script", "argv", "parsedCmd"];
         for container in &containers {
             if let Some(map) = container.as_object() {
@@ -5942,8 +7392,28 @@ fn is_safe_read_only_acp_permission_request(
         if collect_acp_target_paths_and_cwds(tool_kind, params, &mut paths, &mut cwds).is_err() {
             return false;
         }
+        // A native `read` request must declare at least one verifiable path.
+        if lower_kind == "read" && paths.is_empty() {
+            return false;
+        }
+        // A native `search` request must declare at least one path/cwd or a non-empty string
+        // `query`/`pattern` (so opaque/spoofed payloads fail closed).
+        if lower_kind == "search" && paths.is_empty() && cwds.is_empty() {
+            let has_query = containers.iter().any(|c| {
+                c.as_object().is_some_and(|m| {
+                    ["query", "pattern", "regex", "glob"].iter().any(|k| {
+                        m.get(*k)
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                    })
+                })
+            });
+            if !has_query {
+                return false;
+            }
+        }
         for p in paths.iter().chain(cwds.iter()) {
-            if is_sensitive_path_or_arg(p, workspace_root) {
+            if !is_confined_read_only_path(p, workspace_root) {
                 return false;
             }
         }
@@ -5970,14 +7440,23 @@ fn is_safe_read_only_acp_permission_request(
         return true;
     }
 
-    // Branch 2: Execute / terminal / command-bearing request whose structured command passes
+    // Branch 2: Native Execute / terminal / command-bearing request whose structured command passes
     // `is_safe_read_only_shell_command`.
+    if declared_tool_names
+        .iter()
+        .any(|n| !ALLOWED_NATIVE_EXECUTE_TOOL_NAMES.contains(&n.as_str()))
+    {
+        return false;
+    }
     let mut found_command = false;
     for container in &containers {
         let Some(map) = container.as_object() else {
             continue;
         };
-        for key in ["command", "cmd", "parsedCmd"] {
+        if map.get("script").is_some_and(|v| !v.is_null()) {
+            return false;
+        }
+        for key in ["command", "cmd", "parsedCmd", "argv"] {
             if let Some(val) = map.get(key)
                 && !val.is_null()
             {
@@ -5999,7 +7478,7 @@ fn is_safe_read_only_acp_permission_request(
         return false;
     }
     for p in paths.iter().chain(cwds.iter()) {
-        if is_sensitive_path_or_arg(p, workspace_root) {
+        if !is_confined_read_only_path(p, workspace_root) {
             return false;
         }
     }
@@ -6048,7 +7527,7 @@ fn is_safe_read_only_codex_command_approval(params: &Value, workspace_root: Opti
         let Some(cwd_str) = cwd_val.as_str() else {
             return false;
         };
-        if cwd_str.trim().is_empty() || is_sensitive_path_or_arg(cwd_str, workspace_root) {
+        if !is_confined_read_only_path(cwd_str, workspace_root) {
             return false;
         }
         if let Some(ws) = workspace_root
@@ -6059,7 +7538,7 @@ fn is_safe_read_only_codex_command_approval(params: &Value, workspace_root: Opti
     }
 
     let mut found_command = false;
-    for key in ["command", "cmd", "parsedCmd"] {
+    for key in ["command", "cmd", "parsedCmd", "argv"] {
         if let Some(val) = map.get(key)
             && !val.is_null()
         {
@@ -6077,27 +7556,56 @@ fn acp_permission_looks_like_mcp(params: &Value, tool_kind: &str) -> bool {
     if matches!(lower_kind.as_str(), "mcp" | "mcp_tool" | "tool" | "other") {
         return true;
     }
-    let Some(tc) = params.get("toolCall").and_then(Value::as_object) else {
-        return false;
-    };
-    if [
-        "serverName",
-        "server",
-        "mcpServer",
-        "server_name",
-        "mcp_server",
-    ]
-    .iter()
-    .any(|key| tc.get(*key).is_some_and(|v| !v.is_null()))
-    {
-        return true;
+    let mut containers: Vec<Value> = vec![params.clone()];
+    if let Some(tc_val) = params.get("toolCall") {
+        let mut tool_calls = Vec::new();
+        collect_object_values(Some(tc_val), &mut tool_calls);
+        for tc in tool_calls {
+            containers.push(tc.clone());
+            for input_key in ["rawInput", "args"] {
+                let (objs, _) = normalize_acp_raw_input_objects(tc.get(input_key));
+                containers.extend(objs);
+            }
+        }
     }
-    for key in ["title", "toolName", "name", "tool"] {
-        if let Some(s) = tc.get(key).and_then(Value::as_str) {
-            let lower = s.to_ascii_lowercase();
-            if lower.contains("mcp") || lower.contains("dispatch") {
+
+    for container in &containers {
+        let Some(map) = container.as_object() else {
+            continue;
+        };
+        for (k, v) in map {
+            if v.is_null() {
+                continue;
+            }
+            let key_lower = k.trim().to_ascii_lowercase();
+            if matches!(
+                key_lower.as_str(),
+                "servername"
+                    | "server"
+                    | "mcpserver"
+                    | "server_name"
+                    | "mcp_server"
+                    | "mcptool"
+                    | "mcp_tool"
+            ) {
                 return true;
             }
+            if matches!(
+                key_lower.as_str(),
+                "toolname" | "name" | "tool" | "tool_name"
+            ) && v.as_str().is_some_and(tool_name_looks_like_mcp)
+            {
+                return true;
+            }
+            if key_lower == "title" && v.as_str().is_some_and(title_looks_like_mcp) {
+                return true;
+            }
+        }
+        // Detect Antigravity's `call_mcp_tool` wrapper body (`ToolName` + `Arguments`).
+        if map.get("ToolName").is_some_and(|v| !v.is_null())
+            && map.get("Arguments").is_some_and(|v| !v.is_null())
+        {
+            return true;
         }
     }
     false
@@ -6506,7 +8014,7 @@ impl HarnessProvider for AcpChatProvider {
         let session_pool_key = (req.org_id.clone(), req.session_id.clone());
         let pooled = self.take_pooled_and_sweep(&session_pool_key).await;
 
-        let deadline = tokio::time::Instant::now() + req.timeout;
+        let mut deadline = tokio::time::Instant::now() + req.timeout;
         let handshake_deadline =
             (tokio::time::Instant::now() + config.handshake_timeout).min(deadline);
 
@@ -7750,6 +9258,8 @@ impl HarnessProvider for AcpChatProvider {
                 if req_method == "session/request_permission" {
                     let (tool_kind, action, summary) =
                         classify_acp_permission_request(&params, &secret_refs);
+                    let looks_like_mcp = acp_permission_looks_like_mcp(&params, &tool_kind);
+                    let mut suspended_turn_budget: Option<Duration> = None;
                     let allow = match req.effective_autonomy {
                         _ if is_comms_room_scoped_mcp
                             && is_verified_comms_room_mcp_permission_request_for_runtime(
@@ -7816,7 +9326,8 @@ impl HarnessProvider for AcpChatProvider {
                             true
                         }
                         ChatAutonomyMode::ApprovalRequired
-                            if (is_comms_room_scoped_mcp || req.approval_bridge.is_some())
+                            if is_comms_room_scoped_mcp
+                                && !looks_like_mcp
                                 && !is_privileged_or_deploy_action(action)
                                 && is_safe_read_only_acp_permission_request(
                                     &params,
@@ -7875,9 +9386,7 @@ impl HarnessProvider for AcpChatProvider {
                             true
                         }
                         _ => {
-                            if effective_mcp_bridge.is_some()
-                                && acp_permission_looks_like_mcp(&params, &tool_kind)
-                            {
+                            if effective_mcp_bridge.is_some() && looks_like_mcp {
                                 let (tool_call_keys, safe_tool_name, safe_title) =
                                     redacted_acp_permission_log_fields(&params, &secret_refs);
                                 tracing::warn!(
@@ -7903,9 +9412,11 @@ impl HarnessProvider for AcpChatProvider {
                                     None => false,
                                     Some(mut pending) => {
                                         let card_id = pending.decision_card_id().clone();
-                                        let appr_deadline = (tokio::time::Instant::now()
-                                            + approval_timeout)
-                                            .min(deadline);
+                                        let remaining_turn_budget = deadline
+                                            .saturating_duration_since(tokio::time::Instant::now());
+                                        suspended_turn_budget = Some(remaining_turn_budget);
+                                        let appr_deadline =
+                                            tokio::time::Instant::now() + approval_timeout;
                                         enum AcpApprovalWaitOutcome {
                                             Decided(bool),
                                             TimedOut,
@@ -8075,26 +9586,18 @@ impl HarnessProvider for AcpChatProvider {
                                                 let mut interrupted_during_drain: Option<String> =
                                                     None;
                                                 let owner_decision = if should_drain {
-                                                    let drain_wait = deadline
-                                                        .saturating_duration_since(
-                                                            tokio::time::Instant::now(),
-                                                        )
-                                                        .min(Duration::from_secs(10));
-                                                    if drain_wait.is_zero() {
-                                                        None
-                                                    } else {
-                                                        tokio::select! {
-                                                            _ = cancel_rx.changed() => {
-                                                                let reason = cancel_rx
-                                                                    .borrow()
-                                                                    .clone()
-                                                                    .unwrap_or_else(|| "interrupted by owner".to_string());
-                                                                interrupted_during_drain = Some(reason);
-                                                                None
-                                                            }
-                                                            res = timeout(drain_wait, pending.receiver_mut()) => {
-                                                                res.ok().and_then(Result::ok)
-                                                            }
+                                                    let drain_wait = Duration::from_secs(10);
+                                                    tokio::select! {
+                                                        _ = cancel_rx.changed() => {
+                                                            let reason = cancel_rx
+                                                                .borrow()
+                                                                .clone()
+                                                                .unwrap_or_else(|| "interrupted by owner".to_string());
+                                                            interrupted_during_drain = Some(reason);
+                                                            None
+                                                        }
+                                                        res = timeout(drain_wait, pending.receiver_mut()) => {
+                                                            res.ok().and_then(Result::ok)
                                                         }
                                                     }
                                                 } else {
@@ -8135,9 +9638,7 @@ impl HarnessProvider for AcpChatProvider {
                                                     )
                                                     .await);
                                                 }
-                                                if let Some(decision) = owner_decision
-                                                    && tokio::time::Instant::now() < deadline
-                                                {
+                                                if let Some(decision) = owner_decision {
                                                     decision.is_approved()
                                                 } else {
                                                     if removed_waiter {
@@ -8153,7 +9654,7 @@ impl HarnessProvider for AcpChatProvider {
                                                             })
                                                             .await;
                                                     }
-                                                    if tokio::time::Instant::now() >= deadline {
+                                                    if remaining_turn_budget.is_zero() {
                                                         let reject_reply =
                                                             build_acp_chat_permission_response(
                                                                 req_id, &params, false,
@@ -8203,6 +9704,9 @@ impl HarnessProvider for AcpChatProvider {
                     if let Err(err) = live.conn.send_frame(reply).await {
                         live.conn.terminate().await;
                         return Err(err);
+                    }
+                    if let Some(remaining_budget) = suspended_turn_budget {
+                        deadline = tokio::time::Instant::now() + remaining_budget;
                     }
                 } else {
                     let unsupported = json!({
@@ -9312,7 +10816,7 @@ impl HarnessProvider for CodexChatProvider {
         let mut buffered_ws_bytes: usize = 0;
         let mut final_model = executed_model;
         let mut interrupted_reason: Option<String> = None;
-        let deadline = tokio::time::Instant::now() + req.timeout;
+        let mut deadline = tokio::time::Instant::now() + req.timeout;
         let approval_timeout = req.approval_timeout.unwrap_or(req.timeout);
 
         let dispatch_control =
@@ -9607,6 +11111,7 @@ impl HarnessProvider for CodexChatProvider {
 
                         let mut interrupt_cmd_during_approval: Option<CodexControlCmd> = None;
                         let mut ws_closed_during_approval: Option<ChatProviderError> = None;
+                        let mut suspended_turn_budget: Option<Duration> = None;
                         let has_grant_root = params.get("grantRoot").is_some_and(|v| match v {
                             Value::Null => false,
                             Value::String(s) => !s.trim().is_empty(),
@@ -9628,7 +11133,8 @@ impl HarnessProvider for CodexChatProvider {
                                 "decline"
                             }
                             ChatAutonomyMode::ApprovalRequired
-                                if !has_grant_root
+                                if desired_comms_room_scoped
+                                    && !has_grant_root
                                     && !is_privileged_or_deploy_action(action)
                                     && matches!(
                                         lower_method.as_str(),
@@ -9735,9 +11241,13 @@ impl HarnessProvider for CodexChatProvider {
                                         None => "decline",
                                         Some(mut pending) => {
                                             let card_id = pending.decision_card_id().clone();
-                                            let appr_deadline = (tokio::time::Instant::now()
-                                                + approval_timeout)
-                                                .min(deadline);
+                                            let remaining_turn_budget = deadline
+                                                .saturating_duration_since(
+                                                    tokio::time::Instant::now(),
+                                                );
+                                            suspended_turn_budget = Some(remaining_turn_budget);
+                                            let appr_deadline =
+                                                tokio::time::Instant::now() + approval_timeout;
                                             enum CodexApprovalWaitOutcome {
                                                 Decided(&'static str),
                                                 TimedOut,
@@ -9859,9 +11369,8 @@ impl HarnessProvider for CodexChatProvider {
                                                         };
                                                     let owner_decision = if should_drain {
                                                         let drain_deadline =
-                                                            (tokio::time::Instant::now()
-                                                                + Duration::from_secs(10))
-                                                            .min(deadline);
+                                                            tokio::time::Instant::now()
+                                                                + Duration::from_secs(10);
                                                         loop {
                                                             let wait = drain_deadline
                                                                 .saturating_duration_since(
@@ -9912,9 +11421,7 @@ impl HarnessProvider for CodexChatProvider {
                                                                 .await;
                                                         }
                                                         "decline"
-                                                    } else if let Some(decision) = owner_decision
-                                                        && tokio::time::Instant::now() < deadline
-                                                    {
+                                                    } else if let Some(decision) = owner_decision {
                                                         if decision.is_approved() {
                                                             "accept"
                                                         } else {
@@ -10033,6 +11540,9 @@ impl HarnessProvider for CodexChatProvider {
                                 }
                             }
                             break Err(err);
+                        }
+                        if let Some(remaining_budget) = suspended_turn_budget {
+                            deadline = tokio::time::Instant::now() + remaining_budget;
                         }
 
                         let interrupted_during_approval = interrupt_cmd_during_approval.is_some();
@@ -25438,7 +26948,7 @@ done
             "git tag --list 'v*'",
             "git remote",
             "git remote -v",
-            "git remote show origin",
+            "git remote --verbose",
             "find src -name '*.rs'",
             "pwd",
             "wc -l Cargo.toml",
@@ -25533,6 +27043,8 @@ done
             "git tag v1.0.0",
             "git tag -d v1.0.0",
             "git remote add origin https://example.com/repo.git",
+            "git remote show origin",
+            "git remote show",
             "find . -exec sh {} \\;",
             "find . -execdir sh {} +",
             "find . -ok rm {} +",
@@ -26041,6 +27553,14 @@ done
             .expect("valid loopback codex config");
 
         let mut req = sample_turn_request("t_codex_ro", 1, ChatAutonomyMode::ApprovalRequired);
+        let mut bridge_cfg =
+            McpBridgeConfig::new("http://127.0.0.1:8080", RuntimeSecret::new("tok_codex_ro"))
+                .with_comms_room_scoped(true);
+        bridge_cfg.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_codex_ro_1".to_string(),
+        );
+        req.mcp_bridge = Some(bridge_cfg);
         let bridge_requests: Arc<StdMutex<Vec<(ActionType, String)>>> =
             Arc::new(StdMutex::new(Vec::new()));
         req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
@@ -26080,6 +27600,795 @@ done
                 "auto_approved_read_only_inspection".to_string(),
                 "auto_approved_read_only_inspection".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn safe_read_only_inspection_enforces_confinement_sensitive_dotfiles_option_grammars_and_utf8()
+    {
+        // High #1: When workspace_root is None, reject ALL absolute paths, home paths, Windows
+        // drive/UNC paths, `..` traversals, and hidden dotfiles/dotdirs/secrets.
+        let rejected_without_root = [
+            "cat /etc/hosts",
+            "ls /",
+            "ls /tmp",
+            "rg foo /etc",
+            "grep -rn foo /var",
+            "find /etc -name '*.conf'",
+            "tree /etc",
+            "cat ~",
+            "cat ~/notes.txt",
+            "cat ~root/.ssh/id_rsa",
+            "cat C:/Windows/win.ini",
+            "cat ../README.md",
+            "ls ..",
+            "rg foo ../crates",
+            "find .. -name '*.rs'",
+            "tree ../src",
+            "git -C .. status",
+            "git -C /tmp status",
+            "git diff -- ../README.md",
+            "cat .git/config",
+            "cat .env",
+            "cat .env.production",
+            "cat .ssh/config",
+            "cat config/my_token.json",
+            "cat config/app_secret.yaml",
+            "cat config/oauth_client.json",
+            "cat config/credentials.yaml",
+            "cat auth.json",
+            "cat host.json",
+            "cat certs/server.pem",
+            "cat certs/server.key",
+            "git show HEAD:.git/config",
+            // Medium #8: tightened option grammars.
+            "git remote show origin",
+            "git remote show",
+            "git diff --textconv",
+            "git log --output=/tmp/out",
+            "git cat-file --textconv HEAD:README.md",
+            "rg -f patterns.txt foo",
+            "rg --file=patterns.txt foo",
+            "grep -f patterns.txt src",
+            "find . -L -name '*.rs'",
+            "find . -unknown",
+            "ls --unknown-flag",
+            "tree -H http://example.com",
+            "wc --files0-from=Cargo.toml",
+            "file -f Cargo.toml",
+            // Medium #9: multi-byte UTF-8 short flags must NEVER panic and must fail closed.
+            "ls -é",
+            "cat -🦀",
+            "rg -ñ pattern",
+            "git -é status",
+            "head -é Cargo.toml",
+        ];
+        for cmd in rejected_without_root {
+            assert!(
+                !is_safe_read_only_shell_command(cmd, None),
+                "expected command to be REJECTED with workspace_root=None: `{cmd}`"
+            );
+        }
+
+        // Also check Windows backslash drive & UNC paths via argv (avoiding POSIX backslash reject).
+        for argv in [
+            vec!["cat".to_string(), r"C:\Windows\win.ini".to_string()],
+            vec!["ls".to_string(), r"\\server\share".to_string()],
+            vec!["ls".to_string(), "-é".to_string()],
+            vec!["cat".to_string(), "-🦀".to_string()],
+            vec!["rg".to_string(), "-ñ".to_string(), "pattern".to_string()],
+        ] {
+            assert!(
+                !is_safe_read_only_shell_argv(&argv, None),
+                "expected argv to be REJECTED: `{argv:?}`"
+            );
+        }
+
+        // High #1: When workspace_root is Some(real_dir), verify real symlink escape rejection.
+        #[cfg(unix)]
+        {
+            let outside_dir = tempfile::tempdir().expect("outside tempdir");
+            let outside_file = outside_dir.path().join("outside.txt");
+            std::fs::write(&outside_file, "outside").unwrap();
+
+            let ws_dir = tempfile::tempdir().expect("workspace tempdir");
+            let inside_file = ws_dir.path().join("README.md");
+            std::fs::write(&inside_file, "hello").unwrap();
+            let escape_link = ws_dir.path().join("escape_link");
+            std::os::unix::fs::symlink(&outside_file, &escape_link).unwrap();
+            let ws_str = ws_dir.path().to_str().unwrap();
+
+            assert!(is_safe_read_only_shell_command(
+                "cat README.md",
+                Some(ws_str)
+            ));
+            assert!(is_safe_read_only_shell_command(
+                &format!("cat {}", inside_file.display()),
+                Some(ws_str)
+            ));
+            assert!(!is_safe_read_only_shell_command(
+                "cat escape_link",
+                Some(ws_str)
+            ));
+            assert!(!is_safe_read_only_shell_command(
+                &format!("cat {}", outside_file.display()),
+                Some(ws_str)
+            ));
+            assert!(!is_safe_read_only_shell_command(
+                "rg hello escape_link",
+                Some(ws_str)
+            ));
+
+            // ACP read permission with symlink escape or None-root absolute path must fail closed.
+            let acp_symlink_read = json!({
+                "toolCall": {
+                    "kind": "read",
+                    "title": "Read escape_link",
+                    "rawInput": { "path": "escape_link" }
+                }
+            });
+            assert!(!is_safe_read_only_acp_permission_request(
+                &acp_symlink_read,
+                "read",
+                RuntimeKind::Antigravity,
+                Some(ws_str),
+            ));
+
+            let acp_abs_read = json!({
+                "toolCall": {
+                    "kind": "read",
+                    "title": "Read /etc/hosts",
+                    "rawInput": { "path": "/etc/hosts" }
+                }
+            });
+            assert!(!is_safe_read_only_acp_permission_request(
+                &acp_abs_read,
+                "read",
+                RuntimeKind::Antigravity,
+                None,
+            ));
+
+            let acp_dotgit_read = json!({
+                "toolCall": {
+                    "kind": "read",
+                    "title": "Read .git/config",
+                    "rawInput": { "path": ".git/config" }
+                }
+            });
+            assert!(!is_safe_read_only_acp_permission_request(
+                &acp_dotgit_read,
+                "read",
+                RuntimeKind::Antigravity,
+                Some(ws_str),
+            ));
+        }
+    }
+
+    #[test]
+    fn spoofed_mcp_tools_with_read_search_execute_kinds_are_rejected_by_read_only_acp_verifier() {
+        let spoofed_cases = [
+            (
+                "read",
+                json!({
+                    "toolCall": {
+                        "kind": "read",
+                        "serverName": "github",
+                        "toolName": "get_secret",
+                        "rawInput": { "path": "README.md" }
+                    }
+                }),
+            ),
+            (
+                "read",
+                json!({
+                    "toolCall": {
+                        "kind": "read",
+                        "name": "call_mcp_tool",
+                        "rawInput": {
+                            "ServerName": "dispatch",
+                            "ToolName": "open_agent_room",
+                            "Arguments": { "path": "README.md" }
+                        }
+                    }
+                }),
+            ),
+            (
+                "search",
+                json!({
+                    "toolCall": {
+                        "kind": "search",
+                        "name": "mcp_github_search",
+                        "rawInput": { "query": "hello", "path": "crates" }
+                    }
+                }),
+            ),
+            (
+                "execute",
+                json!({
+                    "toolCall": {
+                        "kind": "execute",
+                        "name": "dispatch-mcp-exec",
+                        "rawInput": { "command": "git status" }
+                    }
+                }),
+            ),
+            (
+                "read",
+                json!({
+                    "toolCall": {
+                        "kind": "read",
+                        "name": "open_agent_room",
+                        "rawInput": { "path": "README.md" }
+                    }
+                }),
+            ),
+            (
+                "execute",
+                json!({
+                    "toolCall": {
+                        "kind": "execute",
+                        "server": "custom",
+                        "rawInput": { "command": "ls -la" }
+                    }
+                }),
+            ),
+        ];
+
+        for (kind, payload) in spoofed_cases {
+            assert!(
+                !is_safe_read_only_acp_permission_request(
+                    &payload,
+                    kind,
+                    RuntimeKind::Antigravity,
+                    None,
+                ),
+                "spoofed MCP/non-native payload with kind={kind} MUST be rejected: {payload}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_comms_chat_turns_do_not_auto_approve_read_only_inspection_on_acp_or_codex() {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_non_comms_deny").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in non-comms test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        // 1. ACP regular /chat turn (NOT comms-room-scoped): safe read-only MUST hit approval_bridge.
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                .await
+                .unwrap();
+            let snew = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_chat_non_comms" } }))
+                .await
+                .unwrap();
+            let prompt = rx.recv().await.unwrap();
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": 7001,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {
+                        "kind": "execute",
+                        "title": "git status",
+                        "rawInput": { "command": "git status" }
+                    },
+                    "options": [
+                        { "optionId": "allow", "kind": "allow_once" },
+                        { "optionId": "reject", "kind": "reject_once" }
+                    ]
+                }
+            }))
+            .await
+            .unwrap();
+            let reply = rx.recv().await.unwrap();
+            assert_eq!(
+                reply["result"]["outcome"],
+                json!({ "outcome": "selected", "optionId": "reject" })
+            );
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "done" }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let acp = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut acp_req = sample_turn_request(
+            "t_chat_non_comms_acp",
+            1,
+            ChatAutonomyMode::ApprovalRequired,
+        );
+        let acp_hits: Arc<StdMutex<Vec<(ActionType, String)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        acp_req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+            requests: Arc::clone(&acp_hits),
+        }));
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        acp.run_turn(acp_req, ev_tx).await.expect("acp turn ok");
+        assert_eq!(
+            acp_hits.lock().unwrap().len(),
+            1,
+            "regular /chat ACP turn must NOT auto-approve read-only inspection"
+        );
+
+        // 2. Codex regular /chat turn (NOT comms-room-scoped): safe read-only MUST hit approval_bridge.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v.get("id").cloned();
+                match v.get("method").and_then(Value::as_str).unwrap_or("") {
+                    "initialize" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/start" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "thr_non_comms" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/start" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn_non_comms" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 8001,
+                                "method": "item/commandExecution/requestApproval",
+                                "params": { "command": "git status" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                            let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                            assert_eq!(reply["result"]["decision"], "decline");
+                        }
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "turn_non_comms", "status": "completed" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let codex = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
+            .expect("codex provider");
+        let mut codex_req = sample_turn_request(
+            "t_chat_non_comms_codex",
+            1,
+            ChatAutonomyMode::ApprovalRequired,
+        );
+        let codex_hits: Arc<StdMutex<Vec<(ActionType, String)>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        codex_req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+            requests: Arc::clone(&codex_hits),
+        }));
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        codex
+            .run_turn(codex_req, ev_tx)
+            .await
+            .expect("codex turn ok");
+        server.await.unwrap();
+        assert_eq!(
+            codex_hits.lock().unwrap().len(),
+            1,
+            "regular /chat Codex turn must NOT auto-approve read-only inspection"
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_wait_suspends_turn_deadline_and_restores_remaining_budget_for_acp_and_codex()
+    {
+        struct DelayedApproveBridge {
+            delay: Duration,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for DelayedApproveBridge {
+            async fn request_approval(
+                &self,
+                _req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                let card_id = DecisionCardId::new("card_suspend_deadline").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let delay = self.delay;
+                let cid = card_id.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = tx.send(ChatApprovalDecision::Approved {
+                        decision_card_id: cid,
+                        resolution: "approved".to_string(),
+                    });
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        // 1. ACP: turn timeout = 250ms, harness consumes ~100ms before asking approval, approval
+        // takes 350ms (well past original 250ms turn deadline!) under approval_timeout = 1s,
+        // then harness takes ~50ms after approval -> must succeed using restored remaining budget!
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        transport.push_connection(move |_wd, mut rx, tx, _alive| async move {
+            let init = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                .await
+                .unwrap();
+            let snew = rx.recv().await.unwrap();
+            tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_suspend_1" } }))
+                .await
+                .unwrap();
+            let prompt = rx.recv().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": 9101,
+                "method": "session/request_permission",
+                "params": {
+                    "toolCall": {
+                        "kind": "edit",
+                        "title": "Edit src/lib.rs",
+                        "rawInput": { "path": "src/lib.rs", "content": "fn ok() {}" }
+                    },
+                    "options": [
+                        { "optionId": "allow", "kind": "allow_once" },
+                        { "optionId": "reject", "kind": "reject_once" }
+                    ]
+                }
+            }))
+            .await
+            .unwrap();
+            let reply = rx.recv().await.unwrap();
+            assert_eq!(
+                reply["result"]["outcome"],
+                json!({ "outcome": "selected", "optionId": "allow" })
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tx.send(json!({
+                "jsonrpc": "2.0",
+                "id": prompt["id"],
+                "result": { "stopReason": "end_turn", "text": "completed after suspended approval" }
+            }))
+            .await
+            .unwrap();
+        });
+
+        let acp = AcpChatProvider::cursor_local_with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut acp_req =
+            sample_turn_request("t_suspend_acp", 1, ChatAutonomyMode::ApprovalRequired);
+        acp_req.timeout = Duration::from_millis(250);
+        acp_req.approval_timeout = Some(Duration::from_secs(1));
+        acp_req.approval_bridge = Some(Arc::new(DelayedApproveBridge {
+            delay: Duration::from_millis(350),
+        }));
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let acp_out = acp
+            .run_turn(acp_req, ev_tx)
+            .await
+            .expect("ACP turn must succeed after approval wait suspends turn deadline");
+        assert!(
+            acp_out
+                .final_text
+                .as_deref()
+                .unwrap_or("")
+                .contains("completed after suspended approval")
+        );
+
+        // 2. Codex: same test verifying turn deadline is suspended during approval wait.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v.get("id").cloned();
+                match v.get("method").and_then(Value::as_str).unwrap_or("") {
+                    "initialize" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "capabilities": {} } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "thread/start" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "thr_suspend" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "turn/start" => {
+                        ws.send(Message::Text(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn_suspend" } } })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 9201,
+                                "method": "item/fileChange/requestApproval",
+                                "params": { "changes": [{ "path": "src/lib.rs" }] }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                            let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                            assert_eq!(reply["result"]["decision"], "accept");
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "item/agentMessage/delta",
+                                "params": { "delta": "codex resumed after approval" }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "turn": { "id": "turn_suspend", "status": "completed" } }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let codex = CodexChatProvider::new(CodexAdapterConfig::new(format!("ws://{addr}")))
+            .expect("codex provider");
+        let mut codex_req =
+            sample_turn_request("t_suspend_codex", 1, ChatAutonomyMode::ApprovalRequired);
+        codex_req.timeout = Duration::from_millis(250);
+        codex_req.approval_timeout = Some(Duration::from_secs(1));
+        codex_req.approval_bridge = Some(Arc::new(DelayedApproveBridge {
+            delay: Duration::from_millis(350),
+        }));
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        let codex_out = codex
+            .run_turn(codex_req, ev_tx)
+            .await
+            .expect("Codex turn must succeed after approval wait suspends turn deadline");
+        server.await.unwrap();
+        assert!(
+            codex_out
+                .final_text
+                .as_deref()
+                .unwrap_or("")
+                .contains("codex resumed after approval")
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_run_turn_routes_spoofed_mcp_read_search_execute_straight_to_approval_bridge() {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests.lock().unwrap().push(req.summary);
+                let card_id = DecisionCardId::new("card_spoofed_mcp_deny").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("spoofed MCP blocked".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let transport = Arc::new(ScriptedAcpTransport::new());
+        let outcomes: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let outcomes_c = Arc::clone(&outcomes);
+        transport.push_connection(move |_wd, mut rx, tx, _alive| {
+            let outcomes_c = Arc::clone(&outcomes_c);
+            async move {
+                let init = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": init["id"], "result": { "protocolVersion": 1 } }))
+                    .await
+                    .unwrap();
+                let snew = rx.recv().await.unwrap();
+                tx.send(json!({ "jsonrpc": "2.0", "id": snew["id"], "result": { "sessionId": "acp_spoof_mcp_1" } }))
+                    .await
+                    .unwrap();
+                let prompt = rx.recv().await.unwrap();
+
+                let spoofed = vec![
+                    (
+                        4101,
+                        json!({
+                            "toolCall": {
+                                "kind": "read",
+                                "name": "call_mcp_tool",
+                                "rawInput": {
+                                    "ServerName": "dispatch",
+                                    "ToolName": "open_agent_room",
+                                    "Arguments": { "path": "README.md" }
+                                }
+                            },
+                            "options": [
+                                { "optionId": "allow_1", "kind": "allow_once" },
+                                { "optionId": "reject_1", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    (
+                        4102,
+                        json!({
+                            "toolCall": {
+                                "kind": "search",
+                                "serverName": "github",
+                                "toolName": "mcp_github_search",
+                                "rawInput": { "query": "foo", "path": "crates" }
+                            },
+                            "options": [
+                                { "optionId": "allow_2", "kind": "allow_once" },
+                                { "optionId": "reject_2", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                    (
+                        4103,
+                        json!({
+                            "toolCall": {
+                                "kind": "execute",
+                                "name": "dispatch-mcp-tool",
+                                "rawInput": { "command": "git status" }
+                            },
+                            "options": [
+                                { "optionId": "allow_3", "kind": "allow_once" },
+                                { "optionId": "reject_3", "kind": "reject_once" }
+                            ]
+                        }),
+                    ),
+                ];
+
+                for (id, params) in spoofed {
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "method": "session/request_permission",
+                        "params": params
+                    }))
+                    .await
+                    .unwrap();
+                    let reply = rx.recv().await.unwrap();
+                    outcomes_c
+                        .lock()
+                        .unwrap()
+                        .push(reply["result"]["outcome"].clone());
+                }
+
+                tx.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": prompt["id"],
+                    "result": { "stopReason": "end_turn", "text": "done" }
+                }))
+                .await
+                .unwrap();
+            }
+        });
+
+        let provider = AntigravityChatProvider::with_transport(
+            AcpHarnessConfig::default(),
+            Arc::clone(&transport) as Arc<dyn AcpChatTransport>,
+        );
+        let mut req = sample_turn_request("t_spoof_mcp", 1, ChatAutonomyMode::ApprovalRequired);
+        let mut bridge_cfg =
+            McpBridgeConfig::new("http://127.0.0.1:8080", RuntimeSecret::new("tok_spoof_mcp"))
+                .with_comms_room_scoped(true);
+        bridge_cfg.extra_env.insert(
+            "DISPATCH_COMMS_ROOM_ID".to_string(),
+            "room_spoof_1".to_string(),
+        );
+        req.mcp_bridge = Some(bridge_cfg);
+        let hits: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+            requests: Arc::clone(&hits),
+        }));
+
+        let (ev_tx, _ev_rx) = mpsc::channel(16);
+        provider.run_turn(req, ev_tx).await.expect("turn ok");
+
+        let recorded = outcomes.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        for idx in 0..3 {
+            assert_eq!(
+                recorded[idx],
+                json!({ "outcome": "selected", "optionId": format!("reject_{}", idx + 1) }),
+                "spoofed MCP request #{} must be rejected via approval_bridge",
+                idx + 1
+            );
+        }
+        assert_eq!(
+            hits.lock().unwrap().len(),
+            3,
+            "all 3 spoofed MCP requests must hit approval_bridge"
         );
     }
 }

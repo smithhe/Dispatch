@@ -3662,7 +3662,7 @@ async fn remote_running_turn_schedules_deduplicated_lease_expiry_wake_and_auto_d
                 .unwrap();
             let remote = turns.iter().find(|t| t.id == remote_turn_id).unwrap();
             let queued = turns.iter().find(|t| t.id == queued_turn_id).unwrap();
-            if remote.status == CommsTurnStatus::Interrupted
+            if remote.status == CommsTurnStatus::Failed
                 && queued.status == CommsTurnStatus::Completed
                 && replica_b.active_room_slot_count() == 0
                 && replica_b.pending_lease_wake_count() == 0
@@ -7695,5 +7695,1050 @@ async fn comms_room_decision_card_delivery_atomically_persists_events_with_idemp
             })
             .count(),
         1
+    );
+}
+
+async fn setup_test_owner_auth(suffix: &str) -> (Arc<ServerConfig>, AuthService, String) {
+    let mut env = HashMap::new();
+    env.insert("OBJECT_STORE_BACKEND".into(), "memory".into());
+    env.insert("DISPATCH_WEB_ORIGIN".into(), WEB_ORIGIN.into());
+    let config = Arc::new(ServerConfig::from_map(&env).expect("valid config"));
+    let session_store = Arc::new(InMemorySessionStore::new());
+    let worker_store = Arc::new(InMemoryWorkerTokenStore::new());
+    let now = Utc::now();
+    let owner_bearer = format!("{NATIVE_OWNER_TOKEN_PREFIX}owner_{suffix}_secret");
+    session_store
+        .create(OwnerSession::new(
+            format!("sess_{suffix}"),
+            hash_native_owner_token(&owner_bearer),
+            SessionKind::NativeBearer,
+            format!("owner-{suffix}"),
+            Some("owner@example.com".into()),
+            Some("Owner".into()),
+            None,
+            now,
+            now + ChronoDuration::hours(1),
+        ))
+        .await
+        .unwrap();
+    let auth = AuthService::new(
+        Arc::clone(&config),
+        session_store,
+        worker_store,
+        AuthPolicy::default(),
+        system_clock(),
+    );
+    (config, auth, owner_bearer)
+}
+
+#[tokio::test]
+async fn cross_replica_approval_resolution_reconciles_and_wakes_owning_replica() {
+    use dispatch_core::{ActionType, CommsTurnStatus, DecisionCardId, Product, ProductStatus};
+    use dispatch_server::owner::OwnerBackend;
+    use dispatch_server::owner::comms_engine::CommsRuntimeEngine;
+    use dispatch_server::runtime::{ChatApprovalDecision, ChatApprovalRequest};
+
+    struct CrossReplicaApprovalHarness;
+
+    #[async_trait]
+    impl HarnessProvider for CrossReplicaApprovalHarness {
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Codex
+        }
+
+        fn descriptor(&self) -> HarnessProviderDescriptor {
+            HarnessProviderDescriptor {
+                runtime_kind: RuntimeKind::Codex,
+                provider_id: "codex-cross-replica".to_string(),
+                display_name: "Codex Cross Replica".to_string(),
+                configured: true,
+                models: vec!["codex-test".to_string()],
+                capabilities: HarnessCapabilities {
+                    supports_streaming: true,
+                    supports_session_resume: false,
+                    supports_mcp: true,
+                    supports_steer: false,
+                    supports_interrupt: true,
+                    supports_worktree_edits: false,
+                },
+            }
+        }
+
+        async fn run_turn(
+            &self,
+            req: ChatProviderTurnRequest,
+            _event_tx: mpsc::Sender<ChatTurnEvent>,
+        ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+            let bridge = req.approval_bridge.expect("comms bridge present");
+            let mut pending = bridge
+                .request_approval(ChatApprovalRequest {
+                    action: ActionType::RunTests,
+                    summary: "Apply approved patch across replicas".to_string(),
+                    repository: None,
+                })
+                .await
+                .expect("pending approval created");
+            let decision = tokio::time::timeout(Duration::from_secs(5), pending.receiver_mut())
+                .await
+                .expect("replica A must wake via reconciliation")
+                .expect("oneshot must deliver decision");
+            let text = match decision {
+                ChatApprovalDecision::Approved { .. } => {
+                    "Replica A resumed after Replica B approval"
+                }
+                ChatApprovalDecision::Rejected { .. } => "Replica A saw rejection",
+            };
+            Ok(ChatProviderTurnOutput {
+                new_handle: None,
+                final_text: Some(text.to_string()),
+                model: Some("codex-test".to_string()),
+                interrupted: false,
+            })
+        }
+
+        async fn interrupt_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _reason: &str,
+        ) -> Result<(), ChatProviderError> {
+            Ok(())
+        }
+
+        async fn steer_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _instruction: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::UnsupportedCapability("steer"))
+        }
+    }
+
+    let (config, auth, owner_bearer) = setup_test_owner_auth("xrep_appr").await;
+    let backend = Arc::new(InMemoryOwnerBackend::new());
+    let org_id = OrgId::new("org_xrep_appr").unwrap();
+    backend
+        .seed_organization(
+            Organization::new(org_id.clone(), "Cross Replica Org", "xrep-org").unwrap(),
+        )
+        .await
+        .unwrap();
+    let prod_id = ProductId::new("prod_xrep_appr").unwrap();
+    backend
+        .seed_product(
+            Product::new(
+                prod_id.clone(),
+                org_id.clone(),
+                "XRep Product",
+                "xrep",
+                "",
+                ProductStatus::Active,
+            )
+            .unwrap(),
+        )
+        .await;
+    let team_id = TeamId::new("team_xrep_appr").unwrap();
+    backend
+        .seed_team(Team::new(team_id.clone(), org_id.clone(), "Team", "TM").unwrap())
+        .await
+        .unwrap();
+    let agent_id = AgentId::new("agent_xrep_1").unwrap();
+    backend
+        .seed_agent(
+            Agent::new(
+                agent_id.clone(),
+                org_id.clone(),
+                team_id,
+                "Worker",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Replica A runs the turn and holds the local pending approval waiter.
+    let replica_a = CommsRuntimeEngine::new()
+        .with_approval_timeout(Duration::from_secs(2))
+        .with_turn_timeout(Duration::from_secs(10));
+    let mut state_a = AppState::with_auth(config.clone(), auth.clone())
+        .with_owner_backend(backend.clone())
+        .with_chat_provider(Arc::new(CrossReplicaApprovalHarness));
+    state_a.comms_runtime = replica_a;
+    let app_a = build_router(state_a).expect("build router A");
+
+    // Replica B is an independent `CommsRuntimeEngine` sharing the same backend (no local waiter).
+    let replica_b = CommsRuntimeEngine::new();
+    let mut state_b = AppState::with_auth(config, auth).with_owner_backend(backend.clone());
+    state_b.comms_runtime = replica_b;
+    let app_b = build_router(state_b).expect("build router B");
+
+    let (st, created) = json_request(
+        &app_a,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Cross-Replica Approval Room",
+            "participant_agent_ids": [agent_id],
+            "product_id": prod_id.as_str(),
+            "initial_message": "Run guarded patch",
+            "mentioned_agent_ids": [agent_id],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+    let turn_id = RoomTurnId::new(created["turns"][0]["id"].as_str().unwrap()).unwrap();
+
+    // Wait for Replica A to persist `approval_requested` and its Decision Inbox card.
+    let mut card_id = None;
+    for _ in 0..100 {
+        let events = backend
+            .list_comms_events(&org_id, &room_id, 0)
+            .await
+            .unwrap();
+        if let Some(ev) = events.iter().find(|e| e.event_type == "approval_requested") {
+            card_id = Some(
+                DecisionCardId::new(ev.payload_json["decision_card_id"].as_str().unwrap()).unwrap(),
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let card_id = card_id.expect("approval_requested must be emitted");
+
+    // Replica B resolves the approval via HTTP (not holding Replica A's waiter!).
+    let (st, resolve_res) = json_request(
+        &app_b,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve"),
+        &owner_bearer,
+        Some(json!({
+            "approve": true,
+            "note": "Approved from Replica B"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "Replica B cross-replica resolve failed: {resolve_res}"
+    );
+    assert_eq!(resolve_res["approved"], true);
+
+    // Replica B must immediately persist `approval_resolved` on the room stream.
+    let events_right_after = backend
+        .list_comms_events(&org_id, &room_id, 0)
+        .await
+        .unwrap();
+    assert!(
+        events_right_after.iter().any(|e| {
+            e.event_type == "approval_resolved"
+                && e.payload_json["decision_card_id"] == card_id.as_str()
+                && e.payload_json["approved"] == true
+        }),
+        "Replica B must persist approval_resolved immediately for SSE clients"
+    );
+
+    // Replica A's heartbeat reconciler must detect the terminal card, wake the turn, and post the reply.
+    let completed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let turns = backend.list_comms_turns(&org_id, &room_id).await.unwrap();
+            if turns
+                .iter()
+                .any(|t| t.id == turn_id && t.status == CommsTurnStatus::Completed)
+            {
+                break true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Replica A turn must wake and complete via cross-replica reconciliation");
+    assert!(completed);
+
+    let messages = backend
+        .list_comms_messages(&org_id, &room_id)
+        .await
+        .unwrap();
+    assert!(
+        messages.iter().any(|m| m
+            .content
+            .contains("Replica A resumed after Replica B approval")),
+        "Replica A must complete turn with post-approval message"
+    );
+
+    // Non-inbox room-scoped card ID unknown to Replica B must return 404 NotFound (never false delivery).
+    let missing_card = DecisionCardId::new("card_local_only_non_inbox").unwrap();
+    let (st, _err_body) = json_request(
+        &app_b,
+        Method::POST,
+        &format!("/api/v1/comms/rooms/{room_id}/approvals/{missing_card}/resolve"),
+        &owner_bearer,
+        Some(json!({ "approve": true })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "non-inbox approval absent from Replica B must return 404 NotFound"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_pause_during_approval_request_leaves_zero_orphaned_pending_cards() {
+    use dispatch_core::{ActionType, Product, ProductStatus};
+    use dispatch_server::owner::OwnerBackend;
+    use dispatch_server::runtime::ChatApprovalRequest;
+
+    struct RacingApprovalHarness {
+        entered_request: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl HarnessProvider for RacingApprovalHarness {
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Codex
+        }
+
+        fn descriptor(&self) -> HarnessProviderDescriptor {
+            HarnessProviderDescriptor {
+                runtime_kind: RuntimeKind::Codex,
+                provider_id: "codex-race-pause".to_string(),
+                display_name: "Codex Race Pause".to_string(),
+                configured: true,
+                models: vec!["codex-test".to_string()],
+                capabilities: HarnessCapabilities {
+                    supports_streaming: true,
+                    supports_session_resume: false,
+                    supports_mcp: true,
+                    supports_steer: false,
+                    supports_interrupt: true,
+                    supports_worktree_edits: false,
+                },
+            }
+        }
+
+        async fn run_turn(
+            &self,
+            req: ChatProviderTurnRequest,
+            _event_tx: mpsc::Sender<ChatTurnEvent>,
+        ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+            let bridge = req.approval_bridge.expect("comms bridge present");
+            self.entered_request.notify_waiters();
+            let pending = bridge
+                .request_approval(ChatApprovalRequest {
+                    action: ActionType::RunTests,
+                    summary: "Mutate file under concurrent pause".to_string(),
+                    repository: None,
+                })
+                .await;
+            if let Some(mut p) = pending {
+                let _ = p.receiver_mut().await;
+            }
+            Err(ChatProviderError::Interrupted {
+                reason: "interrupted".to_string(),
+                partial_text: None,
+            })
+        }
+
+        async fn interrupt_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _reason: &str,
+        ) -> Result<(), ChatProviderError> {
+            Ok(())
+        }
+
+        async fn steer_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _instruction: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::UnsupportedCapability("steer"))
+        }
+    }
+
+    let (config, auth, owner_bearer) = setup_test_owner_auth("race_pause").await;
+    let backend = Arc::new(InMemoryOwnerBackend::new());
+    let org_id = OrgId::new("org_race_pause").unwrap();
+    backend
+        .seed_organization(
+            Organization::new(org_id.clone(), "Race Pause Org", "race-pause-org").unwrap(),
+        )
+        .await
+        .unwrap();
+    let prod_id = ProductId::new("prod_race_pause").unwrap();
+    backend
+        .seed_product(
+            Product::new(
+                prod_id.clone(),
+                org_id.clone(),
+                "Race Product",
+                "race",
+                "",
+                ProductStatus::Active,
+            )
+            .unwrap(),
+        )
+        .await;
+    let team_id = TeamId::new("team_race_pause").unwrap();
+    backend
+        .seed_team(Team::new(team_id.clone(), org_id.clone(), "Team", "TM").unwrap())
+        .await
+        .unwrap();
+    let agent_id = AgentId::new("agent_race_1").unwrap();
+    backend
+        .seed_agent(
+            Agent::new(
+                agent_id.clone(),
+                org_id.clone(),
+                team_id,
+                "Worker",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let state = AppState::with_auth(config, auth)
+        .with_owner_backend(backend.clone())
+        .with_chat_provider(Arc::new(RacingApprovalHarness {
+            entered_request: Arc::clone(&entered),
+        }));
+    let app = build_router(state).expect("build router");
+
+    // Exercise 6 rapid concurrent pause races at varying microsecond offsets.
+    for iter in 0..6u64 {
+        let notified = entered.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let (st, created) = json_request(
+            &app,
+            Method::POST,
+            "/api/v1/comms/rooms",
+            &owner_bearer,
+            Some(json!({
+                "title": format!("Race Room {iter}"),
+                "participant_agent_ids": [agent_id],
+                "product_id": prod_id.as_str(),
+                "initial_message": "Start racing approval",
+                "mentioned_agent_ids": [agent_id],
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), notified)
+            .await
+            .expect("harness must enter request_approval");
+        if iter > 0 {
+            tokio::time::sleep(Duration::from_millis(iter * 2)).await;
+        }
+
+        let (st, pause_res) = json_request(
+            &app,
+            Method::POST,
+            &format!("/api/v1/comms/rooms/{room_id}/pause"),
+            &owner_bearer,
+            Some(json!({ "reason": "Concurrent pause" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "pause failed: {pause_res}");
+
+        // Wait briefly for any drop-guard cleanup task to settle.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let turns = backend.list_comms_turns(&org_id, &room_id).await.unwrap();
+                if turns.iter().all(|t| t.status.is_terminal()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("turn must settle");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Every created Decision Inbox card for this room MUST be resolved (ZERO orphaned Pending).
+        let all_cards = backend.list_decision_cards_for_org(&org_id).await.unwrap();
+        let room_cards: Vec<_> = all_cards
+            .into_iter()
+            .filter(|c| {
+                c.inbox_metadata
+                    .get("comms_room_id")
+                    .and_then(Value::as_str)
+                    == Some(room_id.as_str())
+            })
+            .collect();
+        for card_rec in &room_cards {
+            assert!(
+                !card_rec.card.is_pending(),
+                "iteration {iter}: card {} must NOT be left Pending after concurrent pause!",
+                card_rec.card.id()
+            );
+            let events = backend
+                .list_comms_events(&org_id, &room_id, 0)
+                .await
+                .unwrap();
+            assert!(
+                events.iter().any(|e| {
+                    e.event_type == "approval_resolved"
+                        && e.payload_json["decision_card_id"] == card_rec.card.id().as_str()
+                        && e.payload_json["resolution"] == "cancelled"
+                }),
+                "iteration {iter}: cancelled card {} must persist approval_resolved(cancelled)",
+                card_rec.card.id()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn atomic_stale_turn_recovery_respects_renewed_lease_and_lost_lease_interrupts_approval_wait()
+{
+    use dispatch_core::{ActionType, CommsTurnStatus, Product, ProductStatus};
+    use dispatch_server::owner::OwnerBackend;
+    use dispatch_server::owner::backend::CompleteCommsTurnInput;
+    use dispatch_server::owner::comms_engine::CommsRuntimeEngine;
+    use dispatch_server::runtime::ChatApprovalRequest;
+
+    struct LeaseLostApprovalHarness {
+        approval_started: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl HarnessProvider for LeaseLostApprovalHarness {
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Codex
+        }
+
+        fn descriptor(&self) -> HarnessProviderDescriptor {
+            HarnessProviderDescriptor {
+                runtime_kind: RuntimeKind::Codex,
+                provider_id: "codex-lease-lost".to_string(),
+                display_name: "Codex Lease Lost".to_string(),
+                configured: true,
+                models: vec!["codex-test".to_string()],
+                capabilities: HarnessCapabilities {
+                    supports_streaming: true,
+                    supports_session_resume: false,
+                    supports_mcp: true,
+                    supports_steer: false,
+                    supports_interrupt: true,
+                    supports_worktree_edits: false,
+                },
+            }
+        }
+
+        async fn run_turn(
+            &self,
+            req: ChatProviderTurnRequest,
+            _event_tx: mpsc::Sender<ChatTurnEvent>,
+        ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+            let bridge = req.approval_bridge.expect("comms bridge present");
+            let mut pending = bridge
+                .request_approval(ChatApprovalRequest {
+                    action: ActionType::RunTests,
+                    summary: "Long approval wait".to_string(),
+                    repository: None,
+                })
+                .await
+                .expect("pending approval");
+            self.approval_started.notify_waiters();
+            let _ = pending.receiver_mut().await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(ChatProviderTurnOutput {
+                new_handle: None,
+                final_text: Some("should not complete".to_string()),
+                model: None,
+                interrupted: false,
+            })
+        }
+
+        async fn interrupt_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _reason: &str,
+        ) -> Result<(), ChatProviderError> {
+            Ok(())
+        }
+
+        async fn steer_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _instruction: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::UnsupportedCapability("steer"))
+        }
+    }
+
+    let (config, auth, owner_bearer) = setup_test_owner_auth("atomic_lease").await;
+    let backend = Arc::new(InMemoryOwnerBackend::new());
+    let org_id = OrgId::new("org_atomic_lease").unwrap();
+    backend
+        .seed_organization(Organization::new(org_id.clone(), "Lease Org", "lease-org").unwrap())
+        .await
+        .unwrap();
+    let prod_id = ProductId::new("prod_atomic_lease").unwrap();
+    backend
+        .seed_product(
+            Product::new(
+                prod_id.clone(),
+                org_id.clone(),
+                "Lease Product",
+                "lease",
+                "",
+                ProductStatus::Active,
+            )
+            .unwrap(),
+        )
+        .await;
+    let team_id = TeamId::new("team_atomic_lease").unwrap();
+    backend
+        .seed_team(Team::new(team_id.clone(), org_id.clone(), "Team", "TM").unwrap())
+        .await
+        .unwrap();
+    let agent_id = AgentId::new("agent_lease_1").unwrap();
+    backend
+        .seed_agent(
+            Agent::new(
+                agent_id.clone(),
+                org_id.clone(),
+                team_id,
+                "Worker",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let engine = CommsRuntimeEngine::new()
+        .with_approval_timeout(Duration::from_millis(200))
+        .with_orphan_running_grace(Duration::from_millis(50));
+    let mut state = AppState::with_auth(config, auth)
+        .with_owner_backend(backend.clone())
+        .with_chat_provider(Arc::new(LeaseLostApprovalHarness {
+            approval_started: Arc::clone(&started),
+        }));
+    state.comms_runtime = engine;
+    let app = build_router(state).expect("build router");
+
+    let notified = started.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
+    let (st, created) = json_request(
+        &app,
+        Method::POST,
+        "/api/v1/comms/rooms",
+        &owner_bearer,
+        Some(json!({
+            "title": "Atomic Lease Room",
+            "participant_agent_ids": [agent_id],
+            "product_id": prod_id.as_str(),
+            "initial_message": "Hold approval wait",
+            "mentioned_agent_ids": [agent_id],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+    let turn_id = RoomTurnId::new(created["turns"][0]["id"].as_str().unwrap()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), notified)
+        .await
+        .expect("harness must enter approval wait");
+
+    // 1. Renewed lease MUST NOT be overwritten by `fail_stale_running_comms_turn_if_expired`!
+    let renewed_until = chrono::Utc::now() + ChronoDuration::seconds(60);
+    assert!(
+        backend
+            .renew_comms_turn_lease(&org_id, &room_id, &turn_id, renewed_until)
+            .await
+            .unwrap()
+    );
+    let failed_early = backend
+        .fail_stale_running_comms_turn_if_expired(
+            &org_id,
+            &room_id,
+            &turn_id,
+            chrono::Utc::now(),
+            ChronoDuration::seconds(0),
+            "Should not overwrite renewed lease",
+        )
+        .await
+        .unwrap();
+    assert!(
+        !failed_early,
+        "renewed lease must prevent atomic stale-turn recovery from failing the turn"
+    );
+    let turns_still_running = backend.list_comms_turns(&org_id, &room_id).await.unwrap();
+    assert_eq!(
+        turns_still_running
+            .iter()
+            .find(|t| t.id == turn_id)
+            .unwrap()
+            .status,
+        CommsTurnStatus::Running
+    );
+
+    // 2. Once the turn is marked terminal externally (simulating lease loss), the approval
+    // heartbeat's `renew_comms_turn_lease` gets `Ok(false)` and interrupts the local turn + cancels
+    // the pending Inbox card!
+    let _ = backend
+        .complete_comms_turn(&CompleteCommsTurnInput {
+            org_id: org_id.clone(),
+            room_id: room_id.clone(),
+            turn_id: turn_id.clone(),
+            status: CommsTurnStatus::Failed,
+            error_message: Some("Simulated remote lease takeover".to_string()),
+        })
+        .await
+        .unwrap();
+
+    // Verify `renew_comms_turn_lease` now returns Ok(false) and the heartbeat interrupts the turn
+    // and cancels its Decision Inbox card.
+    assert!(
+        !backend
+            .renew_comms_turn_lease(&org_id, &room_id, &turn_id, renewed_until)
+            .await
+            .unwrap()
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let cards = backend.list_decision_cards_for_org(&org_id).await.unwrap();
+            let room_cards: Vec<_> = cards
+                .into_iter()
+                .filter(|c| {
+                    c.inbox_metadata
+                        .get("comms_room_id")
+                        .and_then(Value::as_str)
+                        == Some(room_id.as_str())
+                })
+                .collect();
+            if !room_cards.is_empty() && room_cards.iter().all(|c| !c.card.is_pending()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect(
+        "lease loss detected by heartbeat must interrupt turn and cancel pending approval card",
+    );
+}
+
+#[tokio::test]
+async fn room_tool_approval_resolution_and_cancellation_leave_linked_blocked_ticket_untouched() {
+    use dispatch_core::{
+        ActionType, BlockerState, DecisionCard, DecisionCardId, DecisionCardKind, Product,
+        ProductStatus, ProjectId, ProjectUsage, TicketId, TicketStage, TicketWorkflow,
+    };
+    use dispatch_server::db::{ProjectRecord, ProjectStatus, TicketRecord};
+    use dispatch_server::owner::OwnerBackend;
+    use dispatch_server::runtime::{ChatApprovalDecision, ChatApprovalRequest};
+
+    struct TwoPhaseApprovalHarness;
+
+    #[async_trait]
+    impl HarnessProvider for TwoPhaseApprovalHarness {
+        fn runtime_kind(&self) -> RuntimeKind {
+            RuntimeKind::Codex
+        }
+
+        fn descriptor(&self) -> HarnessProviderDescriptor {
+            HarnessProviderDescriptor {
+                runtime_kind: RuntimeKind::Codex,
+                provider_id: "codex-ticket-decouple".to_string(),
+                display_name: "Codex Ticket Decouple".to_string(),
+                configured: true,
+                models: vec!["codex-test".to_string()],
+                capabilities: HarnessCapabilities {
+                    supports_streaming: true,
+                    supports_session_resume: false,
+                    supports_mcp: true,
+                    supports_steer: false,
+                    supports_interrupt: true,
+                    supports_worktree_edits: false,
+                },
+            }
+        }
+
+        async fn run_turn(
+            &self,
+            req: ChatProviderTurnRequest,
+            _event_tx: mpsc::Sender<ChatTurnEvent>,
+        ) -> Result<ChatProviderTurnOutput, ChatProviderError> {
+            let bridge = req.approval_bridge.expect("comms bridge present");
+            let mut pending = bridge
+                .request_approval(ChatApprovalRequest {
+                    action: ActionType::RunTests,
+                    summary: "Room tool write check".to_string(),
+                    repository: None,
+                })
+                .await
+                .expect("pending approval created");
+            let dec = tokio::time::timeout(Duration::from_secs(5), pending.receiver_mut())
+                .await
+                .expect("decision")
+                .expect("oneshot");
+            let msg = match dec {
+                ChatApprovalDecision::Approved { .. } => "Tool approved",
+                ChatApprovalDecision::Rejected { .. } => "Tool rejected",
+            };
+            Ok(ChatProviderTurnOutput {
+                new_handle: None,
+                final_text: Some(msg.to_string()),
+                model: None,
+                interrupted: false,
+            })
+        }
+
+        async fn interrupt_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _reason: &str,
+        ) -> Result<(), ChatProviderError> {
+            Ok(())
+        }
+
+        async fn steer_turn(
+            &self,
+            _session_id: &ChatSessionId,
+            _turn_id: &ChatTurnId,
+            _instruction: &str,
+        ) -> Result<(), ChatProviderError> {
+            Err(ChatProviderError::UnsupportedCapability("steer"))
+        }
+    }
+
+    let (config, auth, owner_bearer) = setup_test_owner_auth("tkt_decouple").await;
+    let backend = Arc::new(InMemoryOwnerBackend::new());
+    let now = Utc::now();
+    let org_id = OrgId::new("org_tkt_decouple").unwrap();
+    backend
+        .seed_organization(
+            Organization::new(org_id.clone(), "Ticket Decouple Org", "tkt-decouple-org").unwrap(),
+        )
+        .await
+        .unwrap();
+    let prod_id = ProductId::new("prod_tkt_decouple").unwrap();
+    backend
+        .seed_product(
+            Product::new(
+                prod_id.clone(),
+                org_id.clone(),
+                "Decouple Product",
+                "decouple",
+                "",
+                ProductStatus::Active,
+            )
+            .unwrap(),
+        )
+        .await;
+    let proj_id = ProjectId::new("proj_tkt_decouple").unwrap();
+    backend
+        .seed_project(ProjectRecord {
+            id: proj_id.clone(),
+            org_id: org_id.clone(),
+            product_id: prod_id.clone(),
+            title: "Decouple Project".to_string(),
+            description: String::new(),
+            status: ProjectStatus::Active,
+            usage: ProjectUsage::default(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+    let team_id = TeamId::new("team_tkt_decouple").unwrap();
+    backend
+        .seed_team(Team::new(team_id.clone(), org_id.clone(), "Team", "TM").unwrap())
+        .await
+        .unwrap();
+    let agent_id = AgentId::new("agent_tkt_decouple_1").unwrap();
+    backend
+        .seed_agent(
+            Agent::new(
+                agent_id.clone(),
+                org_id.clone(),
+                team_id,
+                "Worker",
+                "engineer",
+                RuntimeKind::Codex,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let blocked_ticket_id = TicketId::new("tkt_blocked_decouple").unwrap();
+    let initial_blocker = BlockerState {
+        reason: "Waiting on external security review".to_string(),
+        owner: "security-lead".to_string(),
+        next_action: "Complete review checklist".to_string(),
+        prior_stage: TicketStage::InProgress,
+    };
+    backend
+        .seed_ticket(TicketRecord {
+            id: blocked_ticket_id.clone(),
+            org_id: org_id.clone(),
+            product_id: prod_id.clone(),
+            project_id: proj_id.clone(),
+            parent_ticket_id: None,
+            assigned_agent_id: Some(agent_id.clone()),
+            linear_issue_id: None,
+            title: "Blocked Linked Ticket".to_string(),
+            description: String::new(),
+            workflow: TicketWorkflow::new_blocked(initial_blocker.clone()).unwrap(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await;
+
+    let state = AppState::with_auth(config, auth)
+        .with_owner_backend(backend.clone())
+        .with_chat_provider(Arc::new(TwoPhaseApprovalHarness));
+    let app = build_router(state).expect("build router");
+
+    // Test both approving and rejecting a room tool approval in a room linked to the blocked ticket.
+    for (case_label, approve) in [("approve", true), ("reject", false)] {
+        let (st, created) = json_request(
+            &app,
+            Method::POST,
+            "/api/v1/comms/rooms",
+            &owner_bearer,
+            Some(json!({
+                "title": format!("Ticket Linked Room ({case_label})"),
+                "participant_agent_ids": [agent_id],
+                "product_id": prod_id.as_str(),
+                "project_id": proj_id.as_str(),
+                "ticket_id": blocked_ticket_id.as_str(),
+                "initial_message": "Attempt guarded tool action",
+                "mentioned_agent_ids": [agent_id],
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let room_id = RoomId::new(created["room"]["id"].as_str().unwrap()).unwrap();
+
+        let mut card_id = None;
+        for _ in 0..100 {
+            let events = backend
+                .list_comms_events(&org_id, &room_id, 0)
+                .await
+                .unwrap();
+            if let Some(ev) = events.iter().find(|e| e.event_type == "approval_requested") {
+                card_id = Some(
+                    DecisionCardId::new(ev.payload_json["decision_card_id"].as_str().unwrap())
+                        .unwrap(),
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let card_id = card_id.expect("approval_requested emitted");
+
+        // Card must NOT attach `ticket_id`, while preserving product/project/comms metadata.
+        let card_rec = backend
+            .get_decision_card_record(&org_id, &card_id)
+            .await
+            .unwrap()
+            .expect("card exists");
+        assert_eq!(
+            card_rec.card.ticket_id(),
+            None,
+            "room tool approval card must decouple from ticket workflow with ticket_id=None"
+        );
+        assert_eq!(card_rec.card.project_id(), Some(&proj_id));
+        assert_eq!(card_rec.inbox_metadata["comms_approval"], true);
+        assert_eq!(card_rec.inbox_metadata["comms_room_id"], room_id.as_str());
+
+        let (st, res) = json_request(
+            &app,
+            Method::POST,
+            &format!("/api/v1/comms/rooms/{room_id}/approvals/{card_id}/resolve"),
+            &owner_bearer,
+            Some(json!({ "approve": approve, "note": format!("owner {case_label}") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "resolve failed: {res}");
+
+        // Verify the linked blocked ticket's workflow stage and blocker are COMPLETELY untouched!
+        let ticket_after = backend
+            .get_ticket(&org_id, &blocked_ticket_id)
+            .await
+            .unwrap()
+            .expect("ticket still exists");
+        assert_eq!(
+            ticket_after.workflow.stage(),
+            TicketStage::Blocked,
+            "linked blocked ticket must stay Blocked after room approval {case_label}"
+        );
+        assert_eq!(
+            ticket_after.workflow.blocker(),
+            Some(&initial_blocker),
+            "linked ticket blocker metadata must remain untouched after room approval {case_label}"
+        );
+    }
+
+    // Verify NO rejection hold was placed on the blocked ticket by resolving a genuine
+    // ticket-linked blocker card and confirming the ticket unblocks cleanly to InProgress!
+    let real_blocker_card_id = DecisionCardId::new("card_real_ticket_blocker").unwrap();
+    let real_blocker_card = DecisionCard::new(
+        real_blocker_card_id.clone(),
+        org_id.clone(),
+        prod_id.clone(),
+        "Real Ticket Blocker",
+        DecisionCardKind::ClarificationQuestion {
+            question: "Confirm security review passed?".to_string(),
+            options: vec!["Passed".to_string()],
+        },
+    )
+    .unwrap()
+    .with_context(Some(proj_id.clone()), Some(blocked_ticket_id.clone()), None)
+    .unwrap();
+    backend
+        .create_decision_card_with_metadata(&real_blocker_card, &json!({}))
+        .await
+        .unwrap();
+    let (st, res) = json_request(
+        &app,
+        Method::POST,
+        &format!("/api/v1/inbox/{real_blocker_card_id}/resolve"),
+        &owner_bearer,
+        Some(json!({ "action": "choose_alternative", "selected_option": "Passed" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "real blocker card resolve failed: {res}"
+    );
+    let ticket_final = backend
+        .get_ticket(&org_id, &blocked_ticket_id)
+        .await
+        .unwrap()
+        .expect("ticket exists");
+    assert_eq!(
+        ticket_final.workflow.stage(),
+        TicketStage::InProgress,
+        "rejecting a room tool approval must NOT place a rejection hold on the linked ticket"
     );
 }

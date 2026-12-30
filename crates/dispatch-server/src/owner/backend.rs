@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dispatch_core::{
     ActionType, Agent, AgentId, AgentStatus, BlockerState, ChatAutonomyMode, ChatMessageId,
     ChatMessageRole, ChatMessageStatus, ChatScopeKind, ChatSessionId, ChatSessionStatus,
@@ -993,6 +993,21 @@ pub trait OwnerBackend: Send + Sync {
         room_id: &RoomId,
         turn_id: &RoomTurnId,
         leased_until: DateTime<Utc>,
+    ) -> Result<bool, OwnerError>;
+
+    /// Atomically transitions a `running` comms turn to `failed` ONLY IF it is still `running`
+    /// and its effective lease deadline (`max(COALESCE(started_at, created_at) + default_timeout_grace,
+    /// COALESCE(leased_until, COALESCE(started_at, created_at) + default_timeout_grace))`) is
+    /// `<= now`. Returns `Ok(true)` when this call transitioned the turn, or `Ok(false)` if the
+    /// turn is no longer `running` or its lease was renewed past `now`.
+    async fn fail_stale_running_comms_turn_if_expired(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+        now: DateTime<Utc>,
+        default_timeout_grace: ChronoDuration,
+        error_message: &str,
     ) -> Result<bool, OwnerError>;
 
     async fn pause_comms_room(

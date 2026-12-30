@@ -4374,6 +4374,47 @@ impl OwnerBackend for InMemoryOwnerBackend {
         Ok(true)
     }
 
+    async fn fail_stale_running_comms_turn_if_expired(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+        now: DateTime<Utc>,
+        default_timeout_grace: ChronoDuration,
+        error_message: &str,
+    ) -> Result<bool, OwnerError> {
+        let mut guard = self.inner.write().await;
+        let key = (org_id.clone(), room_id.clone());
+        let transitioned = {
+            let Some(list) = guard.comms_turns.get_mut(&key) else {
+                return Ok(false);
+            };
+            let Some(turn) = list.iter_mut().find(|t| t.id == *turn_id) else {
+                return Ok(false);
+            };
+            if turn.status != CommsTurnStatus::Running {
+                return Ok(false);
+            }
+            let started = turn.started_at.unwrap_or(turn.created_at);
+            let base_deadline = started + default_timeout_grace;
+            let effective_deadline = match turn.leased_until {
+                Some(lu) if lu > base_deadline => lu,
+                _ => base_deadline,
+            };
+            if effective_deadline > now {
+                return Ok(false);
+            }
+            turn.status = CommsTurnStatus::Failed;
+            turn.error_message = Some(error_message.to_string());
+            turn.completed_at = Some(now);
+            true
+        };
+        if transitioned && let Some(room) = guard.comms_rooms.get_mut(&key) {
+            room.updated_at = advance_timestamp(room.updated_at, now);
+        }
+        Ok(transitioned)
+    }
+
     async fn pause_comms_room(
         &self,
         org_id: &OrgId,

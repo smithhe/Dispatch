@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dispatch_core::{
     Agent, AgentId, AgentStatus, COMMS_ROOM_CONTINUE_TURN_INCREMENT, ChatAutonomyMode,
     ChatMessageId, ChatMessageRole, ChatMessageStatus, ChatScopeKind, ChatSessionId,
@@ -6906,6 +6906,68 @@ impl OwnerBackend for PostgresOwnerBackend {
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
         Ok(res.rows_affected() > 0)
+    }
+
+    async fn fail_stale_running_comms_turn_if_expired(
+        &self,
+        org_id: &OrgId,
+        room_id: &RoomId,
+        turn_id: &RoomTurnId,
+        now: DateTime<Utc>,
+        default_timeout_grace: ChronoDuration,
+        error_message: &str,
+    ) -> Result<bool, OwnerError> {
+        let mut tx = self
+            .repos
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| map_db_err(e.into()))?;
+
+        let started_cutoff = now - default_timeout_grace;
+        let res = sqlx::query(
+            r#"
+            UPDATE agent_comms_turns
+            SET status = 'failed',
+                error_message = $6,
+                completed_at = $5
+            WHERE org_id = $1
+              AND room_id = $2
+              AND id = $3
+              AND status = 'running'
+              AND COALESCE(started_at, created_at) <= $4
+              AND (leased_until IS NULL OR leased_until <= $5)
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(room_id.as_str())
+        .bind(turn_id.as_str())
+        .bind(started_cutoff)
+        .bind(now)
+        .bind(error_message)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        let transitioned = res.rows_affected() > 0;
+        if transitioned {
+            sqlx::query(
+                r#"
+                UPDATE agent_comms_rooms
+                SET updated_at = GREATEST(updated_at + interval '1 microsecond', $3)
+                WHERE org_id = $1 AND id = $2
+                "#,
+            )
+            .bind(org_id.as_str())
+            .bind(room_id.as_str())
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_db_err(map_write_error(e)))?;
+        }
+
+        tx.commit().await.map_err(|e| map_db_err(e.into()))?;
+        Ok(transitioned)
     }
 
     async fn pause_comms_room(
