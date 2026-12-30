@@ -9104,6 +9104,11 @@ a {
   gap: 6px;
 }
 
+/* The stock warning color is below 4.5:1 on light approval cards */
+.chat-approval-buttons .inbox-btn-warning {
+  color: var(--status-blocked-text);
+}
+
 .chat-checkpoint-bar {
   align-self: flex-start;
   display: flex;

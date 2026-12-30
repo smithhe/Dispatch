@@ -1980,6 +1980,185 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       expect(screen.queryByText("1 Approval Pending")).not.toBeInTheDocument();
     });
 
+    const turnEnded = (
+      event_type: "turn_completed" | "turn_failed" | "turn_interrupted" | "turn_cancelled",
+    ) => event({ seq: 13, event_type, payload: {} });
+    const failDetail = (harness: ReturnType<typeof createCommsMockHarness>) => {
+      const getDetail = vi.mocked(harness.client.getCommsRoomDetail);
+      const original = getDetail.getMockImplementation()!;
+      getDetail.mockRejectedValue(new ApiError(503, "unavailable", "Offline"));
+      getDetail.mockClear();
+      return { getDetail, restore: () => getDetail.mockImplementation(original) };
+    };
+
+    it.each([
+      "turn_completed",
+      "turn_failed",
+      "turn_interrupted",
+      "turn_cancelled",
+    ] as const)(
+      "cancels a pending request on a live %s even when the refetch fails",
+      async (eventType) => {
+        const { harness, emit } = await openWith([]);
+        const { getDetail } = failDetail(harness);
+        emit(requested());
+        expect(screen.getByText("1 Approval Pending")).toBeInTheDocument();
+
+        emit(turnEnded(eventType));
+        expect(screen.queryByText("1 Approval Pending")).not.toBeInTheDocument();
+        expect(inCard().getByText("Cancelled")).toBeInTheDocument();
+        expect(inCard().queryByRole("button")).not.toBeInTheDocument();
+        expect(
+          screen.queryByLabelText("Live response from Chief Executive"),
+        ).not.toBeInTheDocument();
+        await waitFor(() => expect(getDetail).toHaveBeenCalled());
+        await act(async () => {});
+        expect(inCard().getByText("Cancelled")).toBeInTheDocument();
+
+        // An explicit resolution that arrives late still wins.
+        emit(
+          resolved(14, {
+            decision_card_id: "card_ap",
+            approved: false,
+            resolution: "timed_out",
+          }),
+        );
+        expect(inCard().getByText("Timed Out")).toBeInTheDocument();
+      },
+    );
+
+    it.each([409, 404])(
+      "locks the card after a %i until a refresh shows the outcome",
+      async (status) => {
+        const { harness, setRoom, inboxRefreshes } = await openWith([
+          requested(),
+        ]);
+        const resolve = vi.mocked(harness.client.resolveCommsRoomApproval);
+        resolve.mockRejectedValueOnce(
+          new ApiError(status, "conflict", "No longer awaiting a decision"),
+        );
+        const { getDetail, restore } = failDetail(harness);
+        const user = userEvent.setup();
+        const expectLocked = async () => {
+          await waitFor(() =>
+            expect(
+              inCard().getByRole("button", { name: "Refresh" }),
+            ).toBeEnabled(),
+          );
+          expect(inCard().getByRole("alert")).toHaveTextContent(
+            "No longer awaiting a decision",
+          );
+          expect(
+            inCard().getByRole("button", { name: "Approve" }),
+          ).toBeDisabled();
+          expect(
+            inCard().getByRole("button", { name: "Reject" }),
+          ).toBeDisabled();
+        };
+        const refresh = () =>
+          user.click(inCard().getByRole("button", { name: "Refresh" }));
+
+        await user.click(inCard().getByRole("button", { name: "Approve" }));
+        await expectLocked();
+        expect(getDetail).toHaveBeenCalledTimes(1);
+
+        // Still failing.
+        await refresh();
+        await expectLocked();
+        expect(getDetail).toHaveBeenCalledTimes(2);
+
+        // Succeeds, but with a snapshot that is still pending.
+        restore();
+        await refresh();
+        await expectLocked();
+        expect(getDetail).toHaveBeenCalledTimes(3);
+        expect(inboxRefreshes()).toBe(3);
+
+        setRoom(
+          [
+            requested(),
+            resolved(12, {
+              decision_card_id: "card_ap",
+              approved: true,
+              resolution: "approved",
+            }),
+          ],
+          "running",
+        );
+        await refresh();
+        expect(await inCard().findByText("Approved")).toBeInTheDocument();
+        expect(inCard().queryByRole("alert")).not.toBeInTheDocument();
+        expect(inCard().queryByRole("button")).not.toBeInTheDocument();
+        expect(resolve).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("drops buffered approval state once the persisted room reflects it", async () => {
+      const { harness, emit, setRoom } = await openWith([]);
+      emit(requested());
+      emit(
+        resolved(12, {
+          decision_card_id: "card_ap",
+          approved: true,
+          resolution: "approved",
+        }),
+      );
+      expect(inCard().getByText("Approved")).toBeInTheDocument();
+      const refetch = async (events: ReturnType<typeof event>[]) => {
+        setRoom(events, "running");
+        const getDetail = vi.mocked(harness.client.getCommsRoomDetail);
+        const calls = getDetail.mock.calls.length;
+        emit(event({ seq: 30, event_type: "turn_queued", payload: {} }));
+        await waitFor(() =>
+          expect(getDetail.mock.calls.length).toBeGreaterThan(calls),
+        );
+        await act(async () => {});
+      };
+      // Not persisted yet, so the buffered events still show the card.
+      await refetch([]);
+      expect(inCard().getByText("Approved")).toBeInTheDocument();
+
+      await refetch([
+        requested(),
+        resolved(12, {
+          decision_card_id: "card_ap",
+          approved: true,
+          resolution: "approved",
+        }),
+      ]);
+      expect(inCard().getByText("Approved")).toBeInTheDocument();
+      // With nothing buffered, the card follows the persisted events alone.
+      await refetch([]);
+      await waitFor(() => expect(queryCard()).not.toBeInTheDocument());
+    });
+
+    it("keeps every live request of the open room but bounds other rooms", async () => {
+      const { harness } = await openWith([]);
+      const { restore } = failDetail(harness);
+      const emitRequests = (roomId: string) =>
+        act(() => {
+          for (let i = 0; i < 60; i += 1) {
+            harness.emitCommsEvent({
+              ...requested({ decision_card_id: `card_${roomId}_${i}` }),
+              room_id: roomId,
+              seq: 100 + i,
+            });
+          }
+        });
+      const user = userEvent.setup();
+      emitRequests("room_active_1");
+      emitRequests("room_paused_limit");
+      expect(screen.getByText("60 Approvals Pending")).toBeInTheDocument();
+
+      restore();
+      await user.click(
+        screen.getByRole("button", { name: /Architecture Budget Review/ }),
+      );
+      expect(
+        await screen.findByText("50 Approvals Pending"),
+      ).toBeInTheDocument();
+    });
+
     it("leaves out silent auto-approvals but shows blocked actions", async () => {
       const auto = (seq: number, resolution: string) =>
         resolved(seq, { decision_card_id: null, approved: true, resolution });
@@ -3120,16 +3299,16 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
         impact: "Unblocks release.",
         after_your_answer: "Room resumes.",
         is_unknown_outcome_hold: false,
-        comms_room_id: "room_escalated_1",
+        comms_room_id: "room_paused_limit",
         requested_by: "agent_lead",
         requested_by_name: "Lead Engineer",
         created_at: now,
       },
     ]);
 
-    harness.setRoomDetail("room_escalated_1", {
+    harness.setRoomDetail("room_paused_limit", {
       room: {
-        id: "room_escalated_1",
+        id: "room_paused_limit",
         org_id: "org_demo",
         title: "Hotfix Escalation Room",
         topic: "Escalation handoff",
@@ -3158,7 +3337,7 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
       },
       participants: [
         {
-          room_id: "room_escalated_1",
+          room_id: "room_paused_limit",
           agent_id: "agent_lead",
           agent_name: "Lead Engineer",
           agent_role: "lead_engineer",
@@ -3200,10 +3379,10 @@ describe("Agent Comms (/comms), Cross-View Jump Links, and Org Hierarchy Control
     act(() => {
       harness.emitCommsEvent({
         org_id: "org_demo",
-        room_id: "room_escalated_1",
+        room_id: "room_paused_limit",
         event_type: "room_escalated",
         payload_json: {
-          room_id: "room_escalated_1",
+          room_id: "room_paused_limit",
           escalation_card_id: "card_escalated_target",
         },
         created_at: now,

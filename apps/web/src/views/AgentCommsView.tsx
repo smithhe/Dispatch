@@ -387,6 +387,12 @@ interface CommsApprovalOutcome {
   reason?: string;
 }
 
+interface CommsApprovalError {
+  message: string;
+  /** The server no longer accepts a decision (409/404), so only a refresh is offered. */
+  isConflict: boolean;
+}
+
 const BLOCKED_APPROVAL_RESOLUTION = "blocked_requires_owner_approval";
 
 const APPROVAL_STATUS_LABELS: Record<CommsApprovalStatus, string> = {
@@ -457,7 +463,7 @@ function isApprovalCardEvent(event: TurnEventLike): boolean {
 function deriveApprovalCards(
   persistedEvents: readonly CommsEventItem[],
   liveEvents: readonly CommsStreamEvent[],
-  turnsById: ReadonlyMap<string, CommsTurnItem>,
+  endedTurnIds: ReadonlySet<string>,
   localOutcomes: Readonly<Record<string, CommsApprovalOutcome>>,
 ): CommsApprovalCardState[] {
   const seenSeqs = new Set<number>();
@@ -514,9 +520,8 @@ function deriveApprovalCards(
     if (cards.has(cardId)) return;
 
     let outcome = outcomes.get(cardId) ?? localOutcomes[cardId];
-    const turn = base.turnId ? turnsById.get(base.turnId) : undefined;
     // A turn can end (e.g. on a server restart) without ever resolving its request.
-    if (!outcome && turn && isTerminalTurnStatus(turn.status)) {
+    if (!outcome && base.turnId && endedTurnIds.has(base.turnId)) {
       outcome = {
         approved: false,
         resolution: "cancelled",
@@ -538,6 +543,96 @@ function deriveApprovalCards(
   return [...cards.values()];
 }
 
+/** Ids of decision cards that already have a persisted resolution. */
+function persistedResolvedCardIds(
+  persistedEvents: readonly CommsEventItem[],
+): Set<string> {
+  return new Set(
+    persistedEvents.flatMap((event) => {
+      if (event.event_type !== "approval_resolved") return [];
+      return asString(asRecord(event.payload_json).decision_card_id) ?? [];
+    }),
+  );
+}
+
+/** The live approval events that the persisted room does not reflect yet. */
+function unpersistedApprovalEvents(
+  liveEvents: readonly CommsStreamEvent[],
+  persistedEvents: readonly CommsEventItem[],
+): CommsStreamEvent[] {
+  const persistedSeqs = new Set(persistedEvents.map((event) => event.seq));
+  const resolvedCardIds = persistedResolvedCardIds(persistedEvents);
+  const requestedCardIds = new Set(
+    persistedEvents.flatMap((event) => {
+      if (event.event_type !== "approval_requested") return [];
+      return asString(asRecord(event.payload_json).decision_card_id) ?? [];
+    }),
+  );
+  return liveEvents.filter((event) => {
+    if (typeof event.seq === "number" && persistedSeqs.has(event.seq)) {
+      return false;
+    }
+    const cardId = asString(asRecord(event.payload_json).decision_card_id);
+    if (!cardId) return true;
+    // A persisted resolution settles the request too; keeping it could revive the card.
+    if (resolvedCardIds.has(cardId)) return false;
+    return !(
+      event.event_type === "approval_requested" && requestedCardIds.has(cardId)
+    );
+  });
+}
+
+const MAX_BUFFERED_INACTIVE_ROOMS = 20;
+const MAX_INACTIVE_ROOM_APPROVAL_EVENTS = 50;
+const MAX_TERMINAL_TURNS_PER_ROOM = 50;
+
+/** Replaces one room's buffer, making it the most recent; an empty one is removed. */
+function withRoomBuffer<T>(
+  buffers: Record<string, T[]>,
+  roomId: string,
+  buffer: T[],
+): Record<string, T[]> {
+  const { [roomId]: _previous, ...rest } = buffers;
+  return buffer.length > 0 ? { ...rest, [roomId]: buffer } : rest;
+}
+
+/**
+ * Trims every room but the open one to its newest `maxPerRoom` entries, and drops the
+ * least recently updated rooms. Those rooms refetch their persisted state when opened.
+ */
+function boundInactiveRoomBuffers<T>(
+  buffers: Record<string, T[]>,
+  activeRoomId: string | null,
+  maxPerRoom: number,
+): Record<string, T[]> {
+  const inactiveIds = Object.keys(buffers).filter((id) => id !== activeRoomId);
+  const evictedIds = new Set(inactiveIds.slice(0, -MAX_BUFFERED_INACTIVE_ROOMS));
+  if (
+    evictedIds.size === 0 &&
+    inactiveIds.every((id) => buffers[id]!.length <= maxPerRoom)
+  ) {
+    return buffers;
+  }
+  return Object.fromEntries(
+    Object.entries(buffers)
+      .filter(([id]) => !evictedIds.has(id))
+      .map(([id, buffer]) => [
+        id,
+        id === activeRoomId ? buffer : buffer.slice(-maxPerRoom),
+      ]),
+  );
+}
+
+/** Drops the given keys, returning the same object when none are present. */
+function omitKeys<T>(
+  record: Record<string, T>,
+  keys: ReadonlySet<string>,
+): Record<string, T> {
+  const entries = Object.entries(record);
+  const kept = entries.filter(([key]) => !keys.has(key));
+  return kept.length === entries.length ? record : Object.fromEntries(kept);
+}
+
 function approvalElementId(card: CommsApprovalCardState): string {
   return `approval-${card.key}`;
 }
@@ -551,18 +646,22 @@ function CommsApprovalCard({
   error,
   onApprove,
   onReject,
+  onRefresh,
 }: {
   card: CommsApprovalCardState;
   agentName: string;
   speakerClassName: string;
   resolving: boolean;
-  error?: string;
+  error?: CommsApprovalError;
   onApprove: (cardId: string) => void;
   onReject: (cardId: string, note: string) => void;
+  onRefresh: (cardId: string) => void;
 }) {
   const [rejectNote, setRejectNote] = useState("");
   const { decisionCardId } = card;
   const isPending = card.status === "pending";
+  const isConflict = error?.isConflict ?? false;
+  const isLocked = resolving || isConflict;
   const actionLabel = card.action ? formatActionName(card.action) : "action";
 
   return (
@@ -604,7 +703,7 @@ function CommsApprovalCard({
 
       {isPending && error ? (
         <div className="form-error" role="alert">
-          {error}
+          {error.message}
         </div>
       ) : null}
 
@@ -616,26 +715,36 @@ function CommsApprovalCard({
             aria-label={`Approval note for ${actionLabel}`}
             placeholder="Optional note (used if rejecting)"
             value={rejectNote}
-            disabled={resolving}
+            disabled={isLocked}
             onChange={(e) => setRejectNote(e.target.value)}
           />
           <div className="chat-approval-buttons">
             <button
               type="button"
               className="inbox-btn inbox-btn-primary roster-btn-sm"
-              disabled={resolving}
+              disabled={isLocked}
               onClick={() => onApprove(decisionCardId)}
             >
-              {resolving ? "Resolving..." : "Approve"}
+              {resolving && !isConflict ? "Resolving..." : "Approve"}
             </button>
             <button
               type="button"
               className="inbox-btn inbox-btn-warning roster-btn-sm"
-              disabled={resolving}
+              disabled={isLocked}
               onClick={() => onReject(decisionCardId, rejectNote.trim())}
             >
               Reject
             </button>
+            {isConflict ? (
+              <button
+                type="button"
+                className="inbox-btn roster-btn-sm"
+                disabled={resolving}
+                onClick={() => onRefresh(decisionCardId)}
+              >
+                {resolving ? "Refreshing..." : "Refresh"}
+              </button>
+            ) : null}
             {card.backedByInbox ? (
               <Link
                 className="roster-inline-link"
@@ -829,13 +938,17 @@ export function AgentCommsView({
   const [liveApprovalEventsByRoom, setLiveApprovalEventsByRoom] = useState<
     Record<string, CommsStreamEvent[]>
   >({});
+  // Turns the stream reported as ended, until the persisted room shows it too.
+  const [terminalTurnIdsByRoom, setTerminalTurnIdsByRoom] = useState<
+    Record<string, string[]>
+  >({});
   // Keyed by decision card id
   const [localApprovalOutcomes, setLocalApprovalOutcomes] = useState<
     Record<string, CommsApprovalOutcome>
   >({});
-  const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>(
-    {},
-  );
+  const [approvalErrors, setApprovalErrors] = useState<
+    Record<string, CommsApprovalError>
+  >({});
   const resolvingApprovalIdsRef = useRef(new Set<string>());
   const [resolvingApprovalIds, setResolvingApprovalIds] = useState<
     ReadonlySet<string>
@@ -1185,6 +1298,12 @@ export function AgentCommsView({
       loaded.turns.filter((t) => isTerminalTurnStatus(t.status)).map((t) => t.id),
     );
     if (terminalTurnIds.size === 0) return;
+    setTerminalTurnIdsByRoom((prev) => {
+      const buffered = prev[roomId];
+      const remaining = buffered?.filter((id) => !terminalTurnIds.has(id));
+      if (!remaining || remaining.length === buffered?.length) return prev;
+      return withRoomBuffer(prev, roomId, remaining);
+    });
     setLiveTurnEventsByRoom((prev) => {
       const roomTurns = prev[roomId];
       if (!roomTurns) return prev;
@@ -1201,6 +1320,48 @@ export function AgentCommsView({
       return { ...prev, [roomId]: nextRoomTurns };
     });
   }, [detailQuery.data]);
+
+  // Drop approval state the persisted room now reflects. `dataUpdatedAt` covers refetches
+  // that return unchanged data after a live event was buffered.
+  useEffect(() => {
+    const loaded = detailQuery.data;
+    if (!loaded) return;
+    const roomId = loaded.room.id;
+    setLiveApprovalEventsByRoom((prev) => {
+      const buffered = prev[roomId];
+      if (!buffered) return prev;
+      const remaining = unpersistedApprovalEvents(buffered, loaded.events);
+      if (remaining.length === buffered.length) return prev;
+      return withRoomBuffer(prev, roomId, remaining);
+    });
+
+    const resolvedCardIds = persistedResolvedCardIds(loaded.events);
+    setLocalApprovalOutcomes((prev) => omitKeys(prev, resolvedCardIds));
+
+    const endedTurnIds = new Set(
+      loaded.turns.filter((t) => isTerminalTurnStatus(t.status)).map((t) => t.id),
+    );
+    const settledCardIds = new Set(resolvedCardIds);
+    for (const event of loaded.events) {
+      const turnId = resolveEventTurnId(event);
+      const cardId = asString(asRecord(event.payload_json).decision_card_id);
+      if (cardId && turnId && endedTurnIds.has(turnId)) {
+        settledCardIds.add(cardId);
+      }
+    }
+    setApprovalErrors((prev) => omitKeys(prev, settledCardIds));
+  }, [detailQuery.data, detailQuery.dataUpdatedAt]);
+
+  // The room just left loses the open room's exemption from the buffer limits.
+  useEffect(() => {
+    setLiveApprovalEventsByRoom((prev) =>
+      boundInactiveRoomBuffers(
+        prev,
+        effectiveRoomId,
+        MAX_INACTIVE_ROOM_APPROVAL_EVENTS,
+      ),
+    );
+  }, [effectiveRoomId]);
 
   useEffect(() => {
     if (
@@ -1265,6 +1426,7 @@ export function AgentCommsView({
       roomId: string,
       event: CommsStreamEvent,
     ) => {
+      const activeRoomId = selectedRoomIdRef.current;
       setLiveApprovalEventsByRoom((prev) => {
         const existing = prev[roomId] ?? [];
         if (
@@ -1273,7 +1435,28 @@ export function AgentCommsView({
         ) {
           return prev;
         }
-        return { ...prev, [roomId]: [...existing, event] };
+        return boundInactiveRoomBuffers(
+          withRoomBuffer(prev, roomId, [...existing, event]),
+          activeRoomId,
+          MAX_INACTIVE_ROOM_APPROVAL_EVENTS,
+        );
+      });
+    };
+
+    const markTurnTerminal = (roomId: string, turnId: string) => {
+      const activeRoomId = selectedRoomIdRef.current;
+      setTerminalTurnIdsByRoom((prev) => {
+        const existing = prev[roomId] ?? [];
+        if (existing.includes(turnId)) return prev;
+        return boundInactiveRoomBuffers(
+          withRoomBuffer(
+            prev,
+            roomId,
+            [...existing, turnId].slice(-MAX_TERMINAL_TURNS_PER_ROOM),
+          ),
+          activeRoomId,
+          MAX_TERMINAL_TURNS_PER_ROOM,
+        );
       });
     };
 
@@ -1410,6 +1593,7 @@ export function AgentCommsView({
           case "turn_interrupted":
           case "turn_cancelled": {
             if (turnId) {
+              markTurnTerminal(roomId, turnId);
               clearLiveTurn(roomId, turnId);
             }
             scheduleRoomsRefresh();
@@ -1677,24 +1861,36 @@ export function AgentCommsView({
     },
   });
 
+  function beginApprovalRequest(cardId: string): boolean {
+    if (resolvingApprovalIdsRef.current.has(cardId)) return false;
+    resolvingApprovalIdsRef.current.add(cardId);
+    setResolvingApprovalIds(new Set(resolvingApprovalIdsRef.current));
+    return true;
+  }
+
+  function endApprovalRequest(cardId: string) {
+    resolvingApprovalIdsRef.current.delete(cardId);
+    setResolvingApprovalIds(new Set(resolvingApprovalIdsRef.current));
+  }
+
+  /** Settles once the room has refetched, whether or not that succeeded. */
+  function refreshApprovalState(roomId: string): Promise<void> {
+    void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+    void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+    return queryClient.invalidateQueries({
+      queryKey: ["comms-room-detail", roomId],
+    });
+  }
+
   async function handleResolveApproval(
     roomId: string,
     cardId: string,
     approve: boolean,
     note?: string,
   ) {
-    if (resolvingApprovalIdsRef.current.has(cardId)) return;
-    resolvingApprovalIdsRef.current.add(cardId);
-    setResolvingApprovalIds(new Set(resolvingApprovalIdsRef.current));
+    if (!beginApprovalRequest(cardId)) return;
     setApprovalErrors(({ [cardId]: _cleared, ...rest }) => rest);
 
-    const refresh = () => {
-      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
-      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-      return queryClient.invalidateQueries({
-        queryKey: ["comms-room-detail", roomId],
-      });
-    };
     try {
       const res = await api.resolveCommsRoomApproval(
         roomId,
@@ -1710,22 +1906,33 @@ export function AgentCommsView({
           reason: note,
         },
       }));
-      void refresh();
+      void refreshApprovalState(roomId);
     } catch (err) {
-      const isGone =
+      const isConflict =
         err instanceof ApiError && (err.status === 409 || err.status === 404);
-      // Once the refreshed room shows the outcome, the card no longer shows this error.
-      if (isGone) await refresh();
       setApprovalErrors((prev) => ({
         ...prev,
-        [cardId]:
-          err instanceof ApiError
-            ? err.message
-            : "Unable to resolve this approval. Try again.",
+        [cardId]: {
+          message:
+            err instanceof ApiError
+              ? err.message
+              : "Unable to resolve this approval. Try again.",
+          isConflict,
+        },
       }));
+      // Set before refreshing, so the card stays locked unless the room shows the outcome.
+      if (isConflict) await refreshApprovalState(roomId);
     } finally {
-      resolvingApprovalIdsRef.current.delete(cardId);
-      setResolvingApprovalIds(new Set(resolvingApprovalIdsRef.current));
+      endApprovalRequest(cardId);
+    }
+  }
+
+  async function handleRefreshApproval(roomId: string, cardId: string) {
+    if (!beginApprovalRequest(cardId)) return;
+    try {
+      await refreshApprovalState(roomId);
+    } finally {
+      endApprovalRequest(cardId);
     }
   }
 
@@ -1801,6 +2008,18 @@ export function AgentCommsView({
     return activeOrgAgents.filter((a) => !existingIds.has(a.id));
   }, [activeOrgAgents, participants]);
 
+  const endedTurnIds = useMemo(() => {
+    const ids = new Set(
+      effectiveRoomId ? terminalTurnIdsByRoom[effectiveRoomId] : [],
+    );
+    if (detail?.room.id === effectiveRoomId) {
+      for (const turn of detail?.turns ?? []) {
+        if (isTerminalTurnStatus(turn.status)) ids.add(turn.id);
+      }
+    }
+    return ids;
+  }, [detail, effectiveRoomId, terminalTurnIdsByRoom]);
+
   const activeLiveTurns = useMemo(() => {
     if (!effectiveRoomId) return [];
     const detailTurns =
@@ -1812,16 +2031,12 @@ export function AgentCommsView({
 
     const turnIds = new Set<string>();
     for (const turn of detailTurns) {
-      if (turn.status === "running") {
+      if (turn.status === "running" && !endedTurnIds.has(turn.id)) {
         turnIds.add(turn.id);
       }
     }
     for (const turnId of Object.keys(liveMap)) {
-      const persisted = turnsById.get(turnId);
-      if (persisted && isTerminalTurnStatus(persisted.status)) {
-        continue;
-      }
-      turnIds.add(turnId);
+      if (!endedTurnIds.has(turnId)) turnIds.add(turnId);
     }
 
     const eventsByTurnId = new Map<string, CommsEventItem[]>();
@@ -1846,7 +2061,7 @@ export function AgentCommsView({
       );
     }
     return overlays;
-  }, [detail, effectiveRoomId, liveTurnEventsByRoom]);
+  }, [detail, effectiveRoomId, endedTurnIds, liveTurnEventsByRoom]);
 
   const roomTurnsById = useMemo(
     () =>
@@ -1865,16 +2080,16 @@ export function AgentCommsView({
         ? deriveApprovalCards(
             detail?.room.id === effectiveRoomId ? detail.events : [],
             liveApprovalEventsByRoom[effectiveRoomId] ?? [],
-            roomTurnsById,
+            endedTurnIds,
             localApprovalOutcomes,
           )
         : [],
     [
       detail,
       effectiveRoomId,
+      endedTurnIds,
       liveApprovalEventsByRoom,
       localApprovalOutcomes,
-      roomTurnsById,
     ],
   );
   const pendingApprovalCards = approvalCards.filter(
@@ -2077,6 +2292,9 @@ export function AgentCommsView({
         }
         onReject={(cardId, note) =>
           void handleResolveApproval(effectiveRoomId!, cardId, false, note)
+        }
+        onRefresh={(cardId) =>
+          void handleRefreshApproval(effectiveRoomId!, cardId)
         }
       />
     );
