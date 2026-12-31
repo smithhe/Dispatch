@@ -5970,7 +5970,12 @@ impl CommsRuntimeEngine {
                                     )
                                     .await;
                             }
-                            let safe_summary = summary.map(|s| consumer_ai.redact_text(&s).0);
+                            let safe_summary = summary
+                                .map(|s| {
+                                    let (redacted, _) = consumer_ai.redact_text(&s);
+                                    truncate_utf8(redacted.replace('\0', "").trim(), 512)
+                                })
+                                .filter(|s| !s.is_empty());
                             let _ = consumer_engine
                                 .record_and_publish_event(
                                     consumer_backend.as_ref(),
@@ -6012,7 +6017,12 @@ impl CommsRuntimeEngine {
                                     )
                                     .await;
                             }
-                            let safe_summary = summary.map(|s| consumer_ai.redact_text(&s).0);
+                            let safe_summary = summary
+                                .map(|s| {
+                                    let (redacted, _) = consumer_ai.redact_text(&s);
+                                    truncate_utf8(redacted.replace('\0', "").trim(), 512)
+                                })
+                                .filter(|s| !s.is_empty());
                             {
                                 let mut list =
                                     consumer_tools.lock().unwrap_or_else(|e| e.into_inner());
