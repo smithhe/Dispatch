@@ -35,7 +35,7 @@ export const CHAT_AUTONOMY_MODES: readonly {
     shortLabel: "Approval-Required",
     rank: 1,
     description:
-      "Pause for inline operator approval before edits, commands, or repository actions.",
+      "Allow safe read-only inspection; pause for approval before edits, mutating commands, or repository actions.",
   },
   {
     value: "auto_edit",
@@ -43,7 +43,7 @@ export const CHAT_AUTONOMY_MODES: readonly {
     shortLabel: "Auto-Edit",
     rank: 2,
     description:
-      "Apply worktree edits automatically up to Product safety policy ceilings.",
+      "Auto-approve edits and commands confined to the workspace; prompt for outside-workspace or privileged actions.",
   },
   {
     value: "auto_approve",
