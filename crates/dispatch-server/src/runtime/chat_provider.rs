@@ -3574,9 +3574,11 @@ fn extract_mcp_title_tool_name(title: &str) -> Option<String> {
     {
         return None;
     }
-    let rest = trimmed[prefix_len..]
-        .trim_start_matches([' ', ':', '-', '/'])
-        .trim();
+    let after_prefix = &trimmed[prefix_len..];
+    if !after_prefix.starts_with([' ', ':', '-', '/']) {
+        return None;
+    }
+    let rest = after_prefix.trim_start_matches([' ', ':', '-', '/']).trim();
     if rest.is_empty() || rest.chars().any(char::is_whitespace) {
         return None;
     }
@@ -3709,8 +3711,10 @@ fn extract_acp_mcp_tool_name(update: &Value) -> Option<String> {
             || k.eq_ignore_ascii_case("mcpToolCall")
             || k.eq_ignore_ascii_case("mcp_tool_call")
     }) || title_str.is_some_and(|t| {
-        t.get(.."mcp tool".len())
+        let prefix_len = "mcp tool".len();
+        (t.get(..prefix_len)
             .is_some_and(|p| p.eq_ignore_ascii_case("mcp tool"))
+            && (t.len() == prefix_len || t[prefix_len..].starts_with([' ', ':', '-', '/'])))
             || t.eq_ignore_ascii_case("call_mcp_tool")
     });
 
@@ -3762,6 +3766,10 @@ fn extract_acp_tool_name(update: &Value, tracked_name: Option<&str>) -> String {
         return mcp_tool;
     }
 
+    if let Some(tracked) = tracked_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return tracked.to_string();
+    }
+
     let title = update
         .get("title")
         .and_then(Value::as_str)
@@ -3783,9 +3791,6 @@ fn extract_acp_tool_name(update: &Value, tracked_name: Option<&str>) -> String {
     }
     if let Some(n) = name.filter(|s| !is_generic_tool_label(s)) {
         return n.to_string();
-    }
-    if let Some(tracked) = tracked_name.map(str::trim).filter(|s| !s.is_empty()) {
-        return tracked.to_string();
     }
 
     title.or(name).or(kind).unwrap_or("tool").to_string()
@@ -18909,6 +18914,87 @@ mod tests {
         assert_eq!(update_err.to_payload_json()["status"], "failed");
         assert_eq!(update_err.to_payload_json()["summary"], "boom");
         assert!(!active_subagents.contains_key("acp_sa_err_2"));
+    }
+
+    #[test]
+    fn acp_tracked_mcp_tool_name_survives_freeform_title_updates() {
+        let mut active_subagents = HashMap::new();
+        let mut active_tool_names = HashMap::new();
+
+        let started = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "acp_mcp_title_1",
+                    "rawInput": { "ToolName": "open_agent_room" }
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        )
+        .unwrap();
+        assert_eq!(started.to_payload_json()["tool_name"], "open_agent_room");
+
+        let progress = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_mcp_title_1",
+                    "title": "Opening room...",
+                    "status": "in_progress"
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        );
+        assert!(progress.is_none());
+        assert_eq!(
+            active_tool_names.get("acp_mcp_title_1").map(String::as_str),
+            Some("open_agent_room")
+        );
+
+        let completed = normalize_acp_notification_with_state(
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "acp_mcp_title_1",
+                    "title": "Opening room...",
+                    "status": "completed"
+                }
+            }),
+            &mut active_subagents,
+            &mut active_tool_names,
+        )
+        .unwrap();
+        assert_eq!(completed.to_payload_json()["tool_name"], "open_agent_room");
+    }
+
+    #[test]
+    fn mcp_tool_prefix_requires_delimiter() {
+        assert_eq!(extract_mcp_title_tool_name("MCP Tools"), None);
+        assert_eq!(extract_mcp_title_tool_name("MCP Tooling"), None);
+        assert_eq!(
+            extract_mcp_title_tool_name("MCP Tool: open_agent_room").as_deref(),
+            Some("open_agent_room")
+        );
+        assert_eq!(
+            extract_acp_mcp_tool_name(&json!({
+                "title": "MCP Tools",
+                "rawInput": { "tool": "should_not_treat_as_wrapper" }
+            })),
+            None
+        );
+        assert_eq!(
+            extract_acp_tool_name(&json!({ "title": "MCP Tools" }), None),
+            "MCP Tools"
+        );
+        assert_eq!(
+            extract_acp_tool_name(&json!({ "title": "MCP Tooling" }), None),
+            "MCP Tooling"
+        );
     }
 
     #[tokio::test]
