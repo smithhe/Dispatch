@@ -11334,6 +11334,77 @@ fn build_verified_cursor_read_only_params(
     Some(effective_params)
 }
 
+fn cursor_execute_metadata_consistent(
+    params_map: &serde_json::Map<String, Value>,
+    tc_map: &serde_json::Map<String, Value>,
+    tracked: &CursorTrackedToolCall,
+) -> bool {
+    let req_tc_title = match tc_map.get("title") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return false,
+    };
+    let req_params_title = match params_map.get("title") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return false,
+    };
+    if req_tc_title
+        .zip(req_params_title)
+        .is_some_and(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty() && a != b)
+    {
+        return false;
+    }
+    if let Some(ref tracked_title) = tracked.title {
+        if req_tc_title != Some(tracked_title.as_str()) {
+            return false;
+        }
+        if let Some(pt) = req_params_title
+            && !pt.trim().is_empty()
+            && pt != tracked_title.as_str()
+        {
+            return false;
+        }
+    }
+    for title in [req_tc_title, req_params_title].into_iter().flatten() {
+        if let Some(unwrapped) = title.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+            let Some(raw_map) = tracked.raw_input.as_ref().and_then(Value::as_object) else {
+                return false;
+            };
+            let mut matched_any = false;
+            for key in ACP_READ_ONLY_COMMAND_VALUE_KEYS {
+                if let Some(val) = raw_map.get(*key)
+                    && !val.is_null()
+                {
+                    if val.as_str() != Some(unwrapped) {
+                        return false;
+                    }
+                    matched_any = true;
+                }
+            }
+            if !matched_any {
+                return false;
+            }
+        }
+    }
+    if tracked
+        .locations
+        .as_ref()
+        .is_some_and(contains_whitespace_padded_key)
+    {
+        return false;
+    }
+    let req_tc_locations = tc_map.get("locations").filter(|v| !v.is_null());
+    let req_params_locations = params_map.get("locations").filter(|v| !v.is_null());
+    if let Some(ref tracked_locs) = tracked.locations
+        && ((req_tc_locations.is_some() && req_tc_locations != Some(tracked_locs))
+            || (req_params_locations.is_some() && req_params_locations != Some(tracked_locs)))
+    {
+        return false;
+    }
+    true
+}
+
 /// Fail-closed correlation of a Cursor Local ACP (`RuntimeKind::CursorCloud`)
 /// `session/request_permission` payload against its per-turn `session/update` (`tool_call`)
 /// cache entry. Evicts and retires the matching cache entry on first permission request to
@@ -11601,8 +11672,11 @@ fn correlate_cursor_acp_permission_request(
                 classification_params: None,
             };
         };
+        let metadata_consistent =
+            cursor_execute_metadata_consistent(params_map, tc_map, &tracked_entry);
         let classification_params = build_cursor_classification_params(params_view, &tracked_entry);
         if (!tracked_entry.kind.is_empty() && tracked_entry.kind != req_kind_lower)
+            || !metadata_consistent
             || !inline_structured_input_matches_tracked(
                 params_map,
                 tc_map,
@@ -11655,8 +11729,12 @@ fn correlate_cursor_acp_permission_request(
         };
     };
 
+    let metadata_consistent =
+        cursor_execute_metadata_consistent(params_map, tc_map, &tracked_entry);
     let classification_params = build_cursor_classification_params(params_view, &tracked_entry);
-    if !tracked_entry.kind.is_empty() && tracked_entry.kind != req_kind_lower {
+    if (!tracked_entry.kind.is_empty() && tracked_entry.kind != req_kind_lower)
+        || !metadata_consistent
+    {
         return CursorPermissionCorrelation::MissingOrRejected {
             classification_params: Some(classification_params),
         };
@@ -11860,124 +11938,24 @@ struct WorkspaceShellSegment {
     next_sep: Option<WorkspaceSegmentSeparator>,
 }
 
-const WORKSPACE_DENYLISTED_EXECUTABLES: &[&str] = &[
-    // Privilege / system administration
-    "sudo",
-    "su",
-    "doas",
-    "pkexec",
-    "chroot",
-    "mount",
-    "umount",
-    "systemctl",
-    "service",
-    "reboot",
-    "shutdown",
-    "poweroff",
-    "halt",
-    "init",
-    "telinit",
-    "kill",
-    "killall",
-    "killall5",
-    "pkill",
-    "chown",
-    "chgrp",
-    "useradd",
-    "usermod",
-    "userdel",
-    "groupadd",
-    "groupmod",
-    "groupdel",
-    "passwd",
-    "visudo",
-    "crontab",
-    "at",
-    "nohup",
-    "screen",
-    "tmux",
-    "insmod",
-    "rmmod",
-    "modprobe",
-    "iptables",
-    "nft",
-    "ufw",
-    "fdisk",
-    "mkfs",
-    "dd",
-    // Infrastructure / deploy / containers
-    "docker",
-    "podman",
-    "kubectl",
-    "helm",
-    "terraform",
-    "tofu",
-    "opentofu",
-    "ansible",
-    "ansible-playbook",
-    "ansible-galaxy",
-    "ansible-vault",
-    "pulumi",
-    "nix-env",
-    "nix",
-    "vagrant",
-    "packer",
-    "aws",
-    "gcloud",
-    "az",
-    "flyctl",
-    "fly",
-    "vercel",
-    "netlify",
-    "heroku",
-    "wrangler",
-    "railway",
-    // Network / remote transfer
-    "ssh",
-    "scp",
-    "sftp",
-    "rsync",
-    "curl",
-    "wget",
-    "nc",
-    "ncat",
-    "netcat",
-    "socat",
-    "ftp",
-    "telnet",
-    "tftp",
-    "slogin",
-    "rsh",
-    "rcp",
-    "nmap",
-    "http",
-    "httpie",
-    "xh",
-    // Shell indirection / nesting / wrappers
-    "eval",
-    "exec",
-    "source",
-    ".",
-    "sh",
-    "bash",
-    "zsh",
-    "dash",
-    "ash",
-    "fish",
-    "csh",
-    "tcsh",
-    "ksh",
-    "mksh",
-    "rbash",
-    "env",
-    "xargs",
-    "setsid",
-    "command",
-    "builtin",
-    "busybox",
-    "disown",
-    "bg",
-    "popd",
+const WORKSPACE_SAFE_FILE_COMMANDS: &[&str] = &[
+    "ls", "pwd", "cat", "head", "tail", "rg", "grep", "find", "wc", "sort", "uniq", "cut", "tr",
+    "diff", "stat", "file", "tree", "echo", "printf", "date", "uname", "whoami", "mkdir", "touch",
+    "cp", "mv", "rm", "rmdir", "true", "false",
+];
+
+const WORKSPACE_FORBIDDEN_NODE_SCRIPTS: &[&str] = &[
+    "publish",
+    "login",
+    "logout",
+    "unpublish",
+    "deploy",
+    "token",
+    "owner",
+    "access",
+    "deprecate",
+    "config",
+    "set",
 ];
 
 const WORKSPACE_PATH_FLAGS: &[&str] = &[
@@ -11988,18 +11966,33 @@ const WORKSPACE_PATH_FLAGS: &[&str] = &[
     "--manifest-path",
     "--target-dir",
     "--out-dir",
+    "--outDir",
+    "--outFile",
+    "--rootDir",
+    "--tsBuildInfoFile",
     "--git-dir",
     "--work-tree",
+    "-t",
+    "--target-directory",
+    "-d",
     "-f",
     "--file",
     "-o",
     "--output",
+    "--output-file",
     "-i",
     "--input",
     "--dir",
     "--directory",
     "--path",
     "--root",
+    "--rootdir",
+    "--basetemp",
+    "--confcutdir",
+    "--config",
+    "--project",
+    "--files-from",
+    "--exclude-from",
 ];
 
 fn is_workspace_shell_wrapper_binary(program: &str) -> bool {
@@ -12121,7 +12114,7 @@ fn parse_workspace_confined_shell_segments(command: &str) -> Option<Vec<Workspac
                     }
                     idx += 1;
                 }
-                '$' | '`' | '(' | ')' | '{' | '}' | '\\' | '!' | '#' => {
+                '$' | '`' | '(' | ')' | '{' | '}' | '\\' | '!' | '#' | '*' | '?' | '[' | ']' => {
                     return None;
                 }
                 '|' | '&' | ';' => {
@@ -12465,14 +12458,13 @@ fn resolve_workspace_declared_cwd(
     }
 }
 
-fn is_workspace_git_command_allowed(
+fn verify_workspace_git_command(
     argv: &[String],
     ws_path: &Path,
-    canon_root: &Path,
-    norm_root: &Path,
-    current_dir: &Path,
+    shell_cwd: &Path,
 ) -> Option<PathBuf> {
-    let mut git_cwd = current_dir.to_path_buf();
+    let mut git_cwd = shell_cwd.to_path_buf();
+    let mut saw_info_flag = false;
     let mut idx = 1usize;
     while idx < argv.len() {
         let tok = argv[idx].as_str();
@@ -12481,108 +12473,417 @@ fn is_workspace_git_command_allowed(
             git_cwd = resolve_workspace_confined_existing_dir(dir, ws_path, &git_cwd)?;
             idx += 2;
         } else if let Some(dir) = tok.strip_prefix("-C") {
+            let dir = dir.strip_prefix('=').unwrap_or(dir);
             if dir.is_empty() {
                 return None;
             }
-            let dir = dir.strip_prefix('=').unwrap_or(dir);
             git_cwd = resolve_workspace_confined_existing_dir(dir, ws_path, &git_cwd)?;
             idx += 1;
-        } else if matches!(tok, "--git-dir" | "--work-tree") {
-            let dir = argv.get(idx + 1)?;
-            if !is_workspace_confined_path(dir, canon_root, norm_root, &git_cwd, false) {
-                return None;
-            }
-            idx += 2;
-        } else if let Some(dir) = tok
-            .strip_prefix("--git-dir=")
-            .or_else(|| tok.strip_prefix("--work-tree="))
-        {
-            if !is_workspace_confined_path(dir, canon_root, norm_root, &git_cwd, false) {
-                return None;
-            }
+        } else if matches!(
+            tok,
+            "--no-pager"
+                | "-P"
+                | "--paginate"
+                | "-p"
+                | "--no-replace-objects"
+                | "--no-lazy-fetch"
+                | "--no-optional-locks"
+                | "--literal-pathspecs"
+                | "--glob-pathspecs"
+                | "--noglob-pathspecs"
+                | "--icase-pathspecs"
+        ) {
             idx += 1;
-        } else if tok == "-c"
-            || tok.starts_with("-c")
-            || tok == "--config-env"
-            || tok.starts_with("--config-env=")
-            || tok == "--exec-path"
-            || tok.starts_with("--exec-path=")
-            || tok == "--upload-pack"
-            || tok.starts_with("--upload-pack=")
-            || tok == "--receive-pack"
-            || tok.starts_with("--receive-pack=")
-        {
-            return None;
+        } else if matches!(tok, "--version" | "-v" | "--help" | "-h") {
+            saw_info_flag = true;
+            idx += 1;
         } else if tok.starts_with('-') {
-            idx += 1;
+            // Reject `-c`, `--config-env`, `--git-dir`, `--work-tree`, `--exec-path`,
+            // `--namespace`, `--super-prefix`, `--bare`, and any unknown/abbreviated global flag.
+            return None;
         } else {
             break;
         }
     }
 
     let Some(subcmd) = argv.get(idx).map(|s| s.to_ascii_lowercase()) else {
-        // e.g. `git --version`
-        return Some(git_cwd);
+        return saw_info_flag.then_some(git_cwd);
     };
     let rest = &argv[idx + 1..];
     match subcmd.as_str() {
-        "push" | "fetch" | "pull" | "clone" | "ls-remote" | "send-email" | "request-pull"
-        | "daemon" | "http-backend" | "credential" | "credential-store" | "credential-cache"
-        | "submodule" | "worktree" => None,
-        "remote" => {
-            // Permit only read-only `git remote` inspection (`git remote`, `-v`, `show`, `get-url`).
-            let sub = rest
-                .iter()
-                .find(|t| !t.starts_with('-'))
-                .map(String::as_str);
-            match sub {
-                None | Some("show" | "get-url") => Some(git_cwd),
-                Some(_) => None,
-            }
-        }
-        "config" => {
-            for arg in rest {
-                let lower = arg.to_ascii_lowercase();
-                if matches!(lower.as_str(), "--global" | "--system" | "-f" | "--file")
-                    || lower.starts_with("--file=")
-                    || lower.starts_with("-f")
-                    || lower.starts_with("alias.")
-                    || matches!(
-                        lower.as_str(),
-                        "core.hookspath"
-                            | "core.fsmonitor"
-                            | "core.sshcommand"
-                            | "core.pager"
-                            | "core.editor"
-                    )
-                {
-                    return None;
-                }
-            }
-            Some(git_cwd)
-        }
-        _ => Some(git_cwd),
+        "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files" | "grep"
+        | "blame" | "describe" | "add" | "commit" | "checkout" | "switch" | "restore" | "stash"
+        | "merge" | "rebase" | "cherry-pick" | "reset" | "rm" | "mv" | "tag" | "apply"
+        | "rev-list" | "symbolic-ref" | "for-each-ref" | "check-ignore" => {}
+        _ => return None,
     }
+    if subcmd == "rebase"
+        && rest.iter().any(|a| {
+            matches!(a.as_str(), "-x" | "--exec") || a.starts_with("--exec=") || a.starts_with("-x")
+        })
+    {
+        return None;
+    }
+    if matches!(subcmd.as_str(), "diff" | "log" | "show")
+        && rest
+            .iter()
+            .any(|a| matches!(a.as_str(), "--ext-diff" | "--textconv"))
+    {
+        return None;
+    }
+    if subcmd == "grep"
+        && rest.iter().any(|a| {
+            matches!(a.as_str(), "-O" | "--open-files-in-pager")
+                || a.starts_with("--open-files-in-pager=")
+                || a.starts_with("-O")
+        })
+    {
+        return None;
+    }
+    Some(git_cwd)
 }
 
-fn is_workspace_gh_command_allowed(argv: &[String]) -> bool {
-    if argv.len() == 2 && matches!(argv[1].as_str(), "--version" | "-v" | "status") {
-        return true;
+fn verify_workspace_cargo_command(
+    argv: &[String],
+    ws_path: &Path,
+    canon_root: &Path,
+    norm_root: &Path,
+    shell_cwd: &Path,
+) -> Option<PathBuf> {
+    let mut cmd_cwd = shell_cwd.to_path_buf();
+    let mut saw_info_flag = false;
+    let mut idx = 1usize;
+    while idx < argv.len() {
+        let tok = argv[idx].as_str();
+        if tok == "-C" {
+            let dir = argv.get(idx + 1)?;
+            cmd_cwd = resolve_workspace_confined_existing_dir(dir, ws_path, &cmd_cwd)?;
+            idx += 2;
+        } else if let Some(dir) = tok.strip_prefix("-C") {
+            let dir = dir.strip_prefix('=').unwrap_or(dir);
+            if dir.is_empty() {
+                return None;
+            }
+            cmd_cwd = resolve_workspace_confined_existing_dir(dir, ws_path, &cmd_cwd)?;
+            idx += 1;
+        } else if matches!(tok, "--manifest-path" | "--target-dir") {
+            let p = argv.get(idx + 1)?;
+            if !is_workspace_confined_path(p, canon_root, norm_root, &cmd_cwd, false) {
+                return None;
+            }
+            idx += 2;
+        } else if let Some(p) = tok
+            .strip_prefix("--manifest-path=")
+            .or_else(|| tok.strip_prefix("--target-dir="))
+        {
+            if !is_workspace_confined_path(p, canon_root, norm_root, &cmd_cwd, false) {
+                return None;
+            }
+            idx += 1;
+        } else if tok == "--color" {
+            let _ = argv.get(idx + 1)?;
+            idx += 2;
+        } else if tok.starts_with("--color=")
+            || matches!(
+                tok,
+                "--locked"
+                    | "--frozen"
+                    | "--offline"
+                    | "-q"
+                    | "--quiet"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+            )
+        {
+            idx += 1;
+        } else if matches!(tok, "--version" | "-V" | "--help" | "-h") {
+            saw_info_flag = true;
+            idx += 1;
+        } else if tok.starts_with('-') || tok.starts_with('+') {
+            return None;
+        } else {
+            break;
+        }
     }
-    let Some(group) = argv.get(1).map(|s| s.to_ascii_lowercase()) else {
+
+    let Some(subcmd) = argv.get(idx).map(|s| s.to_ascii_lowercase()) else {
+        return saw_info_flag.then_some(cmd_cwd);
+    };
+    if !matches!(
+        subcmd.as_str(),
+        "test"
+            | "check"
+            | "clippy"
+            | "fmt"
+            | "build"
+            | "bench"
+            | "doc"
+            | "metadata"
+            | "tree"
+            | "clean"
+            | "nextest"
+            | "verify-project"
+    ) {
+        return None;
+    }
+
+    let rest = &argv[idx + 1..];
+    let mut r_idx = 0usize;
+    while r_idx < rest.len() {
+        let a = rest[r_idx].as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "--config" || a.starts_with("--config=") || a == "-Z" || a.starts_with("-Z") {
+            return None;
+        }
+        if matches!(a, "--manifest-path" | "--target-dir") {
+            let p = rest.get(r_idx + 1)?;
+            if !is_workspace_confined_path(p, canon_root, norm_root, &cmd_cwd, false) {
+                return None;
+            }
+            r_idx += 2;
+            continue;
+        }
+        if let Some(p) = a
+            .strip_prefix("--manifest-path=")
+            .or_else(|| a.strip_prefix("--target-dir="))
+            && !is_workspace_confined_path(p, canon_root, norm_root, &cmd_cwd, false)
+        {
+            return None;
+        }
+        r_idx += 1;
+    }
+    Some(cmd_cwd)
+}
+
+fn verify_workspace_node_pm_command(
+    argv: &[String],
+    ws_path: &Path,
+    canon_root: &Path,
+    norm_root: &Path,
+    shell_cwd: &Path,
+    depth: usize,
+) -> Option<PathBuf> {
+    let mut cmd_cwd = shell_cwd.to_path_buf();
+    let mut saw_info_flag = false;
+    let mut idx = 1usize;
+    while idx < argv.len() {
+        let tok = argv[idx].as_str();
+        if matches!(tok, "--dir" | "-C" | "--prefix") {
+            let dir = argv.get(idx + 1)?;
+            cmd_cwd = resolve_workspace_confined_existing_dir(dir, ws_path, &cmd_cwd)?;
+            idx += 2;
+        } else if let Some(dir) = tok
+            .strip_prefix("--dir=")
+            .or_else(|| tok.strip_prefix("--prefix="))
+            .or_else(|| {
+                tok.strip_prefix("-C")
+                    .map(|d| d.strip_prefix('=').unwrap_or(d))
+            })
+        {
+            if dir.is_empty() {
+                return None;
+            }
+            cmd_cwd = resolve_workspace_confined_existing_dir(dir, ws_path, &cmd_cwd)?;
+            idx += 1;
+        } else if matches!(tok, "--filter" | "-F" | "--loglevel" | "--reporter") {
+            let _ = argv.get(idx + 1)?;
+            idx += 2;
+        } else if tok.starts_with("--filter=")
+            || tok.starts_with("-F=")
+            || tok.starts_with("--loglevel=")
+            || tok.starts_with("--reporter=")
+            || matches!(
+                tok,
+                "--workspace-root"
+                    | "-w"
+                    | "--silent"
+                    | "-s"
+                    | "--quiet"
+                    | "-q"
+                    | "--if-present"
+                    | "--recursive"
+                    | "-r"
+                    | "--offline"
+                    | "--frozen-lockfile"
+                    | "--prefer-offline"
+                    | "--color"
+                    | "--no-color"
+            )
+        {
+            idx += 1;
+        } else if matches!(tok, "--version" | "-v" | "--help" | "-h") {
+            saw_info_flag = true;
+            idx += 1;
+        } else if tok.starts_with('-') {
+            return None;
+        } else {
+            break;
+        }
+    }
+
+    let Some(subcmd) = argv.get(idx).map(|s| s.to_ascii_lowercase()) else {
+        return saw_info_flag.then_some(cmd_cwd);
+    };
+    if !matches!(
+        subcmd.as_str(),
+        "test"
+            | "typecheck"
+            | "build"
+            | "lint"
+            | "fmt"
+            | "format"
+            | "check"
+            | "vitest"
+            | "tsc"
+            | "eslint"
+            | "prettier"
+            | "biome"
+            | "run"
+            | "exec"
+    ) {
+        return None;
+    }
+
+    let rest = &argv[idx + 1..];
+    for a in rest {
+        if a == "--" {
+            break;
+        }
+        if matches!(
+            a.as_str(),
+            "-g" | "--global"
+                | "--userconfig"
+                | "--globalconfig"
+                | "--script-shell"
+                | "--registry"
+                | "--cache"
+                | "--store-dir"
+        ) || a.starts_with("--userconfig=")
+            || a.starts_with("--globalconfig=")
+            || a.starts_with("--script-shell=")
+            || a.starts_with("--registry=")
+            || a.starts_with("--cache=")
+            || a.starts_with("--store-dir=")
+        {
+            return None;
+        }
+    }
+
+    if subcmd == "run" {
+        let mut r_idx = 0usize;
+        while r_idx < rest.len() {
+            let tok = rest[r_idx].as_str();
+            if matches!(tok, "--filter" | "-F") {
+                let _ = rest.get(r_idx + 1)?;
+                r_idx += 2;
+            } else if tok.starts_with("--filter=")
+                || tok.starts_with("-F=")
+                || tok.starts_with("--workspace-concurrency=")
+                || matches!(
+                    tok,
+                    "--if-present"
+                        | "-s"
+                        | "--silent"
+                        | "--parallel"
+                        | "--stream"
+                        | "-r"
+                        | "--recursive"
+                )
+            {
+                r_idx += 1;
+            } else if tok.starts_with('-') {
+                return None;
+            } else {
+                break;
+            }
+        }
+        let script = rest.get(r_idx)?.as_str();
+        let script_lower = script.to_ascii_lowercase();
+        if script.is_empty()
+            || script.contains('/')
+            || script.contains('\\')
+            || script.contains("..")
+            || WORKSPACE_FORBIDDEN_NODE_SCRIPTS.contains(&script_lower.as_str())
+        {
+            return None;
+        }
+    } else if subcmd == "exec" {
+        if depth >= 1 {
+            return None;
+        }
+        let mut r_idx = 0usize;
+        if rest.get(r_idx).map(String::as_str) == Some("--") {
+            r_idx += 1;
+        }
+        let exec_argv = &rest[r_idx..];
+        let exec_name = exec_argv.first()?.to_ascii_lowercase();
+        if WORKSPACE_FORBIDDEN_NODE_SCRIPTS.contains(&exec_name.as_str()) {
+            return None;
+        }
+        let mut sub_cwd = cmd_cwd.clone();
+        if !verify_workspace_confined_segment_argv_inner(
+            exec_argv,
+            &[],
+            None,
+            None,
+            false,
+            false,
+            ws_path,
+            canon_root,
+            norm_root,
+            &mut sub_cwd,
+            depth + 1,
+        ) {
+            return None;
+        }
+    }
+    Some(cmd_cwd)
+}
+
+fn verify_workspace_npx_command(argv: &[String]) -> bool {
+    let mut idx = 1usize;
+    while idx < argv.len() {
+        let tok = argv[idx].as_str();
+        if matches!(
+            tok,
+            "--no-install" | "--no" | "--quiet" | "-q" | "--offline"
+        ) {
+            idx += 1;
+        } else if tok.starts_with('-') {
+            // Reject `-y`/`--yes`, `-p`/`--package`, `-c`/`--call`, `--shell`, and unknown flags.
+            return false;
+        } else {
+            break;
+        }
+    }
+    argv.get(idx).is_some_and(|tool| {
+        matches!(
+            tool.as_str(),
+            "vitest" | "tsc" | "eslint" | "prettier" | "biome"
+        )
+    })
+}
+
+fn verify_workspace_go_command(argv: &[String]) -> bool {
+    let Some(subcmd) = argv.get(1).map(String::as_str) else {
         return false;
     };
-    let Some(action) = argv.get(2).map(|s| s.to_ascii_lowercase()) else {
-        return false;
+    let rest = match subcmd {
+        "test" | "build" | "vet" | "fmt" | "doc" | "list" | "version" => &argv[2..],
+        "mod" => match argv.get(2).map(String::as_str) {
+            Some("tidy" | "verify" | "graph") => &argv[3..],
+            _ => return false,
+        },
+        _ => return false,
     };
-    matches!(
-        (group.as_str(), action.as_str()),
-        (
-            "pr" | "issue",
-            "view" | "list" | "status" | "diff" | "checks"
-        ) | ("repo", "view" | "list")
-            | ("run", "list" | "view")
-    )
+    !rest.iter().any(|a| {
+        matches!(a.as_str(), "-exec" | "-toolexec")
+            || a.starts_with("-exec=")
+            || a.starts_with("-toolexec=")
+    })
 }
 
 fn is_workspace_token_confined(
@@ -12599,10 +12900,17 @@ fn is_workspace_token_confined(
 
     if let Some(flag) = prev_flag {
         let allow_dev_null = matches!(flag, "-o" | "--output" | "-f" | "--file" | "-i" | "--input");
-        return is_workspace_confined_path(tok, canon_root, norm_root, current_dir, allow_dev_null);
+        if !is_workspace_confined_path(tok, canon_root, norm_root, current_dir, allow_dev_null) {
+            return false;
+        }
+        // If a flag like `-f` (boolean in `cp -f`, `rm -f`) was followed by another flag token
+        // (e.g., `cp -f -t../ Cargo.toml`), continue into flag validation instead of returning early.
+        if !tok.starts_with('-') || tok == "-" {
+            return true;
+        }
     }
 
-    if tok.starts_with('-') {
+    if let Some(after_dash) = tok.strip_prefix('-') {
         if let Some((flag, rhs)) = tok.split_once('=') {
             if rhs.is_empty() {
                 return true;
@@ -12616,30 +12924,41 @@ fn is_workspace_token_confined(
             if rhs.starts_with('/')
                 || rhs_has_parent
                 || rhs.contains('/')
+                || rhs.contains('\\')
                 || WORKSPACE_PATH_FLAGS.contains(&flag)
                 || std::fs::symlink_metadata(current_dir.join(rhs)).is_ok()
             {
                 return is_workspace_confined_path(rhs, canon_root, norm_root, current_dir, true);
             }
-        } else if !tok.starts_with("--") && tok.len() > 2 {
-            // Catch attached short flags such as `-C/tmp/other`, `-f~/secret`, `-o../out`.
-            for prefix in ["-C", "-f", "-o", "-i"] {
-                if let Some(rest) = tok.strip_prefix(prefix)
-                    && (rest.starts_with('/')
-                        || rest.starts_with('~')
-                        || Path::new(rest)
-                            .components()
-                            .any(|c| matches!(c, Component::ParentDir)))
-                {
+            return true;
+        }
+        if !tok.starts_with("--") && tok.len() > 2 {
+            // Check attached short option values (e.g., `-t../`, `-C../`, `-f../`, `-o../`, `-d../`).
+            for prefix in ["-t", "-C", "-f", "-o", "-i", "-d"] {
+                if let Some(rest) = tok.strip_prefix(prefix) {
+                    let allow_dev_null = matches!(prefix, "-f" | "-o" | "-i");
                     return is_workspace_confined_path(
                         rest,
                         canon_root,
                         norm_root,
                         current_dir,
-                        prefix != "-C",
+                        allow_dev_null,
                     );
                 }
             }
+            // Reject any other unrecognized/bundled attached short flag containing path
+            // separators, `..`, or `~` (e.g., `-rt../`, `-z/etc/passwd`, `-x~/secret`).
+            if after_dash.contains('/')
+                || after_dash.contains('\\')
+                || after_dash.contains("..")
+                || after_dash.contains('~')
+            {
+                return false;
+            }
+        } else if tok.starts_with("--")
+            && (tok.contains('/') || tok.contains('\\') || tok.contains("..") || tok.contains('~'))
+        {
+            return false;
         }
         return true;
     }
@@ -12671,19 +12990,27 @@ fn is_workspace_token_confined(
     true
 }
 
-fn verify_workspace_confined_segment_argv(
+#[allow(clippy::too_many_arguments)]
+fn verify_workspace_confined_segment_argv_inner(
     argv: &[String],
     redirections: &[WorkspaceRedirection],
+    prev_sep: Option<WorkspaceSegmentSeparator>,
     next_sep: Option<WorkspaceSegmentSeparator>,
+    saw_or: bool,
+    has_later_semi_or_or: bool,
     ws_path: &Path,
     canon_root: &Path,
     norm_root: &Path,
-    current_dir: &mut PathBuf,
+    shell_cwd: &mut PathBuf,
+    depth: usize,
 ) -> bool {
     let Some(raw_exec) = argv.first() else {
         return false;
     };
+    // Require a bare allowlisted command name (no path separators, env assignments, flags, or `~`).
     if raw_exec.is_empty()
+        || raw_exec.contains('/')
+        || raw_exec.contains('\\')
         || raw_exec.contains('=')
         || raw_exec.starts_with('-')
         || raw_exec.starts_with('~')
@@ -12692,22 +13019,20 @@ fn verify_workspace_confined_segment_argv(
         return false;
     }
 
-    let exec_lower = Path::new(raw_exec)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_else(|| raw_exec.to_ascii_lowercase());
-
-    if WORKSPACE_DENYLISTED_EXECUTABLES.contains(&exec_lower.as_str()) {
-        return false;
-    }
-
-    // Track `cd` / `pushd` across `&&` and `;` segments strictly within `workspace_root`.
-    if matches!(exec_lower.as_str(), "cd" | "pushd") {
-        if !redirections.is_empty()
+    // Track `cd` / `pushd` strictly when shell `cwd` remains unambiguous across operators.
+    if matches!(raw_exec.as_str(), "cd" | "pushd") {
+        if depth > 0
+            || !redirections.is_empty()
+            || saw_or
+            || matches!(
+                prev_sep,
+                Some(WorkspaceSegmentSeparator::Or | WorkspaceSegmentSeparator::Pipe)
+            )
             || matches!(
                 next_sep,
                 Some(WorkspaceSegmentSeparator::Or | WorkspaceSegmentSeparator::Pipe)
             )
+            || (prev_sep == Some(WorkspaceSegmentSeparator::And) && has_later_semi_or_or)
         {
             return false;
         }
@@ -12716,87 +13041,109 @@ fn verify_workspace_confined_segment_argv(
             [_, sep, dir] if sep == "--" && !dir.is_empty() => dir.as_str(),
             _ => return false,
         };
-        let Some(next_dir) = resolve_workspace_confined_existing_dir(target, ws_path, current_dir)
+        let Some(next_dir) = resolve_workspace_confined_existing_dir(target, ws_path, shell_cwd)
         else {
             return false;
         };
-        *current_dir = next_dir;
+        *shell_cwd = next_dir;
         return true;
     }
 
-    // Reject path-bearing executables outside `workspace_root`.
-    if (raw_exec.starts_with('/')
-        || raw_exec.contains('/')
-        || Path::new(raw_exec)
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        || std::fs::symlink_metadata(current_dir.join(raw_exec)).is_ok())
-        && !is_workspace_confined_path(raw_exec, canon_root, norm_root, current_dir, false)
-    {
-        return false;
-    }
-
-    // Executable-specific policy checks (remote git/forge mutations, registry publish, find -exec).
-    let effective_cwd = match exec_lower.as_str() {
-        "git" => {
-            let Some(git_cwd) =
-                is_workspace_git_command_allowed(argv, ws_path, canon_root, norm_root, current_dir)
+    // Explicit safe command & subcommand allowlist. Per-command directory overrides (`-C`,
+    // `--dir`, `--prefix`) compute `cmd_cwd` WITHOUT mutating `shell_cwd`.
+    let cmd_cwd = match raw_exec.as_str() {
+        "cargo" => {
+            let Some(dir) =
+                verify_workspace_cargo_command(argv, ws_path, canon_root, norm_root, shell_cwd)
             else {
                 return false;
             };
-            git_cwd
+            dir
         }
-        "gh" => {
-            if !is_workspace_gh_command_allowed(argv) {
+        "rustc" | "rustfmt" | "clippy-driver" => {
+            if argv.iter().skip(1).any(|a| a.starts_with('@')) {
                 return false;
             }
-            current_dir.clone()
+            shell_cwd.clone()
         }
-        "find" => {
-            if argv
-                .iter()
-                .skip(1)
-                .any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
-            {
+        "npm" | "pnpm" | "yarn" => {
+            let Some(dir) = verify_workspace_node_pm_command(
+                argv, ws_path, canon_root, norm_root, shell_cwd, depth,
+            ) else {
+                return false;
+            };
+            dir
+        }
+        "npx" => {
+            if !verify_workspace_npx_command(argv) {
                 return false;
             }
-            current_dir.clone()
+            shell_cwd.clone()
         }
-        "cargo" | "npm" | "pnpm" | "yarn" => {
-            if argv
-                .iter()
-                .skip(1)
-                .find(|a| !a.starts_with('-'))
-                .is_some_and(|sub| sub.eq_ignore_ascii_case("publish"))
-            {
+        "vitest" | "tsc" | "eslint" | "prettier" | "biome" | "pytest" => shell_cwd.clone(),
+        "go" => {
+            if !verify_workspace_go_command(argv) {
                 return false;
             }
-            current_dir.clone()
+            shell_cwd.clone()
         }
-        _ => current_dir.clone(),
+        "git" => {
+            let Some(dir) = verify_workspace_git_command(argv, ws_path, shell_cwd) else {
+                return false;
+            };
+            dir
+        }
+        exec if WORKSPACE_SAFE_FILE_COMMANDS.contains(&exec) => {
+            match exec {
+                "find"
+                    if argv.iter().skip(1).any(|a| {
+                        matches!(
+                            a.as_str(),
+                            "-exec" | "-execdir" | "-ok" | "-okdir" | "-fls" | "-L" | "-H"
+                        ) || a.starts_with("-fprint")
+                    }) =>
+                {
+                    return false;
+                }
+                "rg" if argv.iter().skip(1).any(|a| {
+                    matches!(a.as_str(), "--pre" | "--pre-glob")
+                        || a.starts_with("--pre=")
+                        || a.starts_with("--pre-glob=")
+                }) =>
+                {
+                    return false;
+                }
+                "sort"
+                    if argv.iter().skip(1).any(|a| {
+                        a == "--compress-program" || a.starts_with("--compress-program=")
+                    }) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+            shell_cwd.clone()
+        }
+        // Any executable not explicitly allowlisted escalates for owner approval.
+        _ => return false,
     };
 
     let mut pending_path_flag: Option<&str> = None;
     for tok in &argv[1..] {
-        if !is_workspace_token_confined(
-            tok,
-            pending_path_flag,
-            canon_root,
-            norm_root,
-            &effective_cwd,
-        ) {
+        if !is_workspace_token_confined(tok, pending_path_flag, canon_root, norm_root, &cmd_cwd) {
             return false;
         }
-        if pending_path_flag.is_some() {
-            pending_path_flag = None;
-        } else if WORKSPACE_PATH_FLAGS.contains(&tok.as_str()) {
+        if WORKSPACE_PATH_FLAGS.contains(&tok.as_str()) {
             pending_path_flag = Some(tok.as_str());
+        } else if pending_path_flag.is_some() {
+            pending_path_flag = None;
         }
     }
 
+    // Shell redirections are opened by the shell relative to `shell_cwd`, NEVER `cmd_cwd`.
     for redir in redirections {
         if let WorkspaceRedirection::File(path) = redir
-            && !is_workspace_confined_path(path, canon_root, norm_root, &effective_cwd, true)
+            && !is_workspace_confined_path(path, canon_root, norm_root, shell_cwd, true)
         {
             return false;
         }
@@ -12813,7 +13160,7 @@ fn verify_and_extract_workspace_command_segments(
     let ws_str = workspace_root.to_str()?;
     let canon_root = canonical_existing_workspace_root(Some(ws_str))?;
     let norm_root = normalize_absolute_lexical_path(workspace_root)?;
-    let mut current_dir = match command_cwd {
+    let mut shell_cwd = match command_cwd {
         Some(cwd) => {
             let cwd_str = cwd.to_str()?;
             resolve_workspace_confined_existing_dir(cwd_str, workspace_root, workspace_root)?
@@ -12832,18 +13179,34 @@ fn verify_and_extract_workspace_command_segments(
         outer_segments
     };
 
-    for seg in &segments {
-        if !verify_workspace_confined_segment_argv(
+    let mut prev_sep: Option<WorkspaceSegmentSeparator> = None;
+    let mut saw_or = false;
+    for (idx, seg) in segments.iter().enumerate() {
+        let has_later_semi_or_or = segments[idx..].iter().any(|s| {
+            matches!(
+                s.next_sep,
+                Some(WorkspaceSegmentSeparator::Semi | WorkspaceSegmentSeparator::Or)
+            )
+        });
+        if !verify_workspace_confined_segment_argv_inner(
             &seg.tokens,
             &seg.redirections,
+            prev_sep,
             seg.next_sep,
+            saw_or,
+            has_later_semi_or_or,
             workspace_root,
             &canon_root,
             &norm_root,
-            &mut current_dir,
+            &mut shell_cwd,
+            0,
         ) {
             return None;
         }
+        if seg.next_sep == Some(WorkspaceSegmentSeparator::Or) {
+            saw_or = true;
+        }
+        prev_sep = seg.next_sep;
     }
     Some(segments)
 }
@@ -12877,7 +13240,7 @@ fn is_workspace_confined_shell_argv(
     let Some(norm_root) = normalize_absolute_lexical_path(workspace_root) else {
         return false;
     };
-    let mut current_dir = match command_cwd {
+    let mut shell_cwd = match command_cwd {
         Some(cwd) => {
             let Some(cwd_str) = cwd.to_str() else {
                 return false;
@@ -12891,14 +13254,18 @@ fn is_workspace_confined_shell_argv(
         }
         None => norm_root.clone(),
     };
-    verify_workspace_confined_segment_argv(
+    verify_workspace_confined_segment_argv_inner(
         argv,
         &[],
         None,
+        None,
+        false,
+        false,
         workspace_root,
         &canon_root,
         &norm_root,
-        &mut current_dir,
+        &mut shell_cwd,
+        0,
     )
 }
 
@@ -13913,9 +14280,11 @@ impl HarnessProvider for AcpChatProvider {
             effective_mcp_bridge.is_some_and(|b| b.comms_room_scoped) && !is_comms_room_scoped_mcp;
         let isolate_git_config = !has_malformed_comms_bridge
             && (is_comms_room_scoped_mcp
-                || req.effective_autonomy == ChatAutonomyMode::ApprovalRequired
-                || (req.effective_autonomy == ChatAutonomyMode::AutoEdit
-                    && effective_handle_cwd.is_none()));
+                || (effective_handle_cwd.is_none()
+                    && matches!(
+                        req.effective_autonomy,
+                        ChatAutonomyMode::ApprovalRequired | ChatAutonomyMode::AutoEdit
+                    )));
         let desired_has_mcp = effective_mcp_bridge.is_some();
         let current_mcp_fp = fingerprint_mcp_bridge(effective_mcp_bridge);
 
@@ -15386,7 +15755,8 @@ impl HarnessProvider for AcpChatProvider {
                                     &tool_kind,
                                     self.runtime_kind,
                                     Some(live.resolved_cwd.as_str()),
-                                ) =>
+                                )
+                                && select_acp_allow_once_option(&params).is_some() =>
                         {
                             forced_allow_option_id = select_acp_allow_once_option(&params);
                             let _ = event_tx
@@ -16821,7 +17191,12 @@ impl HarnessProvider for CodexChatProvider {
             }
             None => None,
         };
-        let existing_thread_id = if ephemeral_codex_cwd.is_some() {
+        // Ephemeral comms rooms keep `ephemeral: true` and do not persist a thread handle;
+        // unbound personal `/chat` keeps multi-turn resume (`ephemeral: false`, logical handle
+        // `"cwd": null`) while passing each turn's fresh confined sandbox `cwd` on `thread/start`,
+        // `thread/resume`, and `turn/start`.
+        let ephemeral_codex_thread = is_comms_room_scoped_mcp && ephemeral_codex_cwd.is_some();
+        let existing_thread_id = if ephemeral_codex_thread {
             None
         } else {
             req.existing_handle.as_ref().and_then(|v| {
@@ -16860,6 +17235,9 @@ impl HarnessProvider for CodexChatProvider {
             resume_params.insert("threadId".to_string(), json!(tid));
             resume_params.insert("sandbox".to_string(), json!(sandbox_mode));
             resume_params.insert("approvalPolicy".to_string(), json!(approval_policy));
+            if let Some(cwd) = ephemeral_codex_cwd.as_deref() {
+                resume_params.insert("cwd".to_string(), json!(cwd));
+            }
             // Always explicitly clear `serviceTier` to `null` on resumed non-priority turns so
             // an earlier priority turn (including an interrupted/failed one whose handle was not
             // updated, or a legacy handle without `service_tier` metadata) can never leave
@@ -16897,10 +17275,7 @@ impl HarnessProvider for CodexChatProvider {
             }
         } else {
             let mut start_params = serde_json::Map::new();
-            start_params.insert(
-                "ephemeral".to_string(),
-                Value::Bool(ephemeral_codex_cwd.is_some()),
-            );
+            start_params.insert("ephemeral".to_string(), Value::Bool(ephemeral_codex_thread));
             start_params.insert("sandbox".to_string(), json!(sandbox_mode));
             start_params.insert("approvalPolicy".to_string(), json!(approval_policy));
             if let Some(cwd) = req
@@ -16965,6 +17340,9 @@ impl HarnessProvider for CodexChatProvider {
         let mut turn_params = serde_json::Map::new();
         turn_params.insert("threadId".to_string(), json!(thread_id));
         turn_params.insert("approvalPolicy".to_string(), json!(approval_policy));
+        if let Some(cwd) = ephemeral_codex_cwd.as_deref() {
+            turn_params.insert("cwd".to_string(), json!(cwd));
+        }
         if let Some(base_model) = parsed_codex.base_model {
             turn_params.insert("model".to_string(), json!(base_model));
         }
@@ -18021,7 +18399,7 @@ impl HarnessProvider for CodexChatProvider {
                         } else {
                             sanitize_provider_text(&final_text, &secret_refs)
                         };
-                        let new_handle = if ephemeral_codex_cwd.is_some() {
+                        let new_handle = if ephemeral_codex_thread {
                             None
                         } else {
                             Some(json!({
@@ -42065,11 +42443,9 @@ done
             let mut req = perm("lt", "execute", "`uname -s`");
             req["toolCall"]["locations"] = json!(["src/lib.rs"]);
             match corr(&req, &mut tracked) {
-                CursorPermissionCorrelation::Correlated {
-                    classification_params,
-                    read_only_params,
+                CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params: Some(classification_params),
                 } => {
-                    assert!(read_only_params.is_none());
                     let (_, action, _) =
                         classify_acp_permission_request(&classification_params, &[]);
                     assert!(is_privileged_or_deploy_action(action));
@@ -42081,8 +42457,30 @@ done
                             >= 2
                     );
                 }
-                _ => panic!("expected Correlated preserving tracked metadata"),
+                _ => panic!("expected MissingOrRejected preserving tracked metadata"),
             }
+        }
+
+        // Title mismatch between tracked execute call and permission request must reject before
+        // merging so AutoEdit cannot bypass title validation.
+        {
+            let mut tracked = CursorTrackedToolCalls::default();
+            record_cursor_acp_tool_call_update(
+                &tc(
+                    "title-mm",
+                    "execute",
+                    "Run cargo test",
+                    json!({"command": "cargo test"}),
+                ),
+                sid,
+                &mut tracked,
+            );
+            assert!(matches!(
+                corr(&perm("title-mm", "execute", "`cargo clean`"), &mut tracked),
+                CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params: Some(_)
+                }
+            ));
         }
 
         for (label, pre, req) in [
@@ -43164,6 +43562,8 @@ done
                 ws.join("symlink_to_etc_passwd"),
             )
             .unwrap();
+            std::os::unix::fs::symlink(outside_dir.path().join("secret.txt"), ws.join("link.txt"))
+                .unwrap();
             std::os::unix::fs::symlink(outside_dir.path(), ws.join("symlink_dir")).unwrap();
         }
 
@@ -43172,25 +43572,50 @@ done
             "cargo check",
             "cargo clippy --workspace --all-targets -- -D warnings",
             "cargo fmt --check",
+            "cargo build",
+            "cargo bench",
+            "cargo doc",
+            "cargo metadata --no-deps",
+            "cargo tree",
+            "cargo clean",
+            "cargo nextest run",
+            "cargo verify-project",
+            "rustc --version",
+            "rustfmt --check src/old.rs",
             "pnpm --filter @dispatch/web test",
+            "pnpm --workspace-root typecheck",
+            "pnpm -C crates/auth build",
+            "pnpm --dir crates/auth lint",
             "pnpm typecheck",
             "pnpm build",
+            "pnpm exec vitest run",
             "npm test",
+            "npm --prefix crates/auth test",
+            "npm run build",
+            "yarn check",
+            "npx tsc --noEmit",
+            "npx --no-install vitest run",
             "pytest",
             "go test ./...",
+            "go vet ./...",
+            "go mod tidy",
+            "go mod verify",
             "git status",
+            "git -C src status",
+            "git -C src --version > out.txt",
             "git diff HEAD~1",
             "git log --oneline -n 5",
             "git add src/old.rs && git commit -m \"update\"",
-            "git remote -v",
-            "gh pr view 42",
+            "rg \"*.rs\" src/",
             "rg \"foo\" src/ | head -n 20",
+            "find src -name '*.rs'",
             "mkdir -p src/new && touch src/new/mod.rs",
             "echo \"hi\" > notes.txt",
             "echo \"more\" >> notes.txt",
             "cargo test >/dev/null 2>&1",
             "cargo test 2>/dev/null",
             "rm src/old.rs",
+            "cp foo.txt src/foo.txt",
             "bash -lc \"cargo test 2>&1 | tail -n 20\"",
             "zsh -lc \"cargo check\"",
             "cd src && ls ../foo.txt",
@@ -43204,31 +43629,126 @@ done
         }
 
         let mut rejected = vec![
+            // Inline interpreters, arbitrary script runners, and non-allowlisted tools
+            "python -c 'print(1)'",
+            "python3 -c 'import os'",
+            "node -e 'process.exit(0)'",
+            "deno eval '1+1'",
+            "bun -e '1+1'",
+            "perl -e 'print 1'",
+            "ruby -e 'puts 1'",
+            "php -r 'echo 1;'",
+            "lua -e 'print(1)'",
+            "awk '{print}' foo.txt",
+            "gawk '{print}' foo.txt",
+            "mawk '{print}' foo.txt",
+            "sed -n '1e id' foo.txt",
+            "sed 's/a/b/w ../out.txt' foo.txt",
+            "make test",
+            "just test",
+            "./script.sh",
+            "./cargo test",
+            "gh pr view 42",
+            "gh pr merge 1",
+            "gh pr create --title x",
+            "ln -s .. alias",
+            "cd src && ln -s .. ../alias && cat ../alias/outside.txt",
+            // Unquoted glob expansion
+            "cat *.txt",
+            "ls src/*.rs",
+            "cat link?.txt",
+            "cat [a-z].txt",
+            "echo hi > *.txt",
+            // Conditional cwd ambiguity & redirection resolved against shell_cwd (never -C)
+            "true || cd src; cat ../outside.txt",
+            "false && cd src; cat ../outside.txt",
+            "cd src || ls ../..",
+            "echo hi | cd src",
+            "cd src | cat",
+            "git -C src --version > ../out.txt",
+            "pnpm -C crates/auth --version > ../out.txt",
+            // Attached short flags, abbreviated flags, subcommand position
+            "cp -t../ Cargo.toml",
+            "cp -t ../ Cargo.toml",
+            "cp --target-directory=../ Cargo.toml",
+            "cp -f -t../ Cargo.toml",
+            "cp -rt../ Cargo.toml",
+            "mv -t../ foo.txt",
+            "cat -z../secret",
+            "cat -z~/secret",
+            "cat -z/etc/passwd",
+            "git config --glob user.name example",
+            "git config --global user.name evil",
+            "git config --system core.editor vim",
+            "git config user.name local",
+            "git -C /tmp/other status",
+            "git -C/tmp/other status",
+            "git -C../ status",
+            "git -c core.fsmonitor=evil status",
+            "git --config-env=core.pager=PAGER status",
+            "git --git-dir=.git status",
+            "git --work-tree=. status",
+            "git --exec-path=/tmp status",
+            "git --namespace=ns status",
+            "git --super-prefix=x/ status",
+            "git --bare status",
+            "git push origin main",
+            "git fetch origin",
+            "git pull origin main",
+            "git clone https://example.com/repo.git",
+            "git remote -v",
+            "git remote add evil https://example.com/repo.git",
+            "git submodule update",
+            "git worktree add ../wt",
+            "git rebase -x id HEAD~1",
+            // Package manager / build tool unsafe subcommands & flags
+            "cargo publish",
+            "cargo login",
+            "cargo logout",
+            "cargo owner --list",
+            "cargo yank --version 0.1.0",
+            "cargo install ripgrep",
+            "cargo run",
+            "cargo --manifest-path Cargo.toml publish",
+            "cargo test --manifest-path ../Cargo.toml",
+            "cargo test --target-dir=/tmp/out",
+            "cargo test --config 'target.*.runner=\"sh\"'",
+            "npm publish",
+            "npm --prefix . publish",
+            "npm --prefix ../ test",
+            "npm login",
+            "npm logout",
+            "npm token list",
+            "npm owner ls",
+            "npm access ls-packages",
+            "npm unpublish pkg",
+            "npm deprecate pkg@1.0.0 msg",
+            "npm config set registry https://evil.example",
+            "npm set init-author-name x",
+            "npm run publish",
+            "npm run deploy",
+            "pnpm -C../ test",
+            "pnpm exec python3 -c 'print(1)'",
+            "pnpm exec publish",
+            "npx -y cowsay hi",
+            "npx --yes vitest",
+            "npx arbitrary-pkg",
+            "go run main.go",
+            "go test -exec sh ./...",
+            "go mod download",
+            // Path confinement & shell metacharacters
             "cat /etc/passwd",
             "ls ../",
             "cd .. && ls",
             "cd && ls",
             "cd - && ls",
             "cd ~ && ls",
-            "cd src || ls ../..",
             "rm -rf /tmp/foo",
             "cp foo.txt /tmp/out",
             "cat ~/.ssh/id_rsa",
             "cat --path=~/foo",
             "echo hi > /tmp/escape",
             "echo hi > ../escape",
-            "git -C /tmp/other status",
-            "git -C/tmp/other status",
-            "git -c core.fsmonitor=evil status",
-            "git push origin main",
-            "git fetch origin",
-            "git remote add evil https://example.com/repo.git",
-            "git config --global user.name evil",
-            "git config --system core.editor vim",
-            "gh pr merge 1",
-            "gh pr create --title x",
-            "cargo publish",
-            "npm publish",
             "cat $HOME/.bashrc",
             "cat \"$HOME/.bashrc\"",
             "cat $(echo /etc/passwd)",
@@ -43249,8 +43769,9 @@ done
             "PATH=/tmp cargo test",
             "bash -c \"sh -c 'cargo test'\"",
             "find . -exec rm {} +",
-            "cargo test --manifest-path ../Cargo.toml",
-            "cargo test --target-dir=/tmp/out",
+            "find . -fprint out.txt",
+            "rg --pre sh foo src/",
+            "sort --compress-program=sh foo.txt",
             "git show HEAD:/etc/passwd",
             "cargo test &",
         ];
@@ -43261,6 +43782,7 @@ done
             rejected.push("cd symlink_dir && ls");
             rejected.push("cat symlink_dir/../secret.txt");
             rejected.push("ls symlink_dir/secret.txt");
+            rejected.push("cp -tsymlink_dir foo.txt");
         }
         for cmd in rejected {
             assert!(
@@ -43682,7 +44204,12 @@ done
                 }
                 assert!(saw_ws_cmd);
             } else {
-                assert!(out.new_handle.is_none());
+                let handle = out
+                    .new_handle
+                    .as_ref()
+                    .expect("unbound personal Codex AutoEdit must persist logical handle");
+                assert_eq!(handle["thread_id"], "thr_ae_cmd");
+                assert!(handle["cwd"].is_null());
                 assert_eq!(*decisions.lock().unwrap(), vec!["accept", "decline"]);
                 assert_eq!(bridge_reqs.lock().unwrap().len(), 1);
                 let mut saw_ro = false;
@@ -43694,6 +44221,439 @@ done
                 }
                 assert!(saw_ro);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_edit_and_personal_chat_security_regressions() {
+        struct RecordingDenyBridge {
+            requests: Arc<StdMutex<Vec<(ActionType, String)>>>,
+        }
+        #[async_trait]
+        impl ChatApprovalBridge for RecordingDenyBridge {
+            async fn request_approval(
+                &self,
+                req: ChatApprovalRequest,
+            ) -> Option<PendingChatApproval> {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((req.action, req.summary.clone()));
+                let card_id = DecisionCardId::new("card_ae_reg").unwrap();
+                let (tx, rx) = oneshot::channel();
+                let _ = tx.send(ChatApprovalDecision::Rejected {
+                    decision_card_id: Some(card_id.clone()),
+                    resolution: "rejected".to_string(),
+                    reason: Some("declined in test".to_string()),
+                });
+                Some(PendingChatApproval::new(card_id, rx, || false))
+            }
+        }
+
+        let ws_dir = tempfile::tempdir().expect("regression ws");
+        let ws_str = ws_dir.path().to_str().unwrap().to_string();
+        std::fs::write(ws_dir.path().join("README.md"), "# test\n").unwrap();
+
+        // 1. Bound AutoEdit ACP MUST NOT fall back to `allow_always` when only `allow_always` +
+        //    `reject_once` are offered for a workspace-confined command (`cargo test`).
+        {
+            let transport = Arc::new(
+                ScriptedAcpTransport::new().with_default_resolved_cwd(ws_dir.path().to_path_buf()),
+            );
+            let outcomes = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}})).await.unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({"jsonrpc": "2.0", "id": snew["id"], "result": {"sessionId": "ae_no_always"}})).await.unwrap();
+                    let prompt = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 801,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "ae_no_always",
+                            "toolCall": {
+                                "name": "run_command",
+                                "kind": "execute",
+                                "title": "cargo test",
+                                "rawInput": { "CommandLine": "cargo test" }
+                            },
+                            "options": [
+                                { "optionId": "allow_always", "kind": "allow_always" },
+                                { "optionId": "reject_once", "kind": "reject_once" }
+                            ]
+                        }
+                    })).await.unwrap();
+                    let reply = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(
+                        reply["result"]["outcome"]["optionId"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string(),
+                    );
+                    tx.send(json!({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "end_turn", "text": "ok"}})).await.unwrap();
+                }
+            });
+            let provider = AcpChatProvider::with_transport(
+                RuntimeKind::Antigravity,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let mut req = sample_turn_request("t_ae_no_always", 1, ChatAutonomyMode::AutoEdit);
+            req.working_directory = Some(ws_str.clone());
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            provider.run_turn(req, ev_tx).await.expect("turn succeeds");
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec!["reject_once"],
+                "AutoEdit must not auto-approve using allow_always"
+            );
+            assert_eq!(bridge_reqs.lock().unwrap().len(), 1);
+        }
+
+        // 2. Cursor tracked `cargo test` (`Run cargo test`) paired with a mismatched permission
+        //    request titled `` `cargo clean` `` MUST escalate under bound AutoEdit.
+        {
+            let transport = Arc::new(
+                ScriptedAcpTransport::new().with_default_resolved_cwd(ws_dir.path().to_path_buf()),
+            );
+            let outcomes = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}})).await.unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({"jsonrpc": "2.0", "id": snew["id"], "result": {"sessionId": "cursor_mm_sess"}})).await.unwrap();
+                    let prompt = rx.recv().await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "cursor_mm_sess",
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "tc_mm_1",
+                                "kind": "execute",
+                                "title": "Run cargo test",
+                                "rawInput": { "command": "cargo test" }
+                            }
+                        }
+                    })).await.unwrap();
+                    tx.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": 802,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "cursor_mm_sess",
+                            "toolCall": {
+                                "toolCallId": "tc_mm_1",
+                                "kind": "execute",
+                                "title": "`cargo clean`",
+                                "status": "pending"
+                            },
+                            "options": [
+                                { "optionId": "allow_once", "kind": "allow_once" },
+                                { "optionId": "reject_once", "kind": "reject_once" }
+                            ]
+                        }
+                    })).await.unwrap();
+                    let reply = rx.recv().await.unwrap();
+                    outcomes_c.lock().unwrap().push(
+                        reply["result"]["outcome"]["optionId"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string(),
+                    );
+                    tx.send(json!({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "end_turn", "text": "ok"}})).await.unwrap();
+                }
+            });
+            let provider = AcpChatProvider::with_transport(
+                RuntimeKind::CursorCloud,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let mut req = sample_turn_request("t_cursor_mm", 1, ChatAutonomyMode::AutoEdit);
+            req.working_directory = Some(ws_str.clone());
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            provider.run_turn(req, ev_tx).await.expect("cursor turn");
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec!["reject_once"],
+                "mismatched Cursor tracked/requested title must escalate under AutoEdit"
+            );
+            assert_eq!(bridge_reqs.lock().unwrap().len(), 1);
+        }
+
+        // 3. Unbound personal `/chat` Codex session under `ApprovalRequired` preserves multi-turn
+        //    thread resume (`ephemeral: false`, logical handle `"cwd": null`, fresh sandbox `cwd`
+        //    passed on `thread/resume` & `turn/start`) while auto-approving sandbox-confined
+        //    read-only commands on both turns.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let observed = Arc::new(StdMutex::new(Vec::<(String, Value)>::new()));
+            let observed_c = Arc::clone(&observed);
+            let decisions = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let decisions_c = Arc::clone(&decisions);
+            let server = tokio::spawn(async move {
+                for turn_idx in 0..2 {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    let mut active_cwd = String::new();
+                    while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                        let v: Value = serde_json::from_str(&txt).unwrap();
+                        let id = v.get("id").cloned();
+                        match v.get("method").and_then(Value::as_str) {
+                            Some("initialize") => {
+                                ws.send(Message::Text(
+                                    json!({"jsonrpc": "2.0", "id": id, "result": {}})
+                                        .to_string()
+                                        .into(),
+                                ))
+                                .await
+                                .unwrap();
+                            }
+                            Some(m @ ("thread/start" | "thread/resume")) => {
+                                observed_c
+                                    .lock()
+                                    .unwrap()
+                                    .push((m.to_string(), v["params"].clone()));
+                                if let Some(c) = v["params"].get("cwd").and_then(Value::as_str) {
+                                    active_cwd = c.to_string();
+                                }
+                                ws.send(Message::Text(
+                                    json!({"jsonrpc": "2.0", "id": id, "result": {"thread": {"id": "thr_unbound_chat"}}})
+                                        .to_string()
+                                        .into(),
+                                ))
+                                .await
+                                .unwrap();
+                            }
+                            Some("turn/start") => {
+                                observed_c
+                                    .lock()
+                                    .unwrap()
+                                    .push(("turn/start".to_string(), v["params"].clone()));
+                                let tid = format!("turn_unbound_{turn_idx}");
+                                ws.send(Message::Text(
+                                    json!({"jsonrpc": "2.0", "id": id, "result": {"turn": {"id": tid}}})
+                                        .to_string()
+                                        .into(),
+                                ))
+                                .await
+                                .unwrap();
+                                ws.send(Message::Text(
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": 900 + turn_idx,
+                                        "method": "item/commandExecution/requestApproval",
+                                        "params": {
+                                            "kind": "command",
+                                            "threadId": "thr_unbound_chat",
+                                            "turnId": tid,
+                                            "environmentId": "local",
+                                            "command": "/bin/bash -lc 'ls -la'",
+                                            "cwd": active_cwd,
+                                            "availableDecisions": ["accept", "decline", "cancel"]
+                                        }
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await
+                                .unwrap();
+                                if let Some(Ok(Message::Text(reply_txt))) = ws.next().await {
+                                    let reply: Value = serde_json::from_str(&reply_txt).unwrap();
+                                    decisions_c.lock().unwrap().push(
+                                        reply["result"]["decision"]
+                                            .as_str()
+                                            .unwrap_or("")
+                                            .to_string(),
+                                    );
+                                }
+                                ws.send(Message::Text(
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "turn/completed",
+                                        "params": {"turn": {"id": format!("turn_unbound_{turn_idx}"), "status": "completed"}}
+                                    })
+                                    .to_string()
+                                    .into(),
+                                ))
+                                .await
+                                .unwrap();
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            });
+
+            let codex = CodexChatProvider::new(
+                CodexAdapterConfig::new(format!("ws://{addr}")).with_isolated_home(true),
+            )
+            .unwrap();
+            let mut req1 =
+                sample_turn_request("t_codex_unbound_1", 1, ChatAutonomyMode::ApprovalRequired);
+            req1.working_directory = None;
+            let (ev_tx1, _ev_rx1) = mpsc::channel(16);
+            let out1 = codex.run_turn(req1, ev_tx1).await.expect("turn 1");
+            let handle1 = out1
+                .new_handle
+                .expect("turn 1 must persist logical handle for unbound personal /chat");
+            assert_eq!(handle1["thread_id"], "thr_unbound_chat");
+            assert!(handle1["cwd"].is_null());
+
+            let mut req2 =
+                sample_turn_request("t_codex_unbound_2", 2, ChatAutonomyMode::ApprovalRequired);
+            req2.working_directory = None;
+            req2.existing_handle = Some(handle1);
+            let (ev_tx2, _ev_rx2) = mpsc::channel(16);
+            let out2 = codex.run_turn(req2, ev_tx2).await.expect("turn 2");
+            assert_eq!(out2.new_handle.unwrap()["thread_id"], "thr_unbound_chat");
+            server.await.unwrap();
+
+            let obs = observed.lock().unwrap();
+            assert_eq!(obs[0].0, "thread/start");
+            assert_eq!(obs[0].1["ephemeral"], json!(false));
+            let turn1_cwd = obs[0].1["cwd"].as_str().expect("turn 1 sandbox cwd");
+            assert_eq!(obs[1].0, "turn/start");
+            assert_eq!(obs[1].1["cwd"].as_str(), Some(turn1_cwd));
+            assert_eq!(obs[2].0, "thread/resume");
+            assert_eq!(obs[2].1["threadId"], json!("thr_unbound_chat"));
+            let turn2_cwd = obs[2].1["cwd"].as_str().expect("turn 2 fresh sandbox cwd");
+            assert_ne!(turn1_cwd, turn2_cwd);
+            assert_eq!(obs[3].0, "turn/start");
+            assert_eq!(obs[3].1["cwd"].as_str(), Some(turn2_cwd));
+            assert_eq!(*decisions.lock().unwrap(), vec!["accept", "accept"]);
+        }
+
+        // 4. Bound personal `ApprovalRequired` ACP spawns must NOT set `GIT_CONFIG_GLOBAL=/dev/null`,
+        //    must still auto-approve non-git safe read-only commands (`ls`, `rg`, `pwd && ls -la`),
+        //    and must escalate `git status` under `ApprovalRequired`.
+        #[cfg(unix)]
+        {
+            let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"bound_git_sess"}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound_git_sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"git=%s:%s:%s bash_env=%s"}}}}\n' "${GIT_CONFIG_GLOBAL:-unset}" "${GIT_CONFIG_SYSTEM:-unset}" "${GIT_PAGER:-unset}" "${BASH_ENV:-unset}"
+      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+      ;;
+  esac
+done
+"#;
+            let cfg = AcpHarnessConfig {
+                binary: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), script.to_string()],
+                inherit_user_home: false,
+                ..AcpHarnessConfig::default()
+            };
+            let stdio_provider = AntigravityChatProvider::new(cfg).expect("valid ACP config");
+            let mut bound_req =
+                sample_turn_request("t_bound_git_env", 1, ChatAutonomyMode::ApprovalRequired);
+            bound_req.working_directory = Some(ws_str.clone());
+            let (tx, _rx) = mpsc::channel(16);
+            let out = stdio_provider
+                .run_turn(bound_req, tx)
+                .await
+                .expect("bound personal ApprovalRequired turn");
+            assert_eq!(
+                out.final_text.as_deref(),
+                Some("git=unset:unset:unset bash_env=unset"),
+                "bound personal ApprovalRequired ACP must not suppress host Git config"
+            );
+        }
+        {
+            let transport = Arc::new(
+                ScriptedAcpTransport::new().with_default_resolved_cwd(ws_dir.path().to_path_buf()),
+            );
+            let outcomes = Arc::new(StdMutex::new(Vec::<String>::new()));
+            let outcomes_c = Arc::clone(&outcomes);
+            transport.push_connection(move |_wd, mut rx, tx, _alive| {
+                let outcomes_c = Arc::clone(&outcomes_c);
+                async move {
+                    let init = rx.recv().await.unwrap();
+                    tx.send(json!({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}})).await.unwrap();
+                    let snew = rx.recv().await.unwrap();
+                    tx.send(json!({"jsonrpc": "2.0", "id": snew["id"], "result": {"sessionId": "bound_ro_sess"}})).await.unwrap();
+                    let prompt = rx.recv().await.unwrap();
+                    for (id, cmd) in [
+                        (811, "ls"),
+                        (812, "rg test README.md"),
+                        (813, "pwd && ls -la"),
+                        (814, "git status"),
+                    ] {
+                        tx.send(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "method": "session/request_permission",
+                            "params": {
+                                "sessionId": "bound_ro_sess",
+                                "toolCall": {
+                                    "name": "run_command",
+                                    "kind": "execute",
+                                    "title": cmd,
+                                    "rawInput": { "CommandLine": cmd }
+                                },
+                                "options": [
+                                    { "optionId": "allow_once", "kind": "allow_once" },
+                                    { "optionId": "reject_once", "kind": "reject_once" }
+                                ]
+                            }
+                        })).await.unwrap();
+                        let reply = rx.recv().await.unwrap();
+                        outcomes_c.lock().unwrap().push(
+                            reply["result"]["outcome"]["optionId"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string(),
+                        );
+                    }
+                    tx.send(json!({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "end_turn", "text": "ok"}})).await.unwrap();
+                }
+            });
+            let provider = AcpChatProvider::with_transport(
+                RuntimeKind::Antigravity,
+                AcpHarnessConfig::default(),
+                transport,
+            );
+            let mut req =
+                sample_turn_request("t_bound_ro_git", 1, ChatAutonomyMode::ApprovalRequired);
+            req.working_directory = Some(ws_str.clone());
+            let bridge_reqs = Arc::new(StdMutex::new(Vec::new()));
+            req.approval_bridge = Some(Arc::new(RecordingDenyBridge {
+                requests: Arc::clone(&bridge_reqs),
+            }));
+            let (ev_tx, _ev_rx) = mpsc::channel(16);
+            provider.run_turn(req, ev_tx).await.expect("bound ro turn");
+            assert_eq!(
+                *outcomes.lock().unwrap(),
+                vec!["allow_once", "allow_once", "allow_once", "reject_once"],
+                "bound personal ApprovalRequired must auto-approve non-git read-only commands and escalate git"
+            );
+            assert_eq!(bridge_reqs.lock().unwrap().len(), 1);
         }
     }
 }
