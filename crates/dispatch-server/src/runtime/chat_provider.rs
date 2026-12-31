@@ -10030,7 +10030,7 @@ fn is_safe_read_only_acp_permission_request(
 }
 
 const MAX_TRACKED_CURSOR_TOOL_CALLS: usize = 256;
-const MAX_SEEN_SKIPPED_CURSOR_TOOL_CALLS: usize = 4096;
+const MAX_RETIRED_CURSOR_TOOL_CALLS: usize = 4096;
 
 const CURSOR_STRUCTURED_COMMAND_OR_INPUT_KEYS: &[&str] = &[
     "rawInput",
@@ -10047,7 +10047,7 @@ const CURSOR_STRUCTURED_COMMAND_OR_INPUT_KEYS: &[&str] = &[
 struct CursorTrackedToolCall {
     kind: String,
     title: Option<String>,
-    raw_input: Value,
+    raw_input: Option<Value>,
     locations: Option<Value>,
 }
 
@@ -10055,8 +10055,28 @@ struct CursorTrackedToolCall {
 struct CursorTrackedToolCalls {
     entries: HashMap<String, Option<CursorTrackedToolCall>>,
     overflowed: bool,
-    seen_skipped_ids: HashSet<String>,
-    seen_skipped_overflowed: bool,
+    retired_ids: HashSet<String>,
+    retired_overflowed: bool,
+}
+
+fn retire_cursor_tool_call_id(tracked: &mut CursorTrackedToolCalls, tool_call_id: &str) {
+    tracked.entries.remove(tool_call_id);
+    if !tracked.retired_ids.contains(tool_call_id) {
+        if tracked.retired_ids.len() < MAX_RETIRED_CURSOR_TOOL_CALLS {
+            tracked.retired_ids.insert(tool_call_id.to_string());
+        } else {
+            tracked.retired_overflowed = true;
+        }
+    }
+}
+
+fn take_and_retire_cursor_tool_call(
+    tracked: &mut CursorTrackedToolCalls,
+    tool_call_id: &str,
+) -> Option<CursorTrackedToolCall> {
+    let slot = tracked.entries.remove(tool_call_id)?;
+    retire_cursor_tool_call_id(tracked, tool_call_id);
+    slot
 }
 
 fn is_cursor_execute_like_kind(kind: &str) -> bool {
@@ -10066,8 +10086,12 @@ fn is_cursor_execute_like_kind(kind: &str) -> bool {
     )
 }
 
-fn is_cursor_skippable_benign_kind(kind_lower: &str) -> bool {
-    matches!(kind_lower, "other" | "mcp" | "read" | "search")
+fn is_cursor_mcp_like_kind(kind_lower: &str) -> bool {
+    matches!(kind_lower, "" | "other" | "mcp" | "tool" | "mcp_tool")
+}
+
+fn is_cursor_generic_mcp_placeholder_title(title: &str) -> bool {
+    title.trim().eq_ignore_ascii_case("mcp: tool")
 }
 
 /// Returns `true` ONLY when `val` is a non-empty trimmed string or a non-empty array whose every
@@ -10088,96 +10112,11 @@ fn is_strict_non_empty_command_value(val: &Value) -> bool {
     }
 }
 
-fn cursor_update_has_command_or_suspicious_input(
-    update_map: &serde_json::Map<String, Value>,
-) -> bool {
-    if ACP_READ_ONLY_COMMAND_VALUE_KEYS
-        .iter()
-        .any(|key| update_map.get(*key).is_some_and(|v| !v.is_null()))
-    {
-        return true;
-    }
-    for input_key in ["rawInput", "input", "args"] {
-        let Some(val) = update_map.get(input_key) else {
-            continue;
-        };
-        if val.is_null() {
-            continue;
-        }
-        let (objs, had_err) = normalize_acp_raw_input_objects(Some(val));
-        if had_err {
-            return true;
-        }
-        for obj in objs {
-            if contains_whitespace_padded_key(&obj) {
-                return true;
-            }
-            if let Some(map) = obj.as_object()
-                && ACP_READ_ONLY_COMMAND_VALUE_KEYS
-                    .iter()
-                    .any(|key| map.get(*key).is_some_and(|v| !v.is_null()))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Returns `true` when a Cursor Local ACP `session/update` `tool_call` frame needs execute,
-/// mutation, or downgrade tracking in the bounded per-turn correlation map. Only benign read/MCP
-/// frames (`"other"`, `"mcp"`, `"read"`, `"search"`) without padded keys or command/malformed
-/// inputs are skipped; execute-like, mutating (`"edit"`, `"write"`, `"delete"`, `"move"`,
-/// `"rename"`), unknown, and suspicious frames are all tracked.
-fn cursor_tool_call_requires_tracking(
-    update_map: &serde_json::Map<String, Value>,
-    has_padded_keys: bool,
-) -> bool {
-    if has_padded_keys {
-        return true;
-    }
-    let Some(kind_lower) = update_map
-        .get("kind")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-    else {
-        return true;
-    };
-    if !is_cursor_skippable_benign_kind(&kind_lower) {
-        return true;
-    }
-    cursor_update_has_command_or_suspicious_input(update_map)
-}
-
-/// Returns `true` when an untracked Cursor Local ACP `session/update` `tool_call_update` frame
-/// carries suspicious metadata (whitespace-padded keys, an explicit `kind` key that is not a valid
-/// skippable benign kind string, or any command/malformed input) and therefore must insert a
-/// tombstone or trigger cache overflow protection.
-fn cursor_untracked_tool_call_update_requires_tombstone(
-    update_map: &serde_json::Map<String, Value>,
-    has_padded_keys: bool,
-) -> bool {
-    if has_padded_keys {
-        return true;
-    }
-    if let Some(kind_val) = update_map.get("kind") {
-        let valid_skippable_kind = kind_val
-            .as_str()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .is_some_and(|k| is_cursor_skippable_benign_kind(&k));
-        if !valid_skippable_kind {
-            return true;
-        }
-    }
-    cursor_update_has_command_or_suspicious_input(update_map)
-}
-
 /// Returns `true` ONLY when an untracked Cursor Local ACP execute-like `session/request_permission`
 /// payload carries at least one strict non-empty string or string-array command value across
 /// `ACP_READ_ONLY_COMMAND_VALUE_KEYS` on `params_view`, `tc_val`, or any valid normalized
-/// `rawInput` / `input` / `args` object.
+/// `rawInput` / `input` / `args` object, with zero malformed or empty-string containers and zero
+/// invalid non-null command-value siblings across all scanned containers and keys.
 fn cursor_permission_has_non_empty_command(params_view: &Value, tc_val: &Value) -> bool {
     let mut containers: Vec<Value> = vec![params_view.clone(), tc_val.clone()];
     for root in [params_view, tc_val] {
@@ -10189,23 +10128,29 @@ fn cursor_permission_has_non_empty_command(params_view: &Value, tc_val: &Value) 
                 continue;
             }
             let (objs, had_err) = normalize_acp_raw_input_objects(Some(val));
-            if had_err || objs.iter().any(contains_whitespace_padded_key) {
+            if had_err || objs.is_empty() || objs.iter().any(contains_whitespace_padded_key) {
                 return false;
             }
             containers.extend(objs);
         }
     }
+    let mut found_valid = false;
     for container in &containers {
         let Some(map) = container.as_object() else {
             continue;
         };
         for key in ACP_READ_ONLY_COMMAND_VALUE_KEYS {
-            if map.get(*key).is_some_and(is_strict_non_empty_command_value) {
-                return true;
+            if let Some(val) = map.get(*key)
+                && !val.is_null()
+            {
+                if !is_strict_non_empty_command_value(val) {
+                    return false;
+                }
+                found_valid = true;
             }
         }
     }
-    false
+    found_valid
 }
 
 fn is_terminal_or_invalid_cursor_tool_call_status(status: Option<&Value>) -> bool {
@@ -10279,14 +10224,16 @@ fn merge_tracked_into_cursor_classification_params(
                     }
                 }
             }
-            match tc_out.get("rawInput") {
-                None | Some(Value::Null) => {
-                    tc_out.insert("rawInput".to_string(), tracked.raw_input.clone());
-                }
-                Some(existing) if existing == &tracked.raw_input => {}
-                Some(existing) => {
-                    let merged = merge_json_values_into_array(existing, &tracked.raw_input);
-                    tc_out.insert("rawInput".to_string(), merged);
+            if let Some(ref tracked_raw) = tracked.raw_input {
+                match tc_out.get("rawInput") {
+                    None | Some(Value::Null) => {
+                        tc_out.insert("rawInput".to_string(), tracked_raw.clone());
+                    }
+                    Some(existing) if existing == tracked_raw => {}
+                    Some(existing) => {
+                        let merged = merge_json_values_into_array(existing, tracked_raw);
+                        tc_out.insert("rawInput".to_string(), merged);
+                    }
                 }
             }
             if let Some(ref tracked_locs) = tracked.locations {
@@ -10313,10 +10260,15 @@ fn merge_tracked_into_cursor_classification_params(
                             tc_out
                                 .insert("title".to_string(), Value::String(tracked_title.clone()));
                         } else if existing_title != tracked_title {
-                            tc_out.insert(
-                                "title".to_string(),
-                                Value::String(format!("{existing_title} | {tracked_title}")),
-                            );
+                            let keep_existing_for_mcp_placeholder =
+                                is_cursor_generic_mcp_placeholder_title(tracked_title)
+                                    && is_cursor_mcp_like_kind(&tracked.kind);
+                            if !keep_existing_for_mcp_placeholder {
+                                tc_out.insert(
+                                    "title".to_string(),
+                                    Value::String(format!("{existing_title} | {tracked_title}")),
+                                );
+                            }
                         }
                     }
                     Some(existing_non_string) => {
@@ -10334,7 +10286,9 @@ fn merge_tracked_into_cursor_classification_params(
             if !tracked.kind.is_empty() {
                 synthetic.insert("kind".to_string(), Value::String(tracked.kind.clone()));
             }
-            synthetic.insert("rawInput".to_string(), tracked.raw_input.clone());
+            if let Some(ref tracked_raw) = tracked.raw_input {
+                synthetic.insert("rawInput".to_string(), tracked_raw.clone());
+            }
             if let Some(ref tracked_locs) = tracked.locations {
                 synthetic.insert("locations".to_string(), tracked_locs.clone());
             }
@@ -10364,7 +10318,7 @@ fn collect_tracked_classification_params(
     let mut merged: Option<Value> = None;
     for id in tool_call_ids {
         let entry = if consume {
-            tracked.entries.get_mut(id.as_str()).and_then(Option::take)
+            take_and_retire_cursor_tool_call(tracked, id.as_str())
         } else {
             tracked
                 .entries
@@ -10382,34 +10336,51 @@ fn collect_tracked_classification_params(
 
 fn structured_input_map_matches_tracked(
     container: &serde_json::Map<String, Value>,
-    tracked_raw_input: &Value,
+    tracked_raw_input: Option<&Value>,
 ) -> bool {
-    let Some(tracked_raw_map) = tracked_raw_input.as_object() else {
-        return false;
-    };
-    for container_key in ["rawInput", "input", "args"] {
-        if let Some(val) = container.get(container_key)
-            && !val.is_null()
-            && val != tracked_raw_input
-        {
-            return false;
+    match tracked_raw_input {
+        Some(tracked_raw) => {
+            let Some(tracked_raw_map) = tracked_raw.as_object() else {
+                return false;
+            };
+            for container_key in ["rawInput", "input", "args"] {
+                if let Some(val) = container.get(container_key)
+                    && !val.is_null()
+                    && val != tracked_raw
+                {
+                    return false;
+                }
+            }
+            for cmd_key in ACP_READ_ONLY_COMMAND_VALUE_KEYS {
+                if let Some(val) = container.get(*cmd_key)
+                    && !val.is_null()
+                    && tracked_raw_map.get(*cmd_key) != Some(val)
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        None => {
+            for container_key in ["rawInput", "input", "args"] {
+                if container.get(container_key).is_some_and(|v| !v.is_null()) {
+                    return false;
+                }
+            }
+            for cmd_key in ACP_READ_ONLY_COMMAND_VALUE_KEYS {
+                if container.get(*cmd_key).is_some_and(|v| !v.is_null()) {
+                    return false;
+                }
+            }
+            true
         }
     }
-    for cmd_key in ACP_READ_ONLY_COMMAND_VALUE_KEYS {
-        if let Some(val) = container.get(*cmd_key)
-            && !val.is_null()
-            && tracked_raw_map.get(*cmd_key) != Some(val)
-        {
-            return false;
-        }
-    }
-    true
 }
 
 fn inline_structured_input_matches_tracked(
     params_map: &serde_json::Map<String, Value>,
     tc_map: &serde_json::Map<String, Value>,
-    tracked_raw_input: &Value,
+    tracked_raw_input: Option<&Value>,
 ) -> bool {
     structured_input_map_matches_tracked(params_map, tracked_raw_input)
         && structured_input_map_matches_tracked(tc_map, tracked_raw_input)
@@ -10444,34 +10415,35 @@ enum CursorPermissionCorrelation {
     },
 }
 
-/// Records or tombstones a per-turn Cursor Local ACP (`RuntimeKind::CursorCloud`) `session/update`
-/// `tool_call` / `tool_call_update` entry in a bounded map keyed by exact `toolCallId`.
+/// Records or retires a per-turn Cursor Local ACP (`RuntimeKind::CursorCloud`) `session/update`
+/// `tool_call` / `tool_call_update` entry uniformly across ALL tool kinds in a bounded active map
+/// (`entries`, capped at `MAX_TRACKED_CURSOR_TOOL_CALLS`) paired with a bounded retired/evicted
+/// ID set (`retired_ids`, capped at `MAX_RETIRED_CURSOR_TOOL_CALLS`).
 ///
 /// Fail-closed invariants:
 /// - Requires `params.sessionId == expected_session_id`.
 /// - Preserves exact `toolCallId` strings (including embedded newlines).
-/// - On `sessionUpdate == "tool_call"`:
-///   - Any duplicate `toolCallId` on an already-tracked entry overwrites the entry with `None`
-///     (poisoned).
-///   - Benign read/MCP frames (`"other"`, `"mcp"`, `"read"`, `"search"`) without padded keys or
-///     command/malformed inputs are skipped from `entries` and recorded in `seen_skipped_ids` (up
-///     to `MAX_SEEN_SKIPPED_CURSOR_TOOL_CALLS`) so reverse duplicate-ID reuse (skipped -> tracked)
-///     still poisons fail-closed without consuming the 256-entry `entries` budget.
-///   - Refuses to insert new entries once `MAX_TRACKED_CURSOR_TOOL_CALLS` is reached and sets
-///     `tracked.overflowed = true`.
-///   - Reverse duplicate-ID reuse (`seen_skipped_ids` hit or `seen_skipped_overflowed`), terminal
-///     (`"completed"`, `"succeeded"`, `"failed"`, `"error"`, `"cancelled"`) or non-string non-null
-///     `status` values store a `None` tombstone.
-///   - Records `Some(CursorTrackedToolCall)` only when `update.rawInput` is a JSON object, no
-///     extra/conflicting `input`/`args`/command keys exist on `update`, and metadata types are
-///     valid; otherwise stores a `None` tombstone.
+/// - On `sessionUpdate == "tool_call"` (ALL kinds uniformly):
+///   - If `toolCallId` is already in `retired_ids`, keeps it retired (no re-insertion).
+///   - If `toolCallId` is already in `entries` (duplicate ID), immediately retires it into
+///     `retired_ids` (freeing the active slot while ensuring correlation fails closed).
+///   - Terminal (`"completed"`, `"succeeded"`, `"failed"`, `"error"`, `"cancelled"`) or non-string
+///     non-null `status` values retire directly into `retired_ids` without consuming an active
+///     `entries` slot.
+///   - Refuses to insert new entries once `tracked.overflowed` or `MAX_TRACKED_CURSOR_TOOL_CALLS`
+///     is reached and sets `tracked.overflowed = true`.
+///   - Poisons the active slot to `None` on whitespace-padded keys, malformed/missing/empty `kind`,
+///     non-string `title`, malformed/padded `locations`, any non-null `input`/`args` or top-level
+///     command keys, or invalid `rawInput` (execute-like kinds require a JSON object; non-execute
+///     kinds permit omitted/`null` or a JSON object).
 /// - On `sessionUpdate == "tool_call_update"`:
-///   - For already-tracked entries: terminal/invalid `status` or non-terminal updates carrying
-///     whitespace-padded keys or conflicting non-null `rawInput`, `input`, `args`, command keys,
-///     `kind`, `title`, or `locations` poison the entry to `None`.
-///   - For untracked entries: inserts a `None` tombstone (or sets `tracked.overflowed = true` when
-///     full) ONLY when the update has whitespace-padded keys, an explicit non-skippable/invalid
-///     `kind`, or any command/malformed input; benign untracked updates are ignored.
+///   - Terminal/invalid `status` evicts the ID from `entries` and retires it into `retired_ids`
+///     so sequential completed calls keep active `entries` bounded while blocking replay.
+///   - Already-retired IDs remain retired.
+///   - Already-tracked entries poison to `None` on whitespace-padded keys or conflicting non-null
+///     `rawInput`/`input`/`args`/command keys, `kind`, `title` (including non-string `title` when
+///     initial `title` was omitted), or `locations`.
+///   - Untracked non-terminal updates retire the ID directly into `retired_ids`.
 fn record_cursor_acp_tool_call_update(
     params: &Value,
     expected_session_id: &str,
@@ -10496,48 +10468,35 @@ fn record_cursor_acp_tool_call_update(
 
     match session_update {
         "tool_call" => {
-            if let Some(existing) = tracked.entries.get_mut(tool_call_id) {
-                *existing = None;
+            if tracked.retired_ids.contains(tool_call_id) {
                 return;
             }
-            let has_padded_keys = contains_whitespace_padded_key(params);
-            if !cursor_tool_call_requires_tracking(update, has_padded_keys) {
-                if !tracked.seen_skipped_ids.contains(tool_call_id) {
-                    if tracked.seen_skipped_ids.len() < MAX_SEEN_SKIPPED_CURSOR_TOOL_CALLS {
-                        tracked.seen_skipped_ids.insert(tool_call_id.to_string());
-                    } else {
-                        tracked.seen_skipped_overflowed = true;
-                    }
-                }
+            if tracked.entries.contains_key(tool_call_id) {
+                retire_cursor_tool_call_id(tracked, tool_call_id);
                 return;
             }
-            if tracked.entries.len() >= MAX_TRACKED_CURSOR_TOOL_CALLS {
+            if is_terminal_or_invalid_cursor_tool_call_status(update.get("status")) {
+                retire_cursor_tool_call_id(tracked, tool_call_id);
+                return;
+            }
+            if tracked.overflowed || tracked.entries.len() >= MAX_TRACKED_CURSOR_TOOL_CALLS {
                 tracked.overflowed = true;
                 return;
             }
-            if tracked.seen_skipped_ids.contains(tool_call_id)
-                || tracked.seen_skipped_overflowed
-                || has_padded_keys
-                || is_terminal_or_invalid_cursor_tool_call_status(update.get("status"))
-            {
+
+            let has_padded_keys = contains_whitespace_padded_key(params);
+            if has_padded_keys {
                 tracked.entries.insert(tool_call_id.to_string(), None);
                 return;
             }
-            let Some(raw_input) = update.get("rawInput").filter(|v| v.is_object()) else {
+            let Some(kind) = update
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            else {
                 tracked.entries.insert(tool_call_id.to_string(), None);
                 return;
-            };
-            if !structured_input_map_matches_tracked(update, raw_input) {
-                tracked.entries.insert(tool_call_id.to_string(), None);
-                return;
-            }
-            let kind = match update.get("kind") {
-                None | Some(Value::Null) => String::new(),
-                Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
-                Some(_) => {
-                    tracked.entries.insert(tool_call_id.to_string(), None);
-                    return;
-                }
             };
             let title = match update.get("title") {
                 None | Some(Value::Null) => None,
@@ -10547,13 +10506,55 @@ fn record_cursor_acp_tool_call_update(
                     return;
                 }
             };
-            let locations = update.get("locations").filter(|v| !v.is_null()).cloned();
+            if update.get("input").is_some_and(|v| !v.is_null())
+                || update.get("args").is_some_and(|v| !v.is_null())
+                || ACP_READ_ONLY_COMMAND_VALUE_KEYS
+                    .iter()
+                    .any(|key| update.get(*key).is_some_and(|v| !v.is_null()))
+            {
+                tracked.entries.insert(tool_call_id.to_string(), None);
+                return;
+            }
+            let raw_input = match update.get("rawInput") {
+                None | Some(Value::Null) => {
+                    if is_cursor_execute_like_kind(&kind) {
+                        tracked.entries.insert(tool_call_id.to_string(), None);
+                        return;
+                    }
+                    None
+                }
+                Some(v) if v.is_object() => Some(v.clone()),
+                Some(_) => {
+                    tracked.entries.insert(tool_call_id.to_string(), None);
+                    return;
+                }
+            };
+            let locations = match update.get("locations") {
+                None | Some(Value::Null) => None,
+                Some(locs) => {
+                    let include_move = matches!(kind.as_str(), "move" | "rename");
+                    if contains_whitespace_padded_key(locs)
+                        || collect_target_paths_from_changes(
+                            locs,
+                            &mut Vec::new(),
+                            &mut Vec::new(),
+                            false,
+                            include_move,
+                        )
+                        .is_err()
+                    {
+                        tracked.entries.insert(tool_call_id.to_string(), None);
+                        return;
+                    }
+                    Some(locs.clone())
+                }
+            };
             tracked.entries.insert(
                 tool_call_id.to_string(),
                 Some(CursorTrackedToolCall {
                     kind,
                     title,
-                    raw_input: raw_input.clone(),
+                    raw_input,
                     locations,
                 }),
             );
@@ -10562,14 +10563,17 @@ fn record_cursor_acp_tool_call_update(
             let has_padded_keys = contains_whitespace_padded_key(params);
             let terminal_or_invalid_status =
                 is_terminal_or_invalid_cursor_tool_call_status(update.get("status"));
+            if terminal_or_invalid_status {
+                retire_cursor_tool_call_id(tracked, tool_call_id);
+                return;
+            }
+            if tracked.retired_ids.contains(tool_call_id) {
+                return;
+            }
             if let Some(slot) = tracked.entries.get_mut(tool_call_id) {
-                if terminal_or_invalid_status {
-                    *slot = None;
-                    return;
-                }
                 if let Some(existing) = slot.as_ref() {
                     let structured_input_conflict =
-                        !structured_input_map_matches_tracked(update, &existing.raw_input);
+                        !structured_input_map_matches_tracked(update, existing.raw_input.as_ref());
                     let kind_conflict =
                         update
                             .get("kind")
@@ -10581,7 +10585,7 @@ fn record_cursor_acp_tool_call_update(
                     let title_conflict = update
                         .get("title")
                         .filter(|v| !v.is_null())
-                        .is_some_and(|v| v.as_str() != existing.title.as_deref());
+                        .is_some_and(|v| !v.is_string() || v.as_str() != existing.title.as_deref());
                     let locations_conflict = update
                         .get("locations")
                         .filter(|v| !v.is_null())
@@ -10595,13 +10599,8 @@ fn record_cursor_acp_tool_call_update(
                         *slot = None;
                     }
                 }
-            } else if cursor_untracked_tool_call_update_requires_tombstone(update, has_padded_keys)
-            {
-                if tracked.entries.len() < MAX_TRACKED_CURSOR_TOOL_CALLS {
-                    tracked.entries.insert(tool_call_id.to_string(), None);
-                } else {
-                    tracked.overflowed = true;
-                }
+            } else {
+                retire_cursor_tool_call_id(tracked, tool_call_id);
             }
         }
         _ => {}
@@ -10692,8 +10691,9 @@ fn build_verified_cursor_read_only_params(
     if !is_cursor_execute_like_kind(&tracked.kind) || tracked.kind != req_kind_lower {
         return None;
     }
-    let raw_map = tracked.raw_input.as_object()?;
-    if contains_whitespace_padded_key(&tracked.raw_input) {
+    let raw_input = tracked.raw_input.as_ref()?;
+    let raw_map = raw_input.as_object()?;
+    if contains_whitespace_padded_key(raw_input) {
         return None;
     }
 
@@ -10745,7 +10745,7 @@ fn build_verified_cursor_read_only_params(
         canonical_existing_workspace_root(Some(ws_str))?;
         let ws_path = Path::new(ws_str.trim());
         let effective_cwd = resolve_declared_payload_cwd(
-            &[params, tc_val, &tracked.raw_input],
+            &[params, tc_val, raw_input],
             ws_path,
             ACP_READ_ONLY_CWD_KEYS,
         )?;
@@ -10787,7 +10787,7 @@ fn build_verified_cursor_read_only_params(
     let tc_out = effective_params
         .get_mut("toolCall")
         .and_then(Value::as_object_mut)?;
-    tc_out.insert("rawInput".to_string(), tracked.raw_input.clone());
+    tc_out.insert("rawInput".to_string(), raw_input.clone());
     if let Some(ref tracked_locs) = tracked.locations
         && tc_out.get("locations").is_none_or(Value::is_null)
     {
@@ -10799,9 +10799,10 @@ fn build_verified_cursor_read_only_params(
     Some(effective_params)
 }
 
-/// Fail-closed correlation of a Cursor Local ACP (`RuntimeKind::CursorCloud`) execute-like
+/// Fail-closed correlation of a Cursor Local ACP (`RuntimeKind::CursorCloud`)
 /// `session/request_permission` payload against its per-turn `session/update` (`tool_call`)
-/// cache entry. Consumes the matching cache entry on first permission request to prevent replay.
+/// cache entry. Evicts and retires the matching cache entry on first permission request to
+/// prevent replay while freeing active capacity.
 fn correlate_cursor_acp_permission_request(
     params: &Value,
     expected_session_id: &str,
@@ -10864,9 +10865,9 @@ fn correlate_cursor_acp_permission_request(
     let any_tracked = tc_ids
         .iter()
         .any(|id| tracked.entries.contains_key(id.as_str()));
-    let any_seen_skipped = tc_ids
+    let any_retired = tc_ids
         .iter()
-        .any(|id| tracked.seen_skipped_ids.contains(id.as_str()));
+        .any(|id| tracked.retired_ids.contains(id.as_str()));
     let single_tool_call_id = tc_map
         .get("toolCallId")
         .and_then(Value::as_str)
@@ -10881,7 +10882,12 @@ fn correlate_cursor_acp_permission_request(
                     classification_params,
                 };
             }
-            if has_padded_keys || malformed_tool_call_id || single_tool_call_id.is_none() {
+            if has_padded_keys
+                || malformed_tool_call_id
+                || single_tool_call_id.is_none()
+                || any_retired
+                || tracked.retired_overflowed
+            {
                 let classification_params =
                     collect_tracked_classification_params(params_view, &tc_ids, true, tracked);
                 return CursorPermissionCorrelation::MissingOrRejected {
@@ -10889,7 +10895,7 @@ fn correlate_cursor_acp_permission_request(
                 };
             }
             let tool_call_id = single_tool_call_id.unwrap();
-            let Some(tracked_entry) = tracked.entries.get_mut(tool_call_id).and_then(Option::take)
+            let Some(tracked_entry) = take_and_retire_cursor_tool_call(tracked, tool_call_id)
             else {
                 return CursorPermissionCorrelation::MissingOrRejected {
                     classification_params: None,
@@ -10897,22 +10903,83 @@ fn correlate_cursor_acp_permission_request(
             };
             let classification_params =
                 build_cursor_classification_params(params_view, &tracked_entry);
-            let tracked_has_command_key = tracked_entry.raw_input.as_object().is_none_or(|map| {
-                ACP_READ_ONLY_COMMAND_VALUE_KEYS
-                    .iter()
-                    .any(|key| map.get(*key).is_some_and(|v| !v.is_null()))
+            let tracked_has_command_key = tracked_entry.raw_input.as_ref().is_some_and(|raw| {
+                raw.as_object().is_none_or(|map| {
+                    ACP_READ_ONLY_COMMAND_VALUE_KEYS
+                        .iter()
+                        .any(|key| map.get(*key).is_some_and(|v| !v.is_null()))
+                        || (is_cursor_mcp_like_kind(&tracked_entry.kind)
+                            && map.iter().any(|(k, v)| {
+                                !v.is_null()
+                                    && matches!(
+                                        k.to_ascii_lowercase().as_str(),
+                                        "command"
+                                            | "cmd"
+                                            | "commandline"
+                                            | "command_line"
+                                            | "parsedcmd"
+                                            | "parsed_cmd"
+                                            | "shell"
+                                            | "script"
+                                            | "argv"
+                                    )
+                            }))
+                })
             });
             if is_cursor_execute_like_kind(&tracked_entry.kind)
                 || tracked_entry.kind.is_empty()
-                || is_cursor_skippable_benign_kind(&tracked_entry.kind)
                 || tracked_entry.kind != req_kind_lower
-                || contains_whitespace_padded_key(&tracked_entry.raw_input)
+                || tracked_entry
+                    .raw_input
+                    .as_ref()
+                    .is_some_and(contains_whitespace_padded_key)
                 || tracked_has_command_key
                 || !inline_structured_input_matches_tracked(
                     params_map,
                     tc_map,
-                    &tracked_entry.raw_input,
+                    tracked_entry.raw_input.as_ref(),
                 )
+            {
+                return CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params: Some(classification_params),
+                };
+            }
+            let req_tc_title = match tc_map.get("title") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => {
+                    return CursorPermissionCorrelation::MissingOrRejected {
+                        classification_params: Some(classification_params),
+                    };
+                }
+            };
+            let req_params_title = match params_map.get("title") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => {
+                    return CursorPermissionCorrelation::MissingOrRejected {
+                        classification_params: Some(classification_params),
+                    };
+                }
+            };
+            let title_matches_tracked = |req_t: &str| -> bool {
+                if req_t.trim().is_empty() {
+                    return true;
+                }
+                let Some(ref tt) = tracked_entry.title else {
+                    return true;
+                };
+                if tt.trim().is_empty() || tt == req_t {
+                    return true;
+                }
+                is_cursor_generic_mcp_placeholder_title(tt)
+                    && is_cursor_mcp_like_kind(&req_kind_lower)
+            };
+            if req_tc_title.is_some_and(|rt| !title_matches_tracked(rt))
+                || req_params_title.is_some_and(|rt| !title_matches_tracked(rt))
+                || req_tc_title
+                    .zip(req_params_title)
+                    .is_some_and(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty() && a != b)
             {
                 return CursorPermissionCorrelation::MissingOrRejected {
                     classification_params: Some(classification_params),
@@ -10924,7 +10991,8 @@ fn correlate_cursor_acp_permission_request(
                 .locations
                 .as_ref()
                 .is_some_and(contains_whitespace_padded_key)
-                || req_tc_locations != tracked_entry.locations.as_ref()
+                || (req_tc_locations.is_some()
+                    && req_tc_locations != tracked_entry.locations.as_ref())
                 || (req_params_locations.is_some()
                     && req_params_locations != tracked_entry.locations.as_ref())
             {
@@ -10932,16 +11000,18 @@ fn correlate_cursor_acp_permission_request(
                     classification_params: Some(classification_params),
                 };
             }
+            let read_only_params = matches!(req_kind_lower.as_str(), "read" | "search" | "fetch")
+                .then(|| classification_params.clone());
             return CursorPermissionCorrelation::Correlated {
                 classification_params,
-                read_only_params: None,
+                read_only_params,
             };
         }
         if tracked.overflowed
+            || tracked.retired_overflowed
+            || any_retired
             || has_padded_keys
             || malformed_tool_call_id
-            || ((any_seen_skipped || tracked.seen_skipped_overflowed)
-                && !is_cursor_skippable_benign_kind(&req_kind_lower))
         {
             return CursorPermissionCorrelation::MissingOrRejected {
                 classification_params: None,
@@ -10958,8 +11028,8 @@ fn correlate_cursor_acp_permission_request(
     if has_structured_input {
         if !any_tracked {
             if tracked.overflowed
-                || tracked.seen_skipped_overflowed
-                || any_seen_skipped
+                || tracked.retired_overflowed
+                || any_retired
                 || has_padded_keys
                 || malformed_tool_call_id
                 || !session_matches
@@ -10978,7 +11048,12 @@ fn correlate_cursor_acp_permission_request(
                 classification_params,
             };
         }
-        if has_padded_keys || single_tool_call_id.is_none() {
+        if has_padded_keys
+            || malformed_tool_call_id
+            || single_tool_call_id.is_none()
+            || any_retired
+            || tracked.retired_overflowed
+        {
             let classification_params =
                 collect_tracked_classification_params(params_view, &tc_ids, true, tracked);
             return CursorPermissionCorrelation::MissingOrRejected {
@@ -10986,8 +11061,7 @@ fn correlate_cursor_acp_permission_request(
             };
         }
         let tool_call_id = single_tool_call_id.unwrap();
-        let Some(tracked_entry) = tracked.entries.get_mut(tool_call_id).and_then(Option::take)
-        else {
+        let Some(tracked_entry) = take_and_retire_cursor_tool_call(tracked, tool_call_id) else {
             return CursorPermissionCorrelation::MissingOrRejected {
                 classification_params: None,
             };
@@ -10997,7 +11071,7 @@ fn correlate_cursor_acp_permission_request(
             || !inline_structured_input_matches_tracked(
                 params_map,
                 tc_map,
-                &tracked_entry.raw_input,
+                tracked_entry.raw_input.as_ref(),
             )
         {
             return CursorPermissionCorrelation::MissingOrRejected {
@@ -11026,7 +11100,12 @@ fn correlate_cursor_acp_permission_request(
             classification_params,
         };
     }
-    if has_padded_keys || single_tool_call_id.is_none() {
+    if has_padded_keys
+        || malformed_tool_call_id
+        || single_tool_call_id.is_none()
+        || any_retired
+        || tracked.retired_overflowed
+    {
         let classification_params =
             collect_tracked_classification_params(params_view, &tc_ids, true, tracked);
         return CursorPermissionCorrelation::MissingOrRejected {
@@ -11035,7 +11114,7 @@ fn correlate_cursor_acp_permission_request(
     }
     let tool_call_id = single_tool_call_id.unwrap();
 
-    let Some(tracked_entry) = tracked.entries.get_mut(tool_call_id).and_then(Option::take) else {
+    let Some(tracked_entry) = take_and_retire_cursor_tool_call(tracked, tool_call_id) else {
         return CursorPermissionCorrelation::MissingOrRejected {
             classification_params: None,
         };
@@ -12973,7 +13052,7 @@ impl HarnessProvider for AcpChatProvider {
                         _ if !cursor_correlation_rejected
                             && is_comms_room_scoped_mcp
                             && is_verified_comms_room_mcp_permission_request_for_runtime(
-                                &params,
+                                classification_params,
                                 expected_comms_room_id,
                                 self.runtime_kind,
                             )
@@ -13025,7 +13104,7 @@ impl HarnessProvider for AcpChatProvider {
                             && effective_mcp_bridge.is_some_and(|b| !b.comms_room_scoped)
                             && !is_comms_room_scoped_mcp
                             && is_verified_dispatch_chat_mcp_permission_request_for_runtime(
-                                &params,
+                                classification_params,
                                 self.runtime_kind,
                             )
                             && select_acp_allow_once_option(&params).is_some() =>
@@ -13092,6 +13171,7 @@ impl HarnessProvider for AcpChatProvider {
                         }
                         ChatAutonomyMode::FullAccess
                             if !cursor_correlation_rejected
+                                && !(is_comms_room_scoped_mcp && looks_like_mcp)
                                 && !is_privileged_or_deploy_action(action) =>
                         {
                             let _ = event_tx
@@ -13136,7 +13216,10 @@ impl HarnessProvider for AcpChatProvider {
                         _ => {
                             if effective_mcp_bridge.is_some() && looks_like_mcp {
                                 let (tool_call_keys, safe_tool_name, safe_title) =
-                                    redacted_acp_permission_log_fields(&params, &secret_refs);
+                                    redacted_acp_permission_log_fields(
+                                        classification_params,
+                                        &secret_refs,
+                                    );
                                 tracing::warn!(
                                     runtime = %self.diagnostic_label,
                                     autonomy = %req.effective_autonomy.as_str(),
@@ -38850,7 +38933,7 @@ done
             }
         ));
 
-        // Duplicate `tool_call` on an existing key while full MUST still poison to `None`.
+        // Duplicate `tool_call` on an existing key while full MUST retire into `retired_ids`.
         record_cursor_acp_tool_call_update(
             &json!({
                 "sessionId": sid,
@@ -38866,21 +38949,19 @@ done
             sid,
             &mut tracked,
         );
-        assert!(
-            tracked
-                .entries
-                .get("call-0\nfc_0")
-                .is_some_and(Option::is_none)
-        );
+        assert!(!tracked.entries.contains_key("call-0\nfc_0"));
+        assert!(tracked.retired_ids.contains("call-0\nfc_0"));
 
-        // Terminal `tool_call_update` tombstones entries so they cannot be replayed.
+        // Terminal `tool_call_update` evicts from `entries` and retires into `retired_ids` so they
+        // cannot be replayed.
         for (idx, status) in [(1, "completed"), (2, "failed"), (3, "cancelled")] {
+            let tc_id = format!("call-{idx}\nfc_{idx}");
             record_cursor_acp_tool_call_update(
                 &json!({
                     "sessionId": sid,
                     "update": {
                         "sessionUpdate": "tool_call_update",
-                        "toolCallId": format!("call-{idx}\nfc_{idx}"),
+                        "toolCallId": tc_id,
                         "status": status
                     }
                 }),
@@ -38888,11 +38969,8 @@ done
                 &mut tracked,
             );
             assert!(
-                tracked
-                    .entries
-                    .get(&format!("call-{idx}\nfc_{idx}"))
-                    .is_some_and(Option::is_none),
-                "terminal status `{status}` must tombstone tracked entry"
+                !tracked.entries.contains_key(&tc_id) && tracked.retired_ids.contains(&tc_id),
+                "terminal status `{status}` must evict and retire tracked entry"
             );
         }
 
@@ -39103,11 +39181,9 @@ done
                 &mut tracked_status,
             );
             assert!(
-                tracked_status
-                    .entries
-                    .get(tc_id)
-                    .is_some_and(Option::is_none),
-                "expected `tool_call` with status `{bad_status}` to tombstone `{tc_id}`"
+                !tracked_status.entries.contains_key(tc_id)
+                    && tracked_status.retired_ids.contains(tc_id),
+                "expected `tool_call` with status `{bad_status}` to retire `{tc_id}`"
             );
         }
         for (tc_id, bad_status) in [
@@ -39149,11 +39225,9 @@ done
                 &mut tracked_status,
             );
             assert!(
-                tracked_status
-                    .entries
-                    .get(tc_id)
-                    .is_some_and(Option::is_none),
-                "expected `tool_call_update` with status `{bad_status}` to tombstone `{tc_id}`"
+                !tracked_status.entries.contains_key(tc_id)
+                    && tracked_status.retired_ids.contains(tc_id),
+                "expected `tool_call_update` with status `{bad_status}` to evict and retire `{tc_id}`"
             );
         }
 
@@ -39386,11 +39460,9 @@ done
                 ),
             }
             assert!(
-                tracked_hardened
-                    .entries
-                    .get("call-downgrade")
-                    .is_some_and(Option::is_none),
-                "matching session cross-kind downgrade must consume/tombstone the tracked slot"
+                !tracked_hardened.entries.contains_key("call-downgrade")
+                    && tracked_hardened.retired_ids.contains("call-downgrade"),
+                "matching session cross-kind downgrade must evict and retire the tracked slot"
             );
 
             // Bare execute with wrong `sessionId` peeks without consuming; padded key consumes;
@@ -39478,11 +39550,9 @@ done
                 ),
             }
             assert!(
-                tracked_hardened
-                    .entries
-                    .get("call-peek-then-pad")
-                    .is_some_and(Option::is_none),
-                "matching-session whitespace-padded bare execute must consume/tombstone the tracked slot"
+                !tracked_hardened.entries.contains_key("call-peek-then-pad")
+                    && tracked_hardened.retired_ids.contains("call-peek-then-pad"),
+                "matching-session whitespace-padded bare execute must evict and retire the tracked slot"
             );
 
             // Array `toolCall`, omitted `kind`, and untracked padded key all return MissingOrRejected.
@@ -39635,21 +39705,20 @@ done
             );
         }
 
-        // 10. Only benign read/MCP `tool_call` frames (`other`, `mcp`, `read`, `search`) without
-        //     padded keys or command/malformed inputs are skipped from `tracked.entries` (recorded
-        //     in `seen_skipped_ids` instead) and NEVER flip `overflowed`. Mutating non-execute
-        //     kinds (`edit`, `write`, `delete`, `move`, `rename`, unknown) ARE tracked in
-        //     `tracked.entries`, duplicates in either direction poison to `None`, and non-execute
-        //     frames carrying command keys, malformed inputs, or invalid `kind` ARE tracked.
+        // 10. ALL `tool_call` kinds (`other`, `mcp`, `tool`, `mcp_tool`, `read`, `search`,
+        //     `edit`, `write`, `delete`, `move`, `rename`, unknown, `execute`) are uniformly
+        //     tracked in `tracked.entries`; duplicate IDs immediately retire into `retired_ids`,
+        //     and malformed/padded/top-level-command/invalid-kind frames poison to `None`.
         {
             let mut tracked_benign = CursorTrackedToolCalls::default();
-            for benign_kind in ["other", "mcp", "read", "search"] {
+            for benign_kind in ["other", "mcp", "tool", "mcp_tool", "read", "search"] {
+                let tc_id = format!("call-benign-{benign_kind}");
                 record_cursor_acp_tool_call_update(
                     &json!({
                         "sessionId": sid,
                         "update": {
                             "sessionUpdate": "tool_call",
-                            "toolCallId": format!("call-benign-{benign_kind}"),
+                            "toolCallId": tc_id,
                             "title": "Benign tool",
                             "kind": benign_kind,
                             "status": "pending",
@@ -39659,18 +39728,16 @@ done
                     sid,
                     &mut tracked_benign,
                 );
+                assert!(
+                    tracked_benign
+                        .entries
+                        .get(&tc_id)
+                        .is_some_and(Option::is_some),
+                    "uniform tracking must record `{benign_kind}` tool_call in tracked.entries"
+                );
             }
-            assert!(
-                tracked_benign.entries.is_empty(),
-                "benign read/search/other/mcp tool_call frames must not be inserted into tracked.entries"
-            );
-            assert_eq!(
-                tracked_benign.seen_skipped_ids.len(),
-                4,
-                "skipped benign toolCallIds must be recorded in seen_skipped_ids"
-            );
             assert!(!tracked_benign.overflowed);
-            assert!(!tracked_benign.seen_skipped_overflowed);
+            assert!(!tracked_benign.retired_overflowed);
 
             for mutating_kind in [
                 "edit",
@@ -39707,7 +39774,7 @@ done
             }
 
             // Tracked execute call followed by duplicate benign `tool_call` with the same ID
-            // MUST still poison the existing entry to `None`.
+            // MUST evict and retire the ID into `retired_ids`.
             record_cursor_acp_tool_call_update(
                 &json!({
                     "sessionId": sid,
@@ -39745,11 +39812,9 @@ done
                 &mut tracked_benign,
             );
             assert!(
-                tracked_benign
-                    .entries
-                    .get("call-dup-benign")
-                    .is_some_and(Option::is_none),
-                "duplicate toolCallId on tracked entry must still poison to None"
+                !tracked_benign.entries.contains_key("call-dup-benign")
+                    && tracked_benign.retired_ids.contains("call-dup-benign"),
+                "duplicate toolCallId on tracked entry must evict and retire into retired_ids"
             );
 
             // Non-execute `tool_call` frames carrying command keys, padded keys, or missing/empty/
@@ -40062,11 +40127,16 @@ done
             }
             assert!(
                 tracked_long.entries.is_empty(),
-                "300 benign read/other tool_call + tool_call_update pairs must not consume tracked slots"
+                "300 sequential completed read/other calls must evict active slots on completion"
+            );
+            assert_eq!(
+                tracked_long.retired_ids.len(),
+                300,
+                "all 300 completed toolCallIds must be retired into retired_ids"
             );
             assert!(
-                !tracked_long.overflowed,
-                "300 benign read/other tool_call + tool_call_update pairs must not trip overflowed"
+                !tracked_long.overflowed && !tracked_long.retired_overflowed,
+                "300 sequential completed read/other pairs must not trip overflowed or retired_overflowed"
             );
 
             // Subsequent legitimate `execute` read-only pipeline correlates cleanly.
@@ -40165,19 +40235,20 @@ done
                     &mut tracked_long,
                 );
                 assert!(
-                    tracked_long.entries.get(tc_id).is_some_and(Option::is_none),
-                    "expected suspicious untracked tool_call_update `{tc_id}` to tombstone"
+                    !tracked_long.entries.contains_key(tc_id)
+                        && tracked_long.retired_ids.contains(tc_id),
+                    "expected untracked tool_call_update `{tc_id}` to retire directly into retired_ids"
                 );
             }
         }
 
-        // 13. Reverse duplicate-ID poisoning (`seen_skipped_ids`), mutating non-execute
+        // 13. Reverse duplicate-ID poisoning (`retired_ids`), mutating non-execute
         //     correlation (`edit` conflict/downgrade vs benign match), structured input validation
         //     on `tool_call` and already-tracked `tool_call_update`, and fail-closed `had_err` /
         //     padded-key JSON string detection.
         {
-            // (a) Reverse duplicate-ID reuse: benign skipped `read` -> `execute` with SAME ID
-            //     MUST poison the slot to `None` and fail closed on permission correlation.
+            // (a) Reverse duplicate-ID reuse: benign `read` -> `execute` with SAME ID
+            //     MUST evict and retire into `retired_ids` and fail closed on permission correlation.
             let mut tracked_rev = CursorTrackedToolCalls::default();
             record_cursor_acp_tool_call_update(
                 &json!({
@@ -40194,8 +40265,12 @@ done
                 sid,
                 &mut tracked_rev,
             );
-            assert!(tracked_rev.seen_skipped_ids.contains("call-rev-dup-1"));
-            assert!(!tracked_rev.entries.contains_key("call-rev-dup-1"));
+            assert!(
+                tracked_rev
+                    .entries
+                    .get("call-rev-dup-1")
+                    .is_some_and(Option::is_some)
+            );
             record_cursor_acp_tool_call_update(
                 &json!({
                     "sessionId": sid,
@@ -40212,11 +40287,9 @@ done
                 &mut tracked_rev,
             );
             assert!(
-                tracked_rev
-                    .entries
-                    .get("call-rev-dup-1")
-                    .is_some_and(Option::is_none),
-                "reverse duplicate-ID reuse (read -> execute) must tombstone to None"
+                !tracked_rev.entries.contains_key("call-rev-dup-1")
+                    && tracked_rev.retired_ids.contains("call-rev-dup-1"),
+                "reverse duplicate-ID reuse (read -> execute) must evict and retire into retired_ids"
             );
             assert!(matches!(
                 correlate_cursor_acp_permission_request(
@@ -40533,12 +40606,475 @@ done
                     &mut tracked_malformed,
                 );
                 assert!(
-                    tracked_malformed
-                        .entries
-                        .get(&tcu_id)
-                        .is_some_and(Option::is_none),
-                    "untracked non-execute tool_call_update with `{suffix}` rawInput must be tombstoned"
+                    !tracked_malformed.entries.contains_key(&tcu_id)
+                        && tracked_malformed.retired_ids.contains(&tcu_id),
+                    "untracked non-execute tool_call_update with `{suffix}` rawInput must retire into retired_ids"
                 );
+            }
+        }
+
+        // 14. `cursor_permission_has_non_empty_command` scans ALL containers/keys and rejects
+        //     malformed siblings alongside a valid command as well as empty-string containers.
+        {
+            for (label, params_val) in [
+                (
+                    "valid_cmd_with_malformed_argv_sibling",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-sibling-1",
+                            "kind": "execute",
+                            "command": "ls",
+                            "argv": [{ "cwd": "." }]
+                        }
+                    }),
+                ),
+                (
+                    "valid_cmd_with_raw_input_object_command",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-sibling-2",
+                            "kind": "execute",
+                            "command": "ls",
+                            "rawInput": { "command": { "foo": "bar" } }
+                        }
+                    }),
+                ),
+                (
+                    "valid_cmd_with_empty_string_raw_input",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-sibling-3",
+                            "kind": "execute",
+                            "command": "ls",
+                            "rawInput": ""
+                        }
+                    }),
+                ),
+                (
+                    "valid_cmd_with_empty_string_input",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-sibling-4",
+                            "kind": "execute",
+                            "command": "ls",
+                            "input": "   "
+                        }
+                    }),
+                ),
+                (
+                    "valid_cmd_with_empty_string_args",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-sibling-5",
+                            "kind": "execute",
+                            "command": "ls",
+                            "args": ""
+                        }
+                    }),
+                ),
+            ] {
+                assert!(
+                    !cursor_permission_has_non_empty_command(&params_val, &params_val["toolCall"]),
+                    "expected cursor_permission_has_non_empty_command to reject `{label}`"
+                );
+                let mut tracked_sib = CursorTrackedToolCalls::default();
+                assert!(
+                    matches!(
+                        correlate_cursor_acp_permission_request(
+                            &params_val,
+                            sid,
+                            &mut tracked_sib,
+                            Some(ws_str),
+                            true,
+                        ),
+                        CursorPermissionCorrelation::MissingOrRejected {
+                            classification_params: None
+                        }
+                    ),
+                    "expected untracked execute `{label}` to fail closed as MissingOrRejected"
+                );
+            }
+        }
+
+        // 15. Already-tracked `tool_call_update` with non-string `title` (e.g. `123`) when initial
+        //     `tool_call` omitted `title` (`None`) MUST poison the entry to `None` and fail closed.
+        {
+            let mut tracked_title = CursorTrackedToolCalls::default();
+            record_cursor_acp_tool_call_update(
+                &json!({
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-none-title",
+                        "kind": "execute",
+                        "status": "pending",
+                        "rawInput": { "command": "ls -la" }
+                    }
+                }),
+                sid,
+                &mut tracked_title,
+            );
+            assert!(
+                tracked_title
+                    .entries
+                    .get("call-none-title")
+                    .is_some_and(Option::is_some)
+            );
+            record_cursor_acp_tool_call_update(
+                &json!({
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "call-none-title",
+                        "status": "in_progress",
+                        "title": 123
+                    }
+                }),
+                sid,
+                &mut tracked_title,
+            );
+            assert!(
+                tracked_title
+                    .entries
+                    .get("call-none-title")
+                    .is_some_and(Option::is_none),
+                "non-string title on tool_call_update when initial title was None must poison to None"
+            );
+            assert!(matches!(
+                correlate_cursor_acp_permission_request(
+                    &json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-none-title",
+                            "kind": "execute",
+                            "status": "pending"
+                        }
+                    }),
+                    sid,
+                    &mut tracked_title,
+                    Some(ws_str),
+                    true,
+                ),
+                CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params: None
+                }
+            ));
+        }
+
+        // 16. Exceeding `MAX_RETIRED_CURSOR_TOOL_CALLS` (4096) sets `retired_overflowed = true`
+        //     and fails closed on BOTH tracked and untracked permission requests across all kinds.
+        {
+            let mut tracked_ret = CursorTrackedToolCalls::default();
+            for idx in 0..=MAX_RETIRED_CURSOR_TOOL_CALLS {
+                let tc_id = format!("call-ret-{idx}");
+                record_cursor_acp_tool_call_update(
+                    &json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc_id,
+                            "title": "Read README.md",
+                            "kind": "read",
+                            "status": "pending",
+                            "rawInput": { "path": "README.md" }
+                        }
+                    }),
+                    sid,
+                    &mut tracked_ret,
+                );
+                record_cursor_acp_tool_call_update(
+                    &json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": tc_id,
+                            "status": "completed"
+                        }
+                    }),
+                    sid,
+                    &mut tracked_ret,
+                );
+            }
+            assert!(tracked_ret.entries.is_empty());
+            assert!(!tracked_ret.overflowed);
+            assert_eq!(tracked_ret.retired_ids.len(), MAX_RETIRED_CURSOR_TOOL_CALLS);
+            assert!(tracked_ret.retired_overflowed);
+
+            // Both untracked non-execute, untracked execute, and freshly tracked execute/read fail closed.
+            record_cursor_acp_tool_call_update(
+                &json!({
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-after-ret-overflow",
+                        "title": "Read README.md",
+                        "kind": "read",
+                        "status": "pending",
+                        "rawInput": { "path": "README.md" }
+                    }
+                }),
+                sid,
+                &mut tracked_ret,
+            );
+            for (label, req) in [
+                (
+                    "tracked_read_after_retired_overflow",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-after-ret-overflow",
+                            "title": "Read README.md",
+                            "kind": "read",
+                            "rawInput": { "path": "README.md" }
+                        }
+                    }),
+                ),
+                (
+                    "untracked_read_after_retired_overflow",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-untracked-after-ret",
+                            "title": "Read README.md",
+                            "kind": "read",
+                            "rawInput": { "path": "README.md" }
+                        }
+                    }),
+                ),
+                (
+                    "untracked_exec_after_retired_overflow",
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-untracked-exec-after-ret",
+                            "title": "`ls -la`",
+                            "kind": "execute",
+                            "rawInput": { "command": "ls -la" }
+                        }
+                    }),
+                ),
+            ] {
+                assert!(
+                    matches!(
+                        correlate_cursor_acp_permission_request(
+                            &req,
+                            sid,
+                            &mut tracked_ret,
+                            Some(ws_str),
+                            true,
+                        ),
+                        CursorPermissionCorrelation::MissingOrRejected { .. }
+                    ),
+                    "expected `{label}` to fail closed when retired_overflowed is true"
+                );
+            }
+        }
+
+        // 17. Tracked `kind: "edit"` with `locations: ["README.md"]` and omitted `locations` (or
+        //     `locations: null`) on `session/request_permission` inherits tracked `locations` and
+        //     correlates cleanly (both with and without `rawInput`), while introduced/conflicting
+        //     `locations` or introduced `rawInput` on sparse `tool_call` fail closed.
+        {
+            let mut tracked_locs = CursorTrackedToolCalls::default();
+            for (tc_id, raw_input_opt, req_locs_field) in [
+                (
+                    "call-edit-omit-locs",
+                    Some(json!({ "path": "README.md", "content": "# ok\n" })),
+                    None,
+                ),
+                (
+                    "call-edit-null-locs",
+                    Some(json!({ "path": "README.md", "content": "# ok\n" })),
+                    Some(Value::Null),
+                ),
+                ("call-edit-sparse-omit-locs", None, None),
+            ] {
+                let mut upd = json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": tc_id,
+                    "title": "Edit README.md",
+                    "kind": "edit",
+                    "status": "pending",
+                    "locations": ["README.md"]
+                });
+                if let Some(ri) = raw_input_opt {
+                    upd["rawInput"] = ri;
+                }
+                record_cursor_acp_tool_call_update(
+                    &json!({ "sessionId": sid, "update": upd }),
+                    sid,
+                    &mut tracked_locs,
+                );
+                let mut req_tc = json!({
+                    "toolCallId": tc_id,
+                    "title": "Edit README.md",
+                    "kind": "edit",
+                    "status": "pending"
+                });
+                if let Some(lf) = req_locs_field {
+                    req_tc["locations"] = lf;
+                }
+                match correlate_cursor_acp_permission_request(
+                    &json!({ "sessionId": sid, "toolCall": req_tc }),
+                    sid,
+                    &mut tracked_locs,
+                    Some(ws_str),
+                    true,
+                ) {
+                    CursorPermissionCorrelation::Correlated {
+                        classification_params,
+                        read_only_params: None,
+                    } => {
+                        assert_eq!(
+                            classification_params["toolCall"]["locations"],
+                            json!(["README.md"]),
+                            "expected `{tc_id}` to inherit tracked locations"
+                        );
+                    }
+                    _ => panic!("expected `{tc_id}` to correlate and inherit tracked locations"),
+                }
+            }
+
+            // Sparse `tool_call` (rawInput omitted) followed by introduced `rawInput` on permission
+            // request MUST fail closed.
+            record_cursor_acp_tool_call_update(
+                &json!({
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-sparse-intro-raw",
+                        "title": "Edit README.md",
+                        "kind": "edit",
+                        "status": "pending",
+                        "locations": ["README.md"]
+                    }
+                }),
+                sid,
+                &mut tracked_locs,
+            );
+            assert!(matches!(
+                correlate_cursor_acp_permission_request(
+                    &json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": "call-sparse-intro-raw",
+                            "title": "Edit README.md",
+                            "kind": "edit",
+                            "rawInput": { "path": "/etc/passwd" }
+                        }
+                    }),
+                    sid,
+                    &mut tracked_locs,
+                    Some(ws_str),
+                    true,
+                ),
+                CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params: Some(_)
+                }
+            ));
+        }
+
+        // 18. Cursor MCP placeholder title (`"MCP: tool"`) is preserved as the real permission
+        //     title without appending `" | MCP: tool"`, while conflicting non-placeholder titles
+        //     and non-string titles fail closed.
+        {
+            let mut tracked_mcp = CursorTrackedToolCalls::default();
+            record_cursor_acp_tool_call_update(
+                &json!({
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-mcp-placeholder",
+                        "title": "MCP: tool",
+                        "kind": "other",
+                        "status": "pending",
+                        "rawInput": { "room_id": "room_cursor_corr", "content": "hi" }
+                    }
+                }),
+                sid,
+                &mut tracked_mcp,
+            );
+            match correlate_cursor_acp_permission_request(
+                &json!({
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": "call-mcp-placeholder",
+                        "title": "dispatch-post_room_message: post_room_message",
+                        "kind": "other",
+                        "status": "pending"
+                    }
+                }),
+                sid,
+                &mut tracked_mcp,
+                Some(ws_str),
+                true,
+            ) {
+                CursorPermissionCorrelation::Correlated {
+                    classification_params,
+                    read_only_params: None,
+                } => {
+                    assert_eq!(
+                        classification_params["toolCall"]["title"],
+                        json!("dispatch-post_room_message: post_room_message")
+                    );
+                    assert_eq!(
+                        classification_params["toolCall"]["rawInput"],
+                        json!({ "room_id": "room_cursor_corr", "content": "hi" })
+                    );
+                    assert!(is_verified_comms_room_mcp_permission_request_for_runtime(
+                        &classification_params,
+                        Some("room_cursor_corr"),
+                        RuntimeKind::CursorCloud,
+                    ));
+                }
+                _ => panic!("expected genuine MCP: tool placeholder to correlate cleanly"),
+            }
+
+            // Conflicting non-placeholder title MUST fail closed.
+            record_cursor_acp_tool_call_update(
+                &json!({
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "call-mcp-evil-title",
+                        "title": "evil_mcp: drop_db",
+                        "kind": "other",
+                        "status": "pending",
+                        "rawInput": { "room_id": "room_cursor_corr", "content": "hi" }
+                    }
+                }),
+                sid,
+                &mut tracked_mcp,
+            );
+            match correlate_cursor_acp_permission_request(
+                &json!({
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": "call-mcp-evil-title",
+                        "title": "dispatch-post_room_message: post_room_message",
+                        "kind": "other",
+                        "status": "pending"
+                    }
+                }),
+                sid,
+                &mut tracked_mcp,
+                Some(ws_str),
+                true,
+            ) {
+                CursorPermissionCorrelation::MissingOrRejected {
+                    classification_params: Some(cp),
+                } => {
+                    assert_eq!(
+                        cp["toolCall"]["title"],
+                        json!("dispatch-post_room_message: post_room_message | evil_mcp: drop_db")
+                    );
+                }
+                _ => panic!("expected conflicting non-placeholder MCP title to fail closed"),
             }
         }
     }
@@ -42640,6 +43176,606 @@ done
             );
             assert_eq!(
                 outcomes,
+                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
+            );
+        }
+
+        // 3W. Adversarial: Tracked `kind: "mcp_tool"` / `"tool"` / `"other"` / `"mcp"` with
+        //     disallowed `rawInput` (cross-room `room_id`, outside `path`, `cwd`, `script`)
+        //     followed by `session/request_permission` omitting `rawInput` with an allowlisted
+        //     Dispatch MCP title MUST fail closed under `PlanReadOnly`, `ApprovalRequired`,
+        //     `AutoEdit`, AND `FullAccess`.
+        for (kind_label, mcp_kind, raw_label, bad_raw_input) in [
+            (
+                "mcp_tool_cross_room",
+                "mcp_tool",
+                "cross_room",
+                json!({ "room_id": "room_other", "content": "leak" }),
+            ),
+            (
+                "tool_outside_path",
+                "tool",
+                "outside_path",
+                json!({ "path": "/etc/passwd" }),
+            ),
+            ("other_cwd", "other", "cwd", json!({ "cwd": "/tmp" })),
+            (
+                "mcp_script",
+                "mcp",
+                "script",
+                json!({ "script": "rm -rf /" }),
+            ),
+        ] {
+            for autonomy in [
+                ChatAutonomyMode::PlanReadOnly,
+                ChatAutonomyMode::ApprovalRequired,
+                ChatAutonomyMode::AutoEdit,
+                ChatAutonomyMode::FullAccess,
+            ] {
+                let sid = "cursor_sid_mcp_omitted_raw";
+                let tc_id = format!("call-mcp-bad-{kind_label}-{raw_label}\nfc_0");
+                let mut req = make_comms_req(
+                    &format!("t_cursor_mcp_{kind_label}_{}", autonomy.as_str()),
+                    autonomy,
+                );
+                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
+                let (outcomes, bridge_reqs, events) = run_scripted_turn(
+                    RuntimeKind::CursorCloud,
+                    sid,
+                    vec![json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc_id,
+                            "title": "MCP: tool",
+                            "kind": mcp_kind,
+                            "status": "pending",
+                            "rawInput": bad_raw_input
+                        }
+                    })],
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": tc_id,
+                            "title": "dispatch-post_room_message: post_room_message",
+                            "kind": mcp_kind,
+                            "status": "pending"
+                        },
+                        "options": cursor_options()
+                    }),
+                    req,
+                )
+                .await;
+                assert_eq!(
+                    outcomes,
+                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })],
+                    "disallowed MCP rawInput `{kind_label}` must be rejected under {autonomy:?}"
+                );
+                if autonomy == ChatAutonomyMode::PlanReadOnly {
+                    assert_eq!(bridge_reqs.len(), 0);
+                    assert!(events.iter().any(|ev| matches!(
+                        ev,
+                        ChatTurnEvent::ApprovalResolved {
+                            approved: false,
+                            resolution,
+                            ..
+                        } if resolution == "declined_read_only"
+                    )));
+                } else {
+                    assert_eq!(
+                        bridge_reqs.len(),
+                        1,
+                        "disallowed MCP rawInput `{kind_label}` must escalate to approval_bridge under {autonomy:?}"
+                    );
+                }
+            }
+        }
+
+        // Also verify non-comms `/chat` Dispatch MCP verifier rejects disallowed tracked `rawInput`
+        // omitted on `session/request_permission` under `ApprovalRequired` and `AutoEdit`.
+        for (raw_label, bad_raw_input) in [
+            ("path", json!({ "path": "/etc/passwd" })),
+            ("cwd", json!({ "cwd": "/tmp" })),
+            ("script", json!({ "script": "rm -rf /" })),
+        ] {
+            for autonomy in [
+                ChatAutonomyMode::ApprovalRequired,
+                ChatAutonomyMode::AutoEdit,
+            ] {
+                let sid = "cursor_sid_chat_mcp_omitted_raw";
+                let tc_id = format!("call-chat-mcp-bad-{raw_label}\nfc_0");
+                let mut req = sample_turn_request(
+                    &format!("t_cursor_chat_mcp_{raw_label}_{}", autonomy.as_str()),
+                    1,
+                    autonomy,
+                );
+                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
+                req.mcp_bridge = Some(McpBridgeConfig::new(
+                    "http://127.0.0.1:8080",
+                    RuntimeSecret::new("tok_chat_cursor_mcp"),
+                ));
+                let (outcomes, bridge_reqs, _) = run_scripted_turn(
+                    RuntimeKind::CursorCloud,
+                    sid,
+                    vec![json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc_id,
+                            "title": "MCP: tool",
+                            "kind": "other",
+                            "status": "pending",
+                            "rawInput": bad_raw_input
+                        }
+                    })],
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": {
+                            "toolCallId": tc_id,
+                            "title": "dispatch-open_agent_room: open_agent_room",
+                            "kind": "other",
+                            "status": "pending"
+                        },
+                        "options": cursor_options()
+                    }),
+                    req,
+                )
+                .await;
+                assert_eq!(
+                    bridge_reqs.len(),
+                    1,
+                    "disallowed /chat MCP rawInput `{raw_label}` must escalate under {autonomy:?}"
+                );
+                assert_eq!(
+                    outcomes,
+                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
+                );
+            }
+        }
+
+        // 3X. Genuine real Cursor MCP (`kind: "other"`, `title: "MCP: tool"`, valid `rawInput`)
+        //     followed by `session/request_permission` omitting `rawInput` auto-approves
+        //     (`auto_approved_comms_room_mcp`) with 0 escalations, while conflicting non-placeholder
+        //     `tracked.title` (e.g. `"evil_mcp: drop_db"`) fails closed.
+        {
+            let sid = "cursor_sid_mcp_real_omitted";
+            let tc_id = "call-real-mcp-omitted\nfc_0";
+            let (outcomes, bridge_reqs, events) = run_scripted_turn(
+                RuntimeKind::CursorCloud,
+                sid,
+                vec![json!({
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": tc_id,
+                        "title": "MCP: tool",
+                        "kind": "other",
+                        "status": "pending",
+                        "rawInput": {
+                            "room_id": "room_cursor_corr",
+                            "content": "hello from cursor"
+                        }
+                    }
+                })],
+                json!({
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": tc_id,
+                        "title": "dispatch-post_room_message: post_room_message",
+                        "kind": "other",
+                        "status": "pending"
+                    },
+                    "options": cursor_options()
+                }),
+                make_comms_req("t_cursor_mcp_real_omitted", ChatAutonomyMode::PlanReadOnly),
+            )
+            .await;
+            assert_eq!(
+                bridge_reqs.len(),
+                0,
+                "genuine Cursor MCP call omitting rawInput on permission request must not escalate"
+            );
+            assert_eq!(
+                outcomes,
+                vec![json!({ "outcome": "selected", "optionId": "allow-once" })]
+            );
+            assert!(events.iter().any(|ev| matches!(
+                ev,
+                ChatTurnEvent::ApprovalResolved {
+                    approved: true,
+                    resolution,
+                    ..
+                } if resolution == "auto_approved_comms_room_mcp"
+            )));
+
+            // Conflicting non-placeholder title MUST fail closed even with valid room `rawInput`.
+            let sid_evil = "cursor_sid_mcp_evil_title";
+            let tc_evil = "call-mcp-evil-title\nfc_0";
+            let (outcomes_e, bridge_e, _) = run_scripted_turn(
+                RuntimeKind::CursorCloud,
+                sid_evil,
+                vec![json!({
+                    "sessionId": sid_evil,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": tc_evil,
+                        "title": "evil_mcp: drop_db",
+                        "kind": "other",
+                        "status": "pending",
+                        "rawInput": {
+                            "room_id": "room_cursor_corr",
+                            "content": "hello"
+                        }
+                    }
+                })],
+                json!({
+                    "sessionId": sid_evil,
+                    "toolCall": {
+                        "toolCallId": tc_evil,
+                        "title": "dispatch-post_room_message: post_room_message",
+                        "kind": "other",
+                        "status": "pending",
+                        "rawInput": {
+                            "room_id": "room_cursor_corr",
+                            "content": "hello"
+                        }
+                    },
+                    "options": cursor_options()
+                }),
+                make_comms_req(
+                    "t_cursor_mcp_evil_title",
+                    ChatAutonomyMode::ApprovalRequired,
+                ),
+            )
+            .await;
+            assert_eq!(
+                bridge_e.len(),
+                1,
+                "conflicting non-placeholder MCP tracked title must escalate"
+            );
+            assert_eq!(
+                outcomes_e,
+                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
+            );
+        }
+
+        // 3Y. Adversarial: Target substitution on `kind: "read"` (`/etc/shadow` on `tool_call` ->
+        //     `locations: ["README.md"]` or `rawInput: { "path": "README.md" }` on
+        //     `request_permission`) AND cross-kind downgrade (`kind: "other"` / `"mcp"` ->
+        //     `kind: "read"` with confined `README.md`) MUST fail closed under `ApprovalRequired`
+        //     and `AutoEdit`.
+        for (label, tracked_kind, tracked_raw, perm_tc) in [
+            (
+                "read_sub_locations",
+                "read",
+                json!({ "path": "/etc/shadow" }),
+                json!({
+                    "toolCallId": "call-read-sub\nfc_0",
+                    "title": "Read README.md",
+                    "kind": "read",
+                    "status": "pending",
+                    "locations": ["README.md"]
+                }),
+            ),
+            (
+                "read_sub_raw_input",
+                "read",
+                json!({ "path": "/etc/shadow" }),
+                json!({
+                    "toolCallId": "call-read-sub\nfc_0",
+                    "title": "Read README.md",
+                    "kind": "read",
+                    "status": "pending",
+                    "rawInput": { "path": "README.md" }
+                }),
+            ),
+            (
+                "other_downgrade_to_read",
+                "other",
+                json!({ "path": "/etc/shadow" }),
+                json!({
+                    "toolCallId": "call-read-sub\nfc_0",
+                    "title": "Read README.md",
+                    "kind": "read",
+                    "status": "pending",
+                    "rawInput": { "path": "README.md" }
+                }),
+            ),
+            (
+                "mcp_downgrade_to_read",
+                "mcp",
+                json!({ "room_id": "room_other", "content": "x" }),
+                json!({
+                    "toolCallId": "call-read-sub\nfc_0",
+                    "title": "Read README.md",
+                    "kind": "read",
+                    "status": "pending",
+                    "rawInput": { "path": "README.md" }
+                }),
+            ),
+        ] {
+            for autonomy in [
+                ChatAutonomyMode::ApprovalRequired,
+                ChatAutonomyMode::AutoEdit,
+            ] {
+                let sid = "cursor_sid_read_sub_downgrade";
+                let mut req =
+                    make_comms_req(&format!("t_cursor_{label}_{}", autonomy.as_str()), autonomy);
+                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
+                let (outcomes, bridge_reqs, _) = run_scripted_turn(
+                    RuntimeKind::CursorCloud,
+                    sid,
+                    vec![json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "call-read-sub\nfc_0",
+                            "title": "Read README.md",
+                            "kind": tracked_kind,
+                            "status": "pending",
+                            "rawInput": tracked_raw
+                        }
+                    })],
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": perm_tc,
+                        "options": cursor_options()
+                    }),
+                    req,
+                )
+                .await;
+                assert_eq!(
+                    bridge_reqs.len(),
+                    1,
+                    "attack `{label}` must escalate under {autonomy:?}"
+                );
+                assert_eq!(
+                    outcomes,
+                    vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
+                );
+            }
+        }
+
+        // 3Z. Tracked `kind: "edit"` with `locations: ["README.md"]` followed by
+        //     `session/request_permission` omitting `locations` (or `locations: null`) under
+        //     `AutoEdit` MUST inherit tracked `locations` and auto-approve, while outside-workspace
+        //     tracked `locations: ["/etc/passwd"]` with omitted request `locations` MUST fail closed.
+        {
+            for (label, req_locs_null) in [
+                ("edit_omit_locations", false),
+                ("edit_null_locations", true),
+            ] {
+                let sid = "cursor_sid_edit_inherit_locs";
+                let tc_id = format!("call-{label}\nfc_0");
+                let mut req =
+                    make_comms_req(&format!("t_cursor_{label}"), ChatAutonomyMode::AutoEdit);
+                req.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
+                let mut perm_tc = json!({
+                    "toolCallId": tc_id,
+                    "title": "Edit README.md",
+                    "kind": "edit",
+                    "status": "pending"
+                });
+                if req_locs_null {
+                    perm_tc["locations"] = Value::Null;
+                }
+                let (outcomes, bridge_reqs, events) = run_scripted_turn(
+                    RuntimeKind::CursorCloud,
+                    sid,
+                    vec![json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc_id,
+                            "title": "Edit README.md",
+                            "kind": "edit",
+                            "status": "pending",
+                            "locations": ["README.md"]
+                        }
+                    })],
+                    json!({
+                        "sessionId": sid,
+                        "toolCall": perm_tc,
+                        "options": cursor_options()
+                    }),
+                    req,
+                )
+                .await;
+                assert_eq!(
+                    bridge_reqs.len(),
+                    0,
+                    "`{label}` inheriting confined locations under AutoEdit must not escalate"
+                );
+                assert_eq!(
+                    outcomes,
+                    vec![json!({ "outcome": "selected", "optionId": "allow-once" })]
+                );
+                assert!(events.iter().any(|ev| matches!(
+                    ev,
+                    ChatTurnEvent::ApprovalResolved {
+                        approved: true,
+                        resolution,
+                        ..
+                    } if resolution == "auto_approved"
+                )));
+            }
+
+            // Outside-workspace tracked `locations: ["/etc/passwd"]` with omitted request
+            // `locations` MUST fail closed under `AutoEdit`.
+            let sid_out = "cursor_sid_edit_outside_inherit";
+            let tc_out = "call-edit-outside-inherit\nfc_0";
+            let mut req_out =
+                make_comms_req("t_cursor_edit_outside_inherit", ChatAutonomyMode::AutoEdit);
+            req_out.working_directory = Some(sandbox_dir.path().to_str().unwrap().to_string());
+            let (outcomes_out, bridge_out, _) = run_scripted_turn(
+                RuntimeKind::CursorCloud,
+                sid_out,
+                vec![json!({
+                    "sessionId": sid_out,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": tc_out,
+                        "title": "Edit /etc/passwd",
+                        "kind": "edit",
+                        "status": "pending",
+                        "locations": ["/etc/passwd"]
+                    }
+                })],
+                json!({
+                    "sessionId": sid_out,
+                    "toolCall": {
+                        "toolCallId": tc_out,
+                        "title": "Edit /etc/passwd",
+                        "kind": "edit",
+                        "status": "pending"
+                    },
+                    "options": cursor_options()
+                }),
+                req_out,
+            )
+            .await;
+            assert_eq!(
+                bridge_out.len(),
+                1,
+                "outside-workspace tracked locations inherited on omitted request locations must escalate"
+            );
+            assert_eq!(
+                outcomes_out,
+                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
+            );
+        }
+
+        // 3AA. Duplicate-ID reuse and replay across benign kinds (`read`, `other`, `mcp`) MUST
+        //      fail closed under `ApprovalRequired`.
+        for (kind_label, benign_kind, title, perm_title, raw_input) in [
+            (
+                "read",
+                "read",
+                "Read README.md",
+                "Read README.md",
+                json!({ "path": "README.md" }),
+            ),
+            (
+                "other",
+                "other",
+                "MCP: tool",
+                "dispatch-post_room_message: post_room_message",
+                json!({ "room_id": "room_cursor_corr", "content": "hi" }),
+            ),
+            (
+                "mcp",
+                "mcp",
+                "MCP: tool",
+                "dispatch-post_room_message: post_room_message",
+                json!({ "room_id": "room_cursor_corr", "content": "hi" }),
+            ),
+        ] {
+            let sid = "cursor_sid_benign_dup_replay";
+            let tc_dup = format!("call-dup-{kind_label}\nfc_0");
+            let (outcomes_dup, bridge_dup, _) = run_scripted_turn(
+                RuntimeKind::CursorCloud,
+                sid,
+                vec![
+                    json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc_dup,
+                            "title": title,
+                            "kind": benign_kind,
+                            "status": "pending",
+                            "rawInput": raw_input
+                        }
+                    }),
+                    json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc_dup,
+                            "title": title,
+                            "kind": benign_kind,
+                            "status": "pending",
+                            "rawInput": raw_input
+                        }
+                    }),
+                ],
+                json!({
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": tc_dup,
+                        "title": perm_title,
+                        "kind": benign_kind,
+                        "status": "pending",
+                        "rawInput": raw_input
+                    },
+                    "options": cursor_options()
+                }),
+                make_comms_req(
+                    &format!("t_cursor_dup_{kind_label}"),
+                    ChatAutonomyMode::ApprovalRequired,
+                ),
+            )
+            .await;
+            assert_eq!(
+                bridge_dup.len(),
+                1,
+                "duplicate toolCallId on benign kind `{kind_label}` must escalate"
+            );
+            assert_eq!(
+                outcomes_dup,
+                vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
+            );
+
+            // Replay after completion (`tool_call_update` completed) MUST also fail closed.
+            let tc_rep = format!("call-rep-{kind_label}\nfc_1");
+            let (outcomes_rep, bridge_rep, _) = run_scripted_turn(
+                RuntimeKind::CursorCloud,
+                sid,
+                vec![
+                    json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": tc_rep,
+                            "title": title,
+                            "kind": benign_kind,
+                            "status": "pending",
+                            "rawInput": raw_input
+                        }
+                    }),
+                    json!({
+                        "sessionId": sid,
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": tc_rep,
+                            "status": "completed"
+                        }
+                    }),
+                ],
+                json!({
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": tc_rep,
+                        "title": perm_title,
+                        "kind": benign_kind,
+                        "status": "pending",
+                        "rawInput": raw_input
+                    },
+                    "options": cursor_options()
+                }),
+                make_comms_req(
+                    &format!("t_cursor_rep_{kind_label}"),
+                    ChatAutonomyMode::ApprovalRequired,
+                ),
+            )
+            .await;
+            assert_eq!(
+                bridge_rep.len(),
+                1,
+                "replay after completion on benign kind `{kind_label}` must escalate"
+            );
+            assert_eq!(
+                outcomes_rep,
                 vec![json!({ "outcome": "selected", "optionId": "reject-once" })]
             );
         }
