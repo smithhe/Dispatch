@@ -163,6 +163,10 @@ impl OwnerService {
         let stops = self.backend.list_stop_controls(&org_id).await?;
         let decision_cards = self.backend.list_pending_decision_cards(&org_id).await?;
         let pending_questions = self.backend.list_pending_questions(&org_id).await?;
+        let pending_agent_questions = self
+            .backend
+            .list_pending_agent_questions_for_org(&org_id)
+            .await?;
 
         let agent_by_id: HashMap<&AgentId, &Agent> = agents.iter().map(|a| (a.id(), a)).collect();
         let ticket_by_id: HashMap<&TicketId, &TicketRecord> =
@@ -551,6 +555,41 @@ impl OwnerService {
             });
         }
 
+        let pending_decision_card_ids: HashSet<&dispatch_core::DecisionCardId> = decision_cards
+            .iter()
+            .map(dispatch_core::DecisionCard::id)
+            .collect();
+        let unlinked_agent_questions: Vec<_> = pending_agent_questions
+            .iter()
+            .filter(|q| {
+                !q.escalation_card_id
+                    .as_ref()
+                    .is_some_and(|cid| pending_decision_card_ids.contains(cid))
+            })
+            .collect();
+
+        for aq in &unlinked_agent_questions {
+            attention_items.push(AttentionItem {
+                id: format!("agent_question:{}", aq.id),
+                kind: AttentionItemKind::PendingQuestion,
+                severity: AttentionSeverity::Medium,
+                title: aq.title.clone(),
+                summary: aq
+                    .context
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        format!("Inline question requested by {}", aq.asked_by_agent_name)
+                    }),
+                product_id: None,
+                product_name: None,
+                project_id: None,
+                ticket_id: None,
+                decision_card_id: None,
+                created_at: Some(aq.created_at),
+            });
+        }
+
         // Guarantee High-severity items always precede Medium-severity items before truncating.
         attention_items.sort_by_key(|item| match item.severity {
             AttentionSeverity::High => 0u8,
@@ -560,7 +599,8 @@ impl OwnerService {
         let stopped_tickets_count = stopped_ticket_ids.len() as u64;
         let stopped_projects_count = stopped_project_ids.len() as u64;
         let pending_decisions_count = decision_cards.len() as u64;
-        let pending_questions_count = pending_questions.len() as u64;
+        let pending_questions_count =
+            (pending_questions.len() + unlinked_agent_questions.len()) as u64;
         let total_attention_count = blocked_count
             + pending_decisions_count
             + pending_questions_count

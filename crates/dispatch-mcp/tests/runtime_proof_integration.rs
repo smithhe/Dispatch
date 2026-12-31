@@ -176,7 +176,7 @@ async fn proof2_cursor_cloud_bridge_and_real_dispatch_mcp_subprocess_e2e() {
 
     let tools_resp = mcp.list_tools().await;
     let tools = tools_resp["result"]["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
     for tool in tools {
         assert_eq!(
             tool["inputSchema"]["additionalProperties"],

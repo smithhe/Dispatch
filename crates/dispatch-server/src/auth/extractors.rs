@@ -7,7 +7,7 @@ use axum::http::{HeaderMap, Method, header};
 use chrono::{DateTime, Utc};
 use cookie::Cookie;
 use dispatch_core::config::canonicalize_strict_origin;
-use dispatch_core::{AgentId, CredentialId, OrgId, RoomId, RoomTurnId};
+use dispatch_core::{AgentId, ChatSessionId, ChatTurnId, CredentialId, OrgId, RoomId, RoomTurnId};
 
 use crate::AppState;
 
@@ -44,6 +44,10 @@ pub struct WorkerPrincipal {
     pub comms_room_id: Option<RoomId>,
     /// Specific comms turn bound to this ephemeral room token, when room-scoped.
     pub comms_turn_id: Option<RoomTurnId>,
+    /// When set, this token is cryptographically bound to a single interactive `/chat` session turn.
+    pub chat_session_id: Option<ChatSessionId>,
+    /// Specific `/chat` turn bound to this ephemeral chat token, when chat-scoped.
+    pub chat_turn_id: Option<ChatTurnId>,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -53,10 +57,23 @@ impl WorkerPrincipal {
         self.comms_room_id.is_some()
     }
 
+    /// Returns `true` when this worker token is scoped to a single interactive `/chat` turn.
+    pub fn is_chat_scoped(&self) -> bool {
+        self.chat_session_id.is_some()
+    }
+
     /// Verifies that if this token is room-scoped, it matches `room_id`.
     pub fn allows_comms_room(&self, room_id: &RoomId) -> bool {
         match &self.comms_room_id {
             Some(bound) => bound == room_id,
+            None => true,
+        }
+    }
+
+    /// Verifies that if this token is chat-scoped, it matches `session_id`.
+    pub fn allows_chat_session(&self, session_id: &ChatSessionId) -> bool {
+        match &self.chat_session_id {
+            Some(bound) => bound == session_id,
             None => true,
         }
     }
@@ -129,6 +146,8 @@ impl FromRequestParts<AppState> for WorkerPrincipal {
             label: record.label,
             comms_room_id: record.comms_room_id,
             comms_turn_id: record.comms_turn_id,
+            chat_session_id: record.chat_session_id,
+            chat_turn_id: record.chat_turn_id,
             expires_at: record.expires_at,
         })
     }

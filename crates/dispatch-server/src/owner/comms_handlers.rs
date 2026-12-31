@@ -857,7 +857,14 @@ pub async fn worker_escalate_comms_room(
     let body = parse_json(payload)?;
     let response = state
         .comms_runtime
-        .escalate_room_as_worker(&state.owner, &state.ai_chat, &worker, &room_id, body)
+        .escalate_room_as_worker(
+            &state.owner,
+            &state.ai_chat,
+            &state.chat_runtime,
+            &worker,
+            &room_id,
+            body,
+        )
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }
@@ -893,7 +900,16 @@ pub async fn worker_close_comms_room(
     let body: WorkerCloseCommsRoomRequest = parse_optional_json(body)?;
     let response = state
         .comms_runtime
-        .close_room_as_worker(&state.owner, &state.ai_chat, &worker, &room_id, body)
+        .close_room_as_worker(
+            &state.owner,
+            &state.auth,
+            &state.ai_chat,
+            &state.chat_runtime,
+            &state.hosts,
+            &worker,
+            &room_id,
+            body,
+        )
         .await?;
     Ok(no_store_json(StatusCode::OK, response))
 }

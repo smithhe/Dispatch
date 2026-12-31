@@ -1115,6 +1115,78 @@ pub trait OwnerBackend: Send + Sync {
         room_id: &RoomId,
         turn_id: &RoomTurnId,
     ) -> Result<u64, OwnerError>;
+
+    // -----------------------------------------------------------------------
+    // Inline Agent Questions (`0017`)
+    // -----------------------------------------------------------------------
+
+    async fn create_agent_question(
+        &self,
+        req: CreateAgentQuestionRecord,
+    ) -> Result<super::types::AgentQuestionItem, OwnerError>;
+
+    async fn get_agent_question(
+        &self,
+        org_id: &OrgId,
+        question_id: &str,
+    ) -> Result<Option<super::types::AgentQuestionItem>, OwnerError>;
+
+    async fn list_agent_questions_for_chat(
+        &self,
+        org_id: &OrgId,
+        chat_session_id: &ChatSessionId,
+    ) -> Result<Vec<super::types::AgentQuestionItem>, OwnerError>;
+
+    async fn list_agent_questions_for_room(
+        &self,
+        org_id: &OrgId,
+        comms_room_id: &RoomId,
+    ) -> Result<Vec<super::types::AgentQuestionItem>, OwnerError>;
+
+    async fn list_pending_agent_questions_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<super::types::AgentQuestionItem>, OwnerError>;
+
+    async fn find_agent_question_by_escalation_card(
+        &self,
+        org_id: &OrgId,
+        escalation_card_id: &DecisionCardId,
+    ) -> Result<Option<super::types::AgentQuestionItem>, OwnerError>;
+
+    async fn answer_agent_question_atomic(
+        &self,
+        org_id: &OrgId,
+        question_id: &str,
+        answers: Vec<super::types::AgentQuestionAnswer>,
+        note: Option<String>,
+        answered_by_user_id: &str,
+    ) -> Result<Option<super::types::AgentQuestionItem>, OwnerError>;
+
+    async fn dismiss_agent_question_atomic(
+        &self,
+        org_id: &OrgId,
+        question_id: &str,
+        dismissed_by_user_id: &str,
+    ) -> Result<Option<super::types::AgentQuestionItem>, OwnerError>;
+}
+
+/// Validated input for creating a new inline `agent_questions` row.
+#[derive(Debug, Clone)]
+pub struct CreateAgentQuestionRecord {
+    pub id: String,
+    pub org_id: OrgId,
+    pub source_kind: super::types::AgentQuestionSourceKind,
+    pub chat_session_id: Option<ChatSessionId>,
+    pub comms_room_id: Option<RoomId>,
+    pub comms_room_title: Option<String>,
+    pub turn_id: Option<String>,
+    pub escalation_card_id: Option<DecisionCardId>,
+    pub asked_by_agent_id: AgentId,
+    pub asked_by_agent_name: String,
+    pub title: String,
+    pub context: Option<String>,
+    pub questions: Vec<super::types::AgentQuestionPrompt>,
 }
 
 /// Atomic team metadata/lead update evaluated under lock.
@@ -1733,6 +1805,7 @@ pub struct AgentChatSessionRecord {
     pub latest_event_seq: i64,
     pub needs_attention: bool,
     pub pending_approval_count: u32,
+    pub pending_question_count: u32,
     pub repository: Option<String>,
     pub base_ref: Option<String>,
     pub worktree_path: Option<String>,

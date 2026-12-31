@@ -295,7 +295,7 @@ async fn stdio_mcp_end_to_end_exercises_all_eight_tools_and_schema_rejection() {
     assert_eq!(init["result"]["serverInfo"]["name"], "dispatch-mcp");
     assert!(init["result"]["capabilities"]["tools"].is_object());
 
-    // 2. tools/list verifies all 14 tools with strict additionalProperties: false.
+    // 2. tools/list verifies all 15 tools with strict additionalProperties: false.
     write_frame(
         &mut client_to_srv,
         &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
@@ -303,7 +303,7 @@ async fn stdio_mcp_end_to_end_exercises_all_eight_tools_and_schema_rejection() {
     .await;
     let list_resp = read_frame(&mut reader).await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
     for tool in tools {
         assert_eq!(
             tool["inputSchema"]["additionalProperties"],
@@ -598,7 +598,7 @@ async fn stdio_mcp_end_to_end_exercises_all_eight_tools_and_schema_rejection() {
     for _ in 0..2 {
         let frame = read_frame(&mut reader).await;
         if frame.get("id") == Some(&json!(14)) {
-            assert_eq!(frame["result"]["tools"].as_array().unwrap().len(), 14);
+            assert_eq!(frame["result"]["tools"].as_array().unwrap().len(), 15);
             saw_id_14 = true;
             break;
         }

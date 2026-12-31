@@ -1,4 +1,4 @@
-//! Strict JSON-Schema tool input types for all 14 `dispatch-mcp` MCP tools.
+//! Strict JSON-Schema tool input types for all 15 `dispatch-mcp` MCP tools.
 //!
 //! Every struct uses `#[serde(deny_unknown_fields)]`, which causes `schemars` 1.x to emit
 //! `"additionalProperties": false` and rejects unexpected arguments at deserialization time.
@@ -317,6 +317,9 @@ pub struct EscalateToOwnerParams {
     /// Optional suggested answer options (up to 8).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    /// Optional recommended option matching one of `options`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_option: Option<String>,
 }
 
 /// Input parameters for `close_agent_room`.
@@ -372,6 +375,8 @@ pub(crate) struct EscalateToOwnerBody<'a> {
     pub question: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recommended_option: Option<&'a str>,
 }
 
 /// Request payload serialized to `POST /api/v1/worker/comms/rooms/{room_id}/close`.
@@ -379,4 +384,84 @@ pub(crate) struct EscalateToOwnerBody<'a> {
 pub(crate) struct CloseAgentRoomBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<&'a str>,
+}
+
+// ---------------------------------------------------------------------------
+// Inline Agent Question MCP Tool (`ask_question`)
+// ---------------------------------------------------------------------------
+
+fn default_allow_custom_true() -> bool {
+    true
+}
+
+/// Selectable option for an inline `ask_question` prompt.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AskQuestionOptionInput {
+    /// Optional stable option identifier (auto-assigned if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Short human-readable option label.
+    pub label: String,
+    /// Optional clarifying description for this option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Marks this option as the agent's recommended choice.
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+/// Single prompt item for inline `ask_question`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AskQuestionPromptInput {
+    /// Optional stable prompt identifier (auto-assigned if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Optional concise section heading displayed above the prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// Question text presented to the owner.
+    pub prompt: String,
+    /// Allow the owner to select multiple options when true.
+    #[serde(default)]
+    pub multi_select: bool,
+    /// Allow the owner to enter a custom free-text response (default true).
+    #[serde(default = "default_allow_custom_true")]
+    pub allow_custom: bool,
+    /// Optional list of up to 8 suggested answer options.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<AskQuestionOptionInput>,
+}
+
+/// Input parameters for inline `ask_question`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InlineAskQuestionParams {
+    /// Concise summary title for this question group.
+    pub title: String,
+    /// Optional brief background context explaining why the decision is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// Between 1 and 6 structured questions for the owner.
+    pub questions: Vec<AskQuestionPromptInput>,
+    /// Optional comms room identifier (auto-filled from DISPATCH_COMMS_ROOM_ID in room-scoped mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
+    /// Optional chat session identifier (auto-filled from DISPATCH_CHAT_SESSION_ID in chat mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_session_id: Option<String>,
+}
+
+/// Request payload serialized to `POST /api/v1/worker/questions`.
+#[derive(Debug, Serialize)]
+pub(crate) struct InlineAskQuestionBody<'a> {
+    pub title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<&'a str>,
+    pub questions: &'a [AskQuestionPromptInput],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_session_id: Option<&'a str>,
 }

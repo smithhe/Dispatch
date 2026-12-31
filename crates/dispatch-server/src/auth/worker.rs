@@ -10,7 +10,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use dispatch_core::{AgentId, CredentialId, OrgId, RoomId, RoomTurnId};
+use dispatch_core::{AgentId, ChatSessionId, ChatTurnId, CredentialId, OrgId, RoomId, RoomTurnId};
 use tokio::sync::RwLock;
 
 use super::crypto::{SecretToken, constant_time_eq_digest};
@@ -28,6 +28,8 @@ pub struct WorkerTokenRecord {
     pub label: Option<String>,
     pub comms_room_id: Option<RoomId>,
     pub comms_turn_id: Option<RoomTurnId>,
+    pub chat_session_id: Option<ChatSessionId>,
+    pub chat_turn_id: Option<ChatTurnId>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
@@ -52,6 +54,8 @@ impl WorkerTokenRecord {
             label,
             comms_room_id: None,
             comms_turn_id: None,
+            chat_session_id: None,
+            chat_turn_id: None,
             created_at,
             expires_at,
             revoked_at: None,
@@ -62,11 +66,22 @@ impl WorkerTokenRecord {
     pub fn with_comms_scope(mut self, room_id: RoomId, turn_id: RoomTurnId) -> Self {
         self.comms_room_id = Some(room_id);
         self.comms_turn_id = Some(turn_id);
+        self.chat_session_id = None;
+        self.chat_turn_id = None;
+        self
+    }
+
+    /// Attaches an explicit session/turn `/chat` scope to this worker token record.
+    pub fn with_chat_scope(mut self, session_id: ChatSessionId, turn_id: ChatTurnId) -> Self {
+        self.chat_session_id = Some(session_id);
+        self.chat_turn_id = Some(turn_id);
+        self.comms_room_id = None;
+        self.comms_turn_id = None;
         self
     }
 
     /// Reconstructs a [`WorkerTokenRecord`] from persisted storage fields (preserving `revoked_at`,
-    /// `token_hash`, and optional comms room/turn scope).
+    /// `token_hash`, and optional comms room/turn or chat session/turn scope).
     #[allow(clippy::too_many_arguments)]
     pub fn from_persisted(
         token_id: CredentialId,
@@ -76,6 +91,8 @@ impl WorkerTokenRecord {
         label: Option<String>,
         comms_room_id: Option<RoomId>,
         comms_turn_id: Option<RoomTurnId>,
+        chat_session_id: Option<ChatSessionId>,
+        chat_turn_id: Option<ChatTurnId>,
         created_at: DateTime<Utc>,
         expires_at: DateTime<Utc>,
         revoked_at: Option<DateTime<Utc>>,
@@ -88,6 +105,8 @@ impl WorkerTokenRecord {
             label,
             comms_room_id,
             comms_turn_id,
+            chat_session_id,
+            chat_turn_id,
             created_at,
             expires_at,
             revoked_at,
@@ -113,6 +132,8 @@ impl fmt::Debug for WorkerTokenRecord {
             .field("label", &self.label)
             .field("comms_room_id", &self.comms_room_id)
             .field("comms_turn_id", &self.comms_turn_id)
+            .field("chat_session_id", &self.chat_session_id)
+            .field("chat_turn_id", &self.chat_turn_id)
             .field("created_at", &self.created_at)
             .field("expires_at", &self.expires_at)
             .field("revoked_at", &self.revoked_at)

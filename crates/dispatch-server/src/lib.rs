@@ -503,6 +503,16 @@ define_api_routes!(
         owner::handlers::resolve_inbox_card
     ),
     (
+        post,
+        "/api/v1/questions/{question_id}/answer",
+        owner::questions::answer_agent_question
+    ),
+    (
+        post,
+        "/api/v1/questions/{question_id}/dismiss",
+        owner::questions::dismiss_agent_question
+    ),
+    (
         get,
         "/api/v1/agents",
         owner::handlers::list_agents_and_teams
@@ -878,6 +888,11 @@ define_api_routes!(
         post,
         "/api/v1/worker/comms/rooms/{room_id}/close",
         owner::comms_handlers::worker_close_comms_room
+    ),
+    (
+        post,
+        "/api/v1/worker/questions",
+        owner::questions::worker_create_agent_question
     ),
 );
 

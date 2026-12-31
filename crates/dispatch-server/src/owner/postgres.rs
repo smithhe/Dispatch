@@ -37,8 +37,8 @@ use super::backend::{
     COMMS_ERR_ROOM_CLOSED, COMMS_ERR_ROOM_NOT_ACTIVE, ChatSessionMutation, ClaimNextChatTurnResult,
     ClaimNextCommsTurnResult, CommsEventRecord, CommsMessageRecord, CommsParticipantRecord,
     CommsRoomRecord, CommsTurnRecord, CompleteChatTurnInput, CompleteCommsTurnInput,
-    ConsumeHostPairingInput, DECISION_CARD_ALREADY_RESOLVED_ERR, DecisionCardRecord,
-    DecisionCardResolutionPlan, EnqueueChatTurnInput, EnqueueCommsTurnInput,
+    ConsumeHostPairingInput, CreateAgentQuestionRecord, DECISION_CARD_ALREADY_RESOLVED_ERR,
+    DecisionCardRecord, DecisionCardResolutionPlan, EnqueueChatTurnInput, EnqueueCommsTurnInput,
     EscalateCommsRoomInput, EscalateCommsRoomResult, HostPairingTokenRecord, LinkedHostRecord,
     NewChatSessionInput, NewCommsRoomInput, OWNER_ERR_TRANSIENT_DB_CONFLICT,
     OrgRuntimeModelPolicyRecord, OwnerBackend, ProductMutation, ProductPolicyMutation,
@@ -48,6 +48,10 @@ use super::backend::{
     merge_locked_product_policy, resolve_locked_decision_card, resolve_locked_workflow,
 };
 use super::memory::map_roster_err_to_owner;
+use super::types::{
+    AgentQuestionAnswer, AgentQuestionItem, AgentQuestionPrompt, AgentQuestionSourceKind,
+    AgentQuestionStatus,
+};
 
 /// PostgreSQL-backed [`OwnerBackend`] wired into `AppState::with_postgres`.
 #[derive(Debug, Clone)]
@@ -2834,7 +2838,8 @@ impl OwnerBackend for PostgresOwnerBackend {
                 COALESCE(stats.message_count, 0) AS message_count,
                 last_msg.content AS last_message_content,
                 COALESCE(ev_stats.latest_event_seq, 0) AS latest_event_seq,
-                COALESCE(pending_appr.pending_approval_count, 0) AS pending_approval_count
+                COALESCE(pending_appr.pending_approval_count, 0) AS pending_approval_count,
+                COALESCE(pending_q.pending_question_count, 0) AS pending_question_count
             FROM agent_chat_sessions s
             LEFT JOIN LATERAL (
                 SELECT COUNT(*)::BIGINT AS message_count
@@ -2860,6 +2865,13 @@ impl OwnerBackend for PostgresOwnerBackend {
                   AND dc.resolution IS NULL
                   AND dc.inbox_metadata -> 'chat_approval' ->> 'session_id' = s.id
             ) pending_appr ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT COUNT(*)::BIGINT AS pending_question_count
+                FROM agent_questions aq
+                WHERE aq.org_id = s.org_id
+                  AND aq.status = 'pending'
+                  AND aq.chat_session_id = s.id
+            ) pending_q ON TRUE
             WHERE s.org_id = $1
             ORDER BY s.pinned DESC, s.last_message_at DESC, s.id DESC
             "#,
@@ -2906,7 +2918,8 @@ impl OwnerBackend for PostgresOwnerBackend {
                 COALESCE(stats.message_count, 0) AS message_count,
                 last_msg.content AS last_message_content,
                 COALESCE(ev_stats.latest_event_seq, 0) AS latest_event_seq,
-                COALESCE(pending_appr.pending_approval_count, 0) AS pending_approval_count
+                COALESCE(pending_appr.pending_approval_count, 0) AS pending_approval_count,
+                COALESCE(pending_q.pending_question_count, 0) AS pending_question_count
             FROM agent_chat_sessions s
             LEFT JOIN LATERAL (
                 SELECT COUNT(*)::BIGINT AS message_count
@@ -2932,6 +2945,13 @@ impl OwnerBackend for PostgresOwnerBackend {
                   AND dc.resolution IS NULL
                   AND dc.inbox_metadata -> 'chat_approval' ->> 'session_id' = s.id
             ) pending_appr ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT COUNT(*)::BIGINT AS pending_question_count
+                FROM agent_questions aq
+                WHERE aq.org_id = s.org_id
+                  AND aq.status = 'pending'
+                  AND aq.chat_session_id = s.id
+            ) pending_q ON TRUE
             WHERE s.org_id = $1 AND s.id = $2
             "#,
         )
@@ -3275,6 +3295,7 @@ impl OwnerBackend for PostgresOwnerBackend {
             latest_event_seq: 0,
             needs_attention: false,
             pending_approval_count: 0,
+            pending_question_count: 0,
             repository: repo_str,
             base_ref: validated_base_ref,
             worktree_path: None,
@@ -7594,7 +7615,7 @@ impl OwnerBackend for PostgresOwnerBackend {
                 WHERE org_id = $1
                   AND room_id = $2
                   AND turn_id = $3
-                  AND event_type IN ('participant_invited', 'room_escalated', 'room_closed')
+                  AND event_type IN ('participant_invited', 'room_escalated', 'room_closed', 'question_requested')
             )
             "#,
         )
@@ -7628,6 +7649,282 @@ impl OwnerBackend for PostgresOwnerBackend {
         .await
         .map_err(|e| map_db_err(map_write_error(e)))?;
         Ok(res.rows_affected())
+    }
+
+    async fn create_agent_question(
+        &self,
+        req: CreateAgentQuestionRecord,
+    ) -> Result<AgentQuestionItem, OwnerError> {
+        let questions_json =
+            serde_json::to_value(&req.questions).map_err(|_| OwnerError::Internal)?;
+        let row = sqlx::query(
+            r#"
+            INSERT INTO agent_questions (
+                id,
+                org_id,
+                source_kind,
+                chat_session_id,
+                comms_room_id,
+                comms_room_title,
+                turn_id,
+                escalation_card_id,
+                asked_by_agent_id,
+                asked_by_agent_name,
+                title,
+                context,
+                questions_json,
+                status
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending')
+            RETURNING
+                id, org_id, source_kind, chat_session_id, comms_room_id, comms_room_title,
+                turn_id, escalation_card_id, asked_by_agent_id, asked_by_agent_name,
+                title, context, questions_json, status, answers_json, answer_note,
+                answered_at, created_at, updated_at
+            "#,
+        )
+        .bind(&req.id)
+        .bind(req.org_id.as_str())
+        .bind(req.source_kind.as_str())
+        .bind(req.chat_session_id.as_ref().map(ChatSessionId::as_str))
+        .bind(req.comms_room_id.as_ref().map(RoomId::as_str))
+        .bind(req.comms_room_title.as_deref())
+        .bind(req.turn_id.as_deref())
+        .bind(req.escalation_card_id.as_ref().map(DecisionCardId::as_str))
+        .bind(req.asked_by_agent_id.as_str())
+        .bind(&req.asked_by_agent_name)
+        .bind(&req.title)
+        .bind(req.context.as_deref())
+        .bind(questions_json)
+        .fetch_one(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        map_agent_question_row(&row).map_err(map_db_err)
+    }
+
+    async fn get_agent_question(
+        &self,
+        org_id: &OrgId,
+        question_id: &str,
+    ) -> Result<Option<AgentQuestionItem>, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, source_kind, chat_session_id, comms_room_id, comms_room_title,
+                turn_id, escalation_card_id, asked_by_agent_id, asked_by_agent_name,
+                title, context, questions_json, status, answers_json, answer_note,
+                answered_at, created_at, updated_at
+            FROM agent_questions
+            WHERE org_id = $1 AND id = $2
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(question_id)
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        row.as_ref()
+            .map(map_agent_question_row)
+            .transpose()
+            .map_err(map_db_err)
+    }
+
+    async fn list_agent_questions_for_chat(
+        &self,
+        org_id: &OrgId,
+        chat_session_id: &ChatSessionId,
+    ) -> Result<Vec<AgentQuestionItem>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, source_kind, chat_session_id, comms_room_id, comms_room_title,
+                turn_id, escalation_card_id, asked_by_agent_id, asked_by_agent_name,
+                title, context, questions_json, status, answers_json, answer_note,
+                answered_at, created_at, updated_at
+            FROM agent_questions
+            WHERE org_id = $1 AND chat_session_id = $2
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(chat_session_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        rows.iter()
+            .map(map_agent_question_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn list_agent_questions_for_room(
+        &self,
+        org_id: &OrgId,
+        comms_room_id: &RoomId,
+    ) -> Result<Vec<AgentQuestionItem>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, source_kind, chat_session_id, comms_room_id, comms_room_title,
+                turn_id, escalation_card_id, asked_by_agent_id, asked_by_agent_name,
+                title, context, questions_json, status, answers_json, answer_note,
+                answered_at, created_at, updated_at
+            FROM agent_questions
+            WHERE org_id = $1 AND comms_room_id = $2
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(comms_room_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        rows.iter()
+            .map(map_agent_question_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn list_pending_agent_questions_for_org(
+        &self,
+        org_id: &OrgId,
+    ) -> Result<Vec<AgentQuestionItem>, OwnerError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, source_kind, chat_session_id, comms_room_id, comms_room_title,
+                turn_id, escalation_card_id, asked_by_agent_id, asked_by_agent_name,
+                title, context, questions_json, status, answers_json, answer_note,
+                answered_at, created_at, updated_at
+            FROM agent_questions
+            WHERE org_id = $1 AND status = 'pending'
+            ORDER BY created_at DESC, id DESC
+            "#,
+        )
+        .bind(org_id.as_str())
+        .fetch_all(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        rows.iter()
+            .map(map_agent_question_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_db_err)
+    }
+
+    async fn find_agent_question_by_escalation_card(
+        &self,
+        org_id: &OrgId,
+        escalation_card_id: &DecisionCardId,
+    ) -> Result<Option<AgentQuestionItem>, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                id, org_id, source_kind, chat_session_id, comms_room_id, comms_room_title,
+                turn_id, escalation_card_id, asked_by_agent_id, asked_by_agent_name,
+                title, context, questions_json, status, answers_json, answer_note,
+                answered_at, created_at, updated_at
+            FROM agent_questions
+            WHERE org_id = $1 AND escalation_card_id = $2
+            ORDER BY created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(escalation_card_id.as_str())
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(e.into()))?;
+
+        row.as_ref()
+            .map(map_agent_question_row)
+            .transpose()
+            .map_err(map_db_err)
+    }
+
+    async fn answer_agent_question_atomic(
+        &self,
+        org_id: &OrgId,
+        question_id: &str,
+        answers: Vec<AgentQuestionAnswer>,
+        note: Option<String>,
+        answered_by_user_id: &str,
+    ) -> Result<Option<AgentQuestionItem>, OwnerError> {
+        let answers_json = serde_json::to_value(&answers).map_err(|_| OwnerError::Internal)?;
+        let row = sqlx::query(
+            r#"
+            UPDATE agent_questions
+            SET
+                status = 'answered',
+                answers_json = $3,
+                answer_note = $4,
+                answered_by_user_id = $5,
+                answered_at = NOW(),
+                updated_at = NOW()
+            WHERE org_id = $1
+              AND id = $2
+              AND status = 'pending'
+            RETURNING
+                id, org_id, source_kind, chat_session_id, comms_room_id, comms_room_title,
+                turn_id, escalation_card_id, asked_by_agent_id, asked_by_agent_name,
+                title, context, questions_json, status, answers_json, answer_note,
+                answered_at, created_at, updated_at
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(question_id)
+        .bind(answers_json)
+        .bind(note.as_deref())
+        .bind(answered_by_user_id)
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        row.as_ref()
+            .map(map_agent_question_row)
+            .transpose()
+            .map_err(map_db_err)
+    }
+
+    async fn dismiss_agent_question_atomic(
+        &self,
+        org_id: &OrgId,
+        question_id: &str,
+        dismissed_by_user_id: &str,
+    ) -> Result<Option<AgentQuestionItem>, OwnerError> {
+        let row = sqlx::query(
+            r#"
+            UPDATE agent_questions
+            SET
+                status = 'dismissed',
+                answered_by_user_id = $3,
+                answered_at = NOW(),
+                updated_at = NOW()
+            WHERE org_id = $1
+              AND id = $2
+              AND status = 'pending'
+            RETURNING
+                id, org_id, source_kind, chat_session_id, comms_room_id, comms_room_title,
+                turn_id, escalation_card_id, asked_by_agent_id, asked_by_agent_name,
+                title, context, questions_json, status, answers_json, answer_note,
+                answered_at, created_at, updated_at
+            "#,
+        )
+        .bind(org_id.as_str())
+        .bind(question_id)
+        .bind(dismissed_by_user_id)
+        .fetch_optional(self.repos.pool())
+        .await
+        .map_err(|e| map_db_err(map_write_error(e)))?;
+
+        row.as_ref()
+            .map(map_agent_question_row)
+            .transpose()
+            .map_err(map_db_err)
     }
 }
 
@@ -8205,7 +8502,8 @@ async fn fetch_chat_session_in_tx(
             COALESCE(stats.message_count, 0) AS message_count,
             last_msg.content AS last_message_content,
             COALESCE(ev_stats.latest_event_seq, 0) AS latest_event_seq,
-            COALESCE(pending_appr.pending_approval_count, 0) AS pending_approval_count
+            COALESCE(pending_appr.pending_approval_count, 0) AS pending_approval_count,
+            COALESCE(pending_q.pending_question_count, 0) AS pending_question_count
         FROM agent_chat_sessions s
         LEFT JOIN LATERAL (
             SELECT COUNT(*)::BIGINT AS message_count
@@ -8231,6 +8529,13 @@ async fn fetch_chat_session_in_tx(
               AND dc.resolution IS NULL
               AND dc.inbox_metadata -> 'chat_approval' ->> 'session_id' = s.id
         ) pending_appr ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT COUNT(*)::BIGINT AS pending_question_count
+            FROM agent_questions aq
+            WHERE aq.org_id = s.org_id
+              AND aq.status = 'pending'
+              AND aq.chat_session_id = s.id
+        ) pending_q ON TRUE
         WHERE s.org_id = $1 AND s.id = $2
         "#,
     )
@@ -8274,6 +8579,8 @@ fn map_chat_session_row(row: &sqlx::postgres::PgRow) -> Result<AgentChatSessionR
     let needs_attention: bool = row.try_get("needs_attention")?;
     let pending_approval_raw: i64 = row.try_get("pending_approval_count")?;
     let pending_approval_count = u32::try_from(pending_approval_raw.max(0)).unwrap_or(u32::MAX);
+    let pending_question_raw: i64 = row.try_get("pending_question_count")?;
+    let pending_question_count = u32::try_from(pending_question_raw.max(0)).unwrap_or(u32::MAX);
     let repository: Option<String> = row.try_get("repository")?;
     let base_ref: Option<String> = row.try_get("base_ref")?;
     let worktree_path: Option<String> = row.try_get("worktree_path")?;
@@ -8310,6 +8617,7 @@ fn map_chat_session_row(row: &sqlx::postgres::PgRow) -> Result<AgentChatSessionR
         latest_event_seq,
         needs_attention,
         pending_approval_count,
+        pending_question_count,
         repository,
         base_ref,
         worktree_path,
@@ -8477,5 +8785,68 @@ fn map_decision_card_record_row(
         inbox_metadata: inbox_metadata.0,
         created_at,
         resolved_at,
+    })
+}
+
+fn map_agent_question_row(row: &sqlx::postgres::PgRow) -> Result<AgentQuestionItem, DbError> {
+    let id: String = row.try_get("id")?;
+    let org_id = OrgId::new(row.try_get::<String, _>("org_id")?)?;
+    let source_kind: AgentQuestionSourceKind = row
+        .try_get::<String, _>("source_kind")?
+        .parse()
+        .map_err(DbError::InvalidData)?;
+    let chat_session_id = row
+        .try_get::<Option<String>, _>("chat_session_id")?
+        .map(ChatSessionId::new)
+        .transpose()?;
+    let comms_room_id = row
+        .try_get::<Option<String>, _>("comms_room_id")?
+        .map(RoomId::new)
+        .transpose()?;
+    let comms_room_title: Option<String> = row.try_get("comms_room_title")?;
+    let turn_id: Option<String> = row.try_get("turn_id")?;
+    let escalation_card_id = row
+        .try_get::<Option<String>, _>("escalation_card_id")?
+        .map(DecisionCardId::new)
+        .transpose()?;
+    let asked_by_agent_id = AgentId::new(row.try_get::<String, _>("asked_by_agent_id")?)?;
+    let asked_by_agent_name: String = row.try_get("asked_by_agent_name")?;
+    let title: String = row.try_get("title")?;
+    let context: Option<String> = row.try_get("context")?;
+    let questions_val: sqlx::types::Json<Value> = row.try_get("questions_json")?;
+    let questions: Vec<AgentQuestionPrompt> = serde_json::from_value(questions_val.0)?;
+    let status: AgentQuestionStatus = row
+        .try_get::<String, _>("status")?
+        .parse()
+        .map_err(DbError::InvalidData)?;
+    let answers_val: Option<sqlx::types::Json<Value>> = row.try_get("answers_json")?;
+    let answers = answers_val
+        .map(|v| serde_json::from_value::<Vec<AgentQuestionAnswer>>(v.0))
+        .transpose()?;
+    let answer_note: Option<String> = row.try_get("answer_note")?;
+    let answered_at: Option<DateTime<Utc>> = row.try_get("answered_at")?;
+    let created_at: DateTime<Utc> = row.try_get("created_at")?;
+    let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
+
+    Ok(AgentQuestionItem {
+        id,
+        org_id,
+        source_kind,
+        chat_session_id,
+        comms_room_id,
+        comms_room_title,
+        turn_id,
+        escalation_card_id,
+        asked_by_agent_id,
+        asked_by_agent_name,
+        title,
+        context,
+        questions,
+        status,
+        answers,
+        answer_note,
+        answered_at,
+        created_at,
+        updated_at,
     })
 }

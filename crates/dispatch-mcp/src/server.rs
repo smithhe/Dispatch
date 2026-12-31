@@ -22,10 +22,10 @@ use crate::config::McpConfig;
 use crate::tools::{
     AskQuestionBody, AskQuestionParams, CloseAgentRoomBody, CloseAgentRoomParams, ConsultAgentBody,
     ConsultAgentParams, CreateChildTicketBody, CreateChildTicketParams, EscalateToOwnerBody,
-    EscalateToOwnerParams, GetTaskContextParams, InviteToRoomBody, InviteToRoomParams,
-    ListReachableAgentsParams, OpenAgentRoomBody, OpenAgentRoomParams, PostRoomMessageBody,
-    PostRoomMessageParams, ProgressBody, ReportPrBody, ReportPrParams, ReportProgressParams,
-    StatusParams, UploadArtifactBody, UploadArtifactParams,
+    EscalateToOwnerParams, GetTaskContextParams, InlineAskQuestionBody, InlineAskQuestionParams,
+    InviteToRoomBody, InviteToRoomParams, ListReachableAgentsParams, OpenAgentRoomBody,
+    OpenAgentRoomParams, PostRoomMessageBody, PostRoomMessageParams, ProgressBody, ReportPrBody,
+    ReportPrParams, ReportProgressParams, StatusParams, UploadArtifactBody, UploadArtifactParams,
 };
 
 /// Exact set of MCP tools exposed when `DISPATCH_COMMS_ROOM_ID` is set (room-scoped turns).
@@ -35,6 +35,7 @@ pub const COMMS_ROOM_SCOPED_TOOLS: &[&str] = &[
     "invite_to_room",
     "escalate_to_owner",
     "close_agent_room",
+    "ask_question",
 ];
 
 /// Official `rmcp` MCP server bridging stdio tool calls to Dispatch's authenticated worker API.
@@ -375,6 +376,7 @@ impl DispatchMcpServer {
             reason: &params.reason,
             question: params.question.as_deref(),
             options: &params.options,
+            recommended_option: params.recommended_option.as_deref(),
         };
         let response = self
             .client
@@ -403,15 +405,61 @@ impl DispatchMcpServer {
             .map_err(map_client_error)?;
         ok_json_result(&response)
     }
+
+    /// Asks the owner 1 to 6 structured clarifying questions inline in the active chat session or
+    /// multi-agent room and returns immediately so the agent can stop its turn and wait.
+    #[tool(
+        name = "ask_question",
+        description = "Ask the owner 1 to 6 structured clarifying questions inline in the active chat session or multi-agent room. Returns immediately with awaiting_owner_answer so you should stop this turn and wait for the owner response."
+    )]
+    pub async fn ask_question(
+        &self,
+        Parameters(params): Parameters<InlineAskQuestionParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let env_room_id = if self.comms_room_scoped {
+            std::env::var("DISPATCH_COMMS_ROOM_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let env_chat_session_id = if !self.comms_room_scoped {
+            std::env::var("DISPATCH_CHAT_SESSION_ID")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let room_id = params.room_id.as_deref().or(env_room_id.as_deref());
+        let chat_session_id = params
+            .chat_session_id
+            .as_deref()
+            .or(env_chat_session_id.as_deref());
+        let body = InlineAskQuestionBody {
+            title: &params.title,
+            context: params.context.as_deref(),
+            questions: &params.questions,
+            room_id,
+            chat_session_id,
+        };
+        let response = self
+            .client
+            .ask_inline_question(&body)
+            .await
+            .map_err(map_client_error)?;
+        ok_json_result(&response)
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for DispatchMcpServer {
     fn get_info(&self) -> McpServerConfig {
         let instructions = if self.comms_room_scoped {
-            "Dispatch room-scoped worker MCP bridge. This turn is strictly restricted to the active multi-agent communication room and exposes only list_reachable_agents, post_room_message, invite_to_room, escalate_to_owner, and close_agent_room."
+            "Dispatch room-scoped worker MCP bridge. This turn is strictly restricted to the active multi-agent communication room and exposes only list_reachable_agents, post_room_message, invite_to_room, escalate_to_owner, close_agent_room, and ask_question."
         } else {
-            "Dispatch worker MCP bridge. Use these tools to read task context, report progress and observe stop directives, ask clarification questions, consult authorized agents, create bounded child tickets, upload redacted artifacts, report pull requests, and coordinate in read-only multi-agent communication rooms (list_reachable_agents, open_agent_room, post_room_message, invite_to_room, escalate_to_owner, close_agent_room)."
+            "Dispatch worker MCP bridge. Use these tools to read task context, report progress and observe stop directives, ask structured clarifying questions inline (ask_question) or on tickets (dispatch_ask_question), consult authorized agents, create bounded child tickets, upload redacted artifacts, report pull requests, and coordinate in read-only multi-agent communication rooms (list_reachable_agents, open_agent_room, post_room_message, invite_to_room, escalate_to_owner, close_agent_room)."
         };
         McpServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
@@ -540,11 +588,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_fourteen_tools_expose_strict_additional_properties_false_schemas() {
+    fn all_fifteen_tools_expose_strict_additional_properties_false_schemas() {
         let cfg = McpConfig::new("http://127.0.0.1:8080", "dsp_wrk_test_token").unwrap();
         let server = DispatchMcpServer::from_config(&cfg).unwrap();
         let tools = server.list_registered_tools();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 15);
 
         let expected = [
             "dispatch_status",
@@ -561,6 +609,7 @@ mod tests {
             "invite_to_room",
             "escalate_to_owner",
             "close_agent_room",
+            "ask_question",
         ];
         for name in expected {
             let tool = tools
@@ -596,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn comms_room_scoped_server_exposes_only_five_room_tools() {
+    fn comms_room_scoped_server_exposes_only_six_room_tools() {
         let cfg = McpConfig::new("http://127.0.0.1:8080", "dsp_wrk_room_scoped")
             .unwrap()
             .with_comms_room_scoped(true);
@@ -632,5 +681,94 @@ mod tests {
                 .unwrap_or("")
                 .contains("strictly restricted to the active multi-agent communication room")
         );
+    }
+
+    #[tokio::test]
+    async fn ask_question_tool_forwards_structured_payload_and_returns_awaiting_owner_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let captured_request = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_clone = std::sync::Arc::clone(&captured_request);
+
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            *captured_clone.lock().unwrap() = req_text;
+            let body = serde_json::to_string(&json!({
+                "question_id": "aq_test_1",
+                "status": "awaiting_owner_answer",
+                "source_kind": "chat",
+                "chat_session_id": "chat_test_1",
+                "instruction": "Your question has been delivered to the owner. Stop this turn now and wait for the owner's response."
+            }))
+            .unwrap();
+            let resp = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let cfg = McpConfig::new(format!("http://{addr}"), "dsp_wrk_ask_q_test").unwrap();
+        let server = DispatchMcpServer::from_config(&cfg).unwrap();
+        assert!(server.tool_router.has_route("ask_question"));
+
+        let params = InlineAskQuestionParams {
+            title: "Deployment strategy".to_string(),
+            context: Some("Need rollout preference".to_string()),
+            questions: vec![crate::tools::AskQuestionPromptInput {
+                id: Some("q1".to_string()),
+                header: Some("Rollout".to_string()),
+                prompt: "Which rollout strategy should we use?".to_string(),
+                multi_select: false,
+                allow_custom: true,
+                options: vec![
+                    crate::tools::AskQuestionOptionInput {
+                        id: Some("opt1".to_string()),
+                        label: "Canary".to_string(),
+                        description: Some("10% first".to_string()),
+                        recommended: true,
+                    },
+                    crate::tools::AskQuestionOptionInput {
+                        id: Some("opt2".to_string()),
+                        label: "Blue/Green".to_string(),
+                        description: None,
+                        recommended: false,
+                    },
+                ],
+            }],
+            room_id: None,
+            chat_session_id: Some("chat_test_1".to_string()),
+        };
+
+        let res = server
+            .ask_question(Parameters(params))
+            .await
+            .expect("ask_question MCP call succeeds");
+        let _ = server_task.await;
+
+        let raw_http = captured_request.lock().unwrap().clone();
+        assert!(
+            raw_http.starts_with("POST /api/v1/worker/questions HTTP/1.1"),
+            "expected POST /api/v1/worker/questions, got: {raw_http}"
+        );
+        assert!(raw_http.contains("\"Deployment strategy\""));
+        assert!(raw_http.contains("\"chat_test_1\""));
+
+        let content_json = serde_json::to_value(&res.content[0]).unwrap();
+        let text = content_json["text"]
+            .as_str()
+            .expect("expected text content block");
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["question_id"], "aq_test_1");
+        assert_eq!(parsed["status"], "awaiting_owner_answer");
+        assert_eq!(parsed["source_kind"], "chat");
     }
 }

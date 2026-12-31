@@ -670,6 +670,8 @@ async fn worker_service_refines_decision_inbox_questions_and_exempts_consultatio
         label: Some("test-worker".to_string()),
         comms_room_id: None,
         comms_turn_id: None,
+        chat_session_id: None,
+        chat_turn_id: None,
         expires_at: now + ChronoDuration::hours(1),
     };
 
@@ -1414,6 +1416,8 @@ async fn worker_service_bounds_output_size_before_validation_and_caps_sync_escal
         label: Some("worker".to_string()),
         comms_room_id: None,
         comms_turn_id: None,
+        chat_session_id: None,
+        chat_turn_id: None,
         expires_at: now + ChronoDuration::hours(1),
     };
 
@@ -1898,6 +1902,8 @@ async fn near_max_note_len_question_preserves_trailing_code_block_on_fail_open()
         label: Some("worker".to_string()),
         comms_room_id: None,
         comms_turn_id: None,
+        chat_session_id: None,
+        chat_turn_id: None,
         expires_at: now + ChronoDuration::hours(1),
     };
 
@@ -2204,6 +2210,8 @@ async fn ask_question_persists_card_on_caller_disconnect_and_redacts_explicit_ti
         label: Some("worker".to_string()),
         comms_room_id: None,
         comms_turn_id: None,
+        chat_session_id: None,
+        chat_turn_id: None,
         expires_at: now + ChronoDuration::hours(1),
     };
 
